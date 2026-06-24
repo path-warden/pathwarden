@@ -23,8 +23,11 @@ members = [
     "crates/backend-sqlite",
     "crates/connector",
     "crates/sso",
+    "crates/webauthn",
+    "crates/scim",
     "services/supervisor",
     "services/debug",
+    "services/kube",
 ]
 
 [workspace.package]
