@@ -14,6 +14,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod manager;
+
+pub use manager::{BackendManager, CredId, Manager};
+
 use base64::Engine;
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -30,11 +34,22 @@ pub struct Credential {
 }
 
 /// An assertion produced by `navigator.credentials.get()`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssertionResponse {
+    /// Base64url credential ID (`rawId`) selecting which stored credential to verify against.
+    pub credential_id: String,
     pub authenticator_data: Vec<u8>,
     pub client_data_json: Vec<u8>,
     pub signature: Vec<u8>,
+}
+
+/// A server-side WebAuthn challenge (2-minute TTL).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Challenge {
+    pub id: String,
+    pub challenge: Vec<u8>,
+    pub username: String,
+    pub expires_at: std::time::SystemTime,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +288,7 @@ mod tests {
         signed.extend_from_slice(client_hash.as_ref());
         let sig = s.key.sign(&s.rng, &signed).unwrap();
         AssertionResponse {
+            credential_id: "cred1".into(),
             authenticator_data: ad,
             client_data_json: cd,
             signature: fixed_to_der(sig.as_ref()),

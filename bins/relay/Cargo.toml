@@ -1,0 +1,22 @@
+[package]
+name = "pw-relay-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "relay"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-authclient = { path = "../../crates/authclient" }
+pw-app = { path = "../../services/app" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = { workspace = true }
+http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

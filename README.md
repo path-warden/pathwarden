@@ -1,0 +1,255 @@
+# pathwarden
+
+**Certificate-based, RBAC-gated, single-port access to your internal apps, SSH hosts, and Kubernetes
+clusters — including the ones behind a firewall.**
+
+pathwarden is a high-concurrency reverse-SSH-tunnel and access proxy written in Rust. Users and
+machines authenticate with short-lived certificates the cluster issues; every protocol is multiplexed
+over a single TLS port; and the resources you protect never need an inbound port — a lightweight
+**relay** next to each resource dials *out* to pathwarden and serves traffic back through a reverse
+tunnel.
+
+> New to the internals? Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for the system design, and each
+> component's `DESIGN.md` for implementation detail.
+
+---
+
+## Why pathwarden
+
+- **One open port.** The proxy listens on a single TLS port (default `:443`). The auth API, reverse
+  tunnels, app/SSH/Kube proxying, and the browser UI are all demultiplexed by ALPN. Nothing else is
+  exposed.
+- **Certificates are identity.** No passwords or bearer secrets in request bodies. Roles, traits, IP
+  pins, and routing are embedded in the certificate the CA mints, and every hop re-verifies them.
+- **Reach firewalled resources safely.** Relays make *outbound-only* connections. pathwarden never
+  initiates a connection to your internal network.
+- **Short-lived everything.** TLS leaves, SSH certs, and app JWTs are all minted on demand with
+  capped TTLs. Revocation (`lock`) is immediate and tears down live sessions.
+- **Built to be trusted.** Fail-closed error handling, deny-by-default RBAC, sealed CA keys, no
+  `unsafe`, and no `unwrap`/`panic` in production code paths.
+
+## Use cases
+
+- **Zero-trust application access** — give users TCP or HTTP access to internal services (databases,
+  dashboards, admin panels) without a VPN, with per-request JWT injection for HTTP upstreams.
+- **Certificate-based SSH** — issue short-lived SSH certificates for host access, with source-IP
+  pinning and immediate lock-out.
+- **Kubernetes access** — front the API server and map pathwarden roles to Kubernetes impersonation
+  (`Impersonate-User`/`Impersonate-Group`).
+- **Machine / workload identity** — the `connector` agent gives CI jobs and services rotating,
+  per-app credentials derived from a bounded "bot" identity.
+- **Browser SSO** — OIDC authorization-code login with optional WebAuthn second factor.
+
+---
+
+## How it works (in 60 seconds)
+
+```
+ user ──TLS:443 (ALPN pathward-proxy-app, app cert)──► proxy ──opens SSH channel──► relay ──► your app
+                                                          ▲                            │
+ relay ──TLS:443 (ALPN pathward-tunnel-tls, mTLS)─────────┘   (relay dialed OUT first) │
+                                                                                        ▼
+                                                                              tcp:// or http:// upstream
+```
+
+1. A **relay** runs next to your resource and dials the proxy, establishing one mutually-authenticated
+   TLS stream. Inside it, the relay becomes an SSH server the proxy can open channels toward.
+2. A **user** connects to the same `:443` with an **app certificate**. The proxy opens an SSH channel
+   to the relay; the relay re-verifies the cert, then bridges the connection to your upstream.
+3. The **auth service** (also behind `:443`) is the CA and RBAC decision point: it handles joins,
+   issues certificates, and enforces locks.
+
+The whole control plane is a single binary, **`pathward-server`**.
+
+---
+
+## Install
+
+### Prerequisites
+- **Rust 1.96+** (stable). Install via [rustup](https://rustup.rs).
+- A Unix-like OS (Linux/macOS). `openssl` is handy for testing.
+
+### Build from source
+```bash
+git clone <this-repo> pathwarden
+cd pathwarden
+cargo build --release
+```
+
+This produces five binaries in `target/release/`:
+
+| Binary | Who runs it | Purpose |
+|---|---|---|
+| `pathward-server` | operator (control plane) | Runs Auth + Proxy + Debug. The CA and ingress. |
+| `relay` | next to an app/host | Reverse-tunnel agent; bridges proxy → your upstream. |
+| `connector` | a workload/CI host | Machine-identity agent; writes per-app certs to disk. |
+| `pathward` | end users | CLI to log in and get app/SSH/Kube credentials. |
+| `pathwardctl` | admins | CLI to lock users, rotate the CA, read the audit log. |
+
+> The optional DynamoDB backend lives in `crates/backend-dynamo` and is **excluded from the default
+> build** (it pulls in the AWS SDK). Build it on demand with
+> `cargo build --manifest-path crates/backend-dynamo/Cargo.toml`.
+
+---
+
+## Quickstart (local, single host)
+
+This mirrors the end-to-end test in [`test/e2e.sh`](test/e2e.sh).
+
+**1. Start the control plane.** For a local demo, point it at loopback and ask it to write a
+bootstrap admin certificate:
+
+```bash
+export PATHWARD_JOIN_TOKEN=dev-secret
+export PATHWARD_PROXY_LISTEN_ADDR=127.0.0.1:8443
+export PATHWARD_AUTH_LISTEN_ADDR=127.0.0.1:3025
+export PATHWARD_DEBUG_LISTEN_ADDR=127.0.0.1:3434
+export PATHWARD_BOOTSTRAP_ADMIN_DIR=./admin        # writes admin-cert.pem / admin-key.pem
+export PATHWARD_ENCRYPTION_KEY=$(openssl rand -hex 32)   # seals CA keys at rest
+
+./target/release/pathward-server
+```
+
+**2. Run a relay** next to something to expose (here, a local web server on `:8080`). The
+`--proxy-sni` must match the proxy certificate's hostname (derived from `PATHWARD_PROXY_PUBLIC_ADDR`,
+default `localhost`):
+
+```bash
+./target/release/relay \
+  --proxy-addr localhost:8443 --proxy-sni localhost \
+  --token dev-secret --node-name relay-1 \
+  --app-name web --app-uri http://127.0.0.1:8080
+```
+
+The relay joins, registers itself in inventory, and opens the reverse tunnel. The server logs
+`relay tunnel registered`.
+
+**3. Log in as a user and get credentials:**
+
+```bash
+./target/release/pathward --auth-addr 127.0.0.1:3025 login --token dev-secret --node-name laptop
+./target/release/pathward --auth-addr 127.0.0.1:3025 whoami           # decodes your cert identity
+./target/release/pathward --auth-addr 127.0.0.1:3025 app --name web   # mint an app JWT
+./target/release/pathward --auth-addr 127.0.0.1:3025 ssh alice@node-1 # mint an SSH cert + print the ssh command
+```
+
+Credentials are stored under `~/.pathward/keys/<cluster>/` (private keys `0600`).
+
+**4. Administer the cluster** with the bootstrap admin cert:
+
+```bash
+CTL="./target/release/pathwardctl --auth-addr 127.0.0.1:3025 --cert ./admin/admin-cert.pem"
+$CTL lock create --user alice --reason "incident-123"   # instant revocation
+$CTL audit --kind lock.created                          # read the audit log
+$CTL ca rotate --ca-type tls                            # graceful CA key rotation
+```
+
+---
+
+## Configuration
+
+pathwarden is configured by environment variables (and an optional config file). Below are the real
+flags and variables for each binary.
+
+### `pathward-server` (environment)
+| Variable | Default | Purpose |
+|---|---|---|
+| `PATHWARD_CLUSTER_NAME` | `pathwarden` | Cluster name (embedded in certs). |
+| `PATHWARD_AUTH_LISTEN_ADDR` | `0.0.0.0:3025` | Auth service bind (fronted by the proxy in prod). |
+| `PATHWARD_PROXY_LISTEN_ADDR` | `0.0.0.0:443` | The single public TLS port. |
+| `PATHWARD_PROXY_PUBLIC_ADDR` | `localhost` | Public hostname; its host part becomes the proxy cert hostname **and** the WebAuthn RP ID. |
+| `PATHWARD_DEBUG_LISTEN_ADDR` | `127.0.0.1:3434` | Health/metrics/log-level (keep on localhost). |
+| `PATHWARD_ENCRYPTION_KEY` | *(unset → ephemeral, warns)* | Seals CA private keys at rest (HKDF→AES-256-GCM). **Set this in production.** |
+| `PATHWARD_JOIN_TOKEN` | `dev-token` | The join token agents/users present. |
+| `PATHWARD_JOIN_ROLES` | `node,app,proxy,bot` | Roles granted by the join token. |
+| `PATHWARD_BOOTSTRAP_ADMIN_DIR` | *(unset)* | If set, writes a 24h admin cert/key here at startup (dev/bootstrap). |
+| `RUST_LOG` | `info` | Log verbosity (`tracing`). |
+
+`pathward-server` also accepts `--config <path>` to load a strict YAML file
+(see [`crates/config/DESIGN.md`](crates/config/DESIGN.md)); env variables override file values using
+the `PATHWARD_<SECTION>_<KEY>` convention.
+
+> **Production note:** set `PATHWARD_ENCRYPTION_KEY` to a stable 32-byte secret (otherwise CA keys are
+> lost on restart), front the auth service with the proxy rather than exposing `:3025`, replace the
+> default join token, and put real persistence behind the `Backend` trait (the bundled server uses an
+> in-memory backend; SQLite/Postgres adapters are available — see
+> [`crates/backend/DESIGN.md`](crates/backend/DESIGN.md)).
+
+### `pathward` (end-user CLI)
+- Global: `--auth-addr` (default `127.0.0.1:3025`), `--cluster` (default `pathwarden`; selects the key dir).
+- `login [--token <t>] [--node-name <n>] [--browser]` — token join, or `--browser` for OIDC SSO (polls a login token).
+- `whoami` — decode the stored certificate's identity.
+- `app --name <app>` — mint an application JWT.
+- `ssh <USER@NODE>` — mint an SSH cert and print the `ssh -i …` command to use it.
+- `kube` — mint a client cert/key for Kubernetes access.
+
+### `pathwardctl` (admin CLI)
+- Global: `--auth-addr` (default `127.0.0.1:3025`), `--cert <path>` (or `PATHWARDCTL_CERT`; **required** — your admin cert).
+- `lock create --user <u> [--reason <r>]` / `lock delete --user <u>` — revoke / restore access.
+- `ca rotate [--ca-type tls|ssh|jwt]` — rotate a CA key (default `tls`).
+- `audit [--kind <k>] [--limit <n>]` — read the audit log (default limit 50).
+
+### `relay` (app reverse-tunnel agent)
+- `--proxy-addr` (default `127.0.0.1:443`), `--proxy-sni` (default `localhost`; **must match the proxy cert hostname**).
+- `--token` (or `PATHWARD_JOIN_TOKEN`, required), `--node-name` (default `relay-1`).
+- `--app-name <name>` (required), `--app-uri <uri>` (required, e.g. `tcp://127.0.0.1:5432` or `http://127.0.0.1:8080`).
+
+### `connector` (machine-identity agent)
+- `--proxy-addr` (default `127.0.0.1:443`), `--token` (or `PATHWARD_JOIN_TOKEN`, required), `--bot-name <name>` (required).
+- `--dest-dir` (default `/var/run/pathwarden`) — where credentials are written.
+- `--app <name:role1,role2>` — repeatable; issues per-app impersonated→app certs into `<dest-dir>/<app>/`.
+- `--renew-secs` (default `1800`), `--once` (join + write once, then exit).
+
+---
+
+## Operating notes
+
+- **Health & metrics.** `GET /healthz` (200/503), `GET /metrics` (Prometheus), and `PUT /log-level`
+  are served on `PATHWARD_DEBUG_LISTEN_ADDR` — keep it bound to localhost.
+- **Graceful shutdown.** `SIGINT`/`SIGTERM` cancel all services and drain within ~30s.
+- **Revocation is immediate.** `pathwardctl lock create` denies new issuance and cancels live app
+  sessions for that user.
+- **CA key rotation is graceful.** After `ca rotate`, both old and new keys verify during the grace
+  window so existing certs keep working until they expire.
+
+## Security model (summary)
+
+- Identity is read **only** from CA-signed certificate material, never from request bodies.
+- The reverse tunnel's trust boundary is the outer **mTLS**; the app certificate inside each channel
+  is independently re-verified on the relay.
+- Everything fails **closed**: backend errors deny access, unknown ALPN is dropped, RBAC is
+  deny-by-default, join tokens are single-use and rate-limited.
+- CA private keys are sealed with AES-256-GCM; the whole workspace is `forbid(unsafe_code)` and free
+  of `unwrap`/`expect`/`panic` in production paths.
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) §6 for the full trust model.
+
+---
+
+## Project layout
+
+```
+crates/      deep library modules (errs, config, identity, mux, audit, backend[-*],
+             ca, authclient, connector, rbac, join, locks, inventory, session,
+             websession, webauthn, sso, scim, tunnel)
+services/    thin service wiring (auth, proxy, app, ssh, kube, supervisor, debug)
+bins/        executables (pathward-server, pathward, pathwardctl, relay, connector)
+specs/       the requirements / design / tasks spec for the Rust port
+test/        e2e.sh — full end-to-end test against the real binaries
+```
+
+Each crate and service has a `DESIGN.md`; the system-level view is in
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+## Development
+
+```bash
+cargo test --workspace            # ~206 tests
+cargo clippy --workspace --all-targets -- -D warnings
+bash scripts/check-no-panic.sh    # enforces no unwrap/expect/panic in non-test code
+bash test/e2e.sh                  # full end-to-end smoke against the real binaries
+```
+
+## License
+
+Apache-2.0 (see crate manifests).

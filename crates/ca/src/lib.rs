@@ -148,6 +148,19 @@ impl CertAuthority {
         })
     }
 
+    /// Return the JWT CA signing material: the newest private key PEM and all active public key
+    /// PEMs (for browser web-session JWT issuance/verification, supporting rotation).
+    pub fn jwt_signing_material(&self) -> Result<(String, Vec<String>)> {
+        let guard = self.jwt.read();
+        let newest = guard
+            .last()
+            .ok_or_else(|| Error::unavailable("no active JWT CA"))?;
+        let private_pem = String::from_utf8(self.enc.open(&newest.private_sealed)?)
+            .map_err(|e| Error::internal(format!("jwt key utf8: {e}")))?;
+        let publics = guard.iter().map(|c| c.public_pem.clone()).collect();
+        Ok((private_pem, publics))
+    }
+
     fn newest_tls(&self) -> Result<(String, String)> {
         let guard = self.tls.read();
         let ca = guard

@@ -1,0 +1,261 @@
+# pw-tunnel — Design
+
+## Purpose
+
+`pw-tunnel` implements pathwarden's reverse SSH tunnel carried inside an outer mTLS
+byte stream. A relay (running inside a private network) opens one outbound mTLS
+connection to the proxy; inside that single TLS stream both peers speak the SSH
+transport (via `russh`). The relay is the SSH **server**, the proxy is the SSH
+**client**, so the proxy opens channels *toward* the relay to deliver user and
+connector requests into the private network. SSH channels are the
+stream-multiplexing primitive: one tunnel carries many concurrent app/ssh/kube
+connections. Inner SSH authentication is intentionally `none` — the outer TLS
+mTLS handshake (terminated and verified in `services/proxy`) is the sole trust
+boundary. The crate is deliberately ignorant of app protocols; it exposes trait
+seams (`ChannelVerifier`, `ChannelBridge`) so the relay binary plugs in cert
+verification and upstream forwarding.
+
+## Public API
+
+Re-exported from `lib.rs` (`pub use relay::{...}`):
+
+```rust
+// lib.rs
+pub fn generate_host_key() -> Result<russh::keys::PrivateKey>   // fresh Ed25519 inner SSH host key
+
+pub struct ProxyHandler;                                        // proxy-side russh client handler
+impl russh::client::Handler for ProxyHandler {                  // check_server_key -> Ok(true) (TLS already trusts)
+    type Error = russh::Error;
+}
+
+pub async fn connect_proxy<R>(stream: R) -> Result<russh::client::Handle<ProxyHandler>>
+where R: AsyncRead + AsyncWrite + Unpin + Send + 'static;       // run SSH client + authenticate_none("pathwarden")
+
+#[derive(Default)]
+pub struct RelayPool { /* DashMap<String, Arc<russh::client::Handle<ProxyHandler>>> */ }
+impl RelayPool {
+    pub fn new() -> Self;
+    pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::client::Handle<ProxyHandler>>);
+    pub fn remove(&self, relay_id: &str);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn any(&self) -> Option<String>;                         // some registered relay id (interim routing)
+    pub async fn open(&self, relay_id: &str, cert_der: &[u8])    // open channel + write length-prefixed cert header
+        -> Result<russh::Channel<russh::client::Msg>>;
+}
+
+// relay.rs
+pub trait RwStream: AsyncRead + AsyncWrite + Send + Unpin {}    // blanket-impl'd for any such T
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> RwStream for T {}
+
+#[async_trait]
+pub trait ChannelVerifier: Send + Sync {
+    async fn verify(&self, cert_der: &[u8]) -> Result<RouteToApp>;
+}
+#[async_trait]
+pub trait ChannelBridge: Send + Sync {
+    async fn bridge(&self, stream: Box<dyn RwStream>, route: RouteToApp) -> Result<()>;
+}
+
+pub struct RelayConfig {
+    pub verifier: Arc<dyn ChannelVerifier>,
+    pub bridge:   Arc<dyn ChannelBridge>,
+}
+pub struct RelayHandler { /* cfg: Arc<RelayConfig> */ }
+impl RelayHandler { pub fn new(cfg: Arc<RelayConfig>) -> Self; }
+impl russh::server::Handler for RelayHandler { type Error = russh::Error; }
+
+pub async fn serve_relay<R>(stream: R, host_key: russh::keys::PrivateKey, cfg: Arc<RelayConfig>) -> Result<()>
+where R: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+```
+
+`MAX_CERT_LEN = 4096` is defined (identically) in both `lib.rs` and `relay.rs`.
+Crate lints: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`
+and `#![forbid(unsafe_code)]`.
+
+## Architecture & Implementation
+
+### Two halves of one SSH transport
+
+The crate is split by role across the single TLS stream:
+
+- **Proxy side (SSH client)** — `lib.rs`. `connect_proxy` builds a default
+  `russh::client::Config`, calls `russh::client::connect_stream(config, stream,
+  ProxyHandler)`, then `handle.authenticate_none("pathwarden")`. The username
+  string is cosmetic; `none` auth always succeeds on the relay side. If
+  `authenticate_none` returns `false` it maps to `Error::access_denied`. The
+  returned `russh::client::Handle<ProxyHandler>` is what the proxy later uses to
+  open channels. `ProxyHandler::check_server_key` returns `Ok(true)`
+  unconditionally — the inner SSH host key is *not* pinned because the outer mTLS
+  already authenticated the relay.
+
+- **Relay side (SSH server)** — `relay.rs`. `serve_relay` constructs a
+  `russh::server::Config { keys: vec![host_key], ..Default::default() }`, calls
+  `russh::server::run_stream(Arc::new(config), stream, RelayHandler::new(cfg))`,
+  and then awaits the returned running session to completion. Errors at start
+  and during the session map to `Error::unavailable`.
+
+### RelayPool (proxy-side tunnel registry)
+
+`RelayPool` wraps a `dashmap::DashMap<String, Arc<russh::client::Handle<...>>>`
+keyed by `relay_id` — the relay certificate's CN, conventionally `cluster/node`
+(set by the proxy's `register_relay`, which parses the CN from the relay's mTLS
+client cert). Concurrency notes:
+
+- `register` / `remove` are direct map ops.
+- `any()` returns *some* registered relay id (`self.relays.iter().next()`),
+  cloning the key. This is interim single-relay routing; the doc comment notes
+  real routing will map an app name to the relay advertising it.
+- `open(relay_id, cert_der)` is the channel-opening hot path. It first
+  range-checks `cert_der` (`!is_empty() && len <= MAX_CERT_LEN`) returning
+  `Error::bad_parameter` otherwise. It then **clones the `Arc` handle out of the
+  DashMap guard before any `.await`** — the guard is `!Send`, so it must be
+  dropped before crossing an await point. Missing relay → `Error::not_found`. It
+  calls `handle.channel_open_session()` to get a fresh
+  `russh::Channel<russh::client::Msg>`, builds the cert header (below), writes it
+  via `channel.data(&header[..])`, and returns the channel for the caller to
+  bridge.
+
+### Channel multiplexing
+
+Each user/connector request becomes one SSH **channel** (session channel) on the
+shared transport. Many channels coexist on one tunnel; `russh` handles framing
+and flow-control. On the relay, every `channel_open_session` is handled
+independently and its bridging runs in its own `tokio::spawn`, so channels are
+fully concurrent and isolated (verified by the `two_channels_bridge_independently`
+test).
+
+### Cert-header framing
+
+The first bytes on every channel are a length-prefixed DER blob identifying the
+caller (the user's or connector's app-scoped certificate, supplied by the proxy):
+
+```
+[ u32 big-endian length ][ length bytes of certificate DER ]
+```
+
+- **Write** (`RelayPool::open`): `header.extend_from_slice(&(cert_der.len() as
+  u32).to_be_bytes()); header.extend_from_slice(cert_der);` then
+  `channel.data(&header[..])`.
+- **Read** (`relay.rs::read_cert_header`): `read_exact` 4 bytes →
+  `u32::from_be_bytes`; reject `len == 0 || len > MAX_CERT_LEN` with
+  `Error::bad_parameter`; `read_exact` the DER. Both sides enforce
+  `MAX_CERT_LEN = 4096`, bounding allocation against a hostile length prefix.
+
+### Relay channel lifecycle (the channel-stream model)
+
+`RelayHandler::auth_none` returns `Auth::Accept` (the documented `none` trust
+decision). `RelayHandler::channel_open_session`:
+
+1. clones `self.cfg` (an `Arc<RelayConfig>`),
+2. `tokio::spawn`s a task and returns `Ok(true)` immediately (the SSH event loop
+   is never blocked on upstream I/O),
+3. inside the task: `let mut stream = channel.into_stream();` converts the
+   `russh::Channel` into an `AsyncRead + AsyncWrite` (`RwStream`) handle,
+4. `read_cert_header(&mut stream)` — on error, log at debug and **drop the
+   channel** (task returns),
+5. `cfg.verifier.verify(&cert)` → `RouteToApp` — on `Err`, log and drop (no
+   anonymous fallback: an unverifiable channel gets nothing),
+6. `cfg.bridge.bridge(Box::new(stream), route)` — forward until the bridge ends;
+   any error logged at debug.
+
+### Trait seams
+
+The crate forwards bytes but knows nothing about app protocols. Two traits keep
+protocol/policy logic in the relay binary:
+
+- **`ChannelVerifier`** — turns the channel's cert DER into a `RouteToApp`
+  (`pw_identity`), or rejects it. Production verifies against the cluster CA and
+  resolves the route encoded in the cert; the tests stub it.
+- **`ChannelBridge`** — given the verified stream + route, forwards to the
+  upstream. The relay decides *how*: a raw TCP copy for `tcp://` apps, or an HTTP
+  reverse-proxy with JWT injection for `http://` apps. `RwStream` is the boxed,
+  object-safe stream type (`Box<dyn RwStream>`) that crosses this seam, blanket
+  impl'd for any `AsyncRead + AsyncWrite + Send + Unpin`.
+
+## Data / Control Flow
+
+```
+RELAY                          PROXY (SSH client)              UPSTREAM
+  |  outbound mTLS (TLS)          |                              |
+  |  + ALPN pathward-tunnel-tls   |                              |
+  |------------------------------>|  (proxy verifies relay cert) |
+  |   inner SSH server  <-------- inner SSH client (connect_proxy,
+  |   serve_relay()                authenticate_none)            |
+  |                               | pool.register(CN, handle)    |
+  |                               |                              |
+  |        ... later, a user reaches an app through the proxy ...|
+  |                               | pool.open(relay_id, cert_der)|
+  |   channel_open_session  <---- channel_open_session()         |
+  |   read cert header     <----- write [len][DER] header        |
+  |   verifier.verify -> route    |                              |
+  |   bridge.bridge(stream,route) ----- copy_bidirectional ----> | dial + forward
+  |<============ user bytes <==> channel <==> proxy <==> user ==============>|
+```
+
+1. **Registration.** Relay dials proxy over mTLS (ALPN `pathward-tunnel-tls`).
+   Proxy verifies the relay client cert, runs `connect_proxy` (SSH client +
+   `none` auth), and `RelayPool::register`s the handle under the cert CN.
+2. **Request.** A user connection arrives at the proxy on an app/ssh/kube ALPN
+   carrying an app-scoped client cert. Proxy calls `RelayPool::open(relay_id,
+   cert_der)`, which opens an SSH channel and writes the length-prefixed cert
+   header.
+3. **Verify + bridge.** Relay reads the header, `ChannelVerifier::verify`s it to
+   a `RouteToApp`, and `ChannelBridge::bridge`s the channel stream to the
+   resolved upstream. The proxy `copy_bidirectional`s the user stream to the
+   channel; bytes flow end-to-end.
+
+## Key Design Decisions & Rationale
+
+- **Reverse SSH over TLS.** The relay dials *out* to the proxy, so private
+  networks need no inbound firewall rules. SSH gives mature, well-tested channel
+  multiplexing and flow control over the single TLS byte stream, avoiding a
+  bespoke framing protocol.
+- **Inner SSH auth = `none`; mTLS is the trust boundary.** Authenticating twice
+  is redundant and complicates key management. The outer mTLS (verified in
+  `services/proxy` against the cluster CA) already proves the relay's identity,
+  so `auth_none` accepts and `check_server_key` trusts the host key.
+- **Channel-stream bridge seam.** Converting each channel to an `RwStream` and
+  bridging via `Box<dyn RwStream>` keeps the tunnel crate protocol-agnostic and
+  lets channels run concurrently in isolated tasks. `ChannelVerifier` /
+  `ChannelBridge` let the relay binary own all policy and upstream knowledge.
+- **Per-channel cert header.** Carrying the caller's cert DER per channel (not
+  per connection) means one tunnel serves many distinct callers, each
+  independently verified; a rejected header drops only its own channel.
+- **`MAX_CERT_LEN` on both ends + early range check.** Bounds memory against a
+  hostile or corrupt length prefix before any allocation.
+
+## Dependencies
+
+- **Internal:** `pw-errs` (`Error`/`Result`), `pw-identity` (`RouteToApp`).
+  (The CN parsing that produces a `relay_id` lives in `services/proxy`, which
+  pairs `pw-identity::parse_cert_der` with this crate.)
+- **External:** `russh` (SSH client/server: `client::{Config, Handle, Handler,
+  connect_stream, Msg}`, `server::{Config, Handler, run_stream, Auth, Session,
+  Msg}`, `Channel`, `keys::{PrivateKey, PublicKey, Algorithm}`,
+  `ChannelMsg`); `dashmap` (lock-free relay map); `async-trait`; `tokio`
+  (`io::{AsyncRead, AsyncWrite, AsyncReadExt, copy_bidirectional}`, `spawn`);
+  `rand_core` (`OsRng` for host-key generation); `tracing`.
+
+## Testing
+
+All tests live in `lib.rs` (`#[cfg(test)]`) and exercise the **full relay path
+in-process** over a `tokio::io::duplex` pipe: an `echo_server`, a `StubVerifier`
+that accepts only DER `b"approved"`, and an `EchoBridge` that raw-copies the
+channel to the echo server. `start_relay_and_pool` spawns `serve_relay` on one
+end, runs `connect_proxy` on the other, and registers the handle as
+`"test/relay-1"`.
+
+- `approved_cert_bridges_to_upstream` — capstone: approved header → bytes echo
+  end-to-end through channel → bridge → upstream.
+- `rejected_cert_closes_channel_without_upstream` — unapproved header → relay
+  drops the channel, no upstream data returns.
+- `open_on_unknown_relay_is_not_found` — `open` on a missing relay id →
+  `Error::NotFound`.
+- `two_channels_bridge_independently` — two concurrent channels carry distinct
+  payloads without crosstalk (channel multiplexing).
+- `pool_registration_tracks_relays` — `len()`/`remove()`/`is_empty()` semantics.
+
+No `#[ignore]`d tests in this crate. The cross-component capstone (real mTLS +
+ALPN + this tunnel) is `full_relay_path_user_through_proxy_to_upstream` in
+`services/proxy`.

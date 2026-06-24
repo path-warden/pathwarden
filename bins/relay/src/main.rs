@@ -1,0 +1,181 @@
+//! `relay` — the pathwarden reverse-tunnel relay agent (Requirement 10, 13).
+//!
+//! Joins the cluster through the proxy's `pathward-auth` path to obtain a relay certificate, then
+//! runs the reverse SSH tunnel ([`pw_app::relay::run_relay`]), advertising the configured app and
+//! bridging proxied connections to its upstream.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![forbid(unsafe_code)]
+
+use clap::Parser;
+use pw_app::relay::run_relay;
+use pw_app::AppSpec;
+use pw_authclient::Client;
+use pw_errs::{Error, Result};
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(name = "relay", about = "pathwarden reverse-tunnel relay")]
+struct Cli {
+    /// Proxy address (host:port) — the single connection point.
+    #[arg(long, default_value = "127.0.0.1:443")]
+    proxy_addr: String,
+    /// SNI / hostname to present to the proxy (must match its server cert).
+    #[arg(long, default_value = "localhost")]
+    proxy_sni: String,
+    /// Join token.
+    #[arg(long, env = "PATHWARD_JOIN_TOKEN")]
+    token: String,
+    /// Node name to register as.
+    #[arg(long, default_value = "relay-1")]
+    node_name: String,
+    /// Application name to serve.
+    #[arg(long)]
+    app_name: String,
+    /// Upstream URI, e.g. tcp://127.0.0.1:8080.
+    #[arg(long)]
+    app_uri: String,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("relay failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Bootstrap: fetch the cluster CA, then join to obtain the relay certificate.
+    let client = Arc::new(Client::new(&cli.proxy_addr, None, None)?);
+    let ca_resp = client
+        .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
+        .await?
+        .into_result()?;
+    let ca_json: serde_json::Value = serde_json::from_slice(&ca_resp)
+        .map_err(|e| Error::internal(format!("ca certs decode: {e}")))?;
+    let ca_pems = string_array(&ca_json, "certs")?;
+    if let Some(first) = ca_pems.first() {
+        client.set_ca(first.as_bytes())?;
+    }
+
+    let join_body = serde_json::to_vec(&serde_json::json!({
+        "token": cli.token,
+        "node_name": cli.node_name,
+    }))
+    .map_err(|e| Error::internal(format!("join body: {e}")))?;
+    let join_resp = client
+        .do_with_headers(
+            http::Method::POST,
+            "/auth/v1/join",
+            &join_body,
+            &[("content-type", "application/json")],
+        )
+        .await?
+        .into_result()?;
+    let join: serde_json::Value = serde_json::from_slice(&join_resp)
+        .map_err(|e| Error::internal(format!("join decode: {e}")))?;
+    let cert_pem = string_field(&join, "cert_pem")?;
+    let key_pem = string_field(&join, "key_pem")?;
+    let ca_cert_pem = string_field(&join, "ca_cert_pem")?;
+
+    tracing::info!(node = %cli.node_name, app = %cli.app_name, "relay joined; opening tunnel");
+
+    let mut apps = BTreeMap::new();
+    apps.insert(
+        cli.app_name.clone(),
+        AppSpec {
+            uri: cli.app_uri.clone(),
+            tcp_ports: Vec::new(),
+        },
+    );
+
+    let shutdown = CancellationToken::new();
+    spawn_signal_handler(shutdown.clone());
+
+    // Register the app in inventory and heartbeat at half the TTL.
+    spawn_heartbeat(
+        client.clone(),
+        cli.app_name.clone(),
+        cli.app_uri.clone(),
+        shutdown.clone(),
+    );
+
+    run_relay(
+        cli.proxy_addr,
+        cli.proxy_sni,
+        cert_pem,
+        key_pem,
+        vec![ca_cert_pem],
+        apps,
+        shutdown,
+    )
+    .await
+}
+
+fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| Error::internal(format!("missing field: {key}")))
+}
+
+fn string_array(v: &serde_json::Value, key: &str) -> Result<Vec<String>> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .ok_or_else(|| Error::internal(format!("missing array: {key}")))
+}
+
+fn spawn_signal_handler(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        shutdown.cancel();
+    });
+}
+
+const INVENTORY_TTL_SECS: u64 = 600;
+
+/// Register the app in inventory and re-register at half the TTL until shutdown.
+fn spawn_heartbeat(client: Arc<Client>, app_name: String, app_uri: String, shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let path = format!("/auth/v1/resources/app/default/{app_name}");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "addr": app_uri,
+            "ttl_secs": INVENTORY_TTL_SECS,
+        }))
+        .unwrap_or_default();
+        loop {
+            match client
+                .do_with_headers(
+                    http::Method::PUT,
+                    &path,
+                    &body,
+                    &[("content-type", "application/json")],
+                )
+                .await
+            {
+                Ok(_) => tracing::debug!(app = %app_name, "inventory heartbeat"),
+                Err(e) => tracing::warn!("inventory heartbeat failed: {e}"),
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(INVENTORY_TTL_SECS / 2)) => {}
+            }
+        }
+    });
+}

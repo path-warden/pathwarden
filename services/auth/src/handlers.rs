@@ -456,6 +456,118 @@ pub async fn issue_tls_app(
     }))
 }
 
+// --- web sessions (browser auth) -------------------------------------------------------------
+
+pub async fn create_web_session(
+    State(state): State<Arc<AuthState>>,
+    Json(req): Json<WebSessionReq>,
+) -> ApiResult<WebSessionResp> {
+    let ttl = if req.ttl_secs == 0 {
+        Duration::from_secs(12 * 3600)
+    } else {
+        Duration::from_secs(req.ttl_secs)
+    };
+    // Merge roles granted by SCIM group membership (Requirement 19.3).
+    let roles = merge_group_roles(&state, &req.username, req.roles).await;
+    let (token, session) = state
+        .web_sessions
+        .issue(&req.username, roles, req.traits, ttl, &req.connector_id)
+        .await?;
+    Ok(Json(WebSessionResp {
+        token,
+        session_id: session.id,
+    }))
+}
+
+pub async fn get_web_session(
+    State(state): State<Arc<AuthState>>,
+    Path(id): Path<String>,
+) -> ApiResult<pw_websession::Session> {
+    let session = state.web_sessions.get_by_id(&id).await?;
+    Ok(Json(session))
+}
+
+pub async fn revoke_web_session(
+    State(state): State<Arc<AuthState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.web_sessions.revoke(&id).await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn revoke_web_sessions(
+    State(state): State<Arc<AuthState>>,
+    axum::extract::Query(q): axum::extract::Query<RevokeQuery>,
+) -> Result<StatusCode, ApiError> {
+    let username = q
+        .username
+        .ok_or_else(|| ApiError(Error::bad_parameter("username query param required")))?;
+    state.web_sessions.revoke_all(&username).await?;
+    Ok(StatusCode::OK)
+}
+
+// --- login tokens (CLI browser login) --------------------------------------------------------
+
+fn login_token_key(id: &str) -> String {
+    format!("/login_tokens/{id}")
+}
+
+pub async fn create_login_token(State(state): State<Arc<AuthState>>) -> ApiResult<LoginTokenResp> {
+    let id = random_id();
+    let token = LoginToken {
+        id: id.clone(),
+        status: "pending".to_string(),
+        cert_pem: None,
+        key_pem: None,
+        ca_cert_pem: None,
+    };
+    let value = serde_json::to_vec(&token)
+        .map_err(|e| ApiError(Error::internal(format!("login token: {e}"))))?;
+    let expires_at = SystemTime::now() + Duration::from_secs(300);
+    let item = Item::new(login_token_key(&id), value).with_expiry(expires_at);
+    state.backend.put(item).await?;
+    Ok(Json(LoginTokenResp {
+        token_id: id,
+        expires_at: unix_secs(expires_at),
+    }))
+}
+
+pub async fn get_login_token(
+    State(state): State<Arc<AuthState>>,
+    Path(id): Path<String>,
+) -> ApiResult<LoginToken> {
+    let item = state.backend.get(&login_token_key(&id)).await?;
+    let token: LoginToken = serde_json::from_slice(&item.value)
+        .map_err(|e| ApiError(Error::internal(format!("login token decode: {e}"))))?;
+    // Consume-on-read once fulfilled: delete to minimize private-key exposure.
+    if token.status == "fulfilled" {
+        let _ = state.backend.delete(&login_token_key(&id)).await;
+    }
+    Ok(Json(token))
+}
+
+pub async fn fulfill_login_token(
+    State(state): State<Arc<AuthState>>,
+    Path(id): Path<String>,
+    Json(req): Json<FulfillReq>,
+) -> Result<StatusCode, ApiError> {
+    // Must still exist (not expired).
+    let _ = state.backend.get(&login_token_key(&id)).await?;
+    let token = LoginToken {
+        id: id.clone(),
+        status: "fulfilled".to_string(),
+        cert_pem: Some(req.cert_pem),
+        key_pem: Some(req.key_pem),
+        ca_cert_pem: Some(req.ca_cert_pem),
+    };
+    let value = serde_json::to_vec(&token)
+        .map_err(|e| ApiError(Error::internal(format!("login token: {e}"))))?;
+    let expires_at = SystemTime::now() + Duration::from_secs(300);
+    let item = Item::new(login_token_key(&id), value).with_expiry(expires_at);
+    state.backend.put(item).await?;
+    Ok(StatusCode::OK)
+}
+
 // --- admin operations (locks, CA rotation, audit search) ------------------------------------
 
 async fn require_admin(state: &AuthState, headers: &HeaderMap) -> Result<CertIdentity, ApiError> {
@@ -544,6 +656,197 @@ pub async fn search_audit(
         .search(query.kind, query.limit.unwrap_or(100))
         .await?;
     Ok(Json(events))
+}
+
+// --- WebAuthn ---------------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+pub struct StoreCredReq {
+    pub username: String,
+    pub credential: pw_webauthn::Credential,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ChallengeReq {
+    pub username: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct WaVerifyReq {
+    pub username: String,
+    pub challenge_id: String,
+    pub response: pw_webauthn::AssertionResponse,
+}
+
+pub async fn wa_store_credential(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<StoreCredReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    state
+        .webauthn
+        .store_credential(&req.username, req.credential)
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn wa_credential_ids(
+    State(state): State<Arc<AuthState>>,
+    Path(user): Path<String>,
+) -> ApiResult<Vec<pw_webauthn::CredId>> {
+    Ok(Json(state.webauthn.credential_ids(&user).await?))
+}
+
+pub async fn wa_has_credentials(
+    State(state): State<Arc<AuthState>>,
+    Path(user): Path<String>,
+) -> ApiResult<bool> {
+    Ok(Json(state.webauthn.has_credentials(&user).await?))
+}
+
+pub async fn wa_new_challenge(
+    State(state): State<Arc<AuthState>>,
+    Json(req): Json<ChallengeReq>,
+) -> ApiResult<pw_webauthn::Challenge> {
+    Ok(Json(state.webauthn.new_challenge(&req.username).await?))
+}
+
+pub async fn wa_verify(
+    State(state): State<Arc<AuthState>>,
+    Json(req): Json<WaVerifyReq>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .webauthn
+        .verify(&req.username, &req.challenge_id, req.response)
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+// --- SCIM user groups + users ----------------------------------------------------------------
+
+fn usergroup_key(name: &str) -> String {
+    format!("/usergroups/default/{name}")
+}
+fn scim_user_key(name: &str) -> String {
+    format!("/scim_users/default/{name}")
+}
+
+/// Merge roles a user gains from group membership into `base_roles` (Requirement 19.3).
+async fn merge_group_roles(state: &AuthState, username: &str, base_roles: Vec<String>) -> Vec<String> {
+    let items = match state
+        .backend
+        .get_range("/usergroups/default/", "/usergroups/default0", 0)
+        .await
+    {
+        Ok(items) => items,
+        Err(_) => return base_roles,
+    };
+    let groups: Vec<pw_scim::UserGroup> = items
+        .iter()
+        .filter_map(|i| serde_json::from_slice(&i.value).ok())
+        .collect();
+    let group_roles = pw_scim::resolve_group_roles(&groups, username, &state.group_role_bindings);
+    pw_scim::merge_roles(&base_roles, &group_roles)
+}
+
+pub async fn scim_create_user(
+    State(state): State<Arc<AuthState>>,
+    Json(user): Json<pw_scim::ScimUser>,
+) -> ApiResult<pw_scim::ScimUser> {
+    let value = serde_json::to_vec(&user)
+        .map_err(|e| ApiError(Error::internal(format!("scim user: {e}"))))?;
+    state
+        .backend
+        .put(Item::new(scim_user_key(&user.name), value))
+        .await?;
+    Ok(Json(user))
+}
+
+pub async fn scim_list_users(
+    State(state): State<Arc<AuthState>>,
+) -> ApiResult<Vec<pw_scim::ScimUser>> {
+    let items = state
+        .backend
+        .get_range("/scim_users/default/", "/scim_users/default0", 0)
+        .await?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(u) = serde_json::from_slice::<pw_scim::ScimUser>(&item.value) {
+            out.push(u);
+        }
+    }
+    Ok(Json(out))
+}
+
+pub async fn scim_delete_user(
+    State(state): State<Arc<AuthState>>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match state.backend.delete(&scim_user_key(&name)).await {
+        Ok(()) | Err(Error::NotFound(_)) => Ok(StatusCode::OK),
+        Err(e) => Err(ApiError(e)),
+    }
+}
+
+pub async fn scim_create_group(
+    State(state): State<Arc<AuthState>>,
+    Json(group): Json<pw_scim::UserGroup>,
+) -> ApiResult<pw_scim::UserGroup> {
+    let value = serde_json::to_vec(&group)
+        .map_err(|e| ApiError(Error::internal(format!("usergroup: {e}"))))?;
+    state
+        .backend
+        .put(Item::new(usergroup_key(&group.name), value))
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new("usergroup.updated").with("name", &group.name),
+    )
+    .await;
+    Ok(Json(group))
+}
+
+pub async fn scim_list_groups(
+    State(state): State<Arc<AuthState>>,
+) -> ApiResult<Vec<pw_scim::UserGroup>> {
+    let items = state
+        .backend
+        .get_range("/usergroups/default/", "/usergroups/default0", 0)
+        .await?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(g) = serde_json::from_slice::<pw_scim::UserGroup>(&item.value) {
+            out.push(g);
+        }
+    }
+    Ok(Json(out))
+}
+
+pub async fn scim_get_group(
+    State(state): State<Arc<AuthState>>,
+    Path(name): Path<String>,
+) -> ApiResult<pw_scim::UserGroup> {
+    let item = state.backend.get(&usergroup_key(&name)).await?;
+    let group = serde_json::from_slice(&item.value)
+        .map_err(|e| ApiError(Error::internal(format!("usergroup decode: {e}"))))?;
+    Ok(Json(group))
+}
+
+pub async fn scim_delete_group(
+    State(state): State<Arc<AuthState>>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match state.backend.delete(&usergroup_key(&name)).await {
+        Ok(()) | Err(Error::NotFound(_)) => {}
+        Err(e) => return Err(ApiError(e)),
+    }
+    emit(
+        &state,
+        AuditEvent::new("usergroup.deleted").with("name", &name),
+    )
+    .await;
+    Ok(StatusCode::OK)
 }
 
 fn random_id() -> String {

@@ -158,6 +158,19 @@ async fn run() -> Result<()> {
         backend.clone(),
     ));
 
+    let (jwt_priv, jwt_pubs) = ca.jwt_signing_material()?;
+    let jwt_pub_vecs: Vec<Vec<u8>> = jwt_pubs.iter().map(|p| p.as_bytes().to_vec()).collect();
+    let web_sessions = Arc::new(pw_websession::Manager::new(
+        backend.clone(),
+        jwt_priv.as_bytes(),
+        &jwt_pub_vecs,
+        settings.cluster.clone(),
+    )?);
+    let webauthn = Arc::new(pw_webauthn::BackendManager::new(
+        backend.clone(),
+        settings.proxy_hostname.clone(),
+    ));
+
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
         validator,
@@ -166,6 +179,9 @@ async fn run() -> Result<()> {
         registry: Arc::new(BackendRegistry::new(backend.clone())),
         backend,
         audit: Arc::new(pw_audit::BufferLog::new(4096)),
+        web_sessions,
+        webauthn,
+        group_role_bindings: Default::default(),
         cluster: settings.cluster.clone(),
         caps: TtlCaps::default(),
         join_cert_ttl: Duration::from_secs(12 * 3600),
@@ -201,6 +217,7 @@ async fn run() -> Result<()> {
     }));
     supervisor.register(Box::new(ProxySvc {
         ingress,
+        pool: Arc::new(pw_tunnel::RelayPool::new()),
         listen: settings.proxy_listen.clone(),
         auth_addr: dial_addr(&settings.auth_listen),
     }));
@@ -282,6 +299,7 @@ impl Service for AuthSvc {
 
 struct ProxySvc {
     ingress: Arc<Ingress>,
+    pool: Arc<pw_tunnel::RelayPool>,
     listen: String,
     auth_addr: String,
 }
@@ -296,6 +314,7 @@ impl Service for ProxySvc {
             self.ingress.clone(),
             &self.listen,
             self.auth_addr.clone(),
+            self.pool.clone(),
             shutdown,
         )
         .await

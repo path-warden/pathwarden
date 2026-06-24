@@ -8,5 +8,21 @@ rust-version.workspace = true
 [dependencies]
 pw-errs = { path = "../../crates/errs" }
 pw-identity = { path = "../../crates/identity" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-backend = { path = "../../crates/backend" }
+pw-locks = { path = "../../crates/locks" }
+serde_json = { workspace = true }
 serde = { workspace = true }
 parking_lot = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tracing = { workspace = true }
+x509-parser = { version = "0.16", features = ["verify"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+pw-ca = { path = "../../crates/ca" }

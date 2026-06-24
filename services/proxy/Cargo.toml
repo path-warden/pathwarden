@@ -8,6 +8,9 @@ rust-version.workspace = true
 [dependencies]
 pw-errs = { path = "../../crates/errs" }
 pw-mux = { path = "../../crates/mux" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-identity = { path = "../../crates/identity" }
+pw-sso = { path = "../../crates/sso" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -18,3 +21,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 rcgen = { workspace = true }
+async-trait = { workspace = true }
+pw-identity = { path = "../../crates/identity" }
