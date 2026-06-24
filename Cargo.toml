@@ -28,6 +28,7 @@ members = [
     "services/supervisor",
     "services/debug",
     "services/kube",
+    "bins/pathward-server",
 ]
 
 [workspace.package]

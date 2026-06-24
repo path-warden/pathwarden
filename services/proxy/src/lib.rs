@@ -98,6 +98,35 @@ impl Ingress {
         })
     }
 
+    /// Build an [`Ingress`] from PEM strings: the proxy server certificate chain, its private key,
+    /// and the cluster CA certificate(s) used to verify relay client certs.
+    pub fn from_pem(cert_pem: &str, key_pem: &str, ca_pems: &[String]) -> Result<Self> {
+        let mut chain_reader = std::io::BufReader::new(cert_pem.as_bytes());
+        let mut chain = Vec::new();
+        for cert in rustls_pemfile::certs(&mut chain_reader) {
+            chain.push(cert.map_err(|e| Error::bad_parameter(format!("proxy cert pem: {e}")))?);
+        }
+        if chain.is_empty() {
+            return Err(Error::bad_parameter("proxy cert pem: no certificates"));
+        }
+        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| Error::bad_parameter(format!("proxy key pem: {e}")))?
+            .ok_or_else(|| Error::bad_parameter("proxy key pem: no private key"))?;
+
+        let mut roots = RootCertStore::empty();
+        for pem in ca_pems {
+            let mut reader = std::io::BufReader::new(pem.as_bytes());
+            for cert in rustls_pemfile::certs(&mut reader) {
+                let cert = cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
+            }
+        }
+        Ingress::new(chain, key, Some(roots))
+    }
+
     /// Accept one TCP connection: peek the ClientHello ALPN, pick the matching TLS policy, and
     /// finish the handshake.
     pub async fn accept(&self, tcp: TcpStream) -> Result<Accepted> {
@@ -122,6 +151,61 @@ impl Ingress {
         let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
         Ok(Accepted { stream, alpn })
     }
+}
+
+/// Serve the proxy ingress on `listen_addr`, routing each accepted connection by negotiated ALPN.
+/// Currently routes `pathward-auth` to the auth service via [`auth_proxy::handle_auth_conn`]; other
+/// ALPNs are accepted but logged as unhandled until their handlers are wired.
+pub async fn serve(
+    ingress: Arc<Ingress>,
+    listen_addr: &str,
+    auth_addr: String,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let listener = bind_listener(listen_addr).await?;
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                let (tcp, _) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!("proxy accept error: {e}");
+                        continue;
+                    }
+                };
+                let ingress = ingress.clone();
+                let auth_addr = auth_addr.clone();
+                tokio::spawn(async move {
+                    match ingress.accept(tcp).await {
+                        Ok(accepted) => {
+                            let route = accepted.alpn().and_then(pw_mux::route_for);
+                            match route {
+                                Some(pw_mux::Route::Auth) => {
+                                    if let Err(e) =
+                                        auth_proxy::handle_auth_conn(accepted.stream, &auth_addr).await
+                                    {
+                                        tracing::debug!("auth proxy: {e}");
+                                    }
+                                }
+                                other => {
+                                    tracing::debug!(?other, "proxy: no handler wired for ALPN");
+                                }
+                            }
+                        }
+                        Err(e) => tracing::debug!("proxy tls accept: {e}"),
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| Error::unavailable(format!("proxy bind {addr}: {e}")))
 }
 
 #[cfg(test)]
@@ -305,5 +389,60 @@ mod tests {
             Some(1),
             "optional-cert client must complete the session"
         );
+    }
+
+    #[tokio::test]
+    async fn serve_routes_pathward_auth_to_upstream() {
+        let pki = make_pki();
+        let ingress = Arc::new(
+            Ingress::new(
+                pki.server_chain.clone(),
+                pki.server_key.clone_key(),
+                Some(cluster_roots(&pki.ca_der)),
+            )
+            .unwrap(),
+        );
+
+        // Stub auth upstream: read the request, reply with a canned HTTP response.
+        let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = format!("127.0.0.1:{}", auth.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = auth.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // Start the proxy.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        drop(listener); // free the port for serve() to bind
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let sd = shutdown.clone();
+        let ing = ingress.clone();
+        tokio::spawn(async move {
+            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, sd).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Connect through the proxy with ALPN pathward-auth and send a request.
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None);
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        tls.write_all(b"GET /auth/v1/ca/certs HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with(b"HTTP/1.1 200 OK"),
+            "proxy must forward pathward-auth to the upstream"
+        );
+        assert!(resp.ends_with(b"hi"));
+        shutdown.cancel();
     }
 }

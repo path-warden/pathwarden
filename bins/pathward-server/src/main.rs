@@ -1,0 +1,297 @@
+//! `pathward-server` — runs the selected pathwarden services under the supervisor (Requirement 20.2).
+//!
+//! This entrypoint wires configuration → service dependencies → supervisor, and translates
+//! SIGINT/SIGTERM into a shared shutdown signal. It currently composes the Auth and Debug services
+//! (the first real assembly of the verified modules); additional service roles plug into the same
+//! supervisor as their socket wiring lands.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use pw_auth::{AuthState, TtlCaps};
+use pw_backend::MemoryBackend;
+use pw_ca::{CertAuthority, Encryptor};
+use pw_debug::DebugState;
+use pw_errs::{Error, Result};
+use pw_ca::{Issuer, TlsCertReq};
+use pw_inventory::BackendRegistry;
+use pw_join::{AllowedToken, RateLimiter, TokenValidator};
+use pw_locks::BackendLockStore;
+use pw_proxy::Ingress;
+use pw_supervisor::{Service, Supervisor};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const BCRYPT_COST: u32 = 12;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("pathward-server failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Settings {
+    cluster: String,
+    auth_listen: String,
+    proxy_listen: String,
+    proxy_hostname: String,
+    debug_listen: String,
+}
+
+fn load_settings() -> Result<Settings> {
+    // Optional `--config <path>`.
+    let mut args = std::env::args().skip(1);
+    let mut config_path = None;
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            config_path = args.next();
+        }
+    }
+
+    if let Some(path) = config_path {
+        let cfg = pw_config::Root::load(std::path::Path::new(&path))?;
+        let proxy = cfg.proxy.clone();
+        Ok(Settings {
+            cluster: cfg.cluster_name,
+            auth_listen: cfg
+                .auth
+                .map(|a| a.listen_addr)
+                .unwrap_or_else(|| "0.0.0.0:3025".to_string()),
+            proxy_listen: proxy
+                .as_ref()
+                .map(|p| p.listen_addr.clone())
+                .unwrap_or_else(|| "0.0.0.0:443".to_string()),
+            proxy_hostname: proxy
+                .as_ref()
+                .map(|p| host_of(&p.public_addr))
+                .unwrap_or_else(|| "localhost".to_string()),
+            debug_listen: cfg
+                .debug
+                .map(|d| d.listen_addr)
+                .unwrap_or_else(|| "127.0.0.1:3434".to_string()),
+        })
+    } else {
+        Ok(Settings {
+            cluster: env_or("PATHWARD_CLUSTER_NAME", "pathwarden"),
+            auth_listen: env_or("PATHWARD_AUTH_LISTEN_ADDR", "0.0.0.0:3025"),
+            proxy_listen: env_or("PATHWARD_PROXY_LISTEN_ADDR", "0.0.0.0:443"),
+            proxy_hostname: host_of(&env_or("PATHWARD_PROXY_PUBLIC_ADDR", "localhost")),
+            debug_listen: env_or("PATHWARD_DEBUG_LISTEN_ADDR", "127.0.0.1:3434"),
+        })
+    }
+}
+
+/// Strip any `:port` from an address, returning the host.
+fn host_of(addr: &str) -> String {
+    match addr.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => h.to_string(),
+        _ => addr.to_string(),
+    }
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+async fn run() -> Result<()> {
+    let settings = load_settings()?;
+    tracing::info!(cluster = %settings.cluster, "starting pathward-server");
+
+    let backend = MemoryBackend::new();
+
+    let enc = Encryptor::from_env()?;
+    if enc.ephemeral {
+        tracing::warn!(
+            "PATHWARD_ENCRYPTION_KEY is not set; using an ephemeral key — cluster state will be \
+             unreadable after restart"
+        );
+    }
+    let ca = Arc::new(CertAuthority::new(settings.cluster.clone(), enc)?);
+
+    // Dev join token (configure real tokens via the auth config in production).
+    let token = env_or("PATHWARD_JOIN_TOKEN", "dev-token");
+    let roles = env_or("PATHWARD_JOIN_ROLES", "node,app,proxy,bot")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let validator = Arc::new(TokenValidator::new(
+        vec![AllowedToken::from_plaintext(&token, roles, BCRYPT_COST)?],
+        backend.clone(),
+    ));
+
+    let auth_state = Arc::new(AuthState {
+        ca: ca.clone(),
+        validator,
+        rate: Arc::new(RateLimiter::default_limits()),
+        locks: Arc::new(BackendLockStore::new(backend.clone())),
+        registry: Arc::new(BackendRegistry::new(backend.clone())),
+        backend,
+        audit: Arc::new(pw_audit::BufferLog::new(4096)),
+        cluster: settings.cluster.clone(),
+        caps: TtlCaps::default(),
+        join_cert_ttl: Duration::from_secs(12 * 3600),
+    });
+
+    // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
+    let proxy_cert = ca
+        .issue_tls(TlsCertReq {
+            username: settings.proxy_hostname.clone(),
+            roles: vec!["proxy".to_string()],
+            traits: Default::default(),
+            cluster: settings.cluster.clone(),
+            ttl: Duration::from_secs(12 * 3600),
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+        })
+        .await?;
+    let ca_pems = ca.ca_certs(pw_ca::CaType::Tls).await?;
+    let ingress = Arc::new(Ingress::from_pem(
+        &proxy_cert.cert_pem,
+        &proxy_cert.key_pem,
+        &ca_pems,
+    )?);
+
+    let debug_state = Arc::new(DebugState::new());
+
+    let mut supervisor = Supervisor::new();
+    supervisor.register(Box::new(AuthSvc {
+        state: auth_state,
+        listen: settings.auth_listen.clone(),
+    }));
+    supervisor.register(Box::new(ProxySvc {
+        ingress,
+        listen: settings.proxy_listen.clone(),
+        auth_addr: dial_addr(&settings.auth_listen),
+    }));
+    supervisor.register(Box::new(DebugSvc {
+        state: debug_state,
+        listen: settings.debug_listen.clone(),
+    }));
+
+    let shutdown = CancellationToken::new();
+    spawn_signal_handler(shutdown.clone());
+
+    tracing::info!(
+        auth = %settings.auth_listen,
+        proxy = %settings.proxy_listen,
+        debug = %settings.debug_listen,
+        "services starting"
+    );
+    supervisor.run(shutdown).await
+}
+
+/// Turn a listen address into a dial address (replace a wildcard host with loopback).
+fn dial_addr(listen: &str) -> String {
+    if let Some((host, port)) = listen.rsplit_once(':') {
+        if host.is_empty() || host == "0.0.0.0" || host == "::" {
+            return format!("127.0.0.1:{port}");
+        }
+    }
+    listen.to_string()
+}
+
+fn spawn_signal_handler(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        {
+            let mut term = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!("failed to install SIGTERM handler: {e}");
+                    ctrl_c.await;
+                    shutdown.cancel();
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            ctrl_c.await;
+        }
+        tracing::info!("shutdown signal received");
+        shutdown.cancel();
+    });
+}
+
+struct AuthSvc {
+    state: Arc<AuthState>,
+    listen: String,
+}
+
+#[async_trait]
+impl Service for AuthSvc {
+    fn name(&self) -> &str {
+        "auth"
+    }
+    async fn run(&self, shutdown: CancellationToken) -> Result<()> {
+        pw_auth::serve(self.state.clone(), &self.listen, shutdown.cancelled_owned())
+            .await
+            .map_err(|e| Error::internal(format!("auth service: {e}")))
+    }
+}
+
+struct ProxySvc {
+    ingress: Arc<Ingress>,
+    listen: String,
+    auth_addr: String,
+}
+
+#[async_trait]
+impl Service for ProxySvc {
+    fn name(&self) -> &str {
+        "proxy"
+    }
+    async fn run(&self, shutdown: CancellationToken) -> Result<()> {
+        pw_proxy::serve(
+            self.ingress.clone(),
+            &self.listen,
+            self.auth_addr.clone(),
+            shutdown,
+        )
+        .await
+        .map_err(|e| Error::internal(format!("proxy service: {e}")))
+    }
+}
+
+struct DebugSvc {
+    state: Arc<DebugState>,
+    listen: String,
+}
+
+#[async_trait]
+impl Service for DebugSvc {
+    fn name(&self) -> &str {
+        "debug"
+    }
+    async fn run(&self, shutdown: CancellationToken) -> Result<()> {
+        pw_debug::serve(self.state.clone(), &self.listen, shutdown.cancelled_owned())
+            .await
+            .map_err(|e| Error::internal(format!("debug service: {e}")))
+    }
+}

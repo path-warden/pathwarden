@@ -45,6 +45,25 @@ pub fn router(state: Arc<DebugState>) -> axum::Router {
         .with_state(state)
 }
 
+/// Bind `listen_addr` (localhost) and serve the debug endpoints until `shutdown` resolves.
+pub async fn serve<F>(
+    state: Arc<DebugState>,
+    listen_addr: &str,
+    shutdown: F,
+) -> Result<(), pw_errs::Error>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| pw_errs::Error::unavailable(format!("debug bind {listen_addr}: {e}")))?;
+    axum::serve(listener, router(state).into_make_service())
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|e| pw_errs::Error::internal(format!("debug serve: {e}")))?;
+    Ok(())
+}
+
 async fn healthz(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
     let mut reasons = Vec::new();
     for check in &state.checks {

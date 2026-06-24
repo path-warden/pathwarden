@@ -1,0 +1,29 @@
+[package]
+name = "pathward-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pathward-server"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-config = { path = "../../crates/config" }
+pw-backend = { path = "../../crates/backend" }
+pw-ca = { path = "../../crates/ca" }
+pw-join = { path = "../../crates/join" }
+pw-locks = { path = "../../crates/locks" }
+pw-inventory = { path = "../../crates/inventory" }
+pw-audit = { path = "../../crates/audit" }
+pw-auth = { path = "../../services/auth" }
+pw-proxy = { path = "../../services/proxy" }
+pw-debug = { path = "../../services/debug" }
+pw-supervisor = { path = "../../services/supervisor" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
