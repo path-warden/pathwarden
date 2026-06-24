@@ -1,0 +1,20 @@
+[package]
+name = "pw-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-mux = { path = "../mux" }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+russh = { workspace = true }
+russh-keys = { workspace = true }
+bytes = { workspace = true }
+tracing = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

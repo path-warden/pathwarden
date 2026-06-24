@@ -1,0 +1,122 @@
+//! Request/response DTOs and the API error type for the auth service.
+
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use http::StatusCode;
+use pw_errs::Error;
+use serde::{Deserialize, Serialize};
+
+/// Wraps [`pw_errs::Error`] so handlers can return `Result<_, ApiError>` and have it rendered as a
+/// status + plain-text body via [`pw_errs::Error::http_status`].
+pub struct ApiError(pub Error);
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        ApiError(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.0.http_status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        (status, self.0.to_string()).into_response()
+    }
+}
+
+/// A persisted bot record: the server-side authority for permitted impersonation roles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotRecord {
+    pub name: String,
+    pub permitted_roles: Vec<String>,
+    pub last_join_time: std::time::SystemTime,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JoinReq {
+    pub token: String,
+    #[serde(default)]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JoinResp {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub ca_cert_pem: String,
+    pub token_hash: String,
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct IssueTlsReq {
+    #[serde(default)]
+    pub renew: bool,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CertResp {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct IssueSshReq {
+    #[serde(default)]
+    pub principals: Vec<String>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SshResp {
+    pub cert: String,
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IssueJwtReq {
+    pub app_name: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub audience: String,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JwtResp {
+    pub token: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CaCertsResp {
+    pub certs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BotResp {
+    pub name: String,
+    pub permitted_roles: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PutResourceReq {
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub spec: serde_json::Value,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+/// Convenience alias for handler results.
+pub type ApiResult<T> = std::result::Result<Json<T>, ApiError>;

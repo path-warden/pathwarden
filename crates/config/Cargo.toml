@@ -1,0 +1,11 @@
+[package]
+name = "pw-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
