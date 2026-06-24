@@ -122,6 +122,29 @@ pub struct IssueAppReq {
     pub ttl_secs: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LockReq {
+    pub target: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RotateReq {
+    /// "tls", "ssh", or "jwt".
+    pub ca_type: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditQuery {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct PutResourceReq {
     #[serde(default)]

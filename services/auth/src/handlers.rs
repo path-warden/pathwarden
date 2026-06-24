@@ -456,6 +456,96 @@ pub async fn issue_tls_app(
     }))
 }
 
+// --- admin operations (locks, CA rotation, audit search) ------------------------------------
+
+async fn require_admin(state: &AuthState, headers: &HeaderMap) -> Result<CertIdentity, ApiError> {
+    let id = authed_identity(state, headers).await?;
+    if !id.identity.roles.iter().any(|r| r == "admin") {
+        return Err(ApiError(Error::access_denied("admin role required")));
+    }
+    Ok(id)
+}
+
+pub async fn create_lock(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<LockReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    let expires_at = if req.ttl_secs == 0 {
+        None
+    } else {
+        Some(SystemTime::now() + Duration::from_secs(req.ttl_secs))
+    };
+    let lock = pw_locks::Lock {
+        target: req.target.clone(),
+        reason: req.reason,
+        expires_at,
+    };
+    state.locks.create(lock).await?;
+    // NOTE: when the websession Manager is wired into AuthState, also revoke_all(req.target) here so
+    // active browser sessions die synchronously (Requirement 5.6).
+    emit(
+        &state,
+        AuditEvent::new(events::LOCK_CREATED).with("target", &req.target),
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
+pub async fn delete_lock(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    state.locks.delete(&target).await?;
+    emit(
+        &state,
+        AuditEvent::new(events::LOCK_DELETED).with("target", &target),
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
+pub async fn rotate_ca(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<RotateReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    let ca_type = match req.ca_type.as_str() {
+        "ssh" => CaType::Ssh,
+        "jwt" => CaType::Jwt,
+        "tls" => CaType::Tls,
+        other => {
+            return Err(ApiError(Error::bad_parameter(format!(
+                "unknown ca_type: {other}"
+            ))))
+        }
+    };
+    state.ca.rotate(ca_type).await?;
+    emit(
+        &state,
+        AuditEvent::new(events::CA_ROTATION).with("ca_type", &req.ca_type),
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
+pub async fn search_audit(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<AuditQuery>,
+) -> ApiResult<Vec<pw_audit::AuditEvent>> {
+    require_admin(&state, &headers).await?;
+    let events = state
+        .audit
+        .search(query.kind, query.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(events))
+}
+
 fn random_id() -> String {
     use ring::rand::SecureRandom;
     let mut bytes = [0u8; 16];

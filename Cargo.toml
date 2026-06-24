@@ -29,6 +29,7 @@ members = [
     "services/debug",
     "services/kube",
     "bins/pathward-server",
+    "bins/pathwardctl",
 ]
 
 [workspace.package]

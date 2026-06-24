@@ -122,6 +122,30 @@ async fn run() -> Result<()> {
     }
     let ca = Arc::new(CertAuthority::new(settings.cluster.clone(), enc)?);
 
+    // Optional bootstrap: write an admin certificate for pathwardctl to a directory.
+    if let Ok(dir) = std::env::var("PATHWARD_BOOTSTRAP_ADMIN_DIR") {
+        let admin = ca
+            .issue_tls(TlsCertReq {
+                username: "admin".to_string(),
+                roles: vec!["admin".to_string()],
+                traits: Default::default(),
+                cluster: settings.cluster.clone(),
+                ttl: Duration::from_secs(24 * 3600),
+                renewable: false,
+                bot_name: None,
+                pinned_ip: None,
+                route_to_app: None,
+            })
+            .await?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| Error::internal(format!("bootstrap dir: {e}")))?;
+        std::fs::write(format!("{dir}/admin-cert.pem"), &admin.cert_pem)
+            .map_err(|e| Error::internal(format!("write admin cert: {e}")))?;
+        std::fs::write(format!("{dir}/admin-key.pem"), &admin.key_pem)
+            .map_err(|e| Error::internal(format!("write admin key: {e}")))?;
+        tracing::warn!("bootstrap admin certificate written to {dir} (dev only)");
+    }
+
     // Dev join token (configure real tokens via the auth config in production).
     let token = env_or("PATHWARD_JOIN_TOKEN", "dev-token");
     let roles = env_or("PATHWARD_JOIN_ROLES", "node,app,proxy,bot")
