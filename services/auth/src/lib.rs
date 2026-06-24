@@ -85,6 +85,22 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .with_state(state)
 }
 
+/// Bind `listen_addr` and serve the auth API until `shutdown` resolves. The auth service speaks
+/// plain HTTP (the proxy fronts TLS), so this is a plain `axum::serve`.
+pub async fn serve<F>(state: Arc<AuthState>, listen_addr: &str, shutdown: F) -> pw_errs::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| pw_errs::Error::unavailable(format!("auth bind {listen_addr}: {e}")))?;
+    axum::serve(listener, router(state).into_make_service())
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|e| pw_errs::Error::internal(format!("auth serve: {e}")))?;
+    Ok(())
+}
+
 /// Backend key for a bot record.
 pub(crate) fn bot_key(name: &str) -> String {
     format!("/bots/{name}")
