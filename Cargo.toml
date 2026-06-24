@@ -17,6 +17,14 @@ members = [
     "services/proxy",
     "services/auth",
     "crates/tunnel",
+    "services/ssh",
+    "services/app",
+    "crates/websession",
+    "crates/backend-sqlite",
+    "crates/connector",
+    "crates/sso",
+    "services/supervisor",
+    "services/debug",
 ]
 
 [workspace.package]

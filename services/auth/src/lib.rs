@@ -68,6 +68,11 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/join", post(handlers::join))
         .route("/auth/v1/ca/certs", get(handlers::ca_certs))
         .route("/auth/v1/issue/tls", post(handlers::issue_tls))
+        .route(
+            "/auth/v1/issue/tls/impersonate",
+            post(handlers::issue_tls_impersonate),
+        )
+        .route("/auth/v1/issue/tls/app", post(handlers::issue_tls_app))
         .route("/auth/v1/issue/ssh", post(handlers::issue_ssh))
         .route("/auth/v1/issue/ssh/host", post(handlers::issue_ssh_host))
         .route("/auth/v1/issue/jwt/app", post(handlers::issue_jwt_app))
@@ -335,6 +340,115 @@ mod tests {
         let resp: JwtResp = serde_json::from_slice(&body).unwrap();
         assert!(!resp.token.is_empty());
         assert!(resp.expires_at > 0);
+    }
+
+    #[tokio::test]
+    async fn impersonate_issues_nonrenewable_cert_for_permitted_roles() {
+        let (state, ca) = build();
+        // Seed the bot record (permitted: viewer) via a bot join.
+        send(
+            &state,
+            post("/auth/v1/join", serde_json::json!({"token": "bottok", "bot_name": "ci-bot"})),
+        )
+        .await;
+        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/impersonate")
+            .header("content-type", "application/json")
+            .header("authorization", &auth)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"roles": ["viewer"]})).unwrap(),
+            ))
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CertResp = serde_json::from_slice(&body).unwrap();
+        let parsed =
+            pw_identity::parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        assert_eq!(parsed.identity.roles, vec!["viewer"]);
+        assert!(!parsed.renewable, "impersonated cert must be non-renewable");
+        assert_eq!(parsed.bot_name, None, "must not carry bot_name");
+    }
+
+    #[tokio::test]
+    async fn impersonate_rejects_non_bot_cert() {
+        let (state, ca) = build();
+        let auth = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/impersonate")
+            .header("content-type", "application/json")
+            .header("authorization", &auth)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"roles": ["viewer"]})).unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn impersonate_rejects_roles_outside_permitted_set() {
+        let (state, ca) = build();
+        send(
+            &state,
+            post("/auth/v1/join", serde_json::json!({"token": "bottok", "bot_name": "ci-bot"})),
+        )
+        .await;
+        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/impersonate")
+            .header("content-type", "application/json")
+            .header("authorization", &auth)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"roles": ["admin"]})).unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn issue_app_requires_impersonated_cert_and_embeds_route() {
+        let (state, ca) = build();
+        // Impersonated cert: non-bot, non-renewable.
+        let auth = bearer(&ca, "ci-bot", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/app")
+            .header("content-type", "application/json")
+            .header("authorization", &auth)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"app_name": "grafana"})).unwrap(),
+            ))
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CertResp = serde_json::from_slice(&body).unwrap();
+        let parsed =
+            pw_identity::parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        let route = parsed.route_to_app.expect("app cert must carry route");
+        assert_eq!(route.name, "grafana");
+    }
+
+    #[tokio::test]
+    async fn issue_app_rejects_bot_cert() {
+        let (state, ca) = build();
+        // A renewable bot cert must NOT be usable for app access directly.
+        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/app")
+            .header("content-type", "application/json")
+            .header("authorization", &auth)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"app_name": "grafana"})).unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

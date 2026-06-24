@@ -106,6 +106,22 @@ pub struct BotResp {
     pub permitted_roles: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ImpersonateReq {
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IssueAppReq {
+    pub app_name: String,
+    #[serde(default)]
+    pub target_port: u16,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct PutResourceReq {
     #[serde(default)]

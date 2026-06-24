@@ -338,6 +338,133 @@ pub async fn issue_jwt_app(
     }))
 }
 
+// --- impersonation (hardened two-step model, Requirement 8) ----------------------------------
+
+/// Issue an impersonated certificate. Requires a renewable `bot` certificate; the requested roles
+/// must be a subset of the bot record's permitted roles. The result is **non-renewable** and carries
+/// no `bot_name`, so it cannot recurse into impersonation again.
+pub async fn issue_tls_impersonate(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<ImpersonateReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    // Guard: must be a bot cert (renewable + has the `bot` role + a bot_name).
+    if !id.renewable || !id.identity.roles.iter().any(|r| r == "bot") {
+        return Err(ApiError(Error::access_denied(
+            "bot cert required for impersonation",
+        )));
+    }
+    let bot_name = id
+        .bot_name
+        .clone()
+        .ok_or_else(|| ApiError(Error::access_denied("bot cert missing bot_name")))?;
+    state.locks.check(&bot_name).await?;
+
+    // The bot record is the server-side authority for permitted roles.
+    let item = state
+        .backend
+        .get(&bot_key(&bot_name))
+        .await
+        .map_err(|_| ApiError(Error::access_denied("bot record not found")))?;
+    let record: BotRecord = serde_json::from_slice(&item.value)
+        .map_err(|e| ApiError(Error::internal(format!("bot record decode: {e}"))))?;
+    let permitted: std::collections::HashSet<&String> = record.permitted_roles.iter().collect();
+    if !req.roles.iter().all(|r| permitted.contains(r)) {
+        return Err(ApiError(Error::access_denied("requested roles not permitted")));
+    }
+
+    let ttl = req_ttl(0, state.caps.impersonated);
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: bot_name.clone(),
+            roles: req.roles,
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+        })
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new(events::CERT_ISSUED)
+            .with("bot", &bot_name)
+            .with("cert_type", "impersonated"),
+    )
+    .await;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+    }))
+}
+
+/// Issue an app-scoped certificate. Requires an **impersonated** certificate (not a bot cert and not
+/// renewable), preventing a bot cert from being used directly for app access.
+pub async fn issue_tls_app(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<IssueAppReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    if id.identity.roles.iter().any(|r| r == "bot") || id.renewable {
+        return Err(ApiError(Error::access_denied(
+            "impersonated cert required for app access",
+        )));
+    }
+    state.locks.check(&id.identity.username).await?;
+
+    let session_id = if req.session_id.is_empty() {
+        random_id()
+    } else {
+        req.session_id
+    };
+    let route = pw_identity::RouteToApp {
+        name: req.app_name,
+        session_id,
+        target_port: req.target_port,
+        cluster: state.cluster.clone(),
+    };
+    let ttl = req_ttl(req.ttl_secs, state.caps.app_cert);
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: id.identity.username.clone(),
+            roles: id.identity.roles.clone(),
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: Some(route),
+        })
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new(events::CERT_ISSUED)
+            .with("user", &id.identity.username)
+            .with("cert_type", "app"),
+    )
+    .await;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+    }))
+}
+
+fn random_id() -> String {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 16];
+    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+        return "session".to_string();
+    }
+    hex::encode(bytes)
+}
+
 // --- bot record ------------------------------------------------------------------------------
 
 pub async fn get_bot(
