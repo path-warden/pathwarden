@@ -1,0 +1,103 @@
+//! ALPN protocol identifiers and routing (design.md §2.3, §3; Requirement 1.4).
+//!
+//! The proxy listens on a single port and routes each TLS connection by its negotiated ALPN to the
+//! appropriate handler. Tunnel ALPNs additionally require mutual TLS (enforced in the ingress).
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![forbid(unsafe_code)]
+
+pub const ALPN_AUTH: &[u8] = b"pathward-auth";
+pub const ALPN_TUNNEL: &[u8] = b"pathward-tunnel";
+pub const ALPN_TUNNEL_TLS: &[u8] = b"pathward-tunnel-tls";
+pub const ALPN_PROXY_SSH: &[u8] = b"pathward-proxy-ssh";
+pub const ALPN_PROXY_KUBE: &[u8] = b"pathward-proxy-kube";
+pub const ALPN_PROXY_APP: &[u8] = b"pathward-proxy-app";
+pub const ALPN_H2: &[u8] = b"h2";
+pub const ALPN_HTTP11: &[u8] = b"http/1.1";
+
+/// Where a connection should be handled, by negotiated ALPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// TCP-proxy to the auth service.
+    Auth,
+    /// Reverse-tunnel ingress (mTLS required).
+    Tunnel,
+    /// SSH proxy handler.
+    ProxySsh,
+    /// Kubernetes proxy handler.
+    ProxyKube,
+    /// Application proxy handler.
+    ProxyApp,
+    /// Browser web UI (h2 / http/1.1).
+    Web,
+}
+
+/// Whether an ALPN value denotes a reverse tunnel (and thus requires mTLS).
+pub fn is_tunnel(alpn: &[u8]) -> bool {
+    alpn == ALPN_TUNNEL || alpn == ALPN_TUNNEL_TLS
+}
+
+/// Resolve the route for a negotiated ALPN, or `None` if unrecognized.
+pub fn route_for(alpn: &[u8]) -> Option<Route> {
+    match alpn {
+        ALPN_AUTH => Some(Route::Auth),
+        ALPN_TUNNEL | ALPN_TUNNEL_TLS => Some(Route::Tunnel),
+        ALPN_PROXY_SSH => Some(Route::ProxySsh),
+        ALPN_PROXY_KUBE => Some(Route::ProxyKube),
+        ALPN_PROXY_APP => Some(Route::ProxyApp),
+        ALPN_H2 | ALPN_HTTP11 => Some(Route::Web),
+        _ => None,
+    }
+}
+
+/// ALPN values that require mutual TLS (tunnel ingress).
+pub fn tunnel_alpns() -> Vec<Vec<u8>> {
+    vec![ALPN_TUNNEL_TLS.to_vec(), ALPN_TUNNEL.to_vec()]
+}
+
+/// ALPN values served with optional (browser-compatible) client certificates.
+pub fn open_alpns() -> Vec<Vec<u8>> {
+    vec![
+        ALPN_AUTH.to_vec(),
+        ALPN_PROXY_SSH.to_vec(),
+        ALPN_PROXY_KUBE.to_vec(),
+        ALPN_PROXY_APP.to_vec(),
+        ALPN_H2.to_vec(),
+        ALPN_HTTP11.to_vec(),
+    ]
+}
+
+/// Does the offered ALPN list (from a ClientHello) include any tunnel ALPN?
+pub fn offers_tunnel<'a, I: IntoIterator<Item = &'a [u8]>>(offered: I) -> bool {
+    offered.into_iter().any(is_tunnel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_alpns_are_recognized() {
+        assert!(is_tunnel(ALPN_TUNNEL));
+        assert!(is_tunnel(ALPN_TUNNEL_TLS));
+        assert!(!is_tunnel(ALPN_AUTH));
+        assert!(!is_tunnel(ALPN_H2));
+    }
+
+    #[test]
+    fn routes_map_correctly() {
+        assert_eq!(route_for(ALPN_AUTH), Some(Route::Auth));
+        assert_eq!(route_for(ALPN_TUNNEL_TLS), Some(Route::Tunnel));
+        assert_eq!(route_for(ALPN_PROXY_APP), Some(Route::ProxyApp));
+        assert_eq!(route_for(ALPN_H2), Some(Route::Web));
+        assert_eq!(route_for(ALPN_HTTP11), Some(Route::Web));
+        assert_eq!(route_for(b"unknown"), None);
+    }
+
+    #[test]
+    fn offers_tunnel_detects_tunnel_in_list() {
+        let offered: Vec<&[u8]> = vec![ALPN_H2, ALPN_TUNNEL_TLS];
+        assert!(offers_tunnel(offered));
+        let browser: Vec<&[u8]> = vec![ALPN_H2, ALPN_HTTP11];
+        assert!(!offers_tunnel(browser));
+    }
+}
