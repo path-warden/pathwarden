@@ -1,8 +1,8 @@
 # pathwarden — Architecture
 
-> A high-concurrency reverse-SSH-tunnel and RBAC access proxy, written in Rust. pathwarden is a
-> ground-up Rust port of the Go "pathward" system. It issues short-lived certificates as the single
-> source of identity, multiplexes every protocol over a single TLS port, and reaches workloads that
+> A high-concurrency reverse-SSH-tunnel and RBAC access proxy, written in Rust. 
+> It issues short-lived certificates as the single source of identity, 
+> multiplexes every protocol over a single TLS port, and reaches workloads that
 > live behind firewalls through outbound-only reverse tunnels.
 
 This document is the system-level synthesis. Every crate, service, and binary has its own
