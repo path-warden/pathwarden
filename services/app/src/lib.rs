@@ -12,6 +12,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod http_proxy;
+pub mod relay;
+pub mod session;
+
 use parking_lot::Mutex;
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};

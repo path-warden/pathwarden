@@ -18,8 +18,11 @@ pw-join = { path = "../../crates/join" }
 pw-locks = { path = "../../crates/locks" }
 pw-inventory = { path = "../../crates/inventory" }
 pw-audit = { path = "../../crates/audit" }
+pw-websession = { path = "../../crates/websession" }
+pw-webauthn = { path = "../../crates/webauthn" }
 pw-auth = { path = "../../services/auth" }
 pw-proxy = { path = "../../services/proxy" }
+pw-tunnel = { path = "../../crates/tunnel" }
 pw-debug = { path = "../../services/debug" }
 pw-supervisor = { path = "../../services/supervisor" }
 tokio = { workspace = true }

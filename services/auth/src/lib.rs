@@ -55,6 +55,10 @@ pub struct AuthState {
     pub registry: Arc<dyn Registry>,
     pub backend: Arc<dyn Backend>,
     pub audit: Arc<dyn Log>,
+    pub web_sessions: Arc<dyn pw_websession::SessionManager>,
+    pub webauthn: Arc<dyn pw_webauthn::Manager>,
+    /// Group name → roles granted by membership (SCIM group-to-role binding).
+    pub group_role_bindings: std::collections::BTreeMap<String, Vec<String>>,
     pub cluster: String,
     pub caps: TtlCaps,
     /// Default join cert TTL.
@@ -77,10 +81,54 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/issue/ssh/host", post(handlers::issue_ssh_host))
         .route("/auth/v1/issue/jwt/app", post(handlers::issue_jwt_app))
         .route("/auth/v1/bots/:name", get(handlers::get_bot))
+        .route(
+            "/auth/v1/web_sessions",
+            post(handlers::create_web_session).delete(handlers::revoke_web_sessions),
+        )
+        .route(
+            "/auth/v1/web_sessions/:id",
+            get(handlers::get_web_session).delete(handlers::revoke_web_session),
+        )
+        .route("/auth/v1/login_tokens", post(handlers::create_login_token))
+        .route(
+            "/auth/v1/login_tokens/:id",
+            get(handlers::get_login_token),
+        )
+        .route(
+            "/auth/v1/login_tokens/:id/fulfill",
+            post(handlers::fulfill_login_token),
+        )
         .route("/auth/v1/locks", post(handlers::create_lock))
         .route("/auth/v1/locks/:target", delete(handlers::delete_lock))
         .route("/auth/v1/ca/rotate", post(handlers::rotate_ca))
         .route("/auth/v1/audit", get(handlers::search_audit))
+        .route(
+            "/auth/v1/webauthn/credentials",
+            post(handlers::wa_store_credential),
+        )
+        .route(
+            "/auth/v1/webauthn/credential_ids/:user",
+            get(handlers::wa_credential_ids),
+        )
+        .route(
+            "/auth/v1/webauthn/has_credentials/:user",
+            get(handlers::wa_has_credentials),
+        )
+        .route("/auth/v1/webauthn/challenges", post(handlers::wa_new_challenge))
+        .route("/auth/v1/webauthn/verify", post(handlers::wa_verify))
+        .route(
+            "/scim/v2/Groups",
+            post(handlers::scim_create_group).get(handlers::scim_list_groups),
+        )
+        .route(
+            "/scim/v2/Groups/:name",
+            get(handlers::scim_get_group).delete(handlers::scim_delete_group),
+        )
+        .route(
+            "/scim/v2/Users",
+            post(handlers::scim_create_user).get(handlers::scim_list_users),
+        )
+        .route("/scim/v2/Users/:name", delete(handlers::scim_delete_user))
         .route(
             "/auth/v1/resources/:kind/:ns/:name",
             put(handlers::put_resource).delete(handlers::delete_resource),
@@ -142,19 +190,35 @@ mod tests {
                 .with_impersonate(vec!["viewer".into()]),
         ];
         let validator = Arc::new(TokenValidator::new(tokens, backend.clone()));
+        let (jwt_priv, jwt_pubs) = ca.jwt_signing_material().unwrap();
+        let web_sessions = Arc::new(
+            pw_websession::Manager::new(backend.clone(), jwt_priv.as_bytes(), &to_byte_vecs(&jwt_pubs), "test")
+                .unwrap(),
+        );
         let state = Arc::new(AuthState {
             ca: ca.clone(),
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
             registry: Arc::new(BackendRegistry::new(backend.clone())),
+            webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
             backend,
             audit: Arc::new(pw_audit::BufferLog::new(256)),
+            web_sessions,
+            group_role_bindings: {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("engineering".to_string(), vec!["dev".to_string()]);
+                m
+            },
             cluster: "test".into(),
             caps: TtlCaps::default(),
             join_cert_ttl: Duration::from_secs(12 * 3600),
         });
         (state, ca)
+    }
+
+    fn to_byte_vecs(pems: &[String]) -> Vec<Vec<u8>> {
+        pems.iter().map(|p| p.as_bytes().to_vec()).collect()
     }
 
     async fn bearer(
@@ -469,6 +533,241 @@ mod tests {
             .unwrap();
         let (status, _) = send(&state, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn webauthn_store_challenge_and_query() {
+        let (state, ca) = build();
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        // Admin stores a credential for alice.
+        let store = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/webauthn/credentials")
+            .header("content-type", "application/json")
+            .header("authorization", &admin)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "username": "alice",
+                    "credential": {"id": "cred1", "public_key_cose": [1,2,3], "sign_count": 0, "name": "yubikey"}
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, store).await.0, StatusCode::OK);
+
+        // has_credentials -> true.
+        let has = http::Request::builder()
+            .uri("/auth/v1/webauthn/has_credentials/alice")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, has).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body, b"true");
+
+        // credential_ids returns id+name (no public key).
+        let ids = http::Request::builder()
+            .uri("/auth/v1/webauthn/credential_ids/alice")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (_, body) = send(&state, ids).await;
+        let ids: Vec<pw_webauthn::CredId> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].name, "yubikey");
+
+        // A challenge can be issued.
+        let chal = post(
+            "/auth/v1/webauthn/challenges",
+            serde_json::json!({"username": "alice"}),
+        );
+        let (status, body) = send(&state, chal).await;
+        assert_eq!(status, StatusCode::OK);
+        let challenge: pw_webauthn::Challenge = serde_json::from_slice(&body).unwrap();
+        assert_eq!(challenge.challenge.len(), 32);
+
+        // Storing a credential requires admin.
+        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let store2 = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/webauthn/credentials")
+            .header("content-type", "application/json")
+            .header("authorization", &user)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "username": "bob",
+                    "credential": {"id": "c", "public_key_cose": [1], "sign_count": 0, "name": "k"}
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, store2).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn web_session_merges_group_roles() {
+        let (state, _ca) = build();
+        // Put alice in the "engineering" group (bound to role "dev").
+        send(
+            &state,
+            post(
+                "/scim/v2/Groups",
+                serde_json::json!({"name": "engineering", "members": ["alice"]}),
+            ),
+        )
+        .await;
+        // Issue a web session with base role [viewer]; group role [dev] is merged in.
+        let (status, body) = send(
+            &state,
+            post(
+                "/auth/v1/web_sessions",
+                serde_json::json!({"username": "alice", "roles": ["viewer"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: WebSessionResp = serde_json::from_slice(&body).unwrap();
+        let session = state.web_sessions.get_by_id(&resp.session_id).await.unwrap();
+        let mut roles = session.roles.clone();
+        roles.sort();
+        assert_eq!(roles, vec!["dev", "viewer"]);
+    }
+
+    #[tokio::test]
+    async fn scim_user_crud() {
+        let (state, _ca) = build();
+        let create = post(
+            "/scim/v2/Users",
+            serde_json::json!({"userName": "alice", "displayName": "Alice"}),
+        );
+        assert_eq!(send(&state, create).await.0, StatusCode::OK);
+        let list = http::Request::builder()
+            .uri("/scim/v2/Users")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, list).await;
+        assert_eq!(status, StatusCode::OK);
+        let users: Vec<pw_scim::ScimUser> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].name, "alice");
+        assert!(users[0].active);
+    }
+
+    #[tokio::test]
+    async fn scim_group_crud() {
+        let (state, _ca) = build();
+        // Create.
+        let create = post(
+            "/scim/v2/Groups",
+            serde_json::json!({"name": "engineering", "members": ["alice"]}),
+        );
+        assert_eq!(send(&state, create).await.0, StatusCode::OK);
+        // List shows it.
+        let list = http::Request::builder()
+            .uri("/scim/v2/Groups")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, list).await;
+        assert_eq!(status, StatusCode::OK);
+        let groups: Vec<pw_scim::UserGroup> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].contains("alice"));
+        // Delete.
+        let del = http::Request::builder()
+            .method("DELETE")
+            .uri("/scim/v2/Groups/engineering")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, del).await.0, StatusCode::OK);
+        let list2 = http::Request::builder()
+            .uri("/scim/v2/Groups")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (_, body) = send(&state, list2).await;
+        let groups: Vec<pw_scim::UserGroup> = serde_json::from_slice(&body).unwrap();
+        assert!(groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_session_issue_get_revoke() {
+        let (state, _ca) = build();
+        // Issue.
+        let (status, body) = send(
+            &state,
+            post(
+                "/auth/v1/web_sessions",
+                serde_json::json!({"username": "alice", "roles": ["viewer"], "ttl_secs": 3600}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: WebSessionResp = serde_json::from_slice(&body).unwrap();
+        assert!(!resp.token.is_empty());
+
+        // Fetch the record.
+        let get = http::Request::builder()
+            .uri(format!("/auth/v1/web_sessions/{}", resp.session_id))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, get).await.0, StatusCode::OK);
+
+        // Revoke, then the record is gone.
+        let del = http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/auth/v1/web_sessions/{}", resp.session_id))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, del).await.0, StatusCode::OK);
+        let get2 = http::Request::builder()
+            .uri(format!("/auth/v1/web_sessions/{}", resp.session_id))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, get2).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn login_token_create_fulfill_consume() {
+        let (state, _ca) = build();
+        // Create.
+        let create = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/login_tokens")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, create).await;
+        assert_eq!(status, StatusCode::OK);
+        let lt: LoginTokenResp = serde_json::from_slice(&body).unwrap();
+
+        // Poll before fulfillment -> pending.
+        let poll = http::Request::builder()
+            .uri(format!("/auth/v1/login_tokens/{}", lt.token_id))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (_, body) = send(&state, poll).await;
+        let token: LoginToken = serde_json::from_slice(&body).unwrap();
+        assert_eq!(token.status, "pending");
+
+        // Fulfill.
+        let fulfill = post(
+            &format!("/auth/v1/login_tokens/{}/fulfill", lt.token_id),
+            serde_json::json!({"cert_pem": "C", "key_pem": "K", "ca_cert_pem": "A"}),
+        );
+        assert_eq!(send(&state, fulfill).await.0, StatusCode::OK);
+
+        // First fulfilled read returns creds...
+        let poll2 = http::Request::builder()
+            .uri(format!("/auth/v1/login_tokens/{}", lt.token_id))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (_, body) = send(&state, poll2).await;
+        let token: LoginToken = serde_json::from_slice(&body).unwrap();
+        assert_eq!(token.status, "fulfilled");
+        assert_eq!(token.cert_pem.as_deref(), Some("C"));
+
+        // ...and is consumed (deleted) afterward.
+        let poll3 = http::Request::builder()
+            .uri(format!("/auth/v1/login_tokens/{}", lt.token_id))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, poll3).await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

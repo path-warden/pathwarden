@@ -10,7 +10,12 @@ pw-errs = { path = "../../crates/errs" }
 pw-audit = { path = "../../crates/audit" }
 tokio = { workspace = true }
 ssh-key = { version = "0.6", features = ["ed25519", "std"] }
+russh = { workspace = true }
+async-trait = { workspace = true }
+pty-process = { version = "0.4", features = ["async"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
+pw-ca = { path = "../../crates/ca" }

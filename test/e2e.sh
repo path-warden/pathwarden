@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# End-to-end test exercising the real pathwarden binaries against a live server:
+# server boot -> admin ops -> relay join+register -> user login -> app JWT -> lock + audit.
+# Requirement 21 (E2E). Run: bash test/e2e.sh
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
+
+AUTH=127.0.0.1:38025
+PROXY=127.0.0.1:38443
+DEBUG=127.0.0.1:38434
+TOKEN=e2e-token
+WORK="$(mktemp -d)"
+export HOME="$WORK/home"
+pids=()
+fail=0
+
+cleanup() {
+    for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
+    pkill -f 'target/debug/pathward-server' 2>/dev/null
+    pkill -f 'target/debug/relay' 2>/dev/null
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+check() {
+    if [ "$1" = "$2" ]; then
+        echo "  PASS: $3"
+    else
+        echo "  FAIL: $3 (expected '$2', got '$1')"
+        fail=1
+    fi
+}
+
+echo "== building binaries =="
+cargo build -q -p pathward-server -p pathward -p pathwardctl -p pw-relay-bin 2>&1 | tail -2
+
+echo "== starting server =="
+PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
+    PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
+    PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="$TOKEN" \
+    ./target/debug/pathward-server >"$WORK/server.log" 2>&1 &
+pids+=($!)
+sleep 3
+
+echo "== health =="
+code=$(curl -s -o /dev/null -w "%{http_code}" "http://$DEBUG/healthz")
+check "$code" "200" "healthz returns 200"
+
+echo "== single-port join via ALPN pathward-auth through proxy =="
+body="{\"token\":\"$TOKEN\",\"node_name\":\"n1\"}"
+req="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#body}\r\nConnection: close\r\n\r\n${body}"
+join=$( { printf '%b' "$req"; sleep 2; } \
+    | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
+check "$join" "1" "join through single-port proxy issues a cert"
+
+echo "== relay joins and registers =="
+./target/debug/relay --proxy-addr "localhost:${PROXY##*:}" --proxy-sni localhost \
+    --token "$TOKEN" --node-name relay-e2e --app-name echo --app-uri tcp://127.0.0.1:39999 \
+    >"$WORK/relay.log" 2>&1 &
+pids+=($!)
+sleep 4
+reg=$(grep -c 'relay tunnel registered' "$WORK/server.log")
+check "$reg" "1" "relay registers in the proxy RelayPool"
+
+echo "== end-user login + whoami + app JWT =="
+./target/debug/pathward --auth-addr "$AUTH" login --token "$TOKEN" --node-name laptop >/dev/null 2>&1
+who=$(./target/debug/pathward --auth-addr "$AUTH" whoami 2>/dev/null | grep -c 'user: laptop')
+check "$who" "1" "pathward whoami shows the logged-in identity"
+jwt=$(./target/debug/pathward --auth-addr "$AUTH" app --name grafana 2>/dev/null | grep -c 'eyJ')
+check "$jwt" "1" "pathward app issues a JWT"
+ssh=$(./target/debug/pathward --auth-addr "$AUTH" ssh laptop@node-1 2>/dev/null | grep -c 'ssh -i')
+check "$ssh" "1" "pathward ssh issues an SSH certificate"
+
+echo "== admin: lock + audit via pathwardctl =="
+CTL="./target/debug/pathwardctl --auth-addr $AUTH --cert $WORK/admin/admin-cert.pem"
+lock=$($CTL lock create --user alice --reason e2e 2>/dev/null)
+check "$lock" "locked alice" "pathwardctl locks a user"
+aud=$($CTL audit --kind lock.created 2>/dev/null | grep -c 'lock.created')
+check "$aud" "1" "audit shows the lock event"
+$CTL ca rotate --ca-type tls >/dev/null 2>&1
+check "$?" "0" "pathwardctl rotates the CA"
+
+echo "=================================="
+if [ "$fail" -eq 0 ]; then
+    echo "E2E: ALL CHECKS PASSED"
+else
+    echo "E2E: FAILURES (see above)"
+fi
+exit "$fail"

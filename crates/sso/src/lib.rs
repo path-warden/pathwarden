@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod oidc;
+
 use pw_identity::Traits;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

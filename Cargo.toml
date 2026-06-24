@@ -1,5 +1,8 @@
 [workspace]
 resolver = "2"
+# backend-dynamo is excluded: the AWS SDK is heavy and its conformance suite needs a live DynamoDB.
+# Build it on demand: cargo build --manifest-path crates/backend-dynamo/Cargo.toml
+exclude = ["crates/backend-dynamo"]
 members = [
     "crates/errs",
     "crates/config",
@@ -21,6 +24,7 @@ members = [
     "services/app",
     "crates/websession",
     "crates/backend-sqlite",
+    "crates/backend-pg",
     "crates/connector",
     "crates/sso",
     "crates/webauthn",
@@ -30,6 +34,9 @@ members = [
     "services/kube",
     "bins/pathward-server",
     "bins/pathwardctl",
+    "bins/pathward",
+    "bins/relay",
+    "bins/connector",
 ]
 
 [workspace.package]

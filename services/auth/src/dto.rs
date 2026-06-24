@@ -123,6 +123,56 @@ pub struct IssueAppReq {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct WebSessionReq {
+    pub username: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub traits: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub connector_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WebSessionResp {
+    pub token: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokeQuery {
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LoginTokenResp {
+    pub token_id: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LoginToken {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub cert_pem: Option<String>,
+    #[serde(default)]
+    pub key_pem: Option<String>,
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FulfillReq {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub ca_cert_pem: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct LockReq {
     pub target: String,
     #[serde(default)]

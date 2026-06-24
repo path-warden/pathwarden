@@ -14,7 +14,7 @@
 
 mod relay;
 
-pub use relay::{serve_relay, ChannelVerifier, RelayConfig, RelayHandler, Upstream};
+pub use relay::{serve_relay, ChannelBridge, ChannelVerifier, RelayConfig, RelayHandler, RwStream};
 
 use dashmap::DashMap;
 use pw_errs::{Error, Result};
@@ -94,6 +94,12 @@ impl RelayPool {
         self.relays.is_empty()
     }
 
+    /// Return some registered relay id, if any (single-relay routing for now; real routing maps an
+    /// app name to the relay advertising it).
+    pub fn any(&self) -> Option<String> {
+        self.relays.iter().next().map(|e| e.key().clone())
+    }
+
     /// Open a channel to `relay_id` and write the caller's app-certificate DER as a length-prefixed
     /// header. Returns the channel for the proxy to bridge to the user's connection.
     pub async fn open(
@@ -155,16 +161,20 @@ mod tests {
         }
     }
 
-    /// Dialer that always connects to a fixed echo server.
-    struct StubDialer {
+    /// Bridge that raw-copies the channel to a fixed echo server.
+    struct EchoBridge {
         addr: std::net::SocketAddr,
     }
     #[async_trait]
-    impl Upstream for StubDialer {
-        async fn dial(&self, _route: &RouteToApp) -> Result<TcpStream> {
-            TcpStream::connect(self.addr)
+    impl ChannelBridge for EchoBridge {
+        async fn bridge(&self, mut stream: Box<dyn RwStream>, _route: RouteToApp) -> Result<()> {
+            let mut upstream = TcpStream::connect(self.addr)
                 .await
-                .map_err(|e| Error::unavailable(format!("dial: {e}")))
+                .map_err(|e| Error::unavailable(format!("dial: {e}")))?;
+            tokio::io::copy_bidirectional(&mut *stream, &mut upstream)
+                .await
+                .map_err(|e| Error::unavailable(format!("bridge: {e}")))?;
+            Ok(())
         }
     }
 
@@ -204,7 +214,7 @@ mod tests {
         let addr = echo_server().await;
         let cfg = Arc::new(RelayConfig {
             verifier: Arc::new(StubVerifier),
-            dialer: Arc::new(StubDialer { addr }),
+            bridge: Arc::new(EchoBridge { addr }),
         });
         let (relay_io, proxy_io) = tokio::io::duplex(65_536);
         let host_key = generate_host_key().unwrap();
