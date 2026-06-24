@@ -1,0 +1,19 @@
+[package]
+name = "pathwardctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pathwardctl"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-ca = { path = "../../crates/ca" }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+base64 = { workspace = true }
+serde_json = { workspace = true }

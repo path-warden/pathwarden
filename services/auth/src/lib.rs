@@ -63,7 +63,7 @@ pub struct AuthState {
 
 /// Build the auth API router.
 pub fn router(state: Arc<AuthState>) -> axum::Router {
-    use axum::routing::{get, post, put};
+    use axum::routing::{delete, get, post, put};
     axum::Router::new()
         .route("/auth/v1/join", post(handlers::join))
         .route("/auth/v1/ca/certs", get(handlers::ca_certs))
@@ -77,6 +77,10 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/issue/ssh/host", post(handlers::issue_ssh_host))
         .route("/auth/v1/issue/jwt/app", post(handlers::issue_jwt_app))
         .route("/auth/v1/bots/:name", get(handlers::get_bot))
+        .route("/auth/v1/locks", post(handlers::create_lock))
+        .route("/auth/v1/locks/:target", delete(handlers::delete_lock))
+        .route("/auth/v1/ca/rotate", post(handlers::rotate_ca))
+        .route("/auth/v1/audit", get(handlers::search_audit))
         .route(
             "/auth/v1/resources/:kind/:ns/:name",
             put(handlers::put_resource).delete(handlers::delete_resource),
@@ -465,6 +469,93 @@ mod tests {
             .unwrap();
         let (status, _) = send(&state, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_can_create_and_delete_lock() {
+        let (state, ca) = build();
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        // Create a lock for alice.
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/locks")
+            .header("content-type", "application/json")
+            .header("authorization", &admin)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"target": "alice", "reason": "incident"}))
+                    .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, req).await.0, StatusCode::OK);
+        // The lock now blocks alice.
+        assert!(matches!(
+            state.locks.check("alice").await,
+            Err(pw_errs::Error::AccessDenied(_))
+        ));
+        // Delete it.
+        let del = http::Request::builder()
+            .method("DELETE")
+            .uri("/auth/v1/locks/alice")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, del).await.0, StatusCode::OK);
+        assert!(state.locks.check("alice").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn non_admin_cannot_create_lock() {
+        let (state, ca) = build();
+        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/locks")
+            .header("content-type", "application/json")
+            .header("authorization", &user)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"target": "bob"})).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, req).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_can_rotate_ca() {
+        let (state, ca) = build();
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/ca/rotate")
+            .header("content-type", "application/json")
+            .header("authorization", &admin)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"ca_type": "tls"})).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, req).await.0, StatusCode::OK);
+        // Both old and new CA certs are now active.
+        assert_eq!(ca.ca_certs(pw_ca::CaType::Tls).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn audit_search_returns_events_for_admin() {
+        let (state, ca) = build();
+        // Generate an audit event by joining.
+        send(
+            &state,
+            post("/auth/v1/join", serde_json::json!({"token": "nodetok", "node_name": "n1"})),
+        )
+        .await;
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .uri("/auth/v1/audit?kind=cert.issued")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let events: Vec<pw_audit::AuditEvent> = serde_json::from_slice(&body).unwrap();
+        assert!(events.iter().any(|e| e.kind == "cert.issued"));
     }
 
     #[tokio::test]
