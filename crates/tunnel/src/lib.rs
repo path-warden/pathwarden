@@ -1,64 +1,32 @@
 //! Reverse SSH tunnel over TLS (design.md §2.4, §3.7; Requirement 10).
 //!
 //! The relay opens one outbound mTLS connection to the proxy; inside that TLS byte stream both peers
-//! run an SSH transport (`russh`). The relay is the SSH **server**, the proxy is the SSH **client**,
-//! so the proxy opens channels toward the relay to deliver user/connector requests. SSH channels are
-//! the stream-multiplexing primitive. Inner SSH auth is `none` — the TLS mTLS handshake is the trust
-//! boundary that authenticates the relay's cluster identity (see design.md §2.4).
+//! run an SSH transport (`russh`). The relay is the SSH **server** ([`serve_relay`]), the proxy is
+//! the SSH **client** ([`connect_proxy`]), so the proxy opens channels toward the relay to deliver
+//! user/connector requests. SSH channels are the stream-multiplexing primitive. Inner SSH auth is
+//! `none` — the outer TLS mTLS handshake is the trust boundary (see design.md §2.4).
 //!
-//! This module implements the validated core transport: establishing the SSH session over an
-//! arbitrary stream, opening channels, and bidirectional channel data. Per-channel upstream bridging
-//! (cert-header parse + dial) and the proxy-side `RelayPool` build on top of it.
+//! The proxy tracks live relay tunnels in a [`RelayPool`] and opens a channel per request, writing
+//! the caller's app-certificate DER as a length-prefixed header; the relay verifies it and bridges
+//! to the upstream ([`mod@relay`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod relay;
+
+pub use relay::{serve_relay, ChannelVerifier, RelayConfig, RelayHandler, Upstream};
+
+use dashmap::DashMap;
 use pw_errs::{Error, Result};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use russh::server::{Auth, Config as ServerConfig, Handler as ServerHandler, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec};
 use std::sync::Arc;
+
+const MAX_CERT_LEN: usize = 4096;
 
 /// Generate a fresh Ed25519 SSH host key for a relay's inner SSH server.
 pub fn generate_host_key() -> Result<PrivateKey> {
     PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519)
         .map_err(|e| Error::internal(format!("ssh host key: {e}")))
-}
-
-/// Relay-side SSH server handler. Inner auth is `none`; channels carry tunneled traffic.
-///
-/// The spike handler echoes channel data, proving channel open + bidirectional data over the
-/// transport. The production relay replaces [`ServerHandler::data`] with cert-header parsing and
-/// upstream bridging.
-pub struct RelayHandler;
-
-#[async_trait::async_trait]
-impl ServerHandler for RelayHandler {
-    type Error = russh::Error;
-
-    async fn auth_none(&mut self, _user: &str) -> std::result::Result<Auth, Self::Error> {
-        // Trust boundary is the outer TLS mTLS; inner SSH auth is intentionally `none`.
-        Ok(Auth::Accept)
-    }
-
-    async fn channel_open_session(
-        &mut self,
-        _channel: Channel<Msg>,
-        _session: &mut Session,
-    ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
-    }
-
-    async fn data(
-        &mut self,
-        channel: ChannelId,
-        data: &[u8],
-        session: &mut Session,
-    ) -> std::result::Result<(), Self::Error> {
-        // Echo (spike). Production: parse the length-prefixed app-cert DER on the first message,
-        // verify against the cluster CA, dial the upstream, then bridge.
-        session.data(channel, CryptoVec::from(data.to_vec()))?;
-        Ok(())
-    }
 }
 
 /// Proxy-side SSH client handler. The outer TLS already authenticated the relay, so the inner SSH
@@ -75,24 +43,6 @@ impl russh::client::Handler for ProxyHandler {
     ) -> std::result::Result<bool, Self::Error> {
         Ok(true)
     }
-}
-
-/// Run the relay's inner SSH server over `stream` until the session ends.
-pub async fn serve_relay<R>(stream: R, host_key: PrivateKey) -> Result<()>
-where
-    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let config = ServerConfig {
-        keys: vec![host_key],
-        ..Default::default()
-    };
-    let running = russh::server::run_stream(Arc::new(config), stream, RelayHandler)
-        .await
-        .map_err(|e| Error::unavailable(format!("relay ssh start: {e}")))?;
-    running
-        .await
-        .map_err(|e| Error::unavailable(format!("relay ssh session: {e}")))?;
-    Ok(())
 }
 
 /// Establish the proxy's inner SSH client over `stream` and complete `none` authentication.
@@ -114,13 +64,133 @@ where
     Ok(handle)
 }
 
+/// Proxy-side pool of active reverse-tunnel SSH connections, keyed by `RelayId` (`cluster/node`).
+#[derive(Default)]
+pub struct RelayPool {
+    relays: DashMap<String, Arc<russh::client::Handle<ProxyHandler>>>,
+}
+
+impl RelayPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a connected relay's SSH client handle.
+    pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::client::Handle<ProxyHandler>>) {
+        self.relays.insert(relay_id.into(), handle);
+    }
+
+    /// Remove a relay (on disconnect).
+    pub fn remove(&self, relay_id: &str) {
+        self.relays.remove(relay_id);
+    }
+
+    /// Number of registered relays.
+    pub fn len(&self) -> usize {
+        self.relays.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.relays.is_empty()
+    }
+
+    /// Open a channel to `relay_id` and write the caller's app-certificate DER as a length-prefixed
+    /// header. Returns the channel for the proxy to bridge to the user's connection.
+    pub async fn open(
+        &self,
+        relay_id: &str,
+        cert_der: &[u8],
+    ) -> Result<russh::Channel<russh::client::Msg>> {
+        if cert_der.is_empty() || cert_der.len() > MAX_CERT_LEN {
+            return Err(Error::bad_parameter("tunnel: cert DER size out of range"));
+        }
+        // Clone the handle out of the map guard before awaiting (the guard is not Send).
+        let handle = {
+            let entry = self
+                .relays
+                .get(relay_id)
+                .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
+            entry.clone()
+        };
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| Error::unavailable(format!("open channel: {e}")))?;
+        let mut header = Vec::with_capacity(4 + cert_der.len());
+        header.extend_from_slice(&(cert_der.len() as u32).to_be_bytes());
+        header.extend_from_slice(cert_der);
+        channel
+            .data(&header[..])
+            .await
+            .map_err(|e| Error::unavailable(format!("write channel header: {e}")))?;
+        Ok(channel)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use pw_identity::RouteToApp;
     use russh::ChannelMsg;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
-    /// Read channel messages until the first Data frame, returning its bytes.
+    /// Verifier that accepts only the DER `b"approved"`.
+    struct StubVerifier;
+    #[async_trait]
+    impl ChannelVerifier for StubVerifier {
+        async fn verify(&self, cert_der: &[u8]) -> Result<RouteToApp> {
+            if cert_der == b"approved" {
+                Ok(RouteToApp {
+                    name: "echo".into(),
+                    session_id: "s1".into(),
+                    target_port: 0,
+                    cluster: "test".into(),
+                })
+            } else {
+                Err(Error::access_denied("cert not approved"))
+            }
+        }
+    }
+
+    /// Dialer that always connects to a fixed echo server.
+    struct StubDialer {
+        addr: std::net::SocketAddr,
+    }
+    #[async_trait]
+    impl Upstream for StubDialer {
+        async fn dial(&self, _route: &RouteToApp) -> Result<TcpStream> {
+            TcpStream::connect(self.addr)
+                .await
+                .map_err(|e| Error::unavailable(format!("dial: {e}")))
+        }
+    }
+
+    async fn echo_server() -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
     async fn read_one(channel: &mut russh::Channel<russh::client::Msg>) -> Vec<u8> {
         while let Some(msg) = channel.wait().await {
             if let ChannelMsg::Data { data } = msg {
@@ -130,42 +200,66 @@ mod tests {
         Vec::new()
     }
 
-    #[tokio::test]
-    async fn channel_roundtrip_over_stream() {
-        // Connect relay (SSH server) and proxy (SSH client) over an in-memory duplex; TLS is proven
-        // separately, so the spike validates the SSH transport + channel mechanics in isolation.
+    async fn start_relay_and_pool() -> RelayPool {
+        let addr = echo_server().await;
+        let cfg = Arc::new(RelayConfig {
+            verifier: Arc::new(StubVerifier),
+            dialer: Arc::new(StubDialer { addr }),
+        });
         let (relay_io, proxy_io) = tokio::io::duplex(65_536);
         let host_key = generate_host_key().unwrap();
-
-        let server = tokio::spawn(async move {
-            let _ = serve_relay(relay_io, host_key).await;
+        tokio::spawn(async move {
+            let _ = serve_relay(relay_io, host_key, cfg).await;
         });
-
         let handle = connect_proxy(proxy_io).await.unwrap();
-        let mut channel = handle.channel_open_session().await.unwrap();
-        channel.data(&b"ping over ssh channel"[..]).await.unwrap();
-        assert_eq!(read_one(&mut channel).await, b"ping over ssh channel");
-
-        drop(channel);
-        drop(handle);
-        server.abort();
+        let pool = RelayPool::new();
+        pool.register("test/relay-1", Arc::new(handle));
+        pool
     }
 
     #[tokio::test]
-    async fn multiple_channels_are_independent() {
-        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
-        let host_key = generate_host_key().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = serve_relay(relay_io, host_key).await;
-        });
+    async fn approved_cert_bridges_to_upstream() {
+        let pool = start_relay_and_pool().await;
+        let mut channel = pool.open("test/relay-1", b"approved").await.unwrap();
+        channel.data(&b"hello upstream"[..]).await.unwrap();
+        assert_eq!(read_one(&mut channel).await, b"hello upstream");
+    }
 
-        let handle = connect_proxy(proxy_io).await.unwrap();
-        let mut a = handle.channel_open_session().await.unwrap();
-        let mut b = handle.channel_open_session().await.unwrap();
-        a.data(&b"alpha"[..]).await.unwrap();
-        b.data(&b"beta"[..]).await.unwrap();
-        assert_eq!(read_one(&mut a).await, b"alpha");
-        assert_eq!(read_one(&mut b).await, b"beta");
-        server.abort();
+    #[tokio::test]
+    async fn rejected_cert_closes_channel_without_upstream() {
+        let pool = start_relay_and_pool().await;
+        let mut channel = pool.open("test/relay-1", b"not-approved").await.unwrap();
+        // Any payload we send goes nowhere; the relay closed the channel after rejecting the header.
+        let _ = channel.data(&b"should be dropped"[..]).await;
+        assert!(
+            read_one(&mut channel).await.is_empty(),
+            "rejected channel must not return upstream data"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_on_unknown_relay_is_not_found() {
+        let pool = start_relay_and_pool().await;
+        let err = pool.open("test/ghost", b"approved").await.unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn two_channels_bridge_independently() {
+        let pool = start_relay_and_pool().await;
+        let mut a = pool.open("test/relay-1", b"approved").await.unwrap();
+        let mut b = pool.open("test/relay-1", b"approved").await.unwrap();
+        a.data(&b"channel-a"[..]).await.unwrap();
+        b.data(&b"channel-b"[..]).await.unwrap();
+        assert_eq!(read_one(&mut a).await, b"channel-a");
+        assert_eq!(read_one(&mut b).await, b"channel-b");
+    }
+
+    #[tokio::test]
+    async fn pool_registration_tracks_relays() {
+        let pool = start_relay_and_pool().await;
+        assert_eq!(pool.len(), 1);
+        pool.remove("test/relay-1");
+        assert!(pool.is_empty());
     }
 }

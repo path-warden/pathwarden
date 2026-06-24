@@ -1,0 +1,13 @@
+[package]
+name = "pw-sso"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-identity = { path = "../identity" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

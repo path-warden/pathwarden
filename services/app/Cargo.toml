@@ -1,0 +1,12 @@
+[package]
+name = "pw-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-identity = { path = "../../crates/identity" }
+serde = { workspace = true }
+parking_lot = { workspace = true }
