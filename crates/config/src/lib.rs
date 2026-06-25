@@ -14,12 +14,15 @@
 #![forbid(unsafe_code)]
 
 use pw_errs::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::path::Path;
 
+mod handle;
+pub use handle::{ApplyOutcome, ConfigHandle, ConfigPatch, RUNTIME_MUTABLE_PATHS};
+
 /// Top-level configuration document.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub version: String,
@@ -42,7 +45,7 @@ pub struct Root {
     pub pathways: Option<PathwaysConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     pub listen_addr: String,
@@ -53,7 +56,7 @@ pub struct AuthConfig {
 }
 
 /// Only the proxy dials auth directly, so it is the *only* config that carries `auth_addr`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     pub listen_addr: String,
@@ -63,9 +66,14 @@ pub struct ProxyConfig {
     pub join_token: Option<String>,
     #[serde(default)]
     pub data_dir: Option<String>,
+    /// Serve the admin web console on the proxy public ingress. Off by default so the console (and
+    /// the backend surface that supports it) is inert until an operator opts in (specs/admin-web-ui;
+    /// Requirement 15.2, 16.1).
+    #[serde(default)]
+    pub admin_ui_enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SshConfig {
     pub proxy_addr: String,
@@ -73,13 +81,13 @@ pub struct SshConfig {
     pub labels: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct KubeConfig {
     pub proxy_addr: String,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub proxy_addr: String,
@@ -89,7 +97,7 @@ pub struct AppConfig {
     pub data_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorConfig {
     pub proxy_addr: String,
@@ -97,7 +105,7 @@ pub struct ConnectorConfig {
     pub destination_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DebugConfig {
     pub listen_addr: String,
@@ -108,7 +116,7 @@ pub struct DebugConfig {
 /// Scalar fields are `PATHWARD_PATHWAYS_<KEY>`-overridable; the nested maps (`role_limits`,
 /// `host_select_labels`) come from YAML only. The orchestrator converts `role_limits` into its
 /// effective per-role `PathwayLimits` (most-permissive union across the caller's roles).
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PathwaysConfig {
     #[serde(default)]
@@ -132,7 +140,7 @@ pub struct PathwaysConfig {
 
 /// Per-role Pathway resource ceilings (specs/pathways; Requirement 11.3). A `0`/empty field means
 /// "no restriction from this role".
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PathwayLimitsConfig {
     /// Backends this role may target (empty = any registered backend).
@@ -265,6 +273,39 @@ ssh:
         let yaml = format!("{MINIMAL}\nbogus_field: 1\n");
         let err = Root::load_str_with_env(&yaml, no_env()).unwrap_err();
         assert!(matches!(err, Error::BadParameter(_)));
+    }
+
+    #[test]
+    fn admin_ui_enabled_defaults_to_false() {
+        // The flag is absent in MINIMAL, so it must default off.
+        let root = Root::load_str_with_env(MINIMAL, no_env()).unwrap();
+        assert!(!root.proxy.as_ref().unwrap().admin_ui_enabled);
+    }
+
+    #[test]
+    fn admin_ui_enabled_parses_true() {
+        let yaml = r#"
+version: v1
+cluster_name: c
+proxy:
+  listen_addr: "0.0.0.0:443"
+  public_addr: "cluster.example.com:443"
+  auth_addr: "localhost:3025"
+  admin_ui_enabled: true
+"#;
+        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
+        assert!(root.proxy.as_ref().unwrap().admin_ui_enabled);
+    }
+
+    #[test]
+    fn admin_ui_enabled_env_override() {
+        // PATHWARD_PROXY_ADMIN_UI_ENABLED=true flips the default-off flag, type preserved as bool.
+        let env = vec![(
+            "PATHWARD_PROXY_ADMIN_UI_ENABLED".to_string(),
+            "true".to_string(),
+        )];
+        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
+        assert!(root.proxy.as_ref().unwrap().admin_ui_enabled);
     }
 
     #[test]

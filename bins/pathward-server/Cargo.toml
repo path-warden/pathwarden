@@ -31,8 +31,11 @@ pw-pathways-cloud-hypervisor = { path = "../../crates/pathways-cloud-hypervisor"
 pw-pathways-qemu = { path = "../../crates/pathways-qemu" }
 pw-pathways-kata = { path = "../../crates/pathways-kata" }
 pw-rbac = { path = "../../crates/rbac" }
+pw-metrics = { path = "../../crates/metrics" }
+pw-webadmin = { path = "../../services/webadmin" }
 pw-debug = { path = "../../services/debug" }
 pw-supervisor = { path = "../../services/supervisor" }
+axum = "0.7"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }

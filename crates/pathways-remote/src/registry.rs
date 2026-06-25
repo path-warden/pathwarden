@@ -7,6 +7,7 @@
 use pw_errs::{Error, Result};
 use pw_pathways::Capabilities;
 use russh::client::Handle;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -64,6 +65,20 @@ fn reserve(in_use: &AtomicU32, capacity: u32) -> bool {
     }
 }
 
+/// A read-only snapshot of one registered host agent, for the admin console. Carries the advertised
+/// capabilities/labels/capacity and current utilization, but no live tunnel handle (specs/admin-web-ui;
+/// Requirement 4.1, 16.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub host_id: String,
+    pub caps: Capabilities,
+    pub labels: BTreeMap<String, String>,
+    pub capacity: u32,
+    pub in_use: u32,
+    /// `true` when `capacity == 0` (the host advertises unbounded concurrency).
+    pub unbounded: bool,
+}
+
 /// Registry of live host agents, keyed by host id (certificate identity).
 #[derive(Default)]
 pub struct HostRegistry {
@@ -95,6 +110,25 @@ impl HostRegistry {
             .get(host_id)
             .map(|e| e.handle.clone())
             .ok_or_else(|| Error::unavailable(format!("host agent '{host_id}' not connected")))
+    }
+
+    /// Snapshot every registered host agent for the admin console (Requirement 4.1). The `BTreeMap`
+    /// yields hosts already sorted by id; `in_use` reads the live reservation counter. No tunnel
+    /// handle is exposed.
+    pub async fn list(&self) -> Vec<HostInfo> {
+        self.hosts
+            .read()
+            .await
+            .iter()
+            .map(|(id, e)| HostInfo {
+                host_id: id.clone(),
+                caps: e.caps.clone(),
+                labels: e.labels.clone(),
+                capacity: e.capacity,
+                in_use: e.in_use.load(Ordering::SeqCst),
+                unbounded: e.capacity == 0,
+            })
+            .collect()
     }
 
     /// Number of registered hosts.
@@ -144,9 +178,96 @@ fn labels_match(required: &BTreeMap<String, String>, have: &BTreeMap<String, Str
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use pw_tunnel::{ChannelHandler, RwStream};
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn caps() -> Capabilities {
+        Capabilities {
+            image_kinds: Vec::new(),
+            network_modes: Vec::new(),
+            max_vcpus: 8,
+            max_mem_mib: 8192,
+            max_disk_mib: 0,
+            supports_restricted_egress: true,
+            supports_snapshot: false,
+        }
+    }
+
+    /// A no-op channel handler so we can stand up a relay the proxy side can connect to.
+    struct Noop;
+    #[async_trait]
+    impl ChannelHandler for Noop {
+        async fn handle(&self, _stream: Box<dyn RwStream>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Build a live `HostHandle` over an in-memory duplex (mirrors the tunnel crate's test setup).
+    async fn host_handle() -> Arc<HostHandle> {
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let host_key = pw_tunnel::generate_host_key().unwrap();
+        tokio::spawn(async move {
+            let _ = pw_tunnel::serve_relay_with(relay_io, host_key, Arc::new(Noop)).await;
+        });
+        Arc::new(pw_tunnel::connect_proxy(proxy_io).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn list_reports_capacity_and_utilization() {
+        let reg = HostRegistry::new();
+        reg.register(
+            "host-a",
+            HostEntry::new(host_handle().await, caps(), labels(&[("zone", "a")]), 2),
+        )
+        .await;
+        reg.register(
+            "host-b",
+            HostEntry::new(host_handle().await, caps(), labels(&[]), 0),
+        )
+        .await;
+
+        // Reserve one slot on host-a so in_use is observable.
+        let (picked, _) = reg.select(&labels(&[("zone", "a")])).await.unwrap();
+        assert_eq!(picked, "host-a");
+
+        let listed = reg.list().await;
+        assert_eq!(listed.len(), 2);
+        // BTreeMap order: host-a then host-b.
+        let a = &listed[0];
+        assert_eq!(a.host_id, "host-a");
+        assert_eq!(a.capacity, 2);
+        assert_eq!(a.in_use, 1);
+        assert!(!a.unbounded);
+        assert_eq!(a.labels.get("zone").map(String::as_str), Some("a"));
+
+        let b = &listed[1];
+        assert_eq!(b.host_id, "host-b");
+        assert_eq!(b.capacity, 0);
+        assert_eq!(b.in_use, 0);
+        assert!(b.unbounded, "capacity 0 must be reported as unbounded");
+    }
+
+    #[tokio::test]
+    async fn list_omits_removed_hosts() {
+        let reg = HostRegistry::new();
+        reg.register(
+            "host-a",
+            HostEntry::new(host_handle().await, caps(), labels(&[]), 1),
+        )
+        .await;
+        assert_eq!(reg.list().await.len(), 1);
+        reg.remove("host-a").await;
+        assert!(reg.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_is_empty_when_no_hosts() {
+        let reg = HostRegistry::new();
+        assert!(reg.list().await.is_empty());
     }
 
     #[test]

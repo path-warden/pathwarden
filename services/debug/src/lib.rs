@@ -25,6 +25,9 @@ pub trait HealthCheck: Send + Sync {
 #[derive(Default)]
 pub struct DebugState {
     checks: Vec<Box<dyn HealthCheck>>,
+    /// Optional live metrics source. When set, `/metrics` serves its snapshot in Prometheus format;
+    /// otherwise the minimal `pathwarden_up` fallback (specs/admin-web-ui; Requirement 12.2).
+    metrics: Option<Arc<dyn pw_metrics::MetricsSource>>,
 }
 
 impl DebugState {
@@ -33,6 +36,10 @@ impl DebugState {
     }
     pub fn register(&mut self, check: Box<dyn HealthCheck>) {
         self.checks.push(check);
+    }
+    /// Attach a metrics source for the `/metrics` endpoint.
+    pub fn set_metrics(&mut self, source: Arc<dyn pw_metrics::MetricsSource>) {
+        self.metrics = Some(source);
     }
 }
 
@@ -81,14 +88,20 @@ async fn healthz(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
     }
 }
 
-async fn metrics() -> impl IntoResponse {
-    // Minimal Prometheus exposition; real metrics are registered by each service.
-    (
-        StatusCode::OK,
-        [("content-type", "text/plain; version=0.0.4")],
+async fn metrics(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
+    // Always report liveness; append the live snapshot when a metrics source is attached.
+    let mut body = String::from(
         "# HELP pathwarden_up 1 if the process is running\n\
          # TYPE pathwarden_up gauge\n\
          pathwarden_up 1\n",
+    );
+    if let Some(source) = &state.metrics {
+        body.push_str(&source.snapshot().await.to_prometheus());
+    }
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4")],
+        body,
     )
 }
 
@@ -166,6 +179,37 @@ mod tests {
     async fn metrics_served() {
         let state = Arc::new(DebugState::new());
         assert_eq!(status(state, "/metrics").await, StatusCode::OK);
+    }
+
+    struct StubMetrics;
+    #[async_trait]
+    impl pw_metrics::MetricsSource for StubMetrics {
+        async fn snapshot(&self) -> pw_metrics::MetricsSnapshot {
+            pw_metrics::MetricsSnapshot::assemble(
+                &pw_metrics::Metrics::new(),
+                4,
+                &[],
+                &[],
+                0,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_includes_snapshot_when_source_set() {
+        let mut s = DebugState::new();
+        s.set_metrics(Arc::new(StubMetrics));
+        let state = Arc::new(s);
+        let req = http::Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("pathwarden_up 1"));
+        assert!(text.contains("pathwarden_relays_connected 4"));
     }
 
     #[tokio::test]

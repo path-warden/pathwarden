@@ -173,6 +173,7 @@ pub async fn serve(
     auth_addr: String,
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
+    console: Option<axum::Router>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let listener = bind_listener(listen_addr).await?;
@@ -191,9 +192,10 @@ pub async fn serve(
                 let auth_addr = auth_addr.clone();
                 let pool = pool.clone();
                 let hosts = hosts.clone();
+                let console = console.clone();
                 tokio::spawn(async move {
                     match ingress.accept(tcp).await {
-                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool, hosts.as_ref()).await,
+                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool, hosts.as_ref(), console).await,
                         Err(e) => tracing::debug!("proxy tls accept: {e}"),
                     }
                 });
@@ -208,6 +210,7 @@ async fn dispatch(
     auth_addr: &str,
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
+    console: Option<axum::Router>,
 ) {
     match accepted.alpn().and_then(pw_mux::route_for) {
         Some(pw_mux::Route::Auth) => {
@@ -229,7 +232,9 @@ async fn dispatch(
         }
         Some(pw_mux::Route::Web) => {
             // OIDC connectors are loaded from cluster config; none in the default combined server.
-            if let Err(e) = web::serve_web(accepted.stream, &[]).await {
+            // When the admin console is enabled, `console` carries its axum app for `/web/admin` +
+            // `/admin/v1` (specs/admin-web-ui Task 12).
+            if let Err(e) = web::serve_web(accepted.stream, &[], console).await {
                 tracing::debug!("web handler: {e}");
             }
         }
@@ -635,7 +640,7 @@ mod tests {
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, sd).await;
+                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, sd).await;
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -734,7 +739,7 @@ mod tests {
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, sd).await;
+                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, sd).await;
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -835,7 +840,7 @@ mod tests {
         let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
         tokio::spawn(async move {
-            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, sd).await;
+            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, None, sd).await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 

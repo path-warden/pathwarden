@@ -18,7 +18,7 @@ pub mod remote;
 
 pub use host::{HostAgentServer, HostRpcHandler};
 pub use protocol::{HostCommand, HostReply};
-pub use registry::{HostEntry, HostHandle, HostRegistry};
+pub use registry::{HostEntry, HostHandle, HostInfo, HostRegistry};
 pub use remote::{register_host, RemoteBackend};
 
 #[cfg(test)]

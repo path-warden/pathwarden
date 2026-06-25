@@ -307,6 +307,7 @@ mod tests {
             proxy_sni: "proxy".into(),
             readiness_timeout: Duration::from_millis(200),
             default_backend: Some("mock".into()),
+            config: None,
         }));
 
         let (jwt_priv, jwt_pubs) = ca.jwt_signing_material().unwrap();

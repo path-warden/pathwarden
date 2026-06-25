@@ -12,7 +12,7 @@ use pw_pathways::{
     can_transition, BackendRegistry, ComputeStatus, Delegator, InjectedIdentity, PathwaySpec,
     VmBackend, VmHandle,
 };
-use pw_rbac::{Action, Checker, Labels, ResourceKind, RoleChecker};
+use pw_rbac::{Action, Checker, Labels, ResourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -32,7 +32,9 @@ pub struct CreateReq {
 pub struct OrchestratorDeps {
     pub backends: BackendRegistry,
     pub store: PathwayStore,
-    pub rbac: Arc<RoleChecker>,
+    /// The cluster authorization checker. Wiring a [`pw_rbac::DynamicChecker`] here lets runtime role
+    /// edits take effect on Pathway decisions without a restart (Requirement 8.4).
+    pub rbac: Arc<dyn Checker>,
     pub locks: Arc<dyn LockStore>,
     pub audit: Arc<dyn Log>,
     pub delegator: Arc<dyn Delegator>,
@@ -42,6 +44,10 @@ pub struct OrchestratorDeps {
     pub proxy_sni: String,
     pub readiness_timeout: Duration,
     pub default_backend: Option<String>,
+    /// Optional live config handle (specs/admin-web-ui; Requirement 11.2). When present, per-create
+    /// limit checks read the *current* Pathways limits from it, so an admin's runtime change takes
+    /// effect without a restart. When `None`, the static `policy` is used (unchanged behavior).
+    pub config: Option<Arc<pw_config::ConfigHandle>>,
 }
 
 /// The orchestration core. Backend-agnostic: every backend (mock, Firecracker, remote) is driven
@@ -49,7 +55,7 @@ pub struct OrchestratorDeps {
 pub struct Orchestrator {
     backends: BackendRegistry,
     store: PathwayStore,
-    rbac: Arc<RoleChecker>,
+    rbac: Arc<dyn Checker>,
     locks: Arc<dyn LockStore>,
     audit: Arc<dyn Log>,
     delegator: Arc<dyn Delegator>,
@@ -59,6 +65,7 @@ pub struct Orchestrator {
     proxy_sni: String,
     readiness_timeout: Duration,
     default_backend: Option<String>,
+    config: Option<Arc<pw_config::ConfigHandle>>,
 }
 
 fn is_admin(id: &CertIdentity) -> bool {
@@ -102,7 +109,20 @@ impl Orchestrator {
             proxy_sni: deps.proxy_sni,
             readiness_timeout: deps.readiness_timeout,
             default_backend: deps.default_backend,
+            config: deps.config,
         }
+    }
+
+    /// The effective Pathways policy for this decision. Reads the live config snapshot when a
+    /// [`ConfigHandle`](pw_config::ConfigHandle) is wired (so runtime limit changes take effect);
+    /// otherwise falls back to the static policy built at construction.
+    fn live_policy(&self) -> Result<PathwayPolicy> {
+        if let Some(cfg) = &self.config {
+            if let Some(pw) = cfg.snapshot().pathways.as_ref() {
+                return PathwayPolicy::from_config(pw);
+            }
+        }
+        Ok(self.policy.clone())
     }
 
     /// Access to the registered backends (used by the reconcile/reaper loops).
@@ -194,8 +214,9 @@ impl Orchestrator {
             return Err(e);
         }
 
-        // 3. Policy limits.
-        let limits = self.policy.effective(&owner.identity.roles);
+        // 3. Policy limits (read live so a runtime config change takes effect; Requirement 11.2).
+        let policy = self.live_policy()?;
+        let limits = policy.effective(&owner.identity.roles);
         if let Err(e) = limits.check_spec(&spec) {
             self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "policy")
                 .await;
@@ -210,7 +231,7 @@ impl Orchestrator {
                 return Err(Error::access_denied("per-owner Pathway quota reached"));
             }
         }
-        if let Some(max) = self.policy.max_total() {
+        if let Some(max) = policy.max_total() {
             if self.store.count_live().await? >= max as usize {
                 self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "cluster_quota")
                     .await;
@@ -379,6 +400,22 @@ impl Orchestrator {
         self.emit(events::PATHWAY_TERMINATED, id, &p.owner, &p.backend, "deleted")
             .await;
         Ok(())
+    }
+
+    /// Every Pathway across all owners (specs/admin-web-ui; Requirement 5.2). Used by the admin
+    /// console, which performs its own `admin`-role gate before calling — so this takes no caller
+    /// identity and applies no per-owner filter.
+    pub async fn list_all(&self) -> Result<Vec<Pathway>> {
+        self.store.list().await
+    }
+
+    /// Admin-initiated teardown of any Pathway by id (specs/admin-web-ui; Requirement 5.4). Reuses
+    /// the same system teardown path as the background loops (transition to `Terminating`, destroy
+    /// the runtime, delete the record, emit `pathway.terminated`); on teardown failure the record is
+    /// kept as `Failed`. The caller (admin console) is responsible for the `admin`-role check.
+    pub async fn admin_terminate(&self, id: &str) -> Result<()> {
+        let mut p = self.store.get(id).await?;
+        self.teardown(&mut p, "admin").await
     }
 
     /// Delete a record, tolerating a concurrent reaper/lock-loop having already removed it (a

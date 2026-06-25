@@ -58,7 +58,10 @@ struct Settings {
     debug_listen: String,
 }
 
-fn load_settings() -> Result<Settings> {
+/// Load runtime settings and the effective configuration `Root`. The `Root` is returned so the admin
+/// console's configuration view/handle reflects the *actual* loaded config (Requirement 10), not a
+/// synthetic one.
+fn load_settings() -> Result<(Settings, pw_config::Root)> {
     // Optional `--config <path>`.
     let mut args = std::env::args().skip(1);
     let mut config_path = None;
@@ -70,34 +73,99 @@ fn load_settings() -> Result<Settings> {
 
     if let Some(path) = config_path {
         let cfg = pw_config::Root::load(std::path::Path::new(&path))?;
-        let proxy = cfg.proxy.clone();
-        Ok(Settings {
-            cluster: cfg.cluster_name,
+        let settings = Settings {
+            cluster: cfg.cluster_name.clone(),
             auth_listen: cfg
                 .auth
-                .map(|a| a.listen_addr)
+                .as_ref()
+                .map(|a| a.listen_addr.clone())
                 .unwrap_or_else(|| "0.0.0.0:3025".to_string()),
-            proxy_listen: proxy
+            proxy_listen: cfg
+                .proxy
                 .as_ref()
                 .map(|p| p.listen_addr.clone())
                 .unwrap_or_else(|| "0.0.0.0:443".to_string()),
-            proxy_hostname: proxy
+            proxy_hostname: cfg
+                .proxy
                 .as_ref()
                 .map(|p| host_of(&p.public_addr))
                 .unwrap_or_else(|| "localhost".to_string()),
             debug_listen: cfg
                 .debug
-                .map(|d| d.listen_addr)
+                .as_ref()
+                .map(|d| d.listen_addr.clone())
                 .unwrap_or_else(|| "127.0.0.1:3434".to_string()),
-        })
+        };
+        Ok((settings, cfg))
     } else {
-        Ok(Settings {
+        let settings = Settings {
             cluster: env_or("PATHWARD_CLUSTER_NAME", "pathwarden"),
             auth_listen: env_or("PATHWARD_AUTH_LISTEN_ADDR", "0.0.0.0:3025"),
             proxy_listen: env_or("PATHWARD_PROXY_LISTEN_ADDR", "0.0.0.0:443"),
             proxy_hostname: host_of(&env_or("PATHWARD_PROXY_PUBLIC_ADDR", "localhost")),
             debug_listen: env_or("PATHWARD_DEBUG_LISTEN_ADDR", "127.0.0.1:3434"),
-        })
+        };
+        let root = env_effective_root(&settings);
+        Ok((settings, root))
+    }
+}
+
+/// The default owner-scoped `pathway-user` role, seeded as an immutable config role in the shared
+/// role store so it is present for Pathway authorization and cannot be edited away via the console.
+fn pathway_user_role() -> pw_rbac::Role {
+    pw_rbac::Role {
+        name: "pathway-user".into(),
+        allow: vec![pw_rbac::Rule {
+            resources: vec![pw_rbac::ResourceKind::Pathway],
+            actions: vec![
+                pw_rbac::Action::Create,
+                pw_rbac::Action::Read,
+                pw_rbac::Action::Delete,
+                pw_rbac::Action::List,
+            ],
+            labels: pw_rbac::LabelSelector({
+                let mut m = BTreeMap::new();
+                m.insert("owner".into(), "{{internal.username}}".into());
+                m
+            }),
+        }],
+        deny: Vec::new(),
+    }
+}
+
+/// Build the effective `Root` for an env-configured (no `--config`) deployment, from the env-derived
+/// settings. Used as the config the admin console inspects and stages changes against
+/// (specs/admin-web-ui Requirements 10, 11). For `--config` deployments the real parsed `Root` is
+/// used instead (see [`load_settings`]).
+fn env_effective_root(settings: &Settings) -> pw_config::Root {
+    pw_config::Root {
+        version: "v1".to_string(),
+        cluster_name: settings.cluster.clone(),
+        auth: Some(pw_config::AuthConfig {
+            listen_addr: settings.auth_listen.clone(),
+            max_join_attempts_per_ip: None,
+            cert_ttl: None,
+        }),
+        proxy: Some(pw_config::ProxyConfig {
+            listen_addr: settings.proxy_listen.clone(),
+            public_addr: format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen)),
+            auth_addr: dial_addr(&settings.auth_listen),
+            join_token: None,
+            data_dir: None,
+            admin_ui_enabled: env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true",
+        }),
+        ssh: None,
+        kube: None,
+        app: None,
+        connector: None,
+        debug: Some(pw_config::DebugConfig {
+            listen_addr: settings.debug_listen.clone(),
+        }),
+        pathways: Some(pw_config::PathwaysConfig {
+            enabled: env_or("PATHWARD_PATHWAYS_ENABLED", "false") == "true",
+            default_backend: Some(env_or("PATHWARD_PATHWAYS_DEFAULT_BACKEND", "mock")),
+            ..Default::default()
+        }),
     }
 }
 
@@ -119,17 +187,23 @@ fn port_of(addr: &str) -> String {
 
 /// Build the Pathways orchestrator when `PATHWARD_PATHWAYS_ENABLED=true`, else `None`.
 ///
-/// Registers the mock + firecracker + remote backends, a default owner-scoped `pathway-user` role,
-/// and a permissive default resource policy. Shares `locks`/`audit`/`pool`/`hosts` with the rest of
-/// the server so revocation, audit, readiness, and host registration are coherent.
+/// Registers the mock + firecracker + remote backends and a permissive default resource policy.
+/// Shares `locks`/`audit`/`pool`/`hosts`/`rbac` with the rest of the server so revocation, audit,
+/// readiness, host registration, and authorization are coherent.
+// Each parameter is a distinct shared handle wired from `run()`; bundling them into a one-off struct
+// would not improve clarity.
+#[allow(clippy::too_many_arguments)]
 fn build_orchestrator(
     settings: &Settings,
     backend: Arc<MemoryBackend>,
     ca: Arc<CertAuthority>,
     locks: Arc<BackendLockStore>,
-    audit: Arc<pw_audit::BufferLog>,
+    audit: Arc<dyn pw_audit::Log>,
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Arc<HostRegistry>,
+    // The shared cluster checker (a DynamicChecker backed by the role store), so console role edits
+    // affect Pathway authorization without a restart (Requirement 8.4).
+    rbac: Arc<dyn pw_rbac::Checker>,
 ) -> Result<Option<Arc<Orchestrator>>> {
     if env_or("PATHWARD_PATHWAYS_ENABLED", "false") != "true" {
         return Ok(None);
@@ -165,29 +239,6 @@ fn build_orchestrator(
         remote_caps,
         BTreeMap::new(),
     )));
-
-    // Owner-scoped RBAC role granting Pathway lifecycle access.
-    let pathway_user = pw_rbac::Role {
-        name: "pathway-user".into(),
-        allow: vec![pw_rbac::Rule {
-            resources: vec![pw_rbac::ResourceKind::Pathway],
-            actions: vec![
-                pw_rbac::Action::Create,
-                pw_rbac::Action::Read,
-                pw_rbac::Action::Delete,
-                pw_rbac::Action::List,
-            ],
-            labels: pw_rbac::LabelSelector({
-                let mut m = BTreeMap::new();
-                m.insert("owner".into(), "{{internal.username}}".into());
-                m
-            }),
-        }],
-        deny: Vec::new(),
-    };
-    let rbac = Arc::new(pw_rbac::RoleChecker::new(pw_rbac::assemble_roles(vec![
-        pathway_user,
-    ])));
 
     // Default resource policy for the `pathway-user` role.
     let mut role_limits = BTreeMap::new();
@@ -250,12 +301,14 @@ fn build_orchestrator(
         proxy_sni: settings.proxy_hostname.clone(),
         readiness_timeout,
         default_backend: Some(default_backend),
+        // Wired to the live config handle when the admin console is assembled (Task 15).
+        config: None,
     });
     Ok(Some(Arc::new(orch)))
 }
 
 async fn run() -> Result<()> {
-    let settings = load_settings()?;
+    let (settings, config_root) = load_settings()?;
     tracing::info!(cluster = %settings.cluster, "starting pathward-server");
 
     let backend = MemoryBackend::new();
@@ -321,9 +374,22 @@ async fn run() -> Result<()> {
     // Shared dependencies between the auth handlers, the proxy dispatch, and the Pathways
     // orchestrator (so locks, audit, the relay pool, and the host registry are one instance each).
     let locks = Arc::new(BackendLockStore::new(backend.clone()));
-    let audit = Arc::new(pw_audit::BufferLog::new(4096));
+    // Cumulative metrics counters increment as a side effect of audit emission via `MetricsLog`,
+    // instrumenting cert-issued / auth-failure / pathway-created with no handler changes
+    // (specs/admin-web-ui Task 7). The wrapper delegates `search` to the inner buffer, so the admin
+    // console reads the same events.
+    let audit_buffer = Arc::new(pw_audit::BufferLog::new(4096));
+    let metrics = Arc::new(pw_metrics::Metrics::new());
+    let audit: Arc<dyn pw_audit::Log> =
+        Arc::new(pw_audit::MetricsLog::new(audit_buffer, metrics.clone()));
     let pool = Arc::new(pw_tunnel::RelayPool::new());
     let hosts = Arc::new(HostRegistry::new());
+
+    // One role store backs both the orchestrator's authorization and the admin console, so role
+    // edits made through the console take effect on Pathway decisions without a restart
+    // (Requirement 8.4). Built-in + the `pathway-user` config role are immutable; the console manages
+    // additional editable roles. Its `DynamicChecker` is the cluster's authoritative checker.
+    let role_store = pw_rbac::BackendRoleStore::new(backend.clone(), vec![pathway_user_role()]).await?;
 
     let pathways = build_orchestrator(
         &settings,
@@ -333,6 +399,7 @@ async fn run() -> Result<()> {
         audit.clone(),
         pool.clone(),
         hosts.clone(),
+        role_store.checker(),
     )?;
     if pathways.is_some() {
         tracing::info!("Pathways orchestrator enabled");
@@ -344,9 +411,9 @@ async fn run() -> Result<()> {
         rate: Arc::new(RateLimiter::default_limits()),
         locks: locks.clone(),
         registry: Arc::new(BackendRegistry::new(backend.clone())),
-        backend,
+        backend: backend.clone(),
         audit: audit.clone(),
-        web_sessions,
+        web_sessions: web_sessions.clone(),
         webauthn,
         group_role_bindings: Default::default(),
         cluster: settings.cluster.clone(),
@@ -376,7 +443,44 @@ async fn run() -> Result<()> {
         &ca_pems,
     )?);
 
-    let debug_state = Arc::new(DebugState::new());
+    let mut debug_state = DebugState::new();
+
+    // Assemble the admin console when enabled (specs/admin-web-ui Task 15). All handles are shared
+    // with the running services so the console reflects live state. Off by default; when off the
+    // proxy ingress keeps its prior behavior and none of this is reachable.
+    let admin_ui_enabled = env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true";
+    let console = if admin_ui_enabled {
+        // Inspect/stage against the real effective config (Requirement 10), merging any previously
+        // staged pending-restart patches over it.
+        let config_handle = Arc::new(
+            pw_config::ConfigHandle::restore(config_root, backend.clone()).await?,
+        );
+        let admin_state = Arc::new(pw_webadmin::AdminState {
+            sessions: web_sessions.clone(),
+            // The same checker/store the orchestrator authorizes against, so edits are live.
+            checker: role_store.checker(),
+            roles: role_store.clone(),
+            relays: pool.clone(),
+            hosts: hosts.clone(),
+            pathways: pathways.clone(),
+            connectors: Arc::new(Vec::new()),
+            config: config_handle,
+            metrics: metrics.clone(),
+            audit: audit.clone(),
+            backend: backend.clone(),
+            locks: locks.clone(),
+            cluster: settings.cluster.clone(),
+        });
+        // The debug `/metrics` endpoint serves the same snapshot the console does.
+        debug_state.set_metrics(Arc::new(pw_webadmin::AdminMetricsSource {
+            state: admin_state.clone(),
+        }));
+        tracing::info!("admin web console enabled on the proxy ingress (/web/admin)");
+        Some(pw_webadmin::console_app(admin_state))
+    } else {
+        None
+    };
+    let debug_state = Arc::new(debug_state);
 
     let mut supervisor = Supervisor::new();
     supervisor.register(Box::new(AuthSvc {
@@ -390,6 +494,7 @@ async fn run() -> Result<()> {
         hosts: pathways.as_ref().map(|_| hosts.clone()),
         listen: settings.proxy_listen.clone(),
         auth_addr: dial_addr(&settings.auth_listen),
+        console,
     }));
     if let Some(orch) = &pathways {
         supervisor.register(Box::new(PathwaysSvc::new(orch.clone())));
@@ -476,6 +581,9 @@ struct ProxySvc {
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     listen: String,
     auth_addr: String,
+    /// The admin console axum app, served on the public ingress when the feature is enabled
+    /// (specs/admin-web-ui). `None` keeps the ingress at its prior behavior.
+    console: Option<axum::Router>,
 }
 
 #[async_trait]
@@ -490,6 +598,7 @@ impl Service for ProxySvc {
             self.auth_addr.clone(),
             self.pool.clone(),
             self.hosts.clone(),
+            self.console.clone(),
             shutdown,
         )
         .await
