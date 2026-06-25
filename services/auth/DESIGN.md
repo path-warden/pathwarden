@@ -34,6 +34,14 @@ Certificate / token issuance (all cert-authed unless noted):
 - `POST /auth/v1/issue/tls/app` — issue an app-scoped TLS cert carrying a `RouteToApp`. Requires an
   impersonated cert (non-`bot` role AND non-renewable); rejects bot certs. TTL capped to
   `caps.app_cert`.
+- `POST /auth/v1/issue/tls/delegated` — issue a Pathway's **delegated** TLS cert (`issue_tls_delegated`,
+  specs/pathways §3.8). Admitted **only** to the privileged orchestrator identity (the caller cert must
+  carry the `pathways-orchestrator` role). Unlike impersonation it sets `username = owner` (the Pathway
+  is attributed to its owner), embeds `route_to_app` = `pathway/<pathway_id>`, and carries the requested
+  roles subset. The result is **non-renewable** and carries **no `bot_name`**. Rejects any control-plane
+  role in the delegated set (denylist: `admin`, `bot`, `pathways-orchestrator`, `proxy`) and refuses a
+  locked owner. Request DTO `DelegatedReq` (`owner`, `roles`, `pathway_id`, optional `traits`,
+  `ttl_secs`); TTL capped to `caps.impersonated`. (Cert-authed; orchestrator-role-gated.)
 - `POST /auth/v1/issue/ssh` — issue an SSH user cert (principals default to the caller's username).
   Checks locks; TTL capped to `caps.ssh_user`.
 - `POST /auth/v1/issue/ssh/host` — issue an SSH host cert for the calling node. Checks locks; TTL
@@ -44,6 +52,18 @@ Certificate / token issuance (all cert-authed unless noted):
 Bot records:
 - `GET /auth/v1/bots/:name` — read a bot record's permitted roles. Cert-authed; requires the `bot`
   role AND the cert's `bot_name` to match `:name` (a bot may only read its own record).
+
+Pathways lifecycle (specs/pathways §3.9; thin handlers delegating to an `Arc<Orchestrator>` —
+registered only when `AuthState.pathways` is `Some`, else these routes return `not_found`/404). Caller
+identity always comes from the client cert, never the body:
+- `POST /auth/v1/pathways` — create a Pathway and block until it is `Ready` (`create_pathway` →
+  `Orchestrator::create`).
+- `GET /auth/v1/pathways` — list the caller's Pathways; owner-scoped, an `admin` sees all
+  (`list_pathways` → `Orchestrator::list`).
+- `GET /auth/v1/pathways/:id` — fetch one Pathway (`get_pathway` → `Orchestrator::get`). A non-owner
+  read returns a **generic `AccessDenied`** with no existence disclosure (non-disclosure).
+- `DELETE /auth/v1/pathways/:id` — tear down and remove a Pathway (`delete_pathway` →
+  `Orchestrator::delete`).
 
 Web sessions (browser auth):
 - `POST /auth/v1/web_sessions` — issue a browser session. Merges SCIM group-derived roles into the
@@ -106,6 +126,10 @@ Resources (inventory):
 - `cluster: String` — cluster name stamped into issued identities.
 - `caps: TtlCaps` — per-endpoint TTL caps.
 - `join_cert_ttl: Duration` — default TTL for join-issued certs.
+- `pathways: Option<Arc<pw_pathways_svc::Orchestrator>>` — the Pathways orchestrator handle, when the
+  feature is enabled (specs/pathways). `None` disables the `/auth/v1/pathways` routes (they 404); the
+  `issue_tls/delegated` route remains registered regardless (it gates on the caller's role, not on this
+  field).
 
 `TtlCaps` holds the per-endpoint maximum TTLs: `renewal`, `app_cert`, `app_jwt`, `ssh_host`,
 `ssh_user`, `impersonated` (defaults: 12h, 1h, 1h, 24h, 12h, 1h respectively).
@@ -113,8 +137,8 @@ Resources (inventory):
 ## Architecture & Implementation
 The service is a thin HTTP composition layer over the domain crates: it owns no business logic for
 crypto, RBAC, or storage — it wires requests to `pw_ca`, `pw_join`, `pw_locks`, `pw_inventory`,
-`pw_audit`, `pw_websession`, `pw_webauthn`, `pw_scim`, and `pw_backend`, all behind trait objects on
-`AuthState`. The router is built by `router(state)` and served by `serve()` via plain `axum::serve`
+`pw_audit`, `pw_websession`, `pw_webauthn`, `pw_scim`, `pw_pathways_svc` (the `Orchestrator`, behind the
+optional `pathways` handle), and `pw_backend`, all behind trait objects on `AuthState`. The router is built by `router(state)` and served by `serve()` via plain `axum::serve`
 with graceful shutdown — TLS is the proxy's job.
 
 Request → handler flow (issuance endpoints):
@@ -141,6 +165,20 @@ Hardened bot-impersonation model (the security core of the service):
   bot cert being used directly for app access. The app cert embeds a `RouteToApp` (app name, session
   id, target port, cluster).
 
+Pathway delegation (`issue_tls_delegated`, specs/pathways §3.8) is a sibling of impersonation aimed at
+the Pathways orchestrator rather than bots. It is admitted **only** to the privileged
+`pathways-orchestrator` identity (checked by role on the presented cert, via the
+`ROLE_PATHWAYS_ORCHESTRATOR` constant). Unlike impersonation — which stamps `username = bot_name` — it
+stamps `username = owner` from the `DelegatedReq` body so the Pathway's identity is attributed to its
+owning user for downstream RBAC, carries the owner's `traits`, and binds the cert to the Pathway via
+`route_to_app.name = "pathway/<pathway_id>"`. The issued cert is **non-renewable** and carries **no
+`bot_name`**, so it cannot recurse back into impersonation/delegation. As defense in depth (even a
+compromised orchestrator cannot mint a control-plane identity), the handler rejects any role in the
+delegated set on a hardcoded denylist — `admin`, `bot`, `pathways-orchestrator`, `proxy` — and refuses a
+locked owner via `locks.check(owner)`, so a lock takes effect on the next mint. The orchestrator is
+trusted to have already narrowed `roles` to a subset of the owner's roles before calling (the auth
+service re-enforces only the denylist and lock).
+
 Group-role merge at web-session issuance: `create_web_session` calls `merge_group_roles`, which
 range-scans `/usergroups/default/*` from the backend, resolves the user's groups via
 `pw_scim::resolve_group_roles` against `group_role_bindings`, and merges those roles into the
@@ -164,6 +202,14 @@ maps `pw_errs::Error::http_status` to an HTTP status with a plain-text body.
   lived impersonated identities, bounding blast radius to a single short TTL.
 - **App access requires the impersonated cert (two-step).** A bot cert is explicitly rejected for
   app issuance, ensuring the role-narrowing impersonation step always happens before app access.
+- **Delegation is orchestrator-only with a control-plane denylist.** Only the `pathways-orchestrator`
+  identity may mint owner-attributed Pathway certs, and the auth service independently refuses to embed
+  `admin`/`bot`/`pathways-orchestrator`/`proxy` in a delegated cert — bounding blast radius even if the
+  orchestrator is compromised. Delegated certs are non-renewable and bot-name-less for the same
+  recursion-prevention reasons as impersonated certs.
+- **Pathways routes are gated by state presence; non-disclosure on reads.** `/auth/v1/pathways` exists
+  only when an orchestrator is wired into `AuthState`; a non-owner `GET` returns a generic
+  `AccessDenied` so a Pathway's existence is never leaked.
 - **Silent TTL capping.** Over-cap requests succeed but are clamped, so clients need not know exact
   caps yet cannot exceed policy.
 - **Admin gating via cert role.** Locks, CA rotation, audit search, and WebAuthn credential storage
@@ -180,7 +226,8 @@ maps `pw_errs::Error::http_status` to an HTTP status with a plain-text body.
 ## Dependencies
 Internal pw-* crates: `pw-errs`, `pw-backend`, `pw-ca`, `pw-identity`, `pw-rbac` (declared
 dependency; role/group logic at issuance is via `pw-scim`), `pw-join`, `pw-locks`, `pw-inventory`,
-`pw-audit`, `pw-websession`, `pw-webauthn`, `pw-scim`.
+`pw-audit`, `pw-websession`, `pw-webauthn`, `pw-scim`, `pw-pathways-svc` (the `Orchestrator` plus its
+`CreateReq`/`Pathway` DTOs reused by the Pathways handlers).
 External: `axum` 0.7 (router/handlers), `tokio` (async runtime, TCP listener), `serde`/`serde_json`
 (DTOs), `http` (status/headers), `hex` + `ring` (token hashing, random ids), `base64` (cert decode).
 Dev: `tower` (`oneshot` for router tests).
@@ -197,3 +244,14 @@ outside the permitted set); app issuance requires an impersonated cert and embed
 rejects a bot cert; WebAuthn store/query with admin gating; web-session group-role merge and
 issue/get/revoke; login-token create/fulfill/consume; admin-only lock create/delete and non-admin
 rejection; admin CA rotation; admin audit search; and bot-record self-read enforcement.
+
+Pathways coverage uses a second fixture, `build_with_pathways`, that wires an `Orchestrator` over an
+in-memory VM `BackendRegistry` (a `MockBackend`), an owner-scoped `pathway-user` RBAC role, a
+`CaDelegator`, and `ImmediateReadiness` (no real tunnel) into `AuthState.pathways`. Tests cover: the
+Pathways routes 404 when the orchestrator is absent (`pathways_routes_404_when_disabled`); a full
+create → get → list → delete round-trip including the non-owner generic-denial read
+(`pathways_create_get_list_delete_roundtrip`); and the delegation route —
+`delegated_issues_owner_scoped_nonrenewable_cert` (owner attribution, requested-roles subset,
+non-renewable, no `bot_name`, `route_to_app = pathway/<id>`), `delegated_rejects_non_orchestrator_caller`
+(an `admin` is privileged for locks/CA but **not** for delegation), `delegated_refuses_privileged_roles`
+(`admin` must not be delegatable), and `delegated_refuses_locked_owner`.

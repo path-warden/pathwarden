@@ -30,6 +30,13 @@ Subcommands (`Command`):
 - `audit [--kind <event-type>] [--limit <n>]` — `limit` defaults to `50`; `kind`
   is optional (e.g. `cert.issued`). `GET /audit?limit=…[&kind=…]`; prints the raw
   response body.
+- `pathway` — administer Pathways across all owners (`PathwayAction`). Unlike the
+  end-user `pathward pathway` commands, these are admin-scoped and operate over
+  every owner's Pathways:
+  - `pathway list` — `GET /pathways`; prints the raw response body (every
+    Pathway, all owners).
+  - `pathway delete <ID>` — `DELETE /pathways/{id}` for any Pathway by id;
+    prints `deleted pathway <id>`.
 
 ## Architecture & Implementation
 `main()` runs `run().await`, printing the returned message on success or
@@ -53,7 +60,9 @@ Subcommands (`Command`):
 
 `lock`/`ca` commands return a synthesized confirmation string (`"locked alice"`,
 `"rotated tls CA"`); `audit` returns the server's raw body so the operator sees
-the matched events directly.
+the matched events directly. `pathway list` likewise returns the server's raw
+body (the full cross-owner Pathway listing), while `pathway delete` returns a
+synthesized `"deleted pathway <id>"` confirmation.
 
 ## Key Design Decisions & Rationale
 - **Cert-as-bearer-token.** Rather than configuring mutual TLS in `reqwest`, the

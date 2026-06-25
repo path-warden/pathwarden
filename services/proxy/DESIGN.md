@@ -8,11 +8,16 @@ the right handler, applying a **per-connection** client-certificate policy. Tunn
 connections from relays get strict mutual TLS (require + verify a relay client
 cert against the cluster CA); browsers and app/ssh/kube clients get an
 optional-client-cert config. From there it dispatches: `pathward-auth` →
-TCP-forward to the auth service; `pathward-tunnel(-tls)` → register the relay's
-reverse tunnel in a `RelayPool`; `pathward-proxy-{app,ssh,kube}` → open an SSH
-channel through a relay and bridge the user stream to it; `h2`/`http/1.1` → the
-browser web UI + OIDC SSO flow. It terminates TLS for everything and owns no app
-protocol logic beyond routing — the relay's verifier resolves upstream targets.
+TCP-forward to the auth service; `pathward-tunnel(-tls)` → register the inbound
+reverse tunnel — and, **driven by the verified peer cert**, route it to the host
+registry, a pathway pool key, or the relay pool (see `register_tunnel`);
+`pathward-proxy-{app,ssh,kube}` → open a channel through a relay *or* a specific
+pathway tunnel and bridge the user stream to it; `h2`/`http/1.1` → the browser
+web UI + OIDC SSO flow. It terminates TLS for everything and owns no app protocol
+logic beyond routing — the relay's verifier resolves upstream targets. The
+Pathways dispatch/routing additions below are cert-driven and additive: when no
+pathway route is present the original relay registration and single-relay routing
+are used unchanged.
 
 ## Public API
 
@@ -44,6 +49,7 @@ pub async fn serve(
     listen_addr: &str,
     auth_addr: String,
     pool: Arc<pw_tunnel::RelayPool>,
+    hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,   // Pathways host-agent registry (None disables host dispatch)
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()>;
 
@@ -67,7 +73,7 @@ pub async fn serve_web<S>(stream: S, connectors: &[OidcConnector]) -> Result<()>
 where S: AsyncRead + AsyncWrite + Unpin;
 ```
 
-Internal (`lib.rs`): `dispatch`, `register_relay`, `route_relay`, `bind_listener`.
+Internal (`lib.rs`): `dispatch`, `register_tunnel`, `route_relay`, `bind_listener`.
 Lints: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`,
 `#![forbid(unsafe_code)]`.
 
@@ -116,36 +122,71 @@ serve unverified") — the proxy must never run tunnel mTLS unverified.
 `serve` binds the listener, then loops on `tokio::select!` over
 `shutdown.cancelled()` and `listener.accept()`. Each accepted TCP socket is moved
 into a `tokio::spawn` that runs `ingress.accept(tcp)` and then `dispatch`. Accept
-errors are logged and skipped; the loop exits cleanly on cancellation.
+errors are logged and skipped; the loop exits cleanly on cancellation. `serve`
+also threads an optional `hosts: Option<Arc<pw_pathways_remote::HostRegistry>>`
+through to `dispatch` for the Pathways host-agent path.
 
 `dispatch` maps `accepted.alpn()` through `pw_mux::route_for` to a `Route`:
 
 - `Route::Auth` → `auth_proxy::handle_auth_conn(stream, auth_addr)`.
-- `Route::Tunnel` → `register_relay(accepted, pool)`.
-- `Route::ProxyApp | ProxySsh | ProxyKube` → `route_relay(accepted, pool)`
-  (all three bridge through a relay channel; the relay's verifier resolves the
-  target — app upstream, node SSH service, or kube API — from the cert).
+- `Route::Tunnel` → `register_tunnel(accepted, pool, hosts)` (cert-driven
+  dispatch: host registry, pathway pool key, or relay pool — see below).
+- `Route::ProxyApp | ProxySsh | ProxyKube` → `route_relay(accepted, pool, route)`
+  (all three bridge through a relay *or* pathway channel; the relay's verifier
+  resolves the target — app upstream, node SSH service, or kube API — from the
+  cert, while a pathway-routed cert targets a specific pathway tunnel).
 - `Route::Web` → `web::serve_web(stream, &[])` (the combined server loads no OIDC
   connectors by default).
 - `None` → log "unrecognized ALPN".
 
-### `register_relay` — relay tunnel registration
+### `register_tunnel` — cert-driven inbound-tunnel registration
 
 Requires a client cert (`peer_cert_der()` else `Error::access_denied`). It parses
-the cert via `pw_identity::parse_cert_der(&der)?.identity.username` to get the
-`relay_id` (the cert CN, conventionally `cluster/node`); an empty CN is rejected.
-It then runs `pw_tunnel::connect_proxy(accepted.stream)` (the proxy-side inner SSH
-client over the mTLS stream) and `pool.register(relay_id, Arc::new(handle))`.
+the cert via `pw_identity::parse_cert_der(&der)` and dispatches on the **verified
+cert content** (not on any request body) into one of three destinations:
 
-### `route_relay` — user → SSH channel → relay → upstream
+1. **`pathways-host` role → host registry.** If `cert.identity.roles` contains
+   `"pathways-host"`, the connection is a host agent's control tunnel. The
+   `hosts` registry must be configured (`Error::unavailable` otherwise) and the CN
+   must be non-empty (`Error::access_denied`). It runs `pw_tunnel::connect_proxy`,
+   wraps the handle in an `Arc`, and `pw_pathways_remote::register_host(registry,
+   cn, handle, BTreeMap::new(), 0)` — handing the host agent's tunnel to the
+   Pathways control plane for provisioning RPC. Returns early.
+2. **`route_to_app` of `pathway/<id>` → pathway pool key.** Otherwise it computes
+   `relay_id` from the cert: if `cert.route_to_app` is `Some(route)` whose
+   `route.name` starts with `pathway/`, the key is that route name (the in-VM
+   agent's delegated cert routes itself to its pathway); else it is the CN.
+3. **Otherwise → relay pool (original behavior).** A plain relay cert yields its
+   CN as the `relay_id`.
 
-Requires the caller's client cert (`peer_cert_der()`). It picks a relay via
-`pool.any()` (interim single-relay routing; `Error::unavailable` if none),
-`pool.open(&relay_id, &der)` to open a channel carrying the caller's cert DER as
-the length-prefixed header, converts the channel to a stream
-(`channel.into_stream()`), and `tokio::io::copy_bidirectional(&mut accepted.stream,
-&mut chan_stream)` to splice the user's TLS stream to the SSH channel. The relay
-verifies the cert header and bridges to the real upstream.
+For cases 2 and 3 it rejects an empty `relay_id` (`Error::access_denied`), runs
+`pw_tunnel::connect_proxy(accepted.stream)`, and `pool.register(relay_id,
+Arc::new(handle))` — so pathway tunnels and relay tunnels share one pool, keyed by
+`pathway/<id>` and `cluster/node` respectively. The non-pathway, non-host path is
+exactly the prior `register_relay` logic, so existing relays register unchanged.
+
+### `route_relay` — user → channel → relay/pathway → upstream
+
+Requires the caller's client cert (`peer_cert_der()`). It parses the cert and
+computes an optional `pathway_target = cert.route_to_app.name` filtered to names
+starting with `pathway/`. Routing then forks:
+
+- **Pathway-routed cert.** If `pathway_target` is `Some(name)`, the pool must hold
+  a live tunnel for it (`pool.contains(name)` else `Error::unavailable("no live
+  tunnel for {name}")`); `relay_id = name`. For **SSH into a pathway**
+  (`route == Route::ProxySsh`) it opens a header-free channel via
+  `pool.open_raw(&relay_id)` — the user's SSH client cert is the in-VM credential,
+  validated in-guest, so no proxy cert header is written. For **app** access it
+  keeps the cert-header path (`pool.open(&relay_id, &der)`) for relay-side
+  re-verification.
+- **No pathway route (plain app fallback, retained).** `relay_id = pool.any()`
+  (interim single-relay routing; `Error::unavailable` if none) and `pool.open(
+  &relay_id, &der)` carries the caller's cert DER as the length-prefixed header.
+
+Either way it converts the channel to a stream (`channel.into_stream()`) and
+`tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream)` to splice
+the user's TLS stream to the channel. The relay/pathway side then bridges (or, for
+pathway SSH, terminates the in-VM SSH session) to the real upstream.
 
 ### `auth_proxy.rs` — plaintext forward to the auth service
 
@@ -194,24 +235,30 @@ token from the auth `DirectAuthClient`.
    ┌───────────────┬───────────────────┬──────────────────────┬───────────────┐
  Auth            Tunnel        ProxyApp/Ssh/Kube              Web            None
    │               │                   │                       │             │
- dial auth   parse CN, connect_proxy,  pool.any() → pool.open  serve_web   log
- + copy      pool.register(CN,handle)  (cert DER header) →     (OIDC /     drop
- bi-dir                                copy_bidirectional       portal)
+ dial auth   parse cert, dispatch:     pathway route? →        serve_web   log
+ + copy      host role→host registry   contains(key); ssh→     (OIDC /     drop
+ bi-dir      pathway/<id>→pool key      open_raw, app→open;     portal)
+             else CN→pool.register     else pool.any()→open;
+                                       copy_bidirectional
                                        user.stream <-> channel
 ```
 
 End-to-end (the join, then a user reaching an app):
 
-1. **Relay join (single port via ALPN).** Relay dials proxy:443 with ALPN
-   `pathward-tunnel-tls`. `LazyConfigAcceptor` sees the tunnel ALPN → picks
-   `tunnel_cfg` → mTLS requires+verifies the relay cert against the cluster CA.
-   `dispatch` → `register_relay`: parse CN → `connect_proxy` (inner SSH client) →
-   `pool.register(CN, handle)`.
-2. **User reaches an app.** User connects with ALPN `pathward-proxy-app` and an
-   app-scoped client cert → `open_cfg` accepts → `dispatch` → `route_relay`:
-   `pool.any()` selects the relay, `pool.open` opens an SSH channel and writes the
-   cert-DER header, then `copy_bidirectional` splices the user's TLS stream to the
-   channel. The relay verifies and bridges to the upstream; bytes flow both ways.
+1. **Relay / pathway / host join (single port via ALPN).** A tunnel dials
+   proxy:443 with ALPN `pathward-tunnel-tls`. `LazyConfigAcceptor` sees the tunnel
+   ALPN → picks `tunnel_cfg` → mTLS requires+verifies the client cert against the
+   cluster CA. `dispatch` → `register_tunnel`, which inspects the verified cert: a
+   `pathways-host` role goes to the `HostRegistry`; a `pathway/<id>` route registers
+   in the pool under that key; a plain relay registers under its CN. Each non-host
+   case runs `connect_proxy` (inner SSH client) → `pool.register(key, handle)`.
+2. **User reaches an app or a pathway.** User connects with ALPN
+   `pathward-proxy-{app,ssh,kube}` and a client cert → `open_cfg` accepts →
+   `dispatch` → `route_relay`. If the cert carries a `pathway/<id>` route, the
+   proxy routes to that pathway's pool key (SSH uses `open_raw`; app keeps the
+   cert-header `open`); otherwise it falls back to `pool.any()` + `pool.open` with
+   the cert-DER header. Either way `copy_bidirectional` splices the user's TLS
+   stream to the channel; the relay/pathway bridges to the upstream both ways.
 3. **Auth requests** ride the same port on ALPN `pathward-auth` and are L4-spliced
    to the auth service.
 
@@ -234,14 +281,28 @@ End-to-end (the join, then a user reaching an app):
 - **ALPN routing table in `pw_mux`.** Centralizing ALPN constants, `route_for`,
   `is_tunnel`, and the tunnel/open ALPN lists keeps ingress policy and dispatch in
   sync and testable in isolation.
+- **Cert-driven, not body-driven, tunnel dispatch.** `register_tunnel` decides
+  host-agent vs. pathway vs. relay purely from the already-verified peer cert
+  (role + `route_to_app`), never from a request body. The cert is authenticated by
+  the cluster CA at the mTLS handshake, so trusting its claims needs no second
+  channel and cannot be spoofed by payload. Pathway tunnels reuse the same
+  `RelayPool`, keyed by `pathway/<id>`, so no parallel registry is introduced.
+- **SSH-into-pathway uses `open_raw`; app keeps the cert header.** A pathway SSH
+  session is authenticated *in the guest* by the user's SSH client cert, so the
+  proxy must not prepend its app-cert header — it opens a raw channel and splices.
+  App access still writes the cert header for relay-side re-verification. Both are
+  additive on top of the unchanged plain-app `pool.any()` fallback.
 
 ## Dependencies
 
 - **Internal:** `pw-errs` (`Error`/`Result`), `pw-mux` (ALPN constants, `Route`,
   `route_for`, `is_tunnel`, `tunnel_alpns`/`open_alpns`), `pw-tunnel`
   (`RelayPool`, `connect_proxy`, and the `ChannelVerifier`/`ChannelBridge`/
-  `RwStream` seams used by tests), `pw-identity` (`parse_cert_der`, `RouteToApp`),
-  `pw-sso` (`oidc` flow, `ClaimMapping`, `map_roles`).
+  `RwStream` seams used by tests, plus `ChannelHandler`/`serve_relay_with` and
+  `RelayPool::{contains, open_raw}` for the pathway path), `pw-identity`
+  (`parse_cert_der`, `RouteToApp`, `OID_ROUTE_TO_APP`), `pw-pathways-remote`
+  (`HostRegistry`, `register_host` for the host-agent control tunnel), `pw-sso`
+  (`oidc` flow, `ClaimMapping`, `map_roles`).
 - **External:** `rustls` (`ServerConfig`, `RootCertStore`, `WebPkiClientVerifier`,
   `Acceptor`, ring crypto provider, `pki_types`), `tokio-rustls`
   (`LazyConfigAcceptor`, `server::TlsStream`), `tokio` (TCP, `copy_bidirectional`,
@@ -261,7 +322,14 @@ End-to-end (the join, then a user reaching an app):
 `login_redirect_builds_authorization_url`, `query_param_extracts_code`.
 
 `lib.rs` ingress/routing (using a `make_pki` CA→server+client cert helper, with a
-sentinel-byte success signal robust to TLS 1.2 vs 1.3 timing):
+sentinel-byte success signal robust to TLS 1.2 vs 1.3 timing). For the pathway
+path, `Pki::cert_with_route(cn, route_name)` mints a CA-signed client cert carrying
+`OID_ROUTE_TO_APP` = a `pathway/<id>` route (mirroring how `pw_ca` encodes the
+extension as JSON under the custom OID), and a `RawEchoHandler` `ChannelHandler`
+stands in for the in-VM `serve_ssh` server so the proxy's pathway routing +
+`open_raw` path is exercised without the russh cert-auth round-trip (covered in
+`services/ssh`). The `serve` calls in these tests pass `None` for the host registry
+except where the host path is under test.
 - `empty_cluster_ca_is_rejected` — `Ingress::new(..., None)` → `BadParameter`.
 - `tunnel_alpn_without_client_cert_is_rejected` — tunnel ALPN, no cert → rejected.
 - `tunnel_alpn_with_valid_client_cert_succeeds` — tunnel ALPN + valid cert → ok.
@@ -275,5 +343,13 @@ sentinel-byte success signal robust to TLS 1.2 vs 1.3 timing):
   `"hello through relay"` end-to-end through proxy → SSH channel → relay → echo
   upstream and back. This is the cross-component integration of `pw-proxy` +
   `pw-mux` + `pw-tunnel`.
+- **`proxy_ssh_routes_to_specific_pathway_tunnel` (pathway capstone).** Brings up
+  the real `serve`, then registers **two** in-VM agents over `pathward-tunnel-tls`
+  with certs routed to `pathway/pw-1` and `pathway/pw-2` (each running
+  `serve_relay_with(RawEchoHandler)`); asserts the pool keys them as `pathway/pw-1`
+  and `pathway/pw-2` via `pool.contains`. A user then connects over
+  `pathward-proxy-ssh` with a cert routed to `pathway/pw-1` and echoes
+  `"ssh-bytes-to-pw1"` end-to-end, proving the proxy routes to the *right* pathway
+  tunnel (not the other live one) and uses the header-free `open_raw` path.
 
 No `#[ignore]`d tests in this service.

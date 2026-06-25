@@ -10,7 +10,10 @@ occurred rather than silently losing events. (design.md §3.8; Requirement 21.1-
 **`mod events`** — well-known event-type string constants: `SESSION_START`, `SESSION_END`,
 `APP_SESSION_START`, `APP_SESSION_END`, `CERT_ISSUED`, `ACCESS_DENIED`, `AUTH_FAILURE`,
 `BOT_JOIN_FAILURE`, `CA_ROTATION`, `LOCK_CREATED`, `LOCK_DELETED`, `TUNNEL_RECONNECT`,
-`BUFFER_OVERFLOW` (`"audit.buffer_overflow"`).
+`BUFFER_OVERFLOW` (`"audit.buffer_overflow"`). Pathways lifecycle and access events (specs/pathways;
+Requirement 13): `PATHWAY_CREATED` (`"pathway.created"`), `PATHWAY_READY` (`"pathway.ready"`),
+`PATHWAY_ACCESSED` (`"pathway.accessed"`), `PATHWAY_TERMINATED` (`"pathway.terminated"`),
+`PATHWAY_DENIED` (`"pathway.denied"`), `PATHWAY_FAILED` (`"pathway.failed"`).
 
 **`struct AuditEvent`** — `Serialize/Deserialize`, `Clone`, `PartialEq/Eq`:
 - `kind: String` (serialized as `"type"` via `#[serde(rename = "type")]`)
