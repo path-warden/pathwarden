@@ -1,0 +1,92 @@
+//! The admin web console API (`/admin/v1/*`) served on the proxy public ingress (specs/admin-web-ui).
+//!
+//! A single [`AdminState`] (assembled in `pathward-server`) backs every handler. The router applies
+//! the [`require_admin`](auth::require_admin) middleware to all routes, so each endpoint is gated by
+//! a live web session + the `admin` role server-side, with CSRF on mutations. Handlers are plain
+//! axum functions returning `Result<Json<T>, AdminError>`, making them unit-testable with a mock
+//! `AdminState`.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![forbid(unsafe_code)]
+
+mod assets;
+mod auth;
+mod error;
+mod handlers;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub use assets::{console_router, CONSOLE_PREFIX};
+// `console_app` is defined below and re-exported implicitly as a crate item.
+
+pub use auth::{Caller, CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
+pub use error::{AdminError, AdminResult};
+pub use handlers::AdminMetricsSource;
+pub use state::{AdminState, ConnectorInfo};
+
+use axum::extract::Request;
+use axum::middleware::{from_fn, from_fn_with_state, Next};
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use axum::Router;
+use http::HeaderValue;
+use pw_audit::AuditEvent;
+use std::sync::Arc;
+
+/// Build the admin API router. Every route is behind the admin-session middleware.
+pub fn router(state: Arc<AdminState>) -> Router {
+    Router::new()
+        .route("/admin/v1/session", get(handlers::session))
+        .route("/admin/v1/logout", post(handlers::logout))
+        .route("/admin/v1/overview", get(handlers::overview))
+        .route("/admin/v1/relays", get(handlers::relays))
+        .route("/admin/v1/hosts", get(handlers::hosts))
+        .route("/admin/v1/pathways", get(handlers::list_pathways))
+        .route("/admin/v1/pathways/:id", get(handlers::get_pathway))
+        .route("/admin/v1/pathways/:id", delete(handlers::terminate_pathway))
+        .route("/admin/v1/connectors", get(handlers::connectors))
+        .route("/admin/v1/roles", get(handlers::list_roles))
+        .route("/admin/v1/roles", post(handlers::create_role))
+        .route("/admin/v1/roles/:name", get(handlers::get_role))
+        .route("/admin/v1/roles/:name", put(handlers::update_role))
+        .route("/admin/v1/roles/:name", delete(handlers::delete_role))
+        .route("/admin/v1/users", get(handlers::list_users))
+        .route("/admin/v1/groups", get(handlers::list_groups))
+        .route("/admin/v1/config", get(handlers::get_config))
+        .route("/admin/v1/config", put(handlers::put_config))
+        .route("/admin/v1/metrics", get(handlers::metrics))
+        .route("/admin/v1/audit", get(handlers::audit_search))
+        .route("/admin/v1/locks", post(handlers::create_lock))
+        .route("/admin/v1/locks/:target", delete(handlers::delete_lock))
+        .layer(from_fn_with_state(state.clone(), auth::require_admin))
+        .with_state(state)
+}
+
+/// The full console application: the `/admin/v1` API, the embedded SPA assets under
+/// [`CONSOLE_PREFIX`], and browser-hardening response headers (Requirement 15, 16.5). This is what
+/// the proxy ingress serves; the static SPA shell is public (it carries no cluster data), while every
+/// `/admin/v1` route stays behind the admin-session middleware.
+pub fn console_app(state: Arc<AdminState>) -> Router {
+    router(state)
+        .merge(console_router())
+        .layer(from_fn(security_headers))
+}
+
+/// Apply standard single-origin SPA hardening headers to every console response (Requirement 16.5).
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+    );
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    resp
+}
+
+/// Emit an audit event tagged with the acting admin (best-effort; never fails the request).
+pub(crate) async fn audit(state: &AdminState, event: AuditEvent, actor: &str) {
+    let _ = state.audit.emit(event.with("actor", actor)).await;
+}

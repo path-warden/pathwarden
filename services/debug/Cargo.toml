@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 pw-errs = { path = "../../crates/errs" }
+pw-metrics = { path = "../../crates/metrics" }
 async-trait = { workspace = true }
 axum = "0.7"
 http = { workspace = true }

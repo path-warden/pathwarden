@@ -22,7 +22,9 @@ pub use relay::{
 use dashmap::DashMap;
 use pw_errs::{Error, Result};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 const MAX_CERT_LEN: usize = 4096;
 
@@ -67,10 +69,46 @@ where
     Ok(handle)
 }
 
+/// How a registered relay was established. Derived from the relay id: a `pathway/<id>` key is an
+/// in-VM Pathways tunnel, anything else is a cluster node's reverse tunnel (specs/admin-web-ui;
+/// Requirement 3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayKind {
+    ClusterNode,
+    Pathway,
+}
+
+impl RelayKind {
+    /// Classify a relay id by its key prefix.
+    pub fn of(relay_id: &str) -> RelayKind {
+        if relay_id.starts_with("pathway/") {
+            RelayKind::Pathway
+        } else {
+            RelayKind::ClusterNode
+        }
+    }
+}
+
+/// A read-only snapshot of one connected relay, for the admin console. Carries no handle or
+/// credential material (Requirement 16.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayInfo {
+    pub id: String,
+    pub kind: RelayKind,
+    pub connected_at: SystemTime,
+}
+
+/// An entry in the pool: the live SSH client handle plus when it registered.
+struct RelayEntry {
+    handle: Arc<russh::client::Handle<ProxyHandler>>,
+    connected_at: SystemTime,
+}
+
 /// Proxy-side pool of active reverse-tunnel SSH connections, keyed by `RelayId` (`cluster/node`).
 #[derive(Default)]
 pub struct RelayPool {
-    relays: DashMap<String, Arc<russh::client::Handle<ProxyHandler>>>,
+    relays: DashMap<String, RelayEntry>,
 }
 
 impl RelayPool {
@@ -78,9 +116,15 @@ impl RelayPool {
         Self::default()
     }
 
-    /// Register a connected relay's SSH client handle.
+    /// Register a connected relay's SSH client handle, stamping its connect time.
     pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::client::Handle<ProxyHandler>>) {
-        self.relays.insert(relay_id.into(), handle);
+        self.relays.insert(
+            relay_id.into(),
+            RelayEntry {
+                handle,
+                connected_at: SystemTime::now(),
+            },
+        );
     }
 
     /// Remove a relay (on disconnect).
@@ -101,6 +145,22 @@ impl RelayPool {
     /// app name to the relay advertising it).
     pub fn any(&self) -> Option<String> {
         self.relays.iter().next().map(|e| e.key().clone())
+    }
+
+    /// Snapshot every connected relay for the admin console (Requirement 3.1). Sorted by id for a
+    /// stable listing. No handles or secrets are exposed.
+    pub fn list(&self) -> Vec<RelayInfo> {
+        let mut out: Vec<RelayInfo> = self
+            .relays
+            .iter()
+            .map(|e| RelayInfo {
+                id: e.key().clone(),
+                kind: RelayKind::of(e.key()),
+                connected_at: e.value().connected_at,
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
     }
 
     /// Whether a relay/tunnel is registered under `relay_id`. Used by the Pathways orchestrator to
@@ -125,7 +185,7 @@ impl RelayPool {
                 .relays
                 .get(relay_id)
                 .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
-            entry.clone()
+            entry.handle.clone()
         };
         let channel = handle
             .channel_open_session()
@@ -153,7 +213,7 @@ impl RelayPool {
                 .relays
                 .get(relay_id)
                 .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
-            entry.clone()
+            entry.handle.clone()
         };
         handle
             .channel_open_session()
@@ -300,6 +360,65 @@ mod tests {
         assert_eq!(pool.len(), 1);
         pool.remove("test/relay-1");
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn relay_kind_classifies_by_prefix() {
+        assert_eq!(RelayKind::of("pathway/abc123"), RelayKind::Pathway);
+        assert_eq!(RelayKind::of("prod/node-7"), RelayKind::ClusterNode);
+        // A bare "pathway" without the slash is NOT a pathway tunnel.
+        assert_eq!(RelayKind::of("pathway"), RelayKind::ClusterNode);
+    }
+
+    #[tokio::test]
+    async fn list_snapshots_connected_relays() {
+        let pool = start_relay_and_pool().await;
+        let before = SystemTime::now();
+        // Register a second relay of the Pathway kind by reusing the same handle plumbing.
+        let listed = pool.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "test/relay-1");
+        assert_eq!(listed[0].kind, RelayKind::ClusterNode);
+        // connected_at was stamped at (or before) the snapshot time, not the zero/epoch default.
+        assert!(listed[0].connected_at <= before);
+        assert!(listed[0].connected_at > SystemTime::UNIX_EPOCH);
+    }
+
+    #[tokio::test]
+    async fn list_drops_removed_relays_and_is_sorted() {
+        let pool = start_relay_and_pool().await;
+        // Add a pathway-keyed relay so we can assert sorting + kind together.
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let host_key = generate_host_key().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_relay_with(relay_io, host_key, Arc::new(RawEcho)).await;
+        });
+        let handle = connect_proxy(proxy_io).await.unwrap();
+        pool.register("pathway/vm-1", Arc::new(handle));
+
+        let listed = pool.list();
+        assert_eq!(listed.len(), 2);
+        // Sorted by id: "pathway/vm-1" < "test/relay-1".
+        assert_eq!(listed[0].id, "pathway/vm-1");
+        assert_eq!(listed[0].kind, RelayKind::Pathway);
+        assert_eq!(listed[1].id, "test/relay-1");
+
+        pool.remove("pathway/vm-1");
+        let after = pool.list();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "test/relay-1");
+    }
+
+    #[test]
+    fn relay_kind_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&RelayKind::ClusterNode).unwrap(),
+            "\"cluster_node\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RelayKind::Pathway).unwrap(),
+            "\"pathway\""
+        );
     }
 
     /// A generic [`ChannelHandler`] that echoes raw channel bytes (no cert header).

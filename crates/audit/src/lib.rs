@@ -118,9 +118,72 @@ impl Log for BufferLog {
     }
 }
 
+/// A [`Log`] decorator that bumps cumulative [`pw_metrics::Metrics`] counters as a side effect of
+/// emission, then delegates to an inner log (specs/admin-web-ui; Requirement 12.1). Because
+/// cert-issued, auth-failure, and pathway-created already emit audit events at exactly the right
+/// call sites, wrapping the audit log instruments all three with no change to any handler.
+pub struct MetricsLog {
+    inner: std::sync::Arc<dyn Log>,
+    metrics: std::sync::Arc<pw_metrics::Metrics>,
+}
+
+impl MetricsLog {
+    pub fn new(
+        inner: std::sync::Arc<dyn Log>,
+        metrics: std::sync::Arc<pw_metrics::Metrics>,
+    ) -> Self {
+        MetricsLog { inner, metrics }
+    }
+}
+
+#[async_trait]
+impl Log for MetricsLog {
+    async fn emit(&self, event: AuditEvent) -> Result<()> {
+        match event.kind.as_str() {
+            events::CERT_ISSUED => self.metrics.incr_cert_issued(),
+            events::AUTH_FAILURE => self.metrics.incr_auth_failure(),
+            events::PATHWAY_CREATED => self.metrics.incr_pathway_created(),
+            _ => {}
+        }
+        self.inner.emit(event).await
+    }
+
+    async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>> {
+        self.inner.search(kind, limit).await
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn metrics_log_counts_by_event_kind_and_delegates() {
+        let inner: Arc<dyn Log> = Arc::new(BufferLog::new(16));
+        let metrics = Arc::new(pw_metrics::Metrics::new());
+        let log = MetricsLog::new(inner.clone(), metrics.clone());
+
+        log.emit(AuditEvent::new(events::CERT_ISSUED)).await.unwrap();
+        log.emit(AuditEvent::new(events::CERT_ISSUED)).await.unwrap();
+        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await.unwrap();
+        log.emit(AuditEvent::new(events::PATHWAY_CREATED)).await.unwrap();
+        // An unrelated event does not bump any counter.
+        log.emit(AuditEvent::new(events::LOCK_CREATED)).await.unwrap();
+
+        assert_eq!(metrics.certs_issued(), 2);
+        assert_eq!(metrics.auth_failures(), 1);
+        assert_eq!(metrics.pathways_created(), 1);
+        // Events still reach the inner log.
+        assert_eq!(log.search(Some(events::CERT_ISSUED.into()), 0).await.unwrap().len(), 2);
+        assert_eq!(inner.search(None, 0).await.unwrap().len(), 5);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod buffer_tests {
     use super::*;
 
     #[tokio::test]

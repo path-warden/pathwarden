@@ -10,7 +10,7 @@ use crate::orchestrator::{CreateReq, Orchestrator, OrchestratorDeps};
 use crate::policy::PathwayPolicy;
 use crate::readiness::{ImmediateReadiness, NeverReady, ReadinessProbe};
 use crate::record::PathwayStore;
-use pw_audit::BufferLog;
+use pw_audit::{BufferLog, Log};
 use pw_backend::MemoryBackend;
 use pw_ca::{CertAuthority, Encryptor};
 use pw_config::{PathwayLimitsConfig, PathwaysConfig};
@@ -20,7 +20,7 @@ use pw_pathways::{
     BackendRegistry, ComputeStatus, EgressPolicy, ImageSource, MockBackend, MockControls,
     NetworkMode, PathwaySpec,
 };
-use pw_rbac::{Action, LabelSelector, ResourceKind, Role, RoleChecker, Rule};
+use pw_rbac::{Action, BackendRoleStore, LabelSelector, ResourceKind, Role, RoleChecker, RoleStore, Rule};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -85,12 +85,14 @@ struct Harness {
     orch: Orchestrator,
     backend: Arc<MemoryBackend>,
     locks: Arc<BackendLockStore>,
+    audit: Arc<BufferLog>,
 }
 
 fn build(controls: MockControls, readiness: Arc<dyn ReadinessProbe>) -> Harness {
     let backend: Arc<MemoryBackend> = MemoryBackend::new();
     let ca = Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
     let locks = Arc::new(BackendLockStore::new(backend.clone()));
+    let audit = Arc::new(BufferLog::new(256));
     let mut registry = BackendRegistry::new();
     registry.register(Arc::new(MockBackend::with_controls("mock", controls)));
 
@@ -99,7 +101,7 @@ fn build(controls: MockControls, readiness: Arc<dyn ReadinessProbe>) -> Harness 
         store: PathwayStore::new(backend.clone()),
         rbac: Arc::new(RoleChecker::new(vec![pathway_user_role()])),
         locks: locks.clone(),
-        audit: Arc::new(BufferLog::new(256)),
+        audit: audit.clone(),
         delegator: Arc::new(CaDelegator::new(ca, locks.clone(), "test")),
         readiness,
         policy: PathwayPolicy::from_config(&config()).unwrap(),
@@ -107,11 +109,46 @@ fn build(controls: MockControls, readiness: Arc<dyn ReadinessProbe>) -> Harness 
         proxy_sni: "proxy".into(),
         readiness_timeout: Duration::from_millis(200),
         default_backend: Some("mock".into()),
+        config: None,
     };
     Harness {
         orch: Orchestrator::new(deps),
         backend,
         locks,
+        audit,
+    }
+}
+
+/// Build a harness whose orchestrator reads its Pathways limits from a live `ConfigHandle`, so a
+/// runtime config change is observed without reconstruction (Requirement 11.2).
+fn build_with_config(cfg: Arc<pw_config::ConfigHandle>) -> Harness {
+    let backend: Arc<MemoryBackend> = MemoryBackend::new();
+    let ca = Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
+    let locks = Arc::new(BackendLockStore::new(backend.clone()));
+    let audit = Arc::new(BufferLog::new(256));
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(MockBackend::with_controls("mock", MockControls::default())));
+
+    let deps = OrchestratorDeps {
+        backends: registry,
+        store: PathwayStore::new(backend.clone()),
+        rbac: Arc::new(RoleChecker::new(vec![pathway_user_role()])),
+        locks: locks.clone(),
+        audit: audit.clone(),
+        delegator: Arc::new(CaDelegator::new(ca, locks.clone(), "test")),
+        readiness: Arc::new(ImmediateReadiness),
+        policy: PathwayPolicy::from_config(&config()).unwrap(),
+        proxy_addr: "proxy:443".into(),
+        proxy_sni: "proxy".into(),
+        readiness_timeout: Duration::from_millis(200),
+        default_backend: Some("mock".into()),
+        config: Some(cfg),
+    };
+    Harness {
+        orch: Orchestrator::new(deps),
+        backend,
+        locks,
+        audit,
     }
 }
 
@@ -159,6 +196,209 @@ async fn create_reaches_ready_then_get_list_delete() {
     h.orch.delete(&alice, &pw.id).await.unwrap();
     assert!(h.orch.get(&alice, &pw.id).await.is_err());
     assert_eq!(h.orch.list(&alice).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn list_all_spans_every_owner() {
+    let h = build(MockControls::default(), Arc::new(ImmediateReadiness));
+    let alice = owner("alice", &["pathway-user"]);
+    let bob = owner("bob", &["pathway-user"]);
+
+    let a = h.orch.create(&alice, req("mock")).await.unwrap();
+    let b = h.orch.create(&bob, req("mock")).await.unwrap();
+
+    // Owner-scoped list sees only one's own; list_all sees both.
+    assert_eq!(h.orch.list(&alice).await.unwrap().len(), 1);
+    let all = h.orch.list_all().await.unwrap();
+    assert_eq!(all.len(), 2);
+    let owners: std::collections::BTreeSet<_> = all.iter().map(|p| p.owner.as_str()).collect();
+    assert!(owners.contains("alice") && owners.contains("bob"));
+    let ids: std::collections::BTreeSet<_> = all.iter().map(|p| p.id.as_str()).collect();
+    assert!(ids.contains(a.id.as_str()) && ids.contains(b.id.as_str()));
+}
+
+#[tokio::test]
+async fn admin_terminate_tears_down_and_audits() {
+    let h = build(MockControls::default(), Arc::new(ImmediateReadiness));
+    let alice = owner("alice", &["pathway-user"]);
+    let pw = h.orch.create(&alice, req("mock")).await.unwrap();
+    assert_eq!(pw.status, ComputeStatus::Ready);
+
+    h.orch.admin_terminate(&pw.id).await.unwrap();
+
+    // Record is gone for everyone (owner and admin views).
+    assert!(h.orch.list_all().await.unwrap().is_empty());
+    assert_eq!(h.orch.list(&alice).await.unwrap().len(), 0);
+
+    // A pathway.terminated audit event was emitted for this id.
+    let events = h
+        .audit
+        .search(Some("pathway.terminated".into()), 16)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.fields.get("pathway").map(String::as_str) == Some(pw.id.as_str())),
+        "expected a pathway.terminated event for {}",
+        pw.id
+    );
+}
+
+#[tokio::test]
+async fn admin_terminate_unknown_id_is_not_found() {
+    let h = build(MockControls::default(), Arc::new(ImmediateReadiness));
+    assert!(matches!(
+        h.orch.admin_terminate("ghost").await,
+        Err(pw_errs::Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn live_config_change_tightens_cluster_quota_without_restart() {
+    const ROOT: &str = r#"
+version: v1
+cluster_name: test
+pathways:
+  enabled: true
+  default_backend: mock
+  max_total: 10
+  role_limits:
+    pathway-user:
+      backends: [mock]
+      max_vcpus: 4
+      max_mem_mib: 4096
+      max_disk_mib: 0
+      max_per_owner: 5
+      egress_modes: [unrestricted, restricted]
+"#;
+    let root = pw_config::Root::from_yaml_str(ROOT).unwrap();
+    let cfg = Arc::new(pw_config::ConfigHandle::new(root, MemoryBackend::new()));
+    let h = build_with_config(cfg.clone());
+    let alice = owner("alice", &["pathway-user"]);
+
+    // First create succeeds (cap is 10, one live).
+    let first = h.orch.create(&alice, req("mock")).await.unwrap();
+    assert_eq!(first.status, ComputeStatus::Ready);
+
+    // Tighten the cluster cap to 1 at runtime — applied live.
+    let outcome = cfg
+        .apply(pw_config::ConfigPatch {
+            path: "pathways.max_total".into(),
+            value: serde_json::json!(1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, pw_config::ApplyOutcome::AppliedLive);
+
+    // The next create is now rejected by the freshly-lowered cluster quota (1 live >= 1).
+    let err = h.orch.create(&alice, req("mock")).await.unwrap_err();
+    assert!(
+        matches!(err, pw_errs::Error::Unavailable(_)),
+        "expected cluster-quota Unavailable, got {err:?}"
+    );
+}
+
+/// Build a harness whose orchestrator authorizes against a live `BackendRoleStore` checker, with a
+/// policy that permits the `editor` role. Returns the store so a test can edit roles at runtime.
+async fn build_with_store() -> (Harness, std::sync::Arc<BackendRoleStore>) {
+    let backend: Arc<MemoryBackend> = MemoryBackend::new();
+    let ca = Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
+    let locks = Arc::new(BackendLockStore::new(backend.clone()));
+    let audit = Arc::new(BufferLog::new(256));
+    let store = BackendRoleStore::new(backend.clone(), vec![]).await.unwrap();
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(MockBackend::with_controls("mock", MockControls::default())));
+
+    let mut role_limits = BTreeMap::new();
+    role_limits.insert(
+        "editor".to_string(),
+        PathwayLimitsConfig {
+            backends: vec!["mock".into()],
+            max_vcpus: 4,
+            max_mem_mib: 4096,
+            max_disk_mib: 0,
+            max_per_owner: 5,
+            egress_modes: vec!["unrestricted".into(), "restricted".into()],
+            delegatable_roles: vec![],
+        },
+    );
+    let cfg = PathwaysConfig {
+        enabled: true,
+        default_backend: Some("mock".into()),
+        max_total: Some(10),
+        role_limits,
+        ..Default::default()
+    };
+
+    let deps = OrchestratorDeps {
+        backends: registry,
+        store: PathwayStore::new(backend.clone()),
+        rbac: store.checker(),
+        locks: locks.clone(),
+        audit: audit.clone(),
+        delegator: Arc::new(CaDelegator::new(ca, locks.clone(), "test")),
+        readiness: Arc::new(ImmediateReadiness),
+        policy: PathwayPolicy::from_config(&cfg).unwrap(),
+        proxy_addr: "proxy:443".into(),
+        proxy_sni: "proxy".into(),
+        readiness_timeout: Duration::from_millis(200),
+        default_backend: Some("mock".into()),
+        config: None,
+    };
+    (
+        Harness {
+            orch: Orchestrator::new(deps),
+            backend,
+            locks,
+            audit,
+        },
+        store,
+    )
+}
+
+fn editor_role() -> Role {
+    Role {
+        name: "editor".into(),
+        allow: vec![Rule {
+            resources: vec![ResourceKind::Pathway],
+            actions: vec![Action::Create, Action::Read, Action::Delete, Action::List],
+            labels: LabelSelector({
+                let mut m = BTreeMap::new();
+                m.insert("owner".into(), "{{internal.username}}".into());
+                m
+            }),
+        }],
+        deny: Vec::new(),
+    }
+}
+
+/// A role created through the (shared) store takes effect on orchestrator authorization decisions
+/// with no restart — the point of the dynamic checker (Requirement 8.4).
+#[tokio::test]
+async fn store_role_edit_changes_orchestrator_authorization_live() {
+    let (h, store) = build_with_store().await;
+    let alice = owner("alice", &["editor"]);
+
+    // Before the role exists in the store, creation is denied by default.
+    assert!(matches!(
+        h.orch.create(&alice, req("mock")).await,
+        Err(pw_errs::Error::AccessDenied(_))
+    ));
+
+    // Grant the role through the store (as the admin console would)...
+    store.put(editor_role()).await.unwrap();
+
+    // ...and the very next create is authorized — no restart, same orchestrator instance.
+    let pw = h.orch.create(&alice, req("mock")).await.unwrap();
+    assert_eq!(pw.status, ComputeStatus::Ready);
+
+    // Deleting the role again revokes the access live.
+    store.delete("editor").await.unwrap();
+    assert!(matches!(
+        h.orch.create(&alice, req("mock")).await,
+        Err(pw_errs::Error::AccessDenied(_))
+    ));
 }
 
 #[tokio::test]

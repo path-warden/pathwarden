@@ -184,8 +184,24 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Whether a request path belongs to the admin console (API or SPA assets), so it is routed to the
+/// axum `console` app rather than the bespoke login/OIDC responder.
+fn is_console_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    p.starts_with("/admin/v1") || p == "/web/admin" || p.starts_with("/web/admin/")
+}
+
 /// Serve one HTTP/1.1 request from the browser over the terminated TLS `stream`.
-pub async fn serve_web<S>(mut stream: S, connectors: &[OidcConnector]) -> Result<()>
+///
+/// Login + OIDC routes are handled by the bespoke responder ([`handle`]); when an admin `console`
+/// router is supplied and the path targets it (`/admin/v1/*` or `/web/admin/*`), the request is
+/// bridged into that axum app instead (specs/admin-web-ui Task 12). Each response uses
+/// `Connection: close` (one request per connection).
+pub async fn serve_web<S>(
+    mut stream: S,
+    connectors: &[OidcConnector],
+    console: Option<axum::Router>,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -209,12 +225,32 @@ where
     }
 
     let text = String::from_utf8_lossy(&head);
-    let path = text
+    let mut request_parts = text
         .lines()
         .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let resp = handle(path, connectors).await;
+        .unwrap_or("")
+        .split_whitespace();
+    let method = request_parts.next().unwrap_or("GET").to_string();
+    let path = request_parts.next().unwrap_or("/").to_string();
+
+    // Bridge admin-console requests into the axum app, reading the request body first.
+    if let Some(router) = console {
+        if is_console_path(&path) {
+            let content_length = header_value(&text, "content-length")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 {
+                stream
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|e| Error::unavailable(format!("web body read: {e}")))?;
+            }
+            return bridge_console(&mut stream, router, &method, &path, &text, body).await;
+        }
+    }
+
+    let resp = handle(&path, connectors).await;
 
     let mut head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -241,6 +277,101 @@ where
         .flush()
         .await
         .map_err(|e| Error::unavailable(format!("web flush: {e}")))?;
+    Ok(())
+}
+
+/// Find a request header value (case-insensitive) in the raw request head.
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Parse request headers (everything after the request line) into name/value pairs.
+fn parse_headers(head: &str) -> Vec<(String, String)> {
+    head.lines()
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Bridge a console request into the axum `router` via a oneshot `tower` call, then write its
+/// response back over the stream with `Connection: close`.
+async fn bridge_console<S>(
+    stream: &mut S,
+    router: axum::Router,
+    method: &str,
+    path: &str,
+    head: &str,
+    body: Vec<u8>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tower::ServiceExt;
+
+    let mut builder = http::Request::builder().method(method).uri(path);
+    for (k, v) in parse_headers(head) {
+        // Skip framing headers: the body is re-attached below (so the original `content-length` is
+        // redundant) and `connection` is re-derived when writing the response.
+        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        builder = builder.header(k, v);
+    }
+    let req = builder
+        .body(axum::body::Body::from(body))
+        .map_err(|e| Error::internal(format!("console request build: {e}")))?;
+
+    let resp = router
+        .oneshot(req)
+        .await
+        .map_err(|e| Error::internal(format!("console route: {e}")))?;
+
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024)
+        .await
+        .map_err(|e| Error::internal(format!("console body: {e}")))?;
+
+    let reason = status.canonical_reason().unwrap_or("");
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        status.as_u16(),
+        reason,
+        bytes.len()
+    );
+    for (name, value) in headers.iter() {
+        // Content-Length/Connection are set above; skip any from the app to avoid duplicates.
+        if name == http::header::CONTENT_LENGTH || name == http::header::CONNECTION {
+            continue;
+        }
+        if let Ok(v) = value.to_str() {
+            out.push_str(&format!("{}: {}\r\n", name.as_str(), v));
+        }
+    }
+    out.push_str("\r\n");
+    stream
+        .write_all(out.as_bytes())
+        .await
+        .map_err(|e| Error::unavailable(format!("console head write: {e}")))?;
+    stream
+        .write_all(&bytes)
+        .await
+        .map_err(|e| Error::unavailable(format!("console body write: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::unavailable(format!("console flush: {e}")))?;
     Ok(())
 }
 
@@ -277,10 +408,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_path_bridges_to_axum_router() {
+        // A minimal console app; serve_web must route /admin/v1/* into it.
+        let console = axum::Router::new().route(
+            "/admin/v1/ping",
+            axum::routing::get(|| async { axum::Json(serde_json::json!({ "pong": true })) }),
+        );
+        let (client, server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            let _ = serve_web(server, &[], Some(console)).await;
+        });
+        let mut client = client;
+        client
+            .write_all(b"GET /admin/v1/ping HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
+        assert!(text.contains("\"pong\":true"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn non_console_path_still_uses_bespoke_handler() {
+        // Even with a console present, /web/login goes to the bespoke responder.
+        let console = axum::Router::new();
+        let (client, server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            let _ = serve_web(server, &[], Some(console)).await;
+        });
+        let mut client = client;
+        client
+            .write_all(b"GET /web/login HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("Sign in"), "got: {text}");
+    }
+
+    #[tokio::test]
     async fn serves_login_page() {
         let (client, server) = tokio::io::duplex(8192);
         tokio::spawn(async move {
-            let _ = serve_web(server, &[]).await;
+            let _ = serve_web(server, &[], None).await;
         });
         let mut client = client;
         client
@@ -299,7 +472,7 @@ mod tests {
         let connectors = vec![connector(empty_endpoints())];
         let (client, server) = tokio::io::duplex(8192);
         tokio::spawn(async move {
-            let _ = serve_web(server, &connectors).await;
+            let _ = serve_web(server, &connectors, None).await;
         });
         let mut client = client;
         client
@@ -317,7 +490,7 @@ mod tests {
     async fn unknown_connector_404() {
         let (client, server) = tokio::io::duplex(8192);
         tokio::spawn(async move {
-            let _ = serve_web(server, &[]).await;
+            let _ = serve_web(server, &[], None).await;
         });
         let mut client = client;
         client
