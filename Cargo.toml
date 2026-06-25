@@ -29,7 +29,15 @@ members = [
     "crates/sso",
     "crates/webauthn",
     "crates/scim",
+    "crates/pathways",
+    "crates/pathways-remote",
+    "crates/pathways-egress",
+    "crates/pathways-firecracker",
+    "crates/pathways-cloud-hypervisor",
+    "crates/pathways-qemu",
+    "crates/pathways-kata",
     "services/supervisor",
+    "services/pathways",
     "services/debug",
     "services/kube",
     "bins/pathward-server",
@@ -37,6 +45,8 @@ members = [
     "bins/pathward",
     "bins/relay",
     "bins/connector",
+    "bins/pathways-host",
+    "bins/pathway-agent",
 ]
 
 [workspace.package]

@@ -1,0 +1,294 @@
+//! A fully in-process [`VmBackend`] for CI (design.md §3.3; Requirement 3).
+//!
+//! No external processes, kernel images, or privileges. It advances through the real compute-status
+//! states, exposes a connectable in-memory endpoint, and supports deterministic fault injection so
+//! the orchestrator's error paths are testable without a hypervisor.
+
+use crate::backend::VmBackend;
+use crate::spec::{Capabilities, ConnectInfo, ImageKind, NetworkMode, PathwaySpec, VmHandle};
+use crate::status::ComputeStatus;
+use async_trait::async_trait;
+use pw_errs::{Error, Result};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::DuplexStream;
+use tokio::sync::watch;
+
+/// Deterministic fault injection for the mock (Requirement 3.3).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MockControls {
+    /// `provision` returns an error.
+    pub fail_provision: bool,
+    /// `destroy` returns an error (to exercise teardown-failure handling).
+    pub fail_destroy: bool,
+    /// Delay before the runtime reaches `Ready`; set large to force a readiness timeout.
+    pub ready_delay: Duration,
+}
+
+struct Inner {
+    states: HashMap<String, Arc<watch::Sender<ComputeStatus>>>,
+    endpoints: HashMap<String, DuplexStream>,
+}
+
+/// In-process mock backend.
+pub struct MockBackend {
+    name: String,
+    controls: MockControls,
+    inner: Mutex<Inner>,
+    counter: AtomicU64,
+}
+
+impl MockBackend {
+    /// A mock with no faults injected.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self::with_controls(name, MockControls::default())
+    }
+
+    /// A mock with the given fault-injection controls.
+    pub fn with_controls(name: impl Into<String>, controls: MockControls) -> Self {
+        MockBackend {
+            name: name.into(),
+            controls,
+            inner: Mutex::new(Inner {
+                states: HashMap::new(),
+                endpoints: HashMap::new(),
+            }),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    /// Retrieve the client side of a provisioned runtime's in-memory endpoint (test helper).
+    pub fn take_endpoint(&self, handle: &VmHandle) -> Option<DuplexStream> {
+        match self.inner.lock() {
+            Ok(mut inner) => inner.endpoints.remove(handle.as_str()),
+            Err(_) => None,
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::internal("mock backend mutex poisoned"))
+    }
+}
+
+#[async_trait]
+impl VmBackend for MockBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            image_kinds: vec![ImageKind::KernelRootfs, ImageKind::Oci],
+            network_modes: vec![NetworkMode::InMemory, NetworkMode::Tap],
+            max_vcpus: 0,
+            max_mem_mib: 0,
+            max_disk_mib: 0,
+            supports_restricted_egress: true,
+            supports_snapshot: false,
+        }
+    }
+
+    async fn provision(&self, _spec: &PathwaySpec) -> Result<VmHandle> {
+        if self.controls.fail_provision {
+            return Err(Error::unavailable("mock: provision fault injected"));
+        }
+        let id = format!("mock-{}", self.counter.fetch_add(1, Ordering::SeqCst));
+        let (sender, _rx) = watch::channel(ComputeStatus::Provisioning);
+        let sender = Arc::new(sender);
+
+        // A genuinely connectable endpoint: echo on the guest side, hand the client side out.
+        let (guest, client) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(guest);
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+
+        {
+            let mut inner = self.lock()?;
+            inner.states.insert(id.clone(), sender.clone());
+            inner.endpoints.insert(id.clone(), client);
+        }
+
+        // Advance to Ready: synchronously when there is no delay (deterministic, no dependence on a
+        // background task being scheduled), otherwise after the configured delay.
+        let delay = self.controls.ready_delay;
+        if delay.is_zero() {
+            let _ = sender.send(ComputeStatus::Ready);
+        } else {
+            let ready_sender = sender.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = ready_sender.send(ComputeStatus::Ready);
+            });
+        }
+
+        Ok(VmHandle::new(id))
+    }
+
+    async fn start(&self, handle: &VmHandle) -> Result<()> {
+        let inner = self.lock()?;
+        if inner.states.contains_key(handle.as_str()) {
+            Ok(())
+        } else {
+            Err(Error::not_found(format!("mock: unknown handle {}", handle.0)))
+        }
+    }
+
+    async fn wait_ready(&self, handle: &VmHandle, deadline: Instant) -> Result<()> {
+        let mut rx = {
+            let inner = self.lock()?;
+            inner
+                .states
+                .get(handle.as_str())
+                .map(|s| s.subscribe())
+                .ok_or_else(|| Error::not_found(format!("mock: unknown handle {}", handle.0)))?
+        };
+        loop {
+            if *rx.borrow() == ComputeStatus::Ready {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::unavailable("mock: wait_ready deadline elapsed"));
+            }
+            match tokio::time::timeout(deadline - now, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => return Err(Error::unavailable("mock: runtime gone")),
+                Err(_) => return Err(Error::unavailable("mock: wait_ready deadline elapsed")),
+            }
+        }
+    }
+
+    async fn connect_info(&self, handle: &VmHandle) -> Result<ConnectInfo> {
+        let inner = self.lock()?;
+        if inner.states.contains_key(handle.as_str()) {
+            Ok(ConnectInfo {
+                tunnel_key: format!("pathway/{}", handle.0),
+            })
+        } else {
+            Err(Error::not_found(format!("mock: unknown handle {}", handle.0)))
+        }
+    }
+
+    async fn status(&self, handle: &VmHandle) -> Result<ComputeStatus> {
+        let inner = self.lock()?;
+        match inner.states.get(handle.as_str()) {
+            Some(s) => Ok(*s.borrow()),
+            // A handle the backend no longer knows about reads as failed (drives reconcile).
+            None => Ok(ComputeStatus::Failed),
+        }
+    }
+
+    async fn destroy(&self, handle: &VmHandle) -> Result<()> {
+        if self.controls.fail_destroy {
+            return Err(Error::unavailable("mock: destroy fault injected"));
+        }
+        let inner = self.lock()?;
+        if let Some(sender) = inner.states.get(handle.as_str()) {
+            let _ = sender.send(ComputeStatus::Terminated);
+        }
+        // Idempotent: an unknown handle is a no-op success.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::spec::{EgressPolicy, ImageSource};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn spec() -> PathwaySpec {
+        PathwaySpec {
+            backend: "mock".into(),
+            image: ImageSource::KernelRootfs {
+                kernel: "k".into(),
+                rootfs: "r".into(),
+            },
+            vcpus: 1,
+            mem_mib: 256,
+            disk_mib: 512,
+            network: NetworkMode::InMemory,
+            egress: EgressPolicy::unrestricted(),
+            labels: BTreeMap::new(),
+            ttl_secs: 60,
+            identity: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn provision_reaches_ready_and_endpoint_echoes() {
+        let be = MockBackend::new("mock");
+        let h = be.provision(&spec()).await.unwrap();
+        be.start(&h).await.unwrap();
+        be.wait_ready(&h, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(be.status(&h).await.unwrap(), ComputeStatus::Ready);
+
+        let mut ep = be.take_endpoint(&h).expect("endpoint");
+        ep.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        ep.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[tokio::test]
+    async fn fail_provision_injects_error() {
+        let be = MockBackend::with_controls(
+            "mock",
+            MockControls {
+                fail_provision: true,
+                ..Default::default()
+            },
+        );
+        assert!(be.provision(&spec()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ready_delay_forces_wait_ready_timeout() {
+        let be = MockBackend::with_controls(
+            "mock",
+            MockControls {
+                ready_delay: Duration::from_secs(30),
+                ..Default::default()
+            },
+        );
+        let h = be.provision(&spec()).await.unwrap();
+        let r = be
+            .wait_ready(&h, Instant::now() + Duration::from_millis(50))
+            .await;
+        assert!(r.is_err(), "should time out before the 30s ready delay");
+    }
+
+    #[tokio::test]
+    async fn mock_passes_conformance_suite() {
+        let be = MockBackend::new("mock");
+        crate::conformance::run_conformance(&be).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn destroy_is_idempotent_and_can_fail() {
+        let be = MockBackend::new("mock");
+        let h = be.provision(&spec()).await.unwrap();
+        be.destroy(&h).await.unwrap();
+        be.destroy(&h).await.unwrap(); // second destroy is a no-op success
+        be.destroy(&VmHandle::new("never")).await.unwrap(); // unknown handle: success
+
+        let be = MockBackend::with_controls(
+            "mock",
+            MockControls {
+                fail_destroy: true,
+                ..Default::default()
+            },
+        );
+        let h = be.provision(&spec()).await.unwrap();
+        assert!(be.destroy(&h).await.is_err());
+    }
+}

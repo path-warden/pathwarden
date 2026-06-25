@@ -11,6 +11,7 @@ pw-mux = { path = "../../crates/mux" }
 pw-tunnel = { path = "../../crates/tunnel" }
 pw-identity = { path = "../../crates/identity" }
 pw-sso = { path = "../../crates/sso" }
+pw-pathways-remote = { path = "../../crates/pathways-remote" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -22,4 +23,5 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 rcgen = { workspace = true }
 async-trait = { workspace = true }
+serde_json = { workspace = true }
 pw-identity = { path = "../../crates/identity" }

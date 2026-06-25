@@ -1,0 +1,20 @@
+[package]
+name = "pw-pathways-egress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-pathways = { path = "../pathways" }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+# The real TUN data path is Linux-only; it is compiled (and unit-gated) only there.
+[target.'cfg(target_os = "linux")'.dependencies]
+tun = "0.6"
+
+[dev-dependencies]
+tokio = { workspace = true }

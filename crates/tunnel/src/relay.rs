@@ -34,20 +34,52 @@ pub trait ChannelBridge: Send + Sync {
     async fn bridge(&self, stream: Box<dyn RwStream>, route: RouteToApp) -> Result<()>;
 }
 
-/// Relay configuration shared across all channels of one tunnel connection.
+/// A generic per-channel handler: given the channel as a raw byte stream, do whatever the consumer
+/// needs (verify+bridge an app cert, serve an SSH session, or speak a framed RPC). This is the seam
+/// that lets one tunnel mechanism serve app relays, the Pathways host-agent RPC, and in-VM SSH
+/// access (design.md §3.6). The cert-routed app behavior is the provided [`CertRoutedHandler`].
+#[async_trait]
+pub trait ChannelHandler: Send + Sync {
+    async fn handle(&self, stream: Box<dyn RwStream>) -> Result<()>;
+}
+
+/// Relay configuration shared across all channels of one tunnel connection (the app-relay case).
 pub struct RelayConfig {
     pub verifier: Arc<dyn ChannelVerifier>,
     pub bridge: Arc<dyn ChannelBridge>,
 }
 
-/// Relay-side SSH server handler (one instance per tunnel connection).
-pub struct RelayHandler {
-    cfg: Arc<RelayConfig>,
+/// The provided [`ChannelHandler`] that preserves the original app-relay behavior: read the
+/// length-prefixed cert header, verify it, then hand the channel to a [`ChannelBridge`].
+pub struct CertRoutedHandler {
+    verifier: Arc<dyn ChannelVerifier>,
+    bridge: Arc<dyn ChannelBridge>,
 }
 
-impl RelayHandler {
-    pub fn new(cfg: Arc<RelayConfig>) -> Self {
-        RelayHandler { cfg }
+impl CertRoutedHandler {
+    pub fn new(verifier: Arc<dyn ChannelVerifier>, bridge: Arc<dyn ChannelBridge>) -> Self {
+        CertRoutedHandler { verifier, bridge }
+    }
+}
+
+#[async_trait]
+impl ChannelHandler for CertRoutedHandler {
+    async fn handle(&self, mut stream: Box<dyn RwStream>) -> Result<()> {
+        let cert = read_cert_header(&mut stream).await?;
+        let route = self.verifier.verify(&cert).await?;
+        self.bridge.bridge(stream, route).await
+    }
+}
+
+/// Relay-side SSH server handler (one instance per tunnel connection), generic over the per-channel
+/// [`ChannelHandler`].
+struct StreamRelayHandler {
+    handler: Arc<dyn ChannelHandler>,
+}
+
+impl StreamRelayHandler {
+    fn new(handler: Arc<dyn ChannelHandler>) -> Self {
+        StreamRelayHandler { handler }
     }
 }
 
@@ -71,7 +103,7 @@ async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8
 }
 
 #[async_trait]
-impl ServerHandler for RelayHandler {
+impl ServerHandler for StreamRelayHandler {
     type Error = russh::Error;
 
     async fn auth_none(&mut self, _user: &str) -> std::result::Result<Auth, Self::Error> {
@@ -84,37 +116,23 @@ impl ServerHandler for RelayHandler {
         channel: Channel<Msg>,
         _session: &mut Session,
     ) -> std::result::Result<bool, Self::Error> {
-        let cfg = self.cfg.clone();
-        // Bridge the channel as a stream: read the cert header, verify, then hand off to the bridge.
+        let handler = self.handler.clone();
         tokio::spawn(async move {
-            let mut stream = channel.into_stream();
-            let cert = match read_cert_header(&mut stream).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::debug!("tunnel channel header error: {e}");
-                    return;
-                }
-            };
-            let route = match cfg.verifier.verify(&cert).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::debug!("tunnel channel verify rejected: {e}");
-                    return;
-                }
-            };
-            if let Err(e) = cfg.bridge.bridge(Box::new(stream), route).await {
-                tracing::debug!("tunnel channel bridge ended: {e}");
+            let stream = channel.into_stream();
+            if let Err(e) = handler.handle(Box::new(stream)).await {
+                tracing::debug!("tunnel channel handler ended: {e}");
             }
         });
         Ok(true)
     }
 }
 
-/// Run the relay's inner SSH server over `stream` until the session ends.
-pub async fn serve_relay<R>(
+/// Run the relay's inner SSH server over `stream`, dispatching every channel to `handler`, until the
+/// session ends. This is the generic entry point; [`serve_relay`] is the app-relay specialization.
+pub async fn serve_relay_with<R>(
     stream: R,
     host_key: russh::keys::PrivateKey,
-    cfg: Arc<RelayConfig>,
+    handler: Arc<dyn ChannelHandler>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -123,11 +141,25 @@ where
         keys: vec![host_key],
         ..Default::default()
     };
-    let running = russh::server::run_stream(Arc::new(config), stream, RelayHandler::new(cfg))
+    let running = russh::server::run_stream(Arc::new(config), stream, StreamRelayHandler::new(handler))
         .await
         .map_err(|e| Error::unavailable(format!("relay ssh start: {e}")))?;
     running
         .await
         .map_err(|e| Error::unavailable(format!("relay ssh session: {e}")))?;
     Ok(())
+}
+
+/// Run the relay's inner SSH server with the cert-routed app-relay behavior (verify each channel's
+/// cert header, then bridge). A thin wrapper over [`serve_relay_with`] preserving the original API.
+pub async fn serve_relay<R>(
+    stream: R,
+    host_key: russh::keys::PrivateKey,
+    cfg: Arc<RelayConfig>,
+) -> Result<()>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = Arc::new(CertRoutedHandler::new(cfg.verifier.clone(), cfg.bridge.clone()));
+    serve_relay_with(stream, host_key, handler).await
 }

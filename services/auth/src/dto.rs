@@ -111,6 +111,25 @@ pub struct ImpersonateReq {
     pub roles: Vec<String>,
 }
 
+/// Request to mint a Pathway's delegated identity (specs/pathways §3.8; Requirement 9). Admitted only
+/// to the privileged orchestrator identity. The orchestrator has already constrained `roles` to a
+/// subset of the owner's roles; the issued cert is non-renewable, bot-name-less, and bound to the
+/// Pathway via its `route_to_app`.
+#[derive(Debug, Deserialize)]
+pub struct DelegatedReq {
+    /// The owning user the delegated cert represents (for attribution + downstream RBAC).
+    pub owner: String,
+    /// Roles to embed (already validated as a subset of the owner's roles by the orchestrator).
+    pub roles: Vec<String>,
+    /// The Pathway id this identity is bound to.
+    pub pathway_id: String,
+    /// The owner's traits, carried for RBAC label interpolation downstream.
+    #[serde(default)]
+    pub traits: pw_identity::Traits,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct IssueAppReq {
     pub app_name: String,

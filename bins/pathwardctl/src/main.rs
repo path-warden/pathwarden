@@ -46,6 +46,19 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Administer Pathways across all owners.
+    Pathway {
+        #[command(subcommand)]
+        action: PathwayAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PathwayAction {
+    /// List every Pathway (all owners).
+    List,
+    /// Delete any Pathway by id.
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -140,6 +153,26 @@ async fn run() -> Result<String> {
             let body = send(req).await?;
             Ok(body)
         }
+        Command::Pathway { action } => match action {
+            PathwayAction::List => {
+                let body = send(
+                    client
+                        .get(format!("{base}/pathways"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(body)
+            }
+            PathwayAction::Delete { id } => {
+                send(
+                    client
+                        .delete(format!("{base}/pathways/{id}"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(format!("deleted pathway {id}"))
+            }
+        },
     }
 }
 

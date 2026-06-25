@@ -41,6 +41,9 @@ echo "== starting server =="
 PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
     PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="$TOKEN" \
+    PATHWARD_JOIN_ROLES="node,app,proxy,bot,pathway-user" \
+    PATHWARD_PATHWAYS_ENABLED="true" PATHWARD_PATHWAYS_DEFAULT_BACKEND="mock" \
+    PATHWARD_PATHWAYS_REQUIRE_TUNNEL="false" \
     ./target/debug/pathward-server >"$WORK/server.log" 2>&1 &
 pids+=($!)
 sleep 3
@@ -73,6 +76,20 @@ jwt=$(./target/debug/pathward --auth-addr "$AUTH" app --name grafana 2>/dev/null
 check "$jwt" "1" "pathward app issues a JWT"
 ssh=$(./target/debug/pathward --auth-addr "$AUTH" ssh laptop@node-1 2>/dev/null | grep -c 'ssh -i')
 check "$ssh" "1" "pathward ssh issues an SSH certificate"
+
+echo "== pathways: create + list + get + delete (mock backend) =="
+PW="./target/debug/pathward --auth-addr $AUTH"
+created=$($PW pathway create --backend mock 2>/dev/null)
+check "$(echo "$created" | grep -c 'is ready')" "1" "pathway create returns a Ready pathway"
+pwid=$(echo "$created" | sed -n 's/^pathway \([^ ]*\) is .*/\1/p')
+lst=$($PW pathway list 2>/dev/null | grep -c "$pwid")
+check "$lst" "1" "pathway list shows the created pathway"
+got=$($PW pathway get "$pwid" 2>/dev/null | grep -c '"status": "ready"')
+check "$got" "1" "pathway get reports ready status"
+adm=$(./target/debug/pathwardctl --auth-addr "$AUTH" --cert "$WORK/admin/admin-cert.pem" pathway list 2>/dev/null | grep -c "$pwid")
+check "$adm" "1" "pathwardctl admin sees the pathway across owners"
+del=$($PW pathway delete "$pwid" 2>/dev/null | grep -c "deleted pathway $pwid")
+check "$del" "1" "pathway delete tears it down"
 
 echo "== admin: lock + audit via pathwardctl =="
 CTL="./target/debug/pathwardctl --auth-addr $AUTH --cert $WORK/admin/admin-cert.pem"

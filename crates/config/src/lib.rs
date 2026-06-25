@@ -38,6 +38,8 @@ pub struct Root {
     pub connector: Option<ConnectorConfig>,
     #[serde(default)]
     pub debug: Option<DebugConfig>,
+    #[serde(default)]
+    pub pathways: Option<PathwaysConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -99,6 +101,58 @@ pub struct ConnectorConfig {
 #[serde(deny_unknown_fields)]
 pub struct DebugConfig {
     pub listen_addr: String,
+}
+
+/// The Pathways orchestrator configuration (specs/pathways; Requirements 10, 11).
+///
+/// Scalar fields are `PATHWARD_PATHWAYS_<KEY>`-overridable; the nested maps (`role_limits`,
+/// `host_select_labels`) come from YAML only. The orchestrator converts `role_limits` into its
+/// effective per-role `PathwayLimits` (most-permissive union across the caller's roles).
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PathwaysConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Default backend name when a create request does not specify one.
+    #[serde(default)]
+    pub default_backend: Option<String>,
+    /// How long `create` waits for the runtime to become reachable before failing.
+    #[serde(default)]
+    pub readiness_timeout_secs: Option<u64>,
+    /// Cluster-wide cap on concurrently-live Pathways (`0`/absent = uncapped).
+    #[serde(default)]
+    pub max_total: Option<u32>,
+    /// Labels a host agent must carry to be eligible for selection.
+    #[serde(default)]
+    pub host_select_labels: std::collections::BTreeMap<String, String>,
+    /// Per-role resource limits, keyed by role name.
+    #[serde(default)]
+    pub role_limits: std::collections::BTreeMap<String, PathwayLimitsConfig>,
+}
+
+/// Per-role Pathway resource ceilings (specs/pathways; Requirement 11.3). A `0`/empty field means
+/// "no restriction from this role".
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PathwayLimitsConfig {
+    /// Backends this role may target (empty = any registered backend).
+    #[serde(default)]
+    pub backends: Vec<String>,
+    #[serde(default)]
+    pub max_vcpus: u32,
+    #[serde(default)]
+    pub max_mem_mib: u32,
+    #[serde(default)]
+    pub max_disk_mib: u32,
+    /// Max concurrently-live Pathways for an owner holding this role (`0` = unset).
+    #[serde(default)]
+    pub max_per_owner: u32,
+    /// Egress modes this role may request (`restricted`/`unrestricted`; empty = any).
+    #[serde(default)]
+    pub egress_modes: Vec<String>,
+    /// Roles this role may delegate into a Pathway (empty = none delegatable).
+    #[serde(default)]
+    pub delegatable_roles: Vec<String>,
 }
 
 impl Root {
@@ -275,5 +329,63 @@ proxy:
         let env = vec![("HOME".to_string(), "/root".to_string())];
         let root = Root::load_str_with_env(MINIMAL, env).unwrap();
         assert_eq!(root.cluster_name, "test-cluster");
+    }
+
+    const WITH_PATHWAYS: &str = r#"
+version: v1
+cluster_name: test-cluster
+pathways:
+  enabled: true
+  default_backend: mock
+  readiness_timeout_secs: 45
+  max_total: 100
+  host_select_labels:
+    zone: us-east-1
+  role_limits:
+    pathway-user:
+      backends: [mock, firecracker]
+      max_vcpus: 4
+      max_mem_mib: 4096
+      max_per_owner: 3
+      egress_modes: [restricted]
+      delegatable_roles: [viewer]
+"#;
+
+    #[test]
+    fn pathways_section_parses() {
+        let root = Root::load_str_with_env(WITH_PATHWAYS, no_env()).unwrap();
+        let pw = root.pathways.as_ref().unwrap();
+        assert!(pw.enabled);
+        assert_eq!(pw.default_backend.as_deref(), Some("mock"));
+        assert_eq!(pw.readiness_timeout_secs, Some(45));
+        assert_eq!(pw.max_total, Some(100));
+        assert_eq!(pw.host_select_labels.get("zone").map(String::as_str), Some("us-east-1"));
+        let limits = pw.role_limits.get("pathway-user").unwrap();
+        assert_eq!(limits.backends, vec!["mock".to_string(), "firecracker".to_string()]);
+        assert_eq!(limits.max_vcpus, 4);
+        assert_eq!(limits.max_per_owner, 3);
+        assert_eq!(limits.egress_modes, vec!["restricted".to_string()]);
+        assert_eq!(limits.delegatable_roles, vec!["viewer".to_string()]);
+    }
+
+    #[test]
+    fn pathways_env_overrides_scalar_fields() {
+        let env = vec![
+            ("PATHWARD_PATHWAYS_DEFAULT_BACKEND".to_string(), "firecracker".to_string()),
+            ("PATHWARD_PATHWAYS_ENABLED".to_string(), "true".to_string()),
+            ("PATHWARD_PATHWAYS_MAX_TOTAL".to_string(), "7".to_string()),
+        ];
+        let root = Root::load_str_with_env(WITH_PATHWAYS, env).unwrap();
+        let pw = root.pathways.as_ref().unwrap();
+        assert_eq!(pw.default_backend.as_deref(), Some("firecracker"));
+        assert!(pw.enabled);
+        assert_eq!(pw.max_total, Some(7)); // numeric type preserved through YAML scalar reparse
+    }
+
+    #[test]
+    fn pathways_unknown_field_is_rejected() {
+        let yaml = "version: v1\ncluster_name: c\npathways:\n  bogus: 1\n";
+        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        assert!(matches!(err, Error::BadParameter(_)));
     }
 }

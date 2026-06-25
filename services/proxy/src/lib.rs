@@ -172,6 +172,7 @@ pub async fn serve(
     listen_addr: &str,
     auth_addr: String,
     pool: Arc<pw_tunnel::RelayPool>,
+    hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let listener = bind_listener(listen_addr).await?;
@@ -189,9 +190,10 @@ pub async fn serve(
                 let ingress = ingress.clone();
                 let auth_addr = auth_addr.clone();
                 let pool = pool.clone();
+                let hosts = hosts.clone();
                 tokio::spawn(async move {
                     match ingress.accept(tcp).await {
-                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool).await,
+                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool, hosts.as_ref()).await,
                         Err(e) => tracing::debug!("proxy tls accept: {e}"),
                     }
                 });
@@ -201,7 +203,12 @@ pub async fn serve(
     Ok(())
 }
 
-async fn dispatch(accepted: Accepted, auth_addr: &str, pool: &Arc<pw_tunnel::RelayPool>) {
+async fn dispatch(
+    accepted: Accepted,
+    auth_addr: &str,
+    pool: &Arc<pw_tunnel::RelayPool>,
+    hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
+) {
     match accepted.alpn().and_then(pw_mux::route_for) {
         Some(pw_mux::Route::Auth) => {
             if let Err(e) = auth_proxy::handle_auth_conn(accepted.stream, auth_addr).await {
@@ -209,14 +216,14 @@ async fn dispatch(accepted: Accepted, auth_addr: &str, pool: &Arc<pw_tunnel::Rel
             }
         }
         Some(pw_mux::Route::Tunnel) => {
-            if let Err(e) = register_relay(accepted, pool).await {
-                tracing::warn!("relay registration failed: {e}");
+            if let Err(e) = register_tunnel(accepted, pool, hosts).await {
+                tracing::warn!("tunnel registration failed: {e}");
             }
         }
-        Some(pw_mux::Route::ProxyApp | pw_mux::Route::ProxySsh | pw_mux::Route::ProxyKube) => {
-            // App, SSH, and Kube proxying all bridge through a relay channel; the relay's verifier
-            // resolves the target (app upstream, node SSH service, or kube API) from the cert.
-            if let Err(e) = route_relay(accepted, pool).await {
+        Some(route @ (pw_mux::Route::ProxyApp | pw_mux::Route::ProxySsh | pw_mux::Route::ProxyKube)) => {
+            // App, SSH, and Kube proxying all bridge through a relay/pathway channel; the relay's
+            // verifier resolves the target from the cert. A pathway-routed cert targets that pathway.
+            if let Err(e) = route_relay(accepted, pool, route).await {
                 tracing::debug!("relay routing failed: {e}");
             }
         }
@@ -230,13 +237,46 @@ async fn dispatch(accepted: Accepted, auth_addr: &str, pool: &Arc<pw_tunnel::Rel
     }
 }
 
-/// Register a relay's reverse tunnel: run the proxy-side SSH client over the mTLS stream and store
-/// the handle in the pool, keyed by the relay's certificate CN (`cluster/node`).
-async fn register_relay(accepted: Accepted, pool: &Arc<pw_tunnel::RelayPool>) -> Result<()> {
+/// Register an inbound reverse tunnel, dispatching by certificate content (design.md §3.6):
+/// - a `pathways-host` role → the host-agent control registry (for provisioning RPC);
+/// - a `route_to_app` of `pathway/<id>` → the relay pool keyed by that pathway (for user SSH/app);
+/// - otherwise the original relay behavior, keyed by the certificate CN.
+async fn register_tunnel(
+    accepted: Accepted,
+    pool: &Arc<pw_tunnel::RelayPool>,
+    hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
+) -> Result<()> {
     let der = accepted
         .peer_cert_der()
         .ok_or_else(|| Error::access_denied("tunnel requires a client certificate"))?;
-    let relay_id = pw_identity::parse_cert_der(&der)?.identity.username;
+    let cert = pw_identity::parse_cert_der(&der)?;
+    let cn = cert.identity.username.clone();
+
+    // Host agent: hand its control tunnel to the host registry.
+    if cert.identity.roles.iter().any(|r| r == "pathways-host") {
+        let registry = hosts
+            .ok_or_else(|| Error::unavailable("pathways host registry not configured"))?;
+        if cn.is_empty() {
+            return Err(Error::access_denied("host certificate has no CN"));
+        }
+        let handle = std::sync::Arc::new(pw_tunnel::connect_proxy(accepted.stream).await?);
+        pw_pathways_remote::register_host(
+            registry,
+            cn.clone(),
+            handle,
+            std::collections::BTreeMap::new(),
+            0,
+        )
+        .await?;
+        tracing::info!(host = %cn, "pathways host agent registered");
+        return Ok(());
+    }
+
+    // Pathway in-VM agent (delegated cert routed to a pathway) → key by the pathway; relay otherwise.
+    let relay_id = match &cert.route_to_app {
+        Some(route) if route.name.starts_with("pathway/") => route.name.clone(),
+        _ => cn,
+    };
     if relay_id.is_empty() {
         return Err(Error::access_denied("relay certificate has no CN"));
     }
@@ -246,20 +286,46 @@ async fn register_relay(accepted: Accepted, pool: &Arc<pw_tunnel::RelayPool>) ->
     Ok(())
 }
 
-/// Route a proxied connection (app/ssh/kube) through a relay: open a channel carrying the caller's
-/// certificate DER, then bridge the user's stream to the channel.
-async fn route_relay(mut accepted: Accepted, pool: &Arc<pw_tunnel::RelayPool>) -> Result<()> {
+/// Route a proxied connection (app/ssh/kube) through a relay or pathway tunnel. A cert routed to a
+/// `pathway/<id>` targets that pathway's tunnel; SSH into a pathway uses a raw channel (the SSH cert
+/// is the in-guest credential), while app access keeps the cert-header channel for relay-side
+/// re-verification. Non-pathway certs fall back to the single-relay routing.
+async fn route_relay(
+    mut accepted: Accepted,
+    pool: &Arc<pw_tunnel::RelayPool>,
+    route: pw_mux::Route,
+) -> Result<()> {
     let der = accepted
         .peer_cert_der()
-        .ok_or_else(|| Error::access_denied("app access requires a client certificate"))?;
-    let relay_id = pool
-        .any()
-        .ok_or_else(|| Error::unavailable("no relay tunnels available"))?;
-    let channel = pool.open(&relay_id, &der).await?;
+        .ok_or_else(|| Error::access_denied("proxy access requires a client certificate"))?;
+    let cert = pw_identity::parse_cert_der(&der)?;
+    let pathway_target = cert
+        .route_to_app
+        .as_ref()
+        .map(|r| r.name.clone())
+        .filter(|n| n.starts_with("pathway/"));
+
+    let relay_id = match &pathway_target {
+        Some(name) => {
+            if !pool.contains(name) {
+                return Err(Error::unavailable(format!("no live tunnel for {name}")));
+            }
+            name.clone()
+        }
+        None => pool
+            .any()
+            .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,
+    };
+
+    let channel = if pathway_target.is_some() && route == pw_mux::Route::ProxySsh {
+        pool.open_raw(&relay_id).await?
+    } else {
+        pool.open(&relay_id, &der).await?
+    };
     let mut chan_stream = channel.into_stream();
     tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream)
         .await
-        .map_err(|e| Error::unavailable(format!("app bridge: {e}")))?;
+        .map_err(|e| Error::unavailable(format!("proxy bridge: {e}")))?;
     Ok(())
 }
 
@@ -284,6 +350,44 @@ mod tests {
         server_key: PrivateKeyDer<'static>,
         client_chain: Vec<CertificateDer<'static>>,
         client_key: PrivateKeyDer<'static>,
+        ca_cert: rcgen::Certificate,
+        ca_key: rcgen::KeyPair,
+    }
+
+    impl Pki {
+        /// Mint a CA-signed client cert carrying `OID_ROUTE_TO_APP` = a pathway route. Mirrors how
+        /// `pw_ca` encodes the extension (JSON content under the custom OID).
+        fn cert_with_route(
+            &self,
+            cn: &str,
+            route_name: &str,
+        ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+            use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+            let route = pw_identity::RouteToApp {
+                name: route_name.into(),
+                session_id: "s".into(),
+                target_port: 0,
+                cluster: "test".into(),
+            };
+            let oid: Vec<u64> = pw_identity::OID_ROUTE_TO_APP
+                .split('.')
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                &oid,
+                serde_json::to_vec(&route).unwrap(),
+            ));
+            let cert = params.signed_by(&key, &self.ca_cert, &self.ca_key).unwrap();
+            (
+                vec![CertificateDer::from(cert.der().to_vec())],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+        }
     }
 
     fn make_pki() -> Pki {
@@ -319,6 +423,8 @@ mod tests {
             server_key: PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
             client_chain: vec![CertificateDer::from(client_cert.der().to_vec())],
             client_key: PrivateKeyDer::try_from(client_key.serialize_der()).unwrap(),
+            ca_cert,
+            ca_key,
         }
     }
 
@@ -529,7 +635,7 @@ mod tests {
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, sd).await;
+                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, sd).await;
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -584,6 +690,118 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// A generic [`pw_tunnel::ChannelHandler`] that echoes raw channel bytes — stands in for the
+    /// in-VM `serve_ssh` server so this test exercises the proxy's pathway routing + `open_raw` path
+    /// without the russh cert-auth round-trip (covered in `services/ssh`).
+    struct RawEchoHandler;
+    #[async_trait::async_trait]
+    impl pw_tunnel::ChannelHandler for RawEchoHandler {
+        async fn handle(&self, mut stream: Box<dyn pw_tunnel::RwStream>) -> Result<()> {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| Error::unavailable(format!("read: {e}")))?;
+                if n == 0 {
+                    return Ok(());
+                }
+                stream
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|e| Error::unavailable(format!("write: {e}")))?;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_ssh_routes_to_specific_pathway_tunnel() {
+        let pki = make_pki();
+        let ingress = Arc::new(
+            Ingress::new(
+                pki.server_chain.clone(),
+                pki.server_key.clone_key(),
+                Some(cluster_roots(&pki.ca_der)),
+            )
+            .unwrap(),
+        );
+        let pool = Arc::new(pw_tunnel::RelayPool::new());
+
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = l.local_addr().unwrap();
+        drop(l);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        {
+            let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, sd).await;
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // In-VM agent for pathway "pw-1": dial via tunnel-tls with a cert routed to pathway/pw-1, and
+        // serve raw channels. The proxy keys it in the pool under "pathway/pw-1".
+        {
+            let (chain, key) = pki.cert_with_route("alice", "pathway/pw-1");
+            let ca = pki.ca_der.clone();
+            tokio::spawn(async move {
+                let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)));
+                let connector = TlsConnector::from(Arc::new(cfg));
+                let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+                let name = ServerName::try_from("localhost").unwrap();
+                let tls = connector.connect(name, tcp).await.unwrap();
+                let host_key = pw_tunnel::generate_host_key().unwrap();
+                let _ = pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await;
+            });
+        }
+        for _ in 0..50 {
+            if pool.contains("pathway/pw-1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(pool.contains("pathway/pw-1"), "in-VM agent must register as pathway/pw-1");
+
+        // A second, unrelated pathway tunnel exists too — the proxy must route to the RIGHT one.
+        {
+            let (chain, key) = pki.cert_with_route("bob", "pathway/pw-2");
+            let ca = pki.ca_der.clone();
+            tokio::spawn(async move {
+                let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)));
+                let connector = TlsConnector::from(Arc::new(cfg));
+                let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+                let name = ServerName::try_from("localhost").unwrap();
+                let tls = connector.connect(name, tcp).await.unwrap();
+                let host_key = pw_tunnel::generate_host_key().unwrap();
+                // pw-2 prefixes a tag so we can detect mis-routing.
+                let _ = pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await;
+            });
+        }
+        for _ in 0..50 {
+            if pool.contains("pathway/pw-2") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+
+        // User connects via proxy-ssh with a cert routed to pathway/pw-1; bytes echo through it.
+        let (uchain, ukey) = pki.cert_with_route("alice", "pathway/pw-1");
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_PROXY_SSH, Some((uchain, ukey)));
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(name, tcp).await.unwrap();
+        tls.write_all(b"ssh-bytes-to-pw1").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf))
+            .await
+            .expect("read timed out")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ssh-bytes-to-pw1");
+        shutdown.cancel();
+    }
+
     #[tokio::test]
     async fn serve_routes_pathward_auth_to_upstream() {
         let pki = make_pki();
@@ -617,7 +835,7 @@ mod tests {
         let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
         tokio::spawn(async move {
-            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, sd).await;
+            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, sd).await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 

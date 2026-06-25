@@ -14,7 +14,10 @@
 
 mod relay;
 
-pub use relay::{serve_relay, ChannelBridge, ChannelVerifier, RelayConfig, RelayHandler, RwStream};
+pub use relay::{
+    serve_relay, serve_relay_with, CertRoutedHandler, ChannelBridge, ChannelHandler,
+    ChannelVerifier, RelayConfig, RwStream,
+};
 
 use dashmap::DashMap;
 use pw_errs::{Error, Result};
@@ -100,6 +103,12 @@ impl RelayPool {
         self.relays.iter().next().map(|e| e.key().clone())
     }
 
+    /// Whether a relay/tunnel is registered under `relay_id`. Used by the Pathways orchestrator to
+    /// confirm an in-VM agent has registered its tunnel before reporting the Pathway `Ready`.
+    pub fn contains(&self, relay_id: &str) -> bool {
+        self.relays.contains_key(relay_id)
+    }
+
     /// Open a channel to `relay_id` and write the caller's app-certificate DER as a length-prefixed
     /// header. Returns the channel for the proxy to bridge to the user's connection.
     pub async fn open(
@@ -130,6 +139,26 @@ impl RelayPool {
             .await
             .map_err(|e| Error::unavailable(format!("write channel header: {e}")))?;
         Ok(channel)
+    }
+
+    /// Open a channel to `relay_id` **without** writing any cert header. Used where the channel
+    /// payload is itself an authenticated protocol — an in-VM SSH session (the SSH cert is the
+    /// credential, validated in-guest) or a host-agent RPC stream (design.md §3.6).
+    pub async fn open_raw(
+        &self,
+        relay_id: &str,
+    ) -> Result<russh::Channel<russh::client::Msg>> {
+        let handle = {
+            let entry = self
+                .relays
+                .get(relay_id)
+                .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
+            entry.clone()
+        };
+        handle
+            .channel_open_session()
+            .await
+            .map_err(|e| Error::unavailable(format!("open channel: {e}")))
     }
 }
 
@@ -271,5 +300,53 @@ mod tests {
         assert_eq!(pool.len(), 1);
         pool.remove("test/relay-1");
         assert!(pool.is_empty());
+    }
+
+    /// A generic [`ChannelHandler`] that echoes raw channel bytes (no cert header).
+    struct RawEcho;
+    #[async_trait]
+    impl ChannelHandler for RawEcho {
+        async fn handle(&self, mut stream: Box<dyn RwStream>) -> Result<()> {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| Error::unavailable(format!("raw read: {e}")))?;
+                if n == 0 {
+                    return Ok(());
+                }
+                stream
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|e| Error::unavailable(format!("raw write: {e}")))?;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_relay_with_dispatches_raw_channels() {
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let host_key = generate_host_key().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_relay_with(relay_io, host_key, Arc::new(RawEcho)).await;
+        });
+        let handle = connect_proxy(proxy_io).await.unwrap();
+        let pool = RelayPool::new();
+        pool.register("test/raw", Arc::new(handle));
+
+        // open_raw writes no header; the handler sees exactly the bytes we send.
+        let mut channel = pool.open_raw("test/raw").await.unwrap();
+        channel.data(&b"rawbytes"[..]).await.unwrap();
+        assert_eq!(read_one(&mut channel).await, b"rawbytes");
+    }
+
+    #[tokio::test]
+    async fn open_raw_unknown_relay_is_not_found() {
+        let pool = start_relay_and_pool().await;
+        assert!(matches!(
+            pool.open_raw("test/ghost").await,
+            Err(Error::NotFound(_))
+        ));
     }
 }
