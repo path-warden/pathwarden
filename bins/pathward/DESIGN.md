@@ -34,6 +34,26 @@ Subcommands (`Command`):
   then prints an `ssh -i … -o CertificateFile=… user@node` hint.
 - `kube` — `POST /issue/tls` with `{}`; writes `kube-cert.pem` (0644) and
   `kube-key.pem` (0600) for Kubernetes client auth.
+- `pathway` — manage ephemeral Pathways for the calling user (`PathwayAction`).
+  Every action authenticates with the stored cert via `bearer()` and targets the
+  Auth Service's `/auth/v1/pathways*` routes:
+  - `pathway create [--backend <b>] [--image <ref>] [--vcpus <n>] [--mem-mib <n>]
+    [--disk-mib <n>] [--network <mode>] [--egress <mode>] [--ttl-secs <n>]` —
+    `--backend` defaults to `mock`, `--image` to `demo`, `--vcpus` to `1`,
+    `--mem-mib` to `256`, `--disk-mib` to `512`, `--network` to `in_memory`
+    (one of `in_memory | tap | vsock | user_mode`), `--egress` to `unrestricted`
+    (`unrestricted | restricted`), `--ttl-secs` to `600`. `POST /pathways` with
+    `{"spec": {backend, image: {oci: image}, vcpus, mem_mib, disk_mib, network,
+    egress: {mode, allowed: []}, ttl_secs}, "roles": []}`; prints the new
+    Pathway's `id`, `status`, and `backend`.
+  - `pathway list` — `GET /pathways`; prints one `id  status  backend` line per
+    owned Pathway (or `no pathways`).
+  - `pathway get <ID>` — `GET /pathways/{id}`; pretty-prints the Pathway JSON.
+  - `pathway delete <ID>` — `DELETE /pathways/{id}`; prints `deleted pathway <id>`.
+  - `pathway ssh <ID>` — prints how to SSH into the Pathway: connect through the
+    proxy on the `pathward-proxy-ssh` ALPN with a certificate routed to the
+    `pathway/<id>` tunnel, where the in-VM agent serves the SSH session. This is
+    an informational command; it makes no network request itself.
 
 ## Architecture & Implementation
 `main()` runs `run().await`, printing the success message or `error: …` to
@@ -54,6 +74,12 @@ stderr, mapping to `ExitCode`.
 - **app / ssh / kube:** each builds an `Authorization: Bearer <base64(DER)>`
   header from the stored `tls-cert.pem` (`bearer()`), posts the relevant
   issuance request, and writes/prints the result.
+- **pathway:** `pathway_command` builds the bearer header once, then dispatches
+  the action. `create`/`list`/`get`/`delete` go through `pathway_request`, a
+  small helper that issues an authenticated request to a `/pathways*` route and
+  returns the parsed JSON body (or `Value::Null` for an empty 2xx, e.g. the
+  `delete` response). `ssh` returns a static instructional string and performs no
+  request.
 
 Helpers: `field` extracts a required string from JSON; `read_cert` reads
 `tls-cert.pem` (error hints to run `login` first); `bearer` builds the bearer

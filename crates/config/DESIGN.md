@@ -11,7 +11,7 @@ silently ignored. (design.md §4; Requirement 20.3-4.)
 ## Public API
 - `struct Root` — the top-level document. Required fields `version: String`, `cluster_name: String`;
   optional sections (each `#[serde(default)] Option<…>`): `auth`, `proxy`, `ssh`, `kube`, `app`,
-  `connector`, `debug`.
+  `connector`, `debug`, `pathways`.
 - Per-service config structs, all `#[serde(deny_unknown_fields)]`, `Debug + Clone + Deserialize + PartialEq`:
   - `AuthConfig` — `listen_addr`, optional `max_join_attempts_per_ip: u32`, `cert_ttl: String`.
   - `ProxyConfig` — `listen_addr`, `public_addr`, `auth_addr`, optional `join_token`, `data_dir`.
@@ -21,6 +21,19 @@ silently ignored. (design.md §4; Requirement 20.3-4.)
   - `AppConfig` — `proxy_addr`, optional `join_token`, `data_dir`.
   - `ConnectorConfig` — `proxy_addr`, optional `destination_dir`.
   - `DebugConfig` — `listen_addr`.
+  - `PathwaysConfig` (also `Default`) — the Pathways orchestrator section (specs/pathways;
+    Requirements 10, 11). Scalar fields, all `#[serde(default)]`: `enabled: bool`,
+    `default_backend: Option<String>`, `readiness_timeout_secs: Option<u64>`, `max_total: Option<u32>`
+    (cluster-wide cap on concurrently-live Pathways; `0`/absent = uncapped). Nested maps (YAML-only,
+    not env-overridable): `host_select_labels: BTreeMap<String, String>` (labels a host agent must
+    carry to be eligible for selection) and `role_limits: BTreeMap<String, PathwayLimitsConfig>`
+    (per-role resource ceilings, keyed by role name).
+  - `PathwayLimitsConfig` (also `Default`) — per-role Pathway resource ceilings (Requirement 11.3); a
+    `0`/empty field means "no restriction from this role". All `#[serde(default)]`: `backends:
+    Vec<String>` (targetable backends, empty = any registered), `max_vcpus: u32`, `max_mem_mib: u32`,
+    `max_disk_mib: u32`, `max_per_owner: u32` (max concurrently-live Pathways for an owner holding the
+    role, `0` = unset), `egress_modes: Vec<String>` (`restricted`/`unrestricted`, empty = any), and
+    `delegatable_roles: Vec<String>` (roles this role may delegate into a Pathway, empty = none).
 - `Root` methods:
   - `from_yaml_str(s: &str) -> Result<Root>` — strict parse, **no** env overrides, no validation step
     invoked.
@@ -46,6 +59,13 @@ silently ignored. (design.md §4; Requirement 20.3-4.)
   stays a string. It then navigates the root `Value` mapping, creating the section sub-mapping if
   absent (`entry(...).or_insert_with(Mapping::new)`), and inserts the key/scalar. A non-mapping root
   or non-mapping section yields `Error::bad_parameter`.
+- **Pathways overrides.** Because env overrides operate on the untyped `Value` before typed decode,
+  the `PathwaysConfig` scalar fields are `PATHWARD_PATHWAYS_<KEY>`-overridable (e.g.
+  `PATHWARD_PATHWAYS_ENABLED`, `PATHWARD_PATHWAYS_DEFAULT_BACKEND`, `PATHWARD_PATHWAYS_MAX_TOTAL`,
+  `PATHWARD_PATHWAYS_READINESS_TIMEOUT_SECS`), with scalar types preserved. The nested maps
+  (`host_select_labels`, `role_limits`) are not addressable by a single-key override and so come from
+  YAML only; the orchestrator converts `role_limits` into its effective per-role `PathwayLimits` (a
+  most-permissive union across the caller's roles).
 - **Validation** (`validate`): rejects empty/whitespace-only `version` and `cluster_name`. Structural
   requirements (presence/type of fields) are left to serde; `validate` only adds checks serde cannot
   express.
@@ -86,4 +106,9 @@ The `#[cfg(test)]` module exercises:
 - `env_override_replaces_scalar_value` — override replaces a string and leaves siblings untouched.
 - `env_override_preserves_numeric_type` — override of a `u32` field keeps its numeric type.
 - `unrelated_env_vars_are_ignored` — non-`PATHWARD_` vars (e.g. `HOME`) have no effect.
+- `pathways_section_parses` — a full `[pathways]` document (scalars, `host_select_labels`, and a
+  `role_limits` entry) parses and every field reads back, including the nested `PathwayLimitsConfig`.
+- `pathways_env_overrides_scalar_fields` — `PATHWARD_PATHWAYS_*` overrides for `default_backend`,
+  `enabled`, and `max_total` apply, with the numeric type preserved through the YAML scalar reparse.
+- `pathways_unknown_field_is_rejected` — `deny_unknown_fields` on the `pathways` section.
 All error assertions check for `Error::BadParameter`.

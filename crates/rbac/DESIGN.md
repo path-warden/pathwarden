@@ -10,8 +10,9 @@ and the calling service emits the `access.denied` audit event on `Err`, avoiding
 ## Public API
 Type aliases and core data model:
 - `pub type Labels = BTreeMap<String, String>;`
-- `pub enum ResourceKind { Node, App, KubeCluster, Role, User, Token, Lock, AccessRequest, CertAuthority }`
-  — serializes `snake_case` (e.g. `kube_cluster`, `cert_authority`).
+- `pub enum ResourceKind { Node, App, KubeCluster, Role, User, Token, Lock, AccessRequest, CertAuthority, Pathway }`
+  — serializes `snake_case` (e.g. `kube_cluster`, `cert_authority`, `pathway`). `Pathway` gates an
+  ephemeral Pathways runtime (specs/pathways; Requirement 11.1).
 - `pub enum Action { Read, Write, List, Create, Delete, Ssh, Exec }` — `snake_case`.
 - `pub struct LabelSelector(pub BTreeMap<String, String>)` — `#[serde(transparent)]`.
 - `pub struct Rule { pub resources: Vec<ResourceKind>, pub actions: Vec<Action>, pub labels: LabelSelector }`.
@@ -72,6 +73,15 @@ grant-nothing roles `app`, `proxy`, `node`. `assemble_roles` returns `builtin_ro
 operator's roles; because `RoleChecker::new` lets later names win, operator definitions override
 built-ins of the same name.
 
+Pathways authorization reuses the generic `check_access(Pathway, action, labels)` path with no new
+contract methods. A Pathway is authorized via `ResourceKind::Pathway` plus an `owner=<username>`
+label: an operator scopes a Pathways-granting role with a selector such as
+`owner: {{internal.username}}`, so the existing trait-interpolation machinery resolves `owner` to the
+caller's `username` trait. The effect is that a non-admin can act only on the Pathways they own —
+`check_access(Pathway, Read, {owner: "alice"})` succeeds for Alice but `check_access(Pathway, Delete,
+{owner: "bob"})` is denied — while creation remains default-deny for any identity lacking a
+Pathway-granting role.
+
 ## Key Design Decisions & Rationale
 - **Default-deny + deny-precedence**: the only path to `Ok` is an explicit allow with no overriding
   deny. Unknown roles, missing rules, and empty catalogs all fail closed. Deny rules let an operator
@@ -92,4 +102,7 @@ Inline `#[cfg(test)]` unit tests cover: an allow rule granting access; default-d
 matches; deny rule beating an allow rule for a specific label; label-selector equality matching; trait
 interpolation matching a label (and not matching a non-trait value); the built-in `bot` role allowing
 only `CertAuthority` reads; `check_login` requiring the login to be present in traits; `assemble_roles`
-appending operator roles alongside built-ins; and `ResourceKind` serializing to `snake_case`.
+appending operator roles alongside built-ins; `ResourceKind` serializing to `snake_case` (including
+`Pathway` → `"pathway"`); the Pathway owner-label scope (an owner may act on their own Pathway via
+`owner: {{internal.username}}` but not on another user's); and Pathway creation being denied by default
+without a granting role.
