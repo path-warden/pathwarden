@@ -17,8 +17,14 @@ use pw_ca::{Issuer, TlsCertReq};
 use pw_inventory::BackendRegistry;
 use pw_join::{AllowedToken, RateLimiter, TokenValidator};
 use pw_locks::BackendLockStore;
+use pw_pathways_remote::HostRegistry;
+use pw_pathways_svc::{
+    CaDelegator, ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy, PathwayStore,
+    PathwaysSvc, PoolReadiness, ReadinessProbe,
+};
 use pw_proxy::Ingress;
 use pw_supervisor::{Service, Supervisor};
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,6 +113,147 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn port_of(addr: &str) -> String {
+    addr.rsplit_once(':').map(|(_, p)| p.to_string()).unwrap_or_else(|| "443".to_string())
+}
+
+/// Build the Pathways orchestrator when `PATHWARD_PATHWAYS_ENABLED=true`, else `None`.
+///
+/// Registers the mock + firecracker + remote backends, a default owner-scoped `pathway-user` role,
+/// and a permissive default resource policy. Shares `locks`/`audit`/`pool`/`hosts` with the rest of
+/// the server so revocation, audit, readiness, and host registration are coherent.
+fn build_orchestrator(
+    settings: &Settings,
+    backend: Arc<MemoryBackend>,
+    ca: Arc<CertAuthority>,
+    locks: Arc<BackendLockStore>,
+    audit: Arc<pw_audit::BufferLog>,
+    pool: Arc<pw_tunnel::RelayPool>,
+    hosts: Arc<HostRegistry>,
+) -> Result<Option<Arc<Orchestrator>>> {
+    if env_or("PATHWARD_PATHWAYS_ENABLED", "false") != "true" {
+        return Ok(None);
+    }
+    use pw_pathways::{Capabilities, ImageKind, NetworkMode};
+
+    let default_backend = env_or("PATHWARD_PATHWAYS_DEFAULT_BACKEND", "mock");
+
+    // VM backend registry: local mock + local firecracker + remote (host-agent) backend.
+    let mut reg = pw_pathways::BackendRegistry::new();
+    reg.register(Arc::new(pw_pathways::MockBackend::new("mock")));
+    reg.register(Arc::new(pw_pathways_firecracker::FirecrackerBackend::new(
+        Default::default(),
+    )));
+    // Should-tier backends drop in via the same registry with no core change (Requirement 14.5).
+    reg.register(Arc::new(
+        pw_pathways_cloud_hypervisor::CloudHypervisorBackend::new(Default::default()),
+    ));
+    reg.register(Arc::new(pw_pathways_qemu::QemuBackend::new(Default::default())));
+    reg.register(Arc::new(pw_pathways_kata::KataBackend::new(Default::default())));
+    let remote_caps = Capabilities {
+        image_kinds: vec![ImageKind::KernelRootfs, ImageKind::Oci],
+        network_modes: vec![NetworkMode::Tap, NetworkMode::InMemory],
+        max_vcpus: 0,
+        max_mem_mib: 0,
+        max_disk_mib: 0,
+        supports_restricted_egress: true,
+        supports_snapshot: false,
+    };
+    reg.register(Arc::new(pw_pathways_remote::RemoteBackend::new(
+        "remote",
+        hosts,
+        remote_caps,
+        BTreeMap::new(),
+    )));
+
+    // Owner-scoped RBAC role granting Pathway lifecycle access.
+    let pathway_user = pw_rbac::Role {
+        name: "pathway-user".into(),
+        allow: vec![pw_rbac::Rule {
+            resources: vec![pw_rbac::ResourceKind::Pathway],
+            actions: vec![
+                pw_rbac::Action::Create,
+                pw_rbac::Action::Read,
+                pw_rbac::Action::Delete,
+                pw_rbac::Action::List,
+            ],
+            labels: pw_rbac::LabelSelector({
+                let mut m = BTreeMap::new();
+                m.insert("owner".into(), "{{internal.username}}".into());
+                m
+            }),
+        }],
+        deny: Vec::new(),
+    };
+    let rbac = Arc::new(pw_rbac::RoleChecker::new(pw_rbac::assemble_roles(vec![
+        pathway_user,
+    ])));
+
+    // Default resource policy for the `pathway-user` role.
+    let mut role_limits = BTreeMap::new();
+    role_limits.insert(
+        "pathway-user".to_string(),
+        pw_config::PathwayLimitsConfig {
+            backends: vec![
+                "mock".into(),
+                "firecracker".into(),
+                "cloud-hypervisor".into(),
+                "qemu".into(),
+                "kata".into(),
+                "remote".into(),
+            ],
+            max_vcpus: 8,
+            max_mem_mib: 8192,
+            max_disk_mib: 0,
+            max_per_owner: 5,
+            egress_modes: vec!["restricted".into(), "unrestricted".into()],
+            delegatable_roles: Vec::new(),
+        },
+    );
+    let cfg = pw_config::PathwaysConfig {
+        enabled: true,
+        default_backend: Some(default_backend.clone()),
+        max_total: Some(100),
+        role_limits,
+        ..Default::default()
+    };
+    let policy = PathwayPolicy::from_config(&cfg)?;
+
+    let readiness_timeout = Duration::from_secs(
+        env_or("PATHWARD_PATHWAYS_READINESS_TIMEOUT_SECS", "60")
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or(60),
+    );
+    let proxy_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
+
+    // Readiness composition: production waits for the in-VM agent to register its tunnel; a mock/dev
+    // deployment (no real guest agent) can opt out so `create` returns as soon as the backend boots.
+    let readiness: Arc<dyn ReadinessProbe> =
+        if env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") == "false" {
+            Arc::new(ImmediateReadiness)
+        } else {
+            Arc::new(PoolReadiness::new(pool))
+        };
+
+    let orch = Orchestrator::new(OrchestratorDeps {
+        backends: reg,
+        store: PathwayStore::new(backend),
+        rbac,
+        locks: locks.clone(),
+        audit,
+        delegator: Arc::new(CaDelegator::new(ca, locks, settings.cluster.clone())),
+        readiness,
+        policy,
+        proxy_addr,
+        proxy_sni: settings.proxy_hostname.clone(),
+        readiness_timeout,
+        default_backend: Some(default_backend),
+    });
+    Ok(Some(Arc::new(orch)))
+}
+
 async fn run() -> Result<()> {
     let settings = load_settings()?;
     tracing::info!(cluster = %settings.cluster, "starting pathward-server");
@@ -171,20 +318,41 @@ async fn run() -> Result<()> {
         settings.proxy_hostname.clone(),
     ));
 
+    // Shared dependencies between the auth handlers, the proxy dispatch, and the Pathways
+    // orchestrator (so locks, audit, the relay pool, and the host registry are one instance each).
+    let locks = Arc::new(BackendLockStore::new(backend.clone()));
+    let audit = Arc::new(pw_audit::BufferLog::new(4096));
+    let pool = Arc::new(pw_tunnel::RelayPool::new());
+    let hosts = Arc::new(HostRegistry::new());
+
+    let pathways = build_orchestrator(
+        &settings,
+        backend.clone(),
+        ca.clone(),
+        locks.clone(),
+        audit.clone(),
+        pool.clone(),
+        hosts.clone(),
+    )?;
+    if pathways.is_some() {
+        tracing::info!("Pathways orchestrator enabled");
+    }
+
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
         validator,
         rate: Arc::new(RateLimiter::default_limits()),
-        locks: Arc::new(BackendLockStore::new(backend.clone())),
+        locks: locks.clone(),
         registry: Arc::new(BackendRegistry::new(backend.clone())),
         backend,
-        audit: Arc::new(pw_audit::BufferLog::new(4096)),
+        audit: audit.clone(),
         web_sessions,
         webauthn,
         group_role_bindings: Default::default(),
         cluster: settings.cluster.clone(),
         caps: TtlCaps::default(),
         join_cert_ttl: Duration::from_secs(12 * 3600),
+        pathways: pathways.clone(),
     });
 
     // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
@@ -217,10 +385,15 @@ async fn run() -> Result<()> {
     }));
     supervisor.register(Box::new(ProxySvc {
         ingress,
-        pool: Arc::new(pw_tunnel::RelayPool::new()),
+        pool: pool.clone(),
+        // Only register host agents into the registry when Pathways is enabled.
+        hosts: pathways.as_ref().map(|_| hosts.clone()),
         listen: settings.proxy_listen.clone(),
         auth_addr: dial_addr(&settings.auth_listen),
     }));
+    if let Some(orch) = &pathways {
+        supervisor.register(Box::new(PathwaysSvc::new(orch.clone())));
+    }
     supervisor.register(Box::new(DebugSvc {
         state: debug_state,
         listen: settings.debug_listen.clone(),
@@ -300,6 +473,7 @@ impl Service for AuthSvc {
 struct ProxySvc {
     ingress: Arc<Ingress>,
     pool: Arc<pw_tunnel::RelayPool>,
+    hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     listen: String,
     auth_addr: String,
 }
@@ -315,6 +489,7 @@ impl Service for ProxySvc {
             &self.listen,
             self.auth_addr.clone(),
             self.pool.clone(),
+            self.hosts.clone(),
             shutdown,
         )
         .await

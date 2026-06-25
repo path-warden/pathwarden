@@ -52,6 +52,45 @@ enum Command {
     },
     /// Obtain a short-lived TLS client certificate for Kubernetes access.
     Kube,
+    /// Manage ephemeral Pathways (create/list/get/delete).
+    Pathway {
+        #[command(subcommand)]
+        action: PathwayAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PathwayAction {
+    /// Create a Pathway and wait until it is Ready.
+    Create {
+        #[arg(long, default_value = "mock")]
+        backend: String,
+        /// OCI image reference (used for OCI-image backends like the mock/Kata).
+        #[arg(long, default_value = "demo")]
+        image: String,
+        #[arg(long, default_value_t = 1)]
+        vcpus: u32,
+        #[arg(long, default_value_t = 256)]
+        mem_mib: u32,
+        #[arg(long, default_value_t = 512)]
+        disk_mib: u32,
+        /// Network mode: in_memory | tap | vsock | user_mode.
+        #[arg(long, default_value = "in_memory")]
+        network: String,
+        /// Egress mode: unrestricted | restricted.
+        #[arg(long, default_value = "unrestricted")]
+        egress: String,
+        #[arg(long, default_value_t = 600)]
+        ttl_secs: u64,
+    },
+    /// List your Pathways.
+    List,
+    /// Show one Pathway.
+    Get { id: String },
+    /// Delete a Pathway.
+    Delete { id: String },
+    /// Print how to SSH into a Pathway.
+    Ssh { id: String },
 }
 
 #[tokio::main]
@@ -206,7 +245,111 @@ async fn run() -> Result<String> {
                 keys_dir.display()
             ))
         }
+        Command::Pathway { action } => pathway_command(&client, &base, &keys_dir, action).await,
     }
+}
+
+async fn pathway_command(
+    client: &reqwest::Client,
+    base: &str,
+    keys_dir: &std::path::Path,
+    action: PathwayAction,
+) -> Result<String> {
+    let bearer = bearer(keys_dir)?;
+    match action {
+        PathwayAction::Create {
+            backend,
+            image,
+            vcpus,
+            mem_mib,
+            disk_mib,
+            network,
+            egress,
+            ttl_secs,
+        } => {
+            let body = serde_json::json!({
+                "spec": {
+                    "backend": backend,
+                    "image": {"oci": image},
+                    "vcpus": vcpus,
+                    "mem_mib": mem_mib,
+                    "disk_mib": disk_mib,
+                    "network": network,
+                    "egress": {"mode": egress, "allowed": []},
+                    "ttl_secs": ttl_secs
+                },
+                "roles": []
+            });
+            let pw = pathway_request(client, reqwest::Method::POST, &format!("{base}/pathways"), &bearer, Some(body)).await?;
+            Ok(format!(
+                "pathway {} is {} on backend {}",
+                field(&pw, "id")?,
+                field(&pw, "status")?,
+                field(&pw, "backend")?
+            ))
+        }
+        PathwayAction::List => {
+            let list = pathway_request(client, reqwest::Method::GET, &format!("{base}/pathways"), &bearer, None).await?;
+            let arr = list.as_array().cloned().unwrap_or_default();
+            if arr.is_empty() {
+                return Ok("no pathways".to_string());
+            }
+            let mut out = String::new();
+            for p in arr {
+                out.push_str(&format!(
+                    "{}  {}  {}\n",
+                    field(&p, "id").unwrap_or_default(),
+                    field(&p, "status").unwrap_or_default(),
+                    field(&p, "backend").unwrap_or_default()
+                ));
+            }
+            Ok(out.trim_end().to_string())
+        }
+        PathwayAction::Get { id } => {
+            let pw = pathway_request(client, reqwest::Method::GET, &format!("{base}/pathways/{id}"), &bearer, None).await?;
+            Ok(serde_json::to_string_pretty(&pw).unwrap_or_else(|_| pw.to_string()))
+        }
+        PathwayAction::Delete { id } => {
+            let _ = pathway_request(client, reqwest::Method::DELETE, &format!("{base}/pathways/{id}"), &bearer, None).await?;
+            Ok(format!("deleted pathway {id}"))
+        }
+        PathwayAction::Ssh { id } => Ok(format!(
+            "To reach pathway {id}, connect through the proxy on ALPN pathward-proxy-ssh presenting a \
+             certificate routed to `pathway/{id}` (issued by your operator). The in-VM agent serves \
+             the SSH session over that tunnel."
+        )),
+    }
+}
+
+/// Send an authenticated Pathways API request, returning the JSON body (or `null` for empty 2xx).
+async fn pathway_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    bearer: &str,
+    body: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let mut req = client.request(method, url).header("authorization", bearer);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| Error::unavailable(format!("pathway request: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(Error::access_denied(format!("pathway request failed ({status}): {text}")));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| Error::internal(format!("read pathway response: {e}")))?;
+    if text.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(&text).map_err(|e| Error::internal(format!("decode pathway response: {e}")))
 }
 
 /// Browser login: create a login token, point the user at the web login page, then poll until the

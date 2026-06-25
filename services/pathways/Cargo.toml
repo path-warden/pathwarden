@@ -1,0 +1,30 @@
+[package]
+name = "pw-pathways-svc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-identity = { path = "../../crates/identity" }
+pw-pathways = { path = "../../crates/pathways" }
+pw-backend = { path = "../../crates/backend" }
+pw-rbac = { path = "../../crates/rbac" }
+pw-locks = { path = "../../crates/locks" }
+pw-audit = { path = "../../crates/audit" }
+pw-inventory = { path = "../../crates/inventory" }
+pw-ca = { path = "../../crates/ca" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-config = { path = "../../crates/config" }
+pw-supervisor = { path = "../supervisor" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

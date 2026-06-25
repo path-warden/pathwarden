@@ -63,6 +63,9 @@ pub struct AuthState {
     pub caps: TtlCaps,
     /// Default join cert TTL.
     pub join_cert_ttl: Duration,
+    /// The Pathways orchestrator, when the feature is enabled (specs/pathways). `None` disables the
+    /// `/auth/v1/pathways` routes.
+    pub pathways: Option<Arc<pw_pathways_svc::Orchestrator>>,
 }
 
 /// Build the auth API router.
@@ -77,6 +80,18 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
             post(handlers::issue_tls_impersonate),
         )
         .route("/auth/v1/issue/tls/app", post(handlers::issue_tls_app))
+        .route(
+            "/auth/v1/issue/tls/delegated",
+            post(handlers::issue_tls_delegated),
+        )
+        .route(
+            "/auth/v1/pathways",
+            post(handlers::create_pathway).get(handlers::list_pathways),
+        )
+        .route(
+            "/auth/v1/pathways/:id",
+            get(handlers::get_pathway).delete(handlers::delete_pathway),
+        )
         .route("/auth/v1/issue/ssh", post(handlers::issue_ssh))
         .route("/auth/v1/issue/ssh/host", post(handlers::issue_ssh_host))
         .route("/auth/v1/issue/jwt/app", post(handlers::issue_jwt_app))
@@ -213,12 +228,110 @@ mod tests {
             cluster: "test".into(),
             caps: TtlCaps::default(),
             join_cert_ttl: Duration::from_secs(12 * 3600),
+            pathways: None,
         });
         (state, ca)
     }
 
     fn to_byte_vecs(pems: &[String]) -> Vec<Vec<u8>> {
         pems.iter().map(|p| p.as_bytes().to_vec()).collect()
+    }
+
+    /// Build an auth state with the Pathways orchestrator wired in (mock backend, immediate
+    /// readiness). Shares the same backend/locks/CA as the rest of the auth state.
+    fn build_with_pathways() -> (Arc<AuthState>, Arc<CertAuthority>) {
+        use pw_pathways::{BackendRegistry as VmRegistry, MockBackend};
+        use pw_pathways_svc::{
+            CaDelegator, ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy,
+            PathwayStore,
+        };
+
+        let backend = MemoryBackend::new();
+        let ca = Arc::new(
+            CertAuthority::new("test", Encryptor::from_master(b"unit-key").unwrap()).unwrap(),
+        );
+        let locks = Arc::new(BackendLockStore::new(backend.clone()));
+        let audit = Arc::new(pw_audit::BufferLog::new(256));
+
+        let mut vm_registry = VmRegistry::new();
+        vm_registry.register(Arc::new(MockBackend::new("mock")));
+
+        let role = pw_rbac::Role {
+            name: "pathway-user".into(),
+            allow: vec![pw_rbac::Rule {
+                resources: vec![pw_rbac::ResourceKind::Pathway],
+                actions: vec![
+                    pw_rbac::Action::Create,
+                    pw_rbac::Action::Read,
+                    pw_rbac::Action::Delete,
+                    pw_rbac::Action::List,
+                ],
+                labels: pw_rbac::LabelSelector({
+                    let mut m = std::collections::BTreeMap::new();
+                    m.insert("owner".into(), "{{internal.username}}".into());
+                    m
+                }),
+            }],
+            deny: Vec::new(),
+        };
+        let mut role_limits = std::collections::BTreeMap::new();
+        role_limits.insert(
+            "pathway-user".to_string(),
+            pw_config::PathwayLimitsConfig {
+                backends: vec!["mock".into()],
+                max_vcpus: 4,
+                max_mem_mib: 4096,
+                max_disk_mib: 0,
+                max_per_owner: 5,
+                egress_modes: vec!["unrestricted".into(), "restricted".into()],
+                delegatable_roles: vec![],
+            },
+        );
+        let cfg = pw_config::PathwaysConfig {
+            enabled: true,
+            default_backend: Some("mock".into()),
+            max_total: Some(50),
+            role_limits,
+            ..Default::default()
+        };
+        let orch = Arc::new(Orchestrator::new(OrchestratorDeps {
+            backends: vm_registry,
+            store: PathwayStore::new(backend.clone()),
+            rbac: Arc::new(pw_rbac::RoleChecker::new(vec![role])),
+            locks: locks.clone(),
+            audit: audit.clone(),
+            delegator: Arc::new(CaDelegator::new(ca.clone(), locks.clone(), "test")),
+            readiness: Arc::new(ImmediateReadiness),
+            policy: PathwayPolicy::from_config(&cfg).unwrap(),
+            proxy_addr: "proxy:443".into(),
+            proxy_sni: "proxy".into(),
+            readiness_timeout: Duration::from_millis(200),
+            default_backend: Some("mock".into()),
+        }));
+
+        let (jwt_priv, jwt_pubs) = ca.jwt_signing_material().unwrap();
+        let web_sessions = Arc::new(
+            pw_websession::Manager::new(backend.clone(), jwt_priv.as_bytes(), &to_byte_vecs(&jwt_pubs), "test")
+                .unwrap(),
+        );
+        let validator = Arc::new(TokenValidator::new(vec![], backend.clone()));
+        let state = Arc::new(AuthState {
+            ca: ca.clone(),
+            validator,
+            rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
+            locks,
+            registry: Arc::new(BackendRegistry::new(backend.clone())),
+            webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
+            backend,
+            audit,
+            web_sessions,
+            group_role_bindings: Default::default(),
+            cluster: "test".into(),
+            caps: TtlCaps::default(),
+            join_cert_ttl: Duration::from_secs(12 * 3600),
+            pathways: Some(orch),
+        });
+        (state, ca)
     }
 
     async fn bearer(
@@ -488,6 +601,204 @@ mod tests {
             .header("authorization", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"roles": ["admin"]})).unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn pathways_routes_404_when_disabled() {
+        let (state, ca) = build();
+        let auth = bearer(&ca, "alice", vec!["pathway-user".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("/auth/v1/pathways")
+            .header("authorization", &auth)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pathways_create_get_list_delete_roundtrip() {
+        let (state, ca) = build_with_pathways();
+        let auth = bearer(&ca, "alice", vec!["pathway-user".into()], false, None).await;
+        let body = serde_json::json!({
+            "spec": {
+                "backend": "mock",
+                "image": {"kernel_rootfs": {"kernel": "k", "rootfs": "r"}},
+                "vcpus": 1, "mem_mib": 256, "disk_mib": 512,
+                "network": "in_memory",
+                "egress": {"mode": "unrestricted", "allowed": []},
+                "ttl_secs": 600
+            },
+            "roles": []
+        });
+        let create = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/pathways")
+            .header("content-type", "application/json")
+            .header("authorization", &auth)
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let (status, bytes) = send(&state, create).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        let created: pw_pathways_svc::Pathway = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(created.owner, "alice");
+
+        // GET the pathway.
+        let get = http::Request::builder()
+            .method("GET")
+            .uri(format!("/auth/v1/pathways/{}", created.id))
+            .header("authorization", &auth)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, get).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Non-owner GET is a generic denial (403), no existence disclosure (Requirement 1.6).
+        let bob = bearer(&ca, "bob", vec!["pathway-user".into()], false, None).await;
+        let get_bob = http::Request::builder()
+            .method("GET")
+            .uri(format!("/auth/v1/pathways/{}", created.id))
+            .header("authorization", &bob)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, get_bob).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // DELETE removes it.
+        let del = http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/auth/v1/pathways/{}", created.id))
+            .header("authorization", &auth)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, del).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn delegated_issues_owner_scoped_nonrenewable_cert() {
+        let (state, ca) = build();
+        let orch = bearer(
+            &ca,
+            "orchestrator",
+            vec!["pathways-orchestrator".into()],
+            false,
+            None,
+        )
+        .await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/delegated")
+            .header("content-type", "application/json")
+            .header("authorization", &orch)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "owner": "alice",
+                    "roles": ["viewer"],
+                    "pathway_id": "pw-123"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CertResp = serde_json::from_slice(&body).unwrap();
+        let parsed =
+            pw_identity::parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        // Attributed to the owner, scoped to exactly the requested roles.
+        assert_eq!(parsed.identity.username, "alice");
+        assert_eq!(parsed.identity.roles, vec!["viewer"]);
+        // Non-renewable, no bot_name — cannot recurse into impersonation.
+        assert!(!parsed.renewable, "delegated cert must be non-renewable");
+        assert_eq!(parsed.bot_name, None, "must not carry bot_name");
+        // Bound to the Pathway via route_to_app.
+        let route = parsed.route_to_app.expect("delegated cert carries pathway route");
+        assert_eq!(route.name, "pathway/pw-123");
+    }
+
+    #[tokio::test]
+    async fn delegated_rejects_non_orchestrator_caller() {
+        let (state, ca) = build();
+        // An admin is privileged for locks/CA but NOT for delegation.
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/delegated")
+            .header("content-type", "application/json")
+            .header("authorization", &admin)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "owner": "alice", "roles": ["viewer"], "pathway_id": "pw-1"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn delegated_refuses_privileged_roles() {
+        let (state, ca) = build();
+        let orch = bearer(
+            &ca,
+            "orchestrator",
+            vec!["pathways-orchestrator".into()],
+            false,
+            None,
+        )
+        .await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/delegated")
+            .header("content-type", "application/json")
+            .header("authorization", &orch)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "owner": "alice", "roles": ["admin"], "pathway_id": "pw-1"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "admin must not be delegatable");
+    }
+
+    #[tokio::test]
+    async fn delegated_refuses_locked_owner() {
+        let (state, ca) = build();
+        state
+            .locks
+            .create(Lock {
+                target: "alice".into(),
+                reason: "test".into(),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let orch = bearer(
+            &ca,
+            "orchestrator",
+            vec!["pathways-orchestrator".into()],
+            false,
+            None,
+        )
+        .await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/delegated")
+            .header("content-type", "application/json")
+            .header("authorization", &orch)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "owner": "alice", "roles": ["viewer"], "pathway_id": "pw-1"
+                }))
+                .unwrap(),
             ))
             .unwrap();
         let (status, _) = send(&state, req).await;

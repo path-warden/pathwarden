@@ -18,6 +18,7 @@ pw-audit = { path = "../../crates/audit" }
 pw-websession = { path = "../../crates/websession" }
 pw-webauthn = { path = "../../crates/webauthn" }
 pw-scim = { path = "../../crates/scim" }
+pw-pathways-svc = { path = "../pathways" }
 tokio = { workspace = true }
 axum = "0.7"
 serde = { workspace = true }
@@ -30,3 +31,5 @@ base64 = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+pw-config = { path = "../../crates/config" }
+pw-pathways = { path = "../../crates/pathways" }

@@ -23,6 +23,14 @@ pw-webauthn = { path = "../../crates/webauthn" }
 pw-auth = { path = "../../services/auth" }
 pw-proxy = { path = "../../services/proxy" }
 pw-tunnel = { path = "../../crates/tunnel" }
+pw-pathways = { path = "../../crates/pathways" }
+pw-pathways-svc = { path = "../../services/pathways" }
+pw-pathways-remote = { path = "../../crates/pathways-remote" }
+pw-pathways-firecracker = { path = "../../crates/pathways-firecracker" }
+pw-pathways-cloud-hypervisor = { path = "../../crates/pathways-cloud-hypervisor" }
+pw-pathways-qemu = { path = "../../crates/pathways-qemu" }
+pw-pathways-kata = { path = "../../crates/pathways-kata" }
+pw-rbac = { path = "../../crates/rbac" }
 pw-debug = { path = "../../services/debug" }
 pw-supervisor = { path = "../../services/supervisor" }
 tokio = { workspace = true }

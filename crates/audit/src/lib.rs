@@ -27,6 +27,13 @@ pub mod events {
     pub const LOCK_DELETED: &str = "lock.deleted";
     pub const TUNNEL_RECONNECT: &str = "tunnel.reconnect";
     pub const BUFFER_OVERFLOW: &str = "audit.buffer_overflow";
+    // Pathways lifecycle + access events (specs/pathways; Requirement 13).
+    pub const PATHWAY_CREATED: &str = "pathway.created";
+    pub const PATHWAY_READY: &str = "pathway.ready";
+    pub const PATHWAY_ACCESSED: &str = "pathway.accessed";
+    pub const PATHWAY_TERMINATED: &str = "pathway.terminated";
+    pub const PATHWAY_DENIED: &str = "pathway.denied";
+    pub const PATHWAY_FAILED: &str = "pathway.failed";
 }
 
 /// A structured audit event: a type, a timestamp, and string-valued fields.

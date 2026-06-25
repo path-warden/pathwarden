@@ -456,6 +456,134 @@ pub async fn issue_tls_app(
     }))
 }
 
+/// The role the Pathways orchestrator's service identity carries; only it may mint delegated
+/// Pathway certs (specs/pathways §3.8).
+const ROLE_PATHWAYS_ORCHESTRATOR: &str = "pathways-orchestrator";
+
+/// Issue a Pathway's **delegated** certificate (specs/pathways §3.8; Requirement 9.1, 9.2).
+///
+/// Admitted only to the privileged orchestrator identity. Unlike `issue_tls_impersonate`, this sets
+/// `username = owner` (so the Pathway is attributed to its owner) and binds the cert to the Pathway
+/// via `route_to_app`. It is **non-renewable** and carries **no** `bot_name`, so it cannot recurse
+/// into impersonation. The orchestrator is responsible for having constrained `roles` to a subset of
+/// the owner's roles before calling (defense in depth lives there; this route trusts the privileged
+/// caller). A locked owner is refused so revocation takes effect on the next mint.
+pub async fn issue_tls_delegated(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<DelegatedReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    if !id
+        .identity
+        .roles
+        .iter()
+        .any(|r| r == ROLE_PATHWAYS_ORCHESTRATOR)
+    {
+        return Err(ApiError(Error::access_denied(
+            "pathways-orchestrator role required",
+        )));
+    }
+    // A delegated identity may never carry control-plane authority, bounding the blast radius even if
+    // the orchestrator is compromised (defense in depth; the orchestrator also enforces this).
+    const DENIED: &[&str] = &["admin", "bot", "pathways-orchestrator", "proxy"];
+    if let Some(privileged) = req.roles.iter().find(|r| DENIED.contains(&r.as_str())) {
+        return Err(ApiError(Error::access_denied(format!(
+            "role '{privileged}' may not be delegated"
+        ))));
+    }
+    // A locked owner cannot obtain a fresh delegated identity.
+    state.locks.check(&req.owner).await?;
+
+    let route = pw_identity::RouteToApp {
+        name: format!("pathway/{}", req.pathway_id),
+        session_id: req.pathway_id.clone(),
+        target_port: 0,
+        cluster: state.cluster.clone(),
+    };
+    let ttl = req_ttl(req.ttl_secs, state.caps.impersonated);
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: req.owner.clone(),
+            roles: req.roles,
+            traits: req.traits,
+            cluster: state.cluster.clone(),
+            ttl,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: Some(route),
+        })
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new(events::CERT_ISSUED)
+            .with("user", &req.owner)
+            .with("cert_type", "delegated")
+            .with("pathway", &req.pathway_id),
+    )
+    .await;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+    }))
+}
+
+// --- Pathways lifecycle API (specs/pathways §3.9; Requirement 1) ------------------------------
+
+fn orchestrator(state: &AuthState) -> Result<&Arc<pw_pathways_svc::Orchestrator>, ApiError> {
+    state
+        .pathways
+        .as_ref()
+        .ok_or_else(|| ApiError(Error::not_found("pathways not enabled")))
+}
+
+/// `POST /auth/v1/pathways` — create a Pathway and block until it is `Ready` (Requirement 1.1, 1.2).
+pub async fn create_pathway(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<pw_pathways_svc::CreateReq>,
+) -> ApiResult<pw_pathways_svc::Pathway> {
+    let id = authed_identity(&state, &headers).await?;
+    let orch = orchestrator(&state)?;
+    let pathway = orch.create(&id, req).await?;
+    Ok(Json(pathway))
+}
+
+/// `GET /auth/v1/pathways` — list the caller's Pathways (admin sees all).
+pub async fn list_pathways(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<pw_pathways_svc::Pathway>> {
+    let id = authed_identity(&state, &headers).await?;
+    let orch = orchestrator(&state)?;
+    Ok(Json(orch.list(&id).await?))
+}
+
+/// `GET /auth/v1/pathways/:id` — fetch one Pathway (generic denial for non-owners, Requirement 1.6).
+pub async fn get_pathway(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<pw_pathways_svc::Pathway> {
+    let caller = authed_identity(&state, &headers).await?;
+    let orch = orchestrator(&state)?;
+    Ok(Json(orch.get(&caller, &id).await?))
+}
+
+/// `DELETE /auth/v1/pathways/:id` — tear down and remove a Pathway (Requirement 1.4).
+pub async fn delete_pathway(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let caller = authed_identity(&state, &headers).await?;
+    let orch = orchestrator(&state)?;
+    orch.delete(&caller, &id).await?;
+    Ok(StatusCode::OK)
+}
+
 // --- web sessions (browser auth) -------------------------------------------------------------
 
 pub async fn create_web_session(

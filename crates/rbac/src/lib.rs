@@ -32,6 +32,9 @@ pub enum ResourceKind {
     Lock,
     AccessRequest,
     CertAuthority,
+    /// An ephemeral Pathways runtime (specs/pathways; Requirement 11.1). Gated with owner-scoped
+    /// label selectors so a non-admin can act only on the Pathways they own.
+    Pathway,
 }
 
 /// Operations an identity may attempt on a resource.
@@ -467,5 +470,49 @@ mod tests {
         assert_eq!(json, "\"kube_cluster\"");
         let ca = serde_json::to_string(&ResourceKind::CertAuthority).unwrap();
         assert_eq!(ca, "\"cert_authority\"");
+        let pw = serde_json::to_string(&ResourceKind::Pathway).unwrap();
+        assert_eq!(pw, "\"pathway\"");
+    }
+
+    /// A role granting Pathway create/delete scoped to `owner: {{internal.username}}` lets an owner
+    /// act on their own Pathway but not on another user's (Requirement 11.1).
+    #[test]
+    fn pathway_owner_label_scopes_access() {
+        let role = Role {
+            name: "pathway-user".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Pathway],
+                actions: vec![Action::Create, Action::Read, Action::Delete],
+                labels: LabelSelector({
+                    let mut m = BTreeMap::new();
+                    m.insert("owner".into(), "{{internal.username}}".into());
+                    m
+                }),
+            }],
+            deny: Vec::new(),
+        };
+        let c = RoleChecker::new(vec![role]);
+        let mut id = ident(&["pathway-user"]);
+        id.traits.insert("username".into(), vec!["alice".into()]);
+
+        // Alice may act on a Pathway she owns...
+        assert!(c
+            .check_access(&id, ResourceKind::Pathway, Action::Read, &labels(&[("owner", "alice")]))
+            .is_ok());
+        // ...but not on one owned by someone else.
+        assert!(matches!(
+            c.check_access(&id, ResourceKind::Pathway, Action::Delete, &labels(&[("owner", "bob")])),
+            Err(Error::AccessDenied(_))
+        ));
+    }
+
+    /// Without a Pathway-granting role, creation is denied by default (Requirement 11.2).
+    #[test]
+    fn pathway_create_denied_by_default() {
+        let c = RoleChecker::new(vec![viewer()]);
+        assert!(matches!(
+            c.check_access(&ident(&["viewer"]), ResourceKind::Pathway, Action::Create, &Labels::new()),
+            Err(Error::AccessDenied(_))
+        ));
     }
 }
