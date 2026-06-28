@@ -173,7 +173,7 @@ pub async fn serve(
     auth_addr: String,
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
-    console: Option<axum::Router>,
+    web: Option<axum::Router>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let listener = bind_listener(listen_addr).await?;
@@ -192,10 +192,10 @@ pub async fn serve(
                 let auth_addr = auth_addr.clone();
                 let pool = pool.clone();
                 let hosts = hosts.clone();
-                let console = console.clone();
+                let web = web.clone();
                 tokio::spawn(async move {
                     match ingress.accept(tcp).await {
-                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool, hosts.as_ref(), console).await,
+                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool, hosts.as_ref(), web).await,
                         Err(e) => tracing::debug!("proxy tls accept: {e}"),
                     }
                 });
@@ -210,7 +210,7 @@ async fn dispatch(
     auth_addr: &str,
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
-    console: Option<axum::Router>,
+    web: Option<axum::Router>,
 ) {
     match accepted.alpn().and_then(pw_mux::route_for) {
         Some(pw_mux::Route::Auth) => {
@@ -231,10 +231,9 @@ async fn dispatch(
             }
         }
         Some(pw_mux::Route::Web) => {
-            // OIDC connectors are loaded from cluster config; none in the default combined server.
-            // When the admin console is enabled, `console` carries its axum app for `/web/admin` +
-            // `/admin/v1` (specs/admin-web-ui Task 12).
-            if let Err(e) = web::serve_web(accepted.stream, &[], console).await {
+            // Bridge the browser connection into the unified Axum web app (login/portal always; the
+            // admin console merged in when enabled). Assembled in `pathward-server`.
+            if let Err(e) = web::serve_web(accepted.stream, web).await {
                 tracing::debug!("web handler: {e}");
             }
         }

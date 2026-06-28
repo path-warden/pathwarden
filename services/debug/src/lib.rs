@@ -187,7 +187,7 @@ mod tests {
         async fn snapshot(&self) -> pw_metrics::MetricsSnapshot {
             pw_metrics::MetricsSnapshot::assemble(
                 &pw_metrics::Metrics::new(),
-                4,
+                &vec!["cluster_node".to_string(); 4],
                 &[],
                 &[],
                 0,

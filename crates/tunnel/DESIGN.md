@@ -43,8 +43,23 @@ impl russh::client::Handler for ProxyHandler {                  // check_server_
 pub async fn connect_proxy<R>(stream: R) -> Result<russh::client::Handle<ProxyHandler>>
 where R: AsyncRead + AsyncWrite + Unpin + Send + 'static;       // run SSH client + authenticate_none("pathwarden")
 
+/// How a registered relay was established, derived from its id's key prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]   // snake_case
+pub enum RelayKind { ClusterNode, Pathway }
+impl RelayKind {
+    pub fn of(relay_id: &str) -> RelayKind;                      // "pathway/<id>" => Pathway, else ClusterNode
+}
+
+/// Read-only snapshot of one connected relay, for the admin console (no handle / no secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayInfo {
+    pub id: String,
+    pub kind: RelayKind,
+    pub connected_at: std::time::SystemTime,
+}
+
 #[derive(Default)]
-pub struct RelayPool { /* DashMap<String, Arc<russh::client::Handle<ProxyHandler>>> */ }
+pub struct RelayPool { /* DashMap<String, RelayEntry { handle, connected_at }> */ }
 impl RelayPool {
     pub fn new() -> Self;
     pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::client::Handle<ProxyHandler>>);
@@ -52,6 +67,7 @@ impl RelayPool {
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
     pub fn any(&self) -> Option<String>;                         // some registered relay id (interim routing)
+    pub fn list(&self) -> Vec<RelayInfo>;                        // sorted snapshot for the admin console (no handles)
     pub fn contains(&self, relay_id: &str) -> bool;              // is a tunnel registered under this key?
     pub async fn open(&self, relay_id: &str, cert_der: &[u8])    // open channel + write length-prefixed cert header
         -> Result<russh::Channel<russh::client::Msg>>;
@@ -139,25 +155,33 @@ The crate is split by role across the single TLS stream:
 
 ### RelayPool (proxy-side tunnel registry)
 
-`RelayPool` wraps a `dashmap::DashMap<String, Arc<russh::client::Handle<...>>>`
-keyed by `relay_id` — for app relays the relay certificate's CN, conventionally
-`cluster/node` (set by the proxy's `register_tunnel`, which parses the CN from the
-relay's mTLS client cert). Pathways in-VM tunnels are keyed alongside relay CNs
-under `pathway/<id>` (the proxy keys them from the in-VM agent's delegated cert
-route; see `services/proxy`), so one pool serves both relays and pathways without
-key collision. Concurrency notes:
+`RelayPool` wraps a `dashmap::DashMap<String, RelayEntry>` keyed by `relay_id` —
+for app relays the relay certificate's CN, conventionally `cluster/node` (set by
+the proxy's `register_tunnel`, which parses the CN from the relay's mTLS client
+cert). A `RelayEntry` holds the live `Arc<russh::client::Handle<ProxyHandler>>`
+**plus a `connected_at: SystemTime`** stamped at `register` time. Pathways in-VM
+tunnels are keyed alongside relay CNs under `pathway/<id>` (the proxy keys them
+from the in-VM agent's delegated cert route; see `services/proxy`), so one pool
+serves both relays and pathways without key collision. Concurrency notes:
 
-- `register` / `remove` are direct map ops.
+- `register` / `remove` are direct map ops; `register` records `connected_at =
+  SystemTime::now()`.
 - `any()` returns *some* registered relay id (`self.relays.iter().next()`),
   cloning the key. This is interim single-relay routing; the doc comment notes
   real routing will map an app name to the relay advertising it.
+- `list()` snapshots every connected relay as a `Vec<RelayInfo>` for the admin
+  console (Requirement 3.1): each entry's id, `RelayKind::of(id)`, and
+  `connected_at`, **sorted by id** for a stable listing. It exposes no handles or
+  secrets. `RelayKind::of` classifies by key prefix — a `pathway/<id>` key is an
+  in-VM Pathways tunnel (`Pathway`), anything else a cluster node's reverse tunnel
+  (`ClusterNode`); a bare `pathway` without the slash is `ClusterNode`.
 - `contains(relay_id)` is a direct `contains_key`. Pathways uses it to confirm an
   in-VM agent has registered its tunnel (e.g. before reporting a Pathway `Ready`,
   and in the proxy's pathway-routing path before attempting to open a channel).
 - `open(relay_id, cert_der)` is the channel-opening hot path. It first
   range-checks `cert_der` (`!is_empty() && len <= MAX_CERT_LEN`) returning
-  `Error::bad_parameter` otherwise. It then **clones the `Arc` handle out of the
-  DashMap guard before any `.await`** — the guard is `!Send`, so it must be
+  `Error::bad_parameter` otherwise. It then **clones the entry's `Arc` handle out
+  of the DashMap guard before any `.await`** — the guard is `!Send`, so it must be
   dropped before crossing an await point. Missing relay → `Error::not_found`. It
   calls `handle.channel_open_session()` to get a fresh
   `russh::Channel<russh::client::Msg>`, builds the cert header (below), writes it
@@ -302,6 +326,15 @@ RELAY                          PROXY (SSH client)              UPSTREAM
   This is the deliberate additive, non-breaking seam.
 - **`MAX_CERT_LEN` on both ends + early range check.** Bounds memory against a
   hostile or corrupt length prefix before any allocation.
+- **Secret-free observability snapshot.** The admin console needs to enumerate
+  live tunnels, but the pool's value is a live SSH `Handle` (a credential-bearing
+  capability). Rather than expose that, `list()` projects each entry into a plain
+  `RelayInfo` (id, `RelayKind`, `connected_at`) — no handle, no secrets
+  (Requirement 16.2) — and storing `connected_at` in the `RelayEntry` lets the
+  console show tunnel age without changing the hot routing path. `RelayKind` is
+  derived purely from the existing key convention (`pathway/` prefix), so the
+  console can distinguish cluster-node tunnels from Pathways tunnels with no new
+  registration metadata.
 
 ## Dependencies
 
@@ -313,7 +346,9 @@ RELAY                          PROXY (SSH client)              UPSTREAM
   Msg}`, `Channel`, `keys::{PrivateKey, PublicKey, Algorithm}`,
   `ChannelMsg`); `dashmap` (lock-free relay map); `async-trait`; `tokio`
   (`io::{AsyncRead, AsyncWrite, AsyncReadExt, copy_bidirectional}`, `spawn`);
-  `rand_core` (`OsRng` for host-key generation); `tracing`.
+  `rand_core` (`OsRng` for host-key generation); `tracing`; `serde` (derive on
+  `RelayKind`/`RelayInfo` so the console snapshot serializes). Dev: `serde_json`
+  (the `RelayKind` serialization test).
 
 ## Testing
 
@@ -333,6 +368,20 @@ end, runs `connect_proxy` on the other, and registers the handle as
 - `two_channels_bridge_independently` — two concurrent channels carry distinct
   payloads without crosstalk (channel multiplexing).
 - `pool_registration_tracks_relays` — `len()`/`remove()`/`is_empty()` semantics.
+
+The admin-console snapshot additions:
+
+- `relay_kind_classifies_by_prefix` — `RelayKind::of` maps `pathway/<id>` →
+  `Pathway`, other prefixes → `ClusterNode`, and a bare `pathway` (no slash) →
+  `ClusterNode`.
+- `relay_kind_serializes_snake_case` — `ClusterNode`/`Pathway` serialize to
+  `"cluster_node"`/`"pathway"`.
+- `list_snapshots_connected_relays` — `list()` reports the registered relay's id,
+  `ClusterNode` kind, and a real `connected_at` (stamped at registration, not the
+  epoch default), exposing no handle.
+- `list_drops_removed_relays_and_is_sorted` — registering a `pathway/vm-1` relay
+  alongside `test/relay-1` yields a list sorted by id (pathway first, classified
+  `Pathway`), and `remove` drops it from the next snapshot.
 
 The generic-handler additions have their own tests (a `RawEcho` `ChannelHandler`
 that echoes raw channel bytes with no cert header):

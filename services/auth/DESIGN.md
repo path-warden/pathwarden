@@ -33,7 +33,8 @@ Certificate / token issuance (all cert-authed unless noted):
   is non-renewable, carries no `bot_name`. TTL capped to `caps.impersonated`.
 - `POST /auth/v1/issue/tls/app` — issue an app-scoped TLS cert carrying a `RouteToApp`. Requires an
   impersonated cert (non-`bot` role AND non-renewable); rejects bot certs. TTL capped to
-  `caps.app_cert`.
+  `caps.app_cert`. When `enforce_app_rbac` is set, app access is additionally gated by
+  `checker.check_app_access` against the shared cluster checker before issuance (see Architecture).
 - `POST /auth/v1/issue/tls/delegated` — issue a Pathway's **delegated** TLS cert (`issue_tls_delegated`,
   specs/pathways §3.8). Admitted **only** to the privileged orchestrator identity (the caller cert must
   carry the `pathways-orchestrator` role). Unlike impersonation it sets `username = owner` (the Pathway
@@ -121,8 +122,10 @@ Resources (inventory):
 - `audit: Arc<dyn Log>` — audit event sink (`pw_audit`).
 - `web_sessions: Arc<dyn pw_websession::SessionManager>` — browser session issue/get/revoke.
 - `webauthn: Arc<dyn pw_webauthn::Manager>` — WebAuthn credential/challenge/verify.
-- `group_role_bindings: BTreeMap<String, Vec<String>>` — group name → roles granted by membership
-  (SCIM group-to-role binding).
+- `group_role_bindings: BTreeMap<String, Vec<String>>` — **static** group name → roles granted by
+  membership (SCIM group-to-role binding), seeded from config. At resolution time these are overlaid
+  with any runtime bindings the admin console has persisted under `/group_bindings/<group>`, so
+  console binding edits take effect live (see Architecture).
 - `cluster: String` — cluster name stamped into issued identities.
 - `caps: TtlCaps` — per-endpoint TTL caps.
 - `join_cert_ttl: Duration` — default TTL for join-issued certs.
@@ -130,6 +133,13 @@ Resources (inventory):
   feature is enabled (specs/pathways). `None` disables the `/auth/v1/pathways` routes (they 404); the
   `issue_tls/delegated` route remains registered regardless (it gates on the caller's role, not on this
   field).
+- `checker: Arc<dyn pw_rbac::Checker>` — the cluster authorization checker. This is the **same shared
+  `DynamicChecker` instance the orchestrator uses**, so a role edited through the admin console affects
+  auth decisions live, with no restart (specs/admin-console-completion R11). Used by `issue_tls_app`
+  when `enforce_app_rbac` is set.
+- `enforce_app_rbac: bool` — opt-in flag for cluster-wide app-access RBAC at `issue_tls_app`.
+  **Default off** so existing deployments are unchanged until an operator opts in; when off, app
+  issuance keeps its prior impersonated-cert-only gating.
 
 `TtlCaps` holds the per-endpoint maximum TTLs: `renewal`, `app_cert`, `app_jwt`, `ssh_host`,
 `ssh_user`, `impersonated` (defaults: 12h, 1h, 1h, 24h, 12h, 1h respectively).
@@ -165,6 +175,14 @@ Hardened bot-impersonation model (the security core of the service):
   bot cert being used directly for app access. The app cert embeds a `RouteToApp` (app name, session
   id, target port, cluster).
 
+Optional cluster-wide app RBAC: when `enforce_app_rbac` is set, `issue_tls_app` additionally calls
+`checker.check_app_access(&id.identity, App { name, .. })` before minting the cert (after the
+impersonated-cert and lock checks). Because `checker` is the **same shared `DynamicChecker` the
+orchestrator uses**, a role edited in the admin console flips the app-access decision live — granting
+a role authorizes the next issuance and revoking it denies again, all with no restart
+(specs/admin-console-completion R11). The flag defaults off, so the impersonated-cert gate is the only
+control until an operator opts in.
+
 Pathway delegation (`issue_tls_delegated`, specs/pathways §3.8) is a sibling of impersonation aimed at
 the Pathways orchestrator rather than bots. It is admitted **only** to the privileged
 `pathways-orchestrator` identity (checked by role on the presented cert, via the
@@ -181,9 +199,13 @@ service re-enforces only the denylist and lock).
 
 Group-role merge at web-session issuance: `create_web_session` calls `merge_group_roles`, which
 range-scans `/usergroups/default/*` from the backend, resolves the user's groups via
-`pw_scim::resolve_group_roles` against `group_role_bindings`, and merges those roles into the
-requested base roles with `pw_scim::merge_roles`. This binds SCIM group membership to RBAC roles at
-session time.
+`pw_scim::resolve_group_roles`, and merges those roles into the requested base roles with
+`pw_scim::merge_roles`. The bindings it resolves against are the static `group_role_bindings`
+**overlaid with any runtime bindings persisted by the admin console** at `/group_bindings/<group>`:
+`merge_group_roles` range-scans `/group_bindings/*` and, for each key, inserts the decoded
+`Vec<String>` role list over the static map (console value wins). This binds SCIM group membership to
+RBAC roles at session time, and lets a console binding edit take effect live at the next cert/session
+issuance with no restart (specs/admin-console-completion R10).
 
 Login-token flow is a two-actor handoff: the CLI creates a pending token and polls it; a browser
 session fulfills it with creds; the first fulfilled read returns the creds and deletes the record
@@ -210,6 +232,15 @@ maps `pw_errs::Error::http_status` to an HTTP status with a plain-text body.
 - **Pathways routes are gated by state presence; non-disclosure on reads.** `/auth/v1/pathways` exists
   only when an orchestrator is wired into `AuthState`; a non-owner `GET` returns a generic
   `AccessDenied` so a Pathway's existence is never leaked.
+- **Shared cluster checker for live RBAC; app enforcement is opt-in.** `checker` is the same
+  `DynamicChecker` the orchestrator holds, so console role edits affect both auth (app) and Pathway
+  decisions live without a restart. App enforcement at `issue_tls_app` is gated behind
+  `enforce_app_rbac` (default off) so existing deployments keep their prior behavior until an operator
+  opts in.
+- **Runtime group bindings overlay static config.** `merge_group_roles` overlays console-persisted
+  `/group_bindings/<group>` bindings on top of the static `group_role_bindings`, so an admin can
+  re-map a group → roles at runtime and have it apply at the next issuance, while config still seeds
+  the defaults.
 - **Silent TTL capping.** Over-cap requests succeed but are clamped, so clients need not know exact
   caps yet cannot exceed policy.
 - **Admin gating via cert role.** Locks, CA rotation, audit search, and WebAuthn credential storage
@@ -224,8 +255,9 @@ maps `pw_errs::Error::http_status` to an HTTP status with a plain-text body.
   target/user is denied new credentials immediately.
 
 ## Dependencies
-Internal pw-* crates: `pw-errs`, `pw-backend`, `pw-ca`, `pw-identity`, `pw-rbac` (declared
-dependency; role/group logic at issuance is via `pw-scim`), `pw-join`, `pw-locks`, `pw-inventory`,
+Internal pw-* crates: `pw-errs`, `pw-backend`, `pw-ca`, `pw-identity`, `pw-rbac` (the shared
+`Checker`/`DynamicChecker` used for live app-access enforcement at `issue_tls_app`; group→role
+resolution at issuance is via `pw-scim`), `pw-join`, `pw-locks`, `pw-inventory`,
 `pw-audit`, `pw-websession`, `pw-webauthn`, `pw-scim`, `pw-pathways-svc` (the `Orchestrator` plus its
 `CreateReq`/`Pathway` DTOs reused by the Pathways handlers).
 External: `axum` 0.7 (router/handlers), `tokio` (async runtime, TCP listener), `serde`/`serde_json`
@@ -244,6 +276,12 @@ outside the permitted set); app issuance requires an impersonated cert and embed
 rejects a bot cert; WebAuthn store/query with admin gating; web-session group-role merge and
 issue/get/revoke; login-token create/fulfill/consume; admin-only lock create/delete and non-admin
 rejection; admin CA rotation; admin audit search; and bot-record self-read enforcement.
+
+A dedicated fixture, `build_with_app_rbac`, wires `enforce_app_rbac: true` with a real
+`BackendRoleStore` and its `checker()`. `app_access_reflects_store_role_edits_live` proves the live
+path: with no allow rule for the caller's role `issue_tls/app` is 403; granting an `App` read rule
+through the shared store flips the next issuance to 200; deleting the role denies again — all without
+a restart (specs/admin-console-completion R11).
 
 Pathways coverage uses a second fixture, `build_with_pathways`, that wires an `Orchestrator` over an
 in-memory VM `BackendRegistry` (a `MockBackend`), an owner-scoped `pathway-user` RBAC role, a

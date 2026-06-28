@@ -85,6 +85,18 @@ impl HostEntry {
                labels: BTreeMap<String, String>, capacity: u32) -> Self;
 }
 
+/// Read-only snapshot of one registered host agent, for the admin console
+/// (no live tunnel handle; secret-free — specs/admin-web-ui; Requirement 4.1, 16.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub host_id: String,
+    pub caps: Capabilities,
+    pub labels: BTreeMap<String, String>,
+    pub capacity: u32,
+    pub in_use: u32,
+    pub unbounded: bool,                // true when capacity == 0
+}
+
 #[derive(Default)]
 pub struct HostRegistry { /* RwLock<BTreeMap<String, HostEntry>> */ }
 impl HostRegistry {
@@ -92,6 +104,7 @@ impl HostRegistry {
     pub async fn register(&self, host_id: impl Into<String>, entry: HostEntry);
     pub async fn remove(&self, host_id: &str);
     pub async fn handle(&self, host_id: &str) -> Result<Arc<HostHandle>>;
+    pub async fn list(&self) -> Vec<HostInfo>;                        // secret-free snapshot for the admin console
     pub async fn len(&self) -> usize;
     pub async fn is_empty(&self) -> bool;
     pub async fn select(&self, required: &BTreeMap<String, String>)   // label-superset + reserve a slot
@@ -169,6 +182,13 @@ available")` — fail-closed (Requirement 5.5). `release` does a saturating
 `fetch_update(|v| v.saturating_sub(1))`; a missing host is a no-op. The
 caller (`RemoteBackend`) owns the reserve/release lifecycle: a slot is reserved at
 `select` time and released on provision failure or at teardown.
+
+`list()` projects every registered `HostEntry` into a secret-free `HostInfo` for
+the admin console (Requirement 4.1): `host_id`, advertised `caps`/`labels`/
+`capacity`, the live `in_use` reservation counter (`load(SeqCst)`), and
+`unbounded = (capacity == 0)`. The backing `BTreeMap` yields hosts already sorted
+by id, and **no tunnel handle is exposed** — the console sees fleet utilization
+without any capability to drive a host.
 
 ### remote.rs — control side (`RemoteBackend`)
 
@@ -296,6 +316,13 @@ CONTROL PLANE (SSH client)                         HOST AGENT (SSH server)
   single-tenant host trivial.
 - **Fail-closed selection.** If no host's labels/capacity qualify, `select` errors
   rather than placing the Pathway somewhere ineligible (Requirement 5.5).
+- **Secret-free console snapshot (`HostInfo`/`list`).** The registry value
+  (`HostEntry`) holds a live control-tunnel `Handle` — a capability to drive the
+  host. To let the admin console enumerate the fleet's capacity/labels/utilization
+  without leaking that handle, `list()` returns a projected `HostInfo` carrying only
+  inert, displayable data (`unbounded` precomputed from `capacity == 0` so the UI
+  need not special-case zero). The registry stays the single source of truth; the
+  console reads a copy.
 - **Dropped host → `Failed`, destroy idempotent.** A disconnected host can't be
   reached, so its runtimes report `Failed` (driving reconcile) and `destroy`
   succeeds as a no-op (the runtime is already gone). This avoids wedging teardown
@@ -325,6 +352,11 @@ CONTROL PLANE (SSH client)                         HOST AGENT (SSH server)
 - `select_fails_closed_when_empty` — empty registry: `select` and `handle` error.
 - `reserve_enforces_capacity` — CAS capacity enforcement, saturating release frees
   a slot, `capacity == 0` is unbounded.
+- `list_reports_capacity_and_utilization` — `list()` returns hosts sorted by id,
+  each with its `capacity`, live `in_use` (a prior `select` reservation is
+  observable), `labels`, and `unbounded` (true for the `capacity == 0` host).
+- `list_omits_removed_hosts` / `list_is_empty_when_no_hosts` — `remove` drops a
+  host from the snapshot, and an empty registry lists nothing.
 
 `lib.rs` integration tests spin up a real in-process host agent over a
 `tokio::io::duplex` pipe (`wired_registry`): `HostAgentServer::serve` on one end, a

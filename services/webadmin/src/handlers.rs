@@ -106,14 +106,24 @@ pub struct Overview {
     pub hosts: usize,
     pub pathways: std::collections::BTreeMap<String, usize>,
     pub connectors: usize,
-    pub auth_healthy: bool,
-    pub proxy_healthy: bool,
+    /// `None` = unknown (health probe errored); surfaced explicitly, never coerced to healthy.
+    pub auth_healthy: Option<bool>,
+    pub proxy_healthy: Option<bool>,
+    pub health_details: Vec<String>,
 }
 
 /// Build the current metrics snapshot from live structures (shared by `/overview`, `/metrics`, and
 /// the debug `/metrics` source) so every surface is consistent (Requirement 12.3).
 pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
-    let relays = state.relays.list().len();
+    let relay_kinds: Vec<String> = state
+        .relays
+        .list()
+        .into_iter()
+        .map(|r| match r.kind {
+            pw_tunnel::RelayKind::ClusterNode => "cluster_node".to_string(),
+            pw_tunnel::RelayKind::Pathway => "pathway".to_string(),
+        })
+        .collect();
     let hosts = state.hosts.list().await;
     let host_utils: Vec<HostUtil> = hosts
         .iter()
@@ -122,35 +132,39 @@ pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
             capacity: h.capacity,
         })
         .collect();
-    let statuses: Vec<String> = match &state.pathways {
+    let pathways: Vec<pw_metrics::PathwayMetric> = match &state.pathways {
         Some(orch) => orch
             .list_all()
             .await
             .unwrap_or_default()
             .iter()
-            .map(|p| status_str(p.status).to_string())
+            .map(|p| pw_metrics::PathwayMetric {
+                status: status_str(p.status).to_string(),
+                backend: p.backend.clone(),
+            })
             .collect(),
         None => Vec::new(),
     };
     MetricsSnapshot::assemble(
         &state.metrics,
-        relays,
+        &relay_kinds,
         &host_utils,
-        &statuses,
+        &pathways,
         state.connectors.len(),
     )
 }
 
 pub async fn overview(State(state): State<Arc<AdminState>>) -> Json<Overview> {
     let snap = build_snapshot(&state).await;
+    let health = state.health.report().await;
     Json(Overview {
         relays: snap.relays_connected,
         hosts: snap.hosts_connected,
         pathways: snap.pathways_by_status,
         connectors: snap.connectors_configured,
-        // No health source is wired into the admin state yet; report healthy.
-        auth_healthy: true,
-        proxy_healthy: true,
+        auth_healthy: health.auth_healthy,
+        proxy_healthy: health.proxy_healthy,
+        health_details: health.details,
     })
 }
 
@@ -405,22 +419,301 @@ pub async fn list_groups(
     ))
 }
 
+/// Validate a SCIM name is safe as a backend key (non-empty, `[A-Za-z0-9_.@-]`).
+fn validate_scim_name(name: &str) -> AdminResult<()> {
+    if name.is_empty() {
+        return Err(AdminError(Error::bad_parameter("name must not be empty")));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+    {
+        return Err(AdminError(Error::bad_parameter(format!(
+            "name '{name}' has invalid characters"
+        ))));
+    }
+    Ok(())
+}
+
+async fn put_json<T: Serialize>(state: &AdminState, key: &str, value: &T) -> AdminResult<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| AdminError(Error::internal(format!("encode {key}: {e}"))))?;
+    state.backend.put(pw_backend::Item::new(key, bytes)).await?;
+    Ok(())
+}
+
+/// Reject creating a record whose key already exists (so create is not a silent overwrite).
+async fn ensure_absent(state: &AdminState, key: &str, what: &str) -> AdminResult<()> {
+    match state.backend.get(key).await {
+        Ok(_) => Err(AdminError(Error::already_exists(format!("{what} already exists")))),
+        Err(Error::NotFound(_)) => Ok(()),
+        Err(e) => Err(AdminError(e)),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateUserReq {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+pub async fn create_user(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<CreateUserReq>,
+) -> AdminResult<Json<Value>> {
+    validate_scim_name(&req.username)?;
+    let key = format!("/scim_users/default/{}", req.username);
+    ensure_absent(&state, &key, &format!("user '{}'", req.username)).await?;
+    let user = pw_scim::ScimUser {
+        name: req.username.clone(),
+        display_name: req.display_name,
+        external_id: String::new(),
+        active: true,
+    };
+    put_json(&state, &key, &user).await?;
+    audit(
+        &state,
+        AuditEvent::new("scim.user.created").with("user", &req.username),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "created", "username": req.username })))
+}
+
+pub async fn delete_user(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> AdminResult<Json<Value>> {
+    state.backend.delete(&format!("/scim_users/default/{name}")).await?;
+    audit(
+        &state,
+        AuditEvent::new("scim.user.deleted").with("user", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted", "username": name })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateGroupReq {
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+pub async fn create_group(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<CreateGroupReq>,
+) -> AdminResult<Json<Value>> {
+    validate_scim_name(&req.name)?;
+    let key = format!("/usergroups/default/{}", req.name);
+    ensure_absent(&state, &key, &format!("group '{}'", req.name)).await?;
+    let group = pw_scim::UserGroup {
+        name: req.name.clone(),
+        display_name: String::new(),
+        external_id: String::new(),
+        members: req.members,
+    };
+    put_json(&state, &key, &group).await?;
+    audit(
+        &state,
+        AuditEvent::new("scim.group.created").with("group", &req.name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "created", "group": req.name })))
+}
+
+pub async fn delete_group(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> AdminResult<Json<Value>> {
+    state.backend.delete(&format!("/usergroups/default/{name}")).await?;
+    audit(
+        &state,
+        AuditEvent::new("scim.group.deleted").with("group", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted", "group": name })))
+}
+
+#[derive(Deserialize)]
+pub struct BindingReq {
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Set the roles a group grants its members. Persisted to `/group_bindings/<group>` where the auth
+/// service reads it live at cert issuance (Requirement 10).
+pub async fn put_group_binding(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    Json(req): Json<BindingReq>,
+) -> AdminResult<Json<Value>> {
+    validate_scim_name(&name)?;
+    // Warn (don't reject) when a bound role isn't defined, so a typo is visible to the admin.
+    let mut unknown = Vec::new();
+    for role in &req.roles {
+        if state.roles.get(role).await?.is_none() {
+            unknown.push(role.clone());
+        }
+    }
+    put_json(&state, &format!("/group_bindings/{name}"), &req.roles).await?;
+    audit(
+        &state,
+        AuditEvent::new("scim.group.binding").with("group", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "status": "bound",
+        "group": name,
+        "roles": req.roles,
+        "unknown_roles": unknown,
+    })))
+}
+
+// --- local web users (console login accounts) ------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct CreateWebUser {
+    pub username: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateWebUser {
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+pub async fn list_webusers(
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<pw_webuser::WebUserView>>> {
+    Ok(Json(state.web_users.list().await?))
+}
+
+pub async fn create_webuser(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<CreateWebUser>,
+) -> AdminResult<Json<Value>> {
+    if state.web_users.exists(&req.username).await? {
+        return Err(AdminError(Error::already_exists(format!(
+            "web user '{}' already exists",
+            req.username
+        ))));
+    }
+    state.web_users.put(&req.username, req.roles, &req.password).await?;
+    audit(
+        &state,
+        AuditEvent::new("webuser.created").with("user", &req.username),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "created", "username": req.username })))
+}
+
+pub async fn update_webuser(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateWebUser>,
+) -> AdminResult<Json<Value>> {
+    if !state.web_users.exists(&name).await? {
+        return Err(AdminError(Error::not_found(format!("web user '{name}'"))));
+    }
+    if let Some(roles) = req.roles {
+        state.web_users.set_roles(&name, roles).await?;
+    }
+    if let Some(password) = req.password {
+        state.web_users.set_password(&name, &password).await?;
+    }
+    audit(
+        &state,
+        AuditEvent::new("webuser.updated").with("user", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "updated", "username": name })))
+}
+
+pub async fn delete_webuser(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> AdminResult<Json<Value>> {
+    state.web_users.delete(&name).await?;
+    // Revoke any live sessions for the deleted user so access ends immediately.
+    let _ = state.sessions.revoke_all(&name).await;
+    audit(
+        &state,
+        AuditEvent::new("webuser.deleted").with("user", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted", "username": name })))
+}
+
 // --- config ----------------------------------------------------------------------------------
 
 #[derive(Serialize)]
 pub struct ConfigView {
     pub effective: Value,
     pub runtime_mutable_paths: Vec<String>,
+    /// Per-field annotation: each present leaf field path → whether it is runtime-mutable.
+    pub mutability: std::collections::BTreeMap<String, bool>,
     pub pending_restart: Vec<String>,
 }
 
+/// Collect the dotted leaf-field paths of a JSON object (used to annotate per-field mutability).
+fn leaf_paths(value: &Value, prefix: &str, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                leaf_paths(v, &path, out);
+            }
+        }
+        // Arrays and scalars are leaves at `prefix`.
+        _ if !prefix.is_empty() => out.push(prefix.to_string()),
+        _ => {}
+    }
+}
+
 pub async fn get_config(State(state): State<Arc<AdminState>>) -> AdminResult<Json<ConfigView>> {
+    let effective = state.config.redacted_value()?;
+    let mut paths = Vec::new();
+    leaf_paths(&effective, "", &mut paths);
+    let mutability = paths
+        .into_iter()
+        .map(|p| {
+            let mutable = pw_config::is_runtime_mutable(&p);
+            (p, mutable)
+        })
+        .collect();
     Ok(Json(ConfigView {
-        effective: state.config.redacted_value()?,
+        effective,
         runtime_mutable_paths: pw_config::RUNTIME_MUTABLE_PATHS
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        mutability,
         pending_restart: state.config.pending_paths().await?,
     }))
 }
@@ -465,6 +758,27 @@ pub async fn audit_search(
 }
 
 // --- locks -----------------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct LockDto {
+    pub target: String,
+    pub reason: String,
+    pub expires_at_unix: Option<u64>,
+}
+
+pub async fn list_locks(State(state): State<Arc<AdminState>>) -> AdminResult<Json<Vec<LockDto>>> {
+    let locks = state.locks.list().await?;
+    Ok(Json(
+        locks
+            .into_iter()
+            .map(|l| LockDto {
+                target: l.target,
+                reason: l.reason,
+                expires_at_unix: l.expires_at.map(unix),
+            })
+            .collect(),
+    ))
+}
 
 #[derive(Deserialize)]
 pub struct LockReq {

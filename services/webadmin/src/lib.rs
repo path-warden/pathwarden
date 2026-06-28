@@ -12,7 +12,10 @@ mod assets;
 mod auth;
 mod error;
 mod handlers;
+mod health;
+mod sso;
 mod state;
+mod web;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +25,10 @@ pub use assets::{console_router, CONSOLE_PREFIX};
 pub use auth::{Caller, CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
 pub use error::{AdminError, AdminResult};
 pub use handlers::AdminMetricsSource;
+pub use health::{BackendHealth, HealthReport, HealthSource};
+pub use sso::{build_connectors, LoginStateStore, OidcConnector};
 pub use state::{AdminState, ConnectorInfo};
+pub use web::{web_app, WebState};
 
 use axum::extract::Request;
 use axum::middleware::{from_fn, from_fn_with_state, Next};
@@ -51,11 +57,21 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/roles/:name", put(handlers::update_role))
         .route("/admin/v1/roles/:name", delete(handlers::delete_role))
         .route("/admin/v1/users", get(handlers::list_users))
+        .route("/admin/v1/users", post(handlers::create_user))
+        .route("/admin/v1/users/:name", delete(handlers::delete_user))
         .route("/admin/v1/groups", get(handlers::list_groups))
+        .route("/admin/v1/groups", post(handlers::create_group))
+        .route("/admin/v1/groups/:name", delete(handlers::delete_group))
+        .route("/admin/v1/groups/:name/binding", put(handlers::put_group_binding))
+        .route("/admin/v1/webusers", get(handlers::list_webusers))
+        .route("/admin/v1/webusers", post(handlers::create_webuser))
+        .route("/admin/v1/webusers/:name", put(handlers::update_webuser))
+        .route("/admin/v1/webusers/:name", delete(handlers::delete_webuser))
         .route("/admin/v1/config", get(handlers::get_config))
         .route("/admin/v1/config", put(handlers::put_config))
         .route("/admin/v1/metrics", get(handlers::metrics))
         .route("/admin/v1/audit", get(handlers::audit_search))
+        .route("/admin/v1/locks", get(handlers::list_locks))
         .route("/admin/v1/locks", post(handlers::create_lock))
         .route("/admin/v1/locks/:target", delete(handlers::delete_lock))
         .layer(from_fn_with_state(state.clone(), auth::require_admin))

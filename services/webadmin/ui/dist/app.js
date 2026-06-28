@@ -1,20 +1,14 @@
 // pathwarden admin console.
 //
-// Authored as a small vanilla-JS SPA (the form Svelte compiles to) so the embedded payload stays
-// tiny and the single-binary deploy needs no runtime framework. Talks exclusively to /admin/v1/*.
-// The `ui/src` Svelte sources compile to this `ui/dist` bundle; this hand-written bundle is the
-// committed artifact embedded by rust-embed so `cargo build` never needs Node.
+// Hand-authored vanilla-JS SPA (the form Svelte compiles to) so the embedded payload stays tiny and
+// the single-binary deploy needs no runtime framework. `ui/dist` is the canonical source. Pure
+// helpers live in util.js (unit-tested); this file is the DOM/fetch app. Talks only to /admin/v1/*.
+
+import { cookie, buildHeaders, currentRoute, tsfmt } from "/web/admin/util.js";
 
 const API = "/admin/v1";
 
 // --- CSRF + fetch helpers --------------------------------------------------------------------
-
-function cookie(name) {
-  return document.cookie
-    .split(";")
-    .map((c) => c.trim().split("="))
-    .find(([k]) => k === name)?.[1];
-}
 
 // Session guard error used to bail rendering and show the login / no-access screens.
 class AuthError extends Error {
@@ -25,9 +19,7 @@ class AuthError extends Error {
 }
 
 async function api(method, path, body) {
-  const headers = {};
-  if (body !== undefined) headers["content-type"] = "application/json";
-  if (method !== "GET") headers["x-csrf-token"] = cookie("csrf") || "";
+  const headers = buildHeaders(method, body !== undefined, cookie("csrf", document.cookie));
   const resp = await fetch(API + path, {
     method,
     headers,
@@ -73,11 +65,6 @@ function badge(text, cls) {
   return el("span", { class: "badge " + (cls || text || "").toLowerCase() }, text);
 }
 
-function tsfmt(unix) {
-  if (!unix) return "—";
-  return new Date(unix * 1000).toISOString().replace("T", " ").slice(0, 19);
-}
-
 // --- views -----------------------------------------------------------------------------------
 
 const views = {
@@ -95,9 +82,27 @@ const views = {
         el("div", { class: "row" }, ...byStatus.map(([s, n]) => badge(`${s}: ${n}`, s))),
       );
     }
+    // Richer breakdowns from the metrics snapshot.
+    const m = await api("GET", "/metrics");
+    const byBackend = Object.entries(m.pathways_by_backend || {});
+    if (byBackend.length) {
+      main.append(
+        el("h3", {}, "Pathways by backend"),
+        el("div", { class: "row" }, ...byBackend.map(([b, n]) => badge(`${b}: ${n}`))),
+      );
+    }
+    const byKind = Object.entries(m.relays_by_kind || {});
+    if (byKind.length) {
+      main.append(
+        el("h3", {}, "Relays by kind"),
+        el("div", { class: "row" }, ...byKind.map(([k, n]) => badge(`${k}: ${n}`))),
+      );
+    }
+    const hstate = (v) => (v === null || v === undefined ? "unknown" : v ? "healthy" : "degraded");
     main.append(
-      el("p", { class: "muted" }, `auth: ${o.auth_healthy ? "healthy" : "degraded"} · proxy: ${o.proxy_healthy ? "healthy" : "degraded"}`),
+      el("p", { class: "muted" }, `auth: ${hstate(o.auth_healthy)} · proxy: ${hstate(o.proxy_healthy)}`),
     );
+    for (const d of o.health_details || []) main.append(el("p", { class: "error" }, d));
   },
 
   async relays(main) {
@@ -196,12 +201,102 @@ const views = {
 
   async users(main) {
     const [users, groups] = await Promise.all([api("GET", "/users"), api("GET", "/groups")]);
-    main.append(
-      el("h2", {}, "Users"),
-      table(["User"], users.map((u) => [JSON.stringify(u.userName || u.name || u)])),
-      el("h2", {}, "Groups"),
-      table(["Group"], groups.map((g) => [JSON.stringify(g.displayName || g.name || g)])),
-    );
+    const del = (path) => async () => {
+      try { await api("DELETE", path); render(); } catch (e) { alert(e.message); }
+    };
+    main.append(el("h2", {}, "SCIM users"), el("p", { class: "muted" }, "Provisioned identities (distinct from local web users)."));
+    main.append(el("div", { class: "row" }, el("button", {
+      onclick: async () => {
+        const username = prompt("New SCIM user name:");
+        if (!username) return;
+        try { await api("POST", "/users", { username, display_name: "" }); render(); } catch (e) { alert(e.message); }
+      },
+    }, "+ New user")));
+    main.append(table(["User", ""], users.map((u) => [
+      u.userName || u.name,
+      el("button", { class: "danger", onclick: del(`/users/${encodeURIComponent(u.userName || u.name)}`) }, "Delete"),
+    ])));
+    main.append(el("h2", {}, "Groups"));
+    main.append(el("div", { class: "row" }, el("button", {
+      onclick: async () => {
+        const name = prompt("New group name:");
+        if (!name) return;
+        try { await api("POST", "/groups", { name, members: [] }); render(); } catch (e) { alert(e.message); }
+      },
+    }, "+ New group")));
+    main.append(table(["Group", "Members", "Binding", ""], groups.map((g) => [
+      g.name,
+      (g.members || []).join(", ") || "—",
+      el("button", {
+        class: "ghost",
+        onclick: async () => {
+          const raw = prompt(`Roles granted to members of '${g.name}' (comma-separated):`);
+          if (raw === null) return;
+          const roles = raw.split(",").map((r) => r.trim()).filter(Boolean);
+          try { await api("PUT", `/groups/${encodeURIComponent(g.name)}/binding`, { roles }); alert("binding updated"); } catch (e) { alert(e.message); }
+        },
+      }, "Edit binding"),
+      el("button", { class: "danger", onclick: del(`/groups/${encodeURIComponent(g.name)}`) }, "Delete"),
+    ])));
+  },
+
+  async webusers(main) {
+    const us = await api("GET", "/webusers");
+    main.append(el("h2", {}, "Web users"), el("p", { class: "muted" }, "Local console login accounts."));
+    main.append(el("div", { class: "row" }, el("button", {
+      onclick: async () => {
+        const username = prompt("Username:");
+        if (!username) return;
+        const password = prompt("Password:");
+        if (!password) return;
+        const roles = (prompt("Roles (comma-separated):", "admin") || "").split(",").map((r) => r.trim()).filter(Boolean);
+        try { await api("POST", "/webusers", { username, roles, password }); render(); } catch (e) { alert(e.message); }
+      },
+    }, "+ New web user")));
+    main.append(table(["Username", "Roles", ""], us.map((u) => [
+      u.username,
+      (u.roles || []).join(", "),
+      el("span", {},
+        el("button", {
+          class: "ghost",
+          onclick: async () => {
+            const password = prompt(`New password for ${u.username}:`);
+            if (!password) return;
+            try { await api("PUT", `/webusers/${encodeURIComponent(u.username)}`, { password }); alert("password reset"); } catch (e) { alert(e.message); }
+          },
+        }, "Reset password"),
+        " ",
+        el("button", {
+          class: "danger",
+          onclick: async () => {
+            if (!confirm(`Delete web user ${u.username}?`)) return;
+            try { await api("DELETE", `/webusers/${encodeURIComponent(u.username)}`); render(); } catch (e) { alert(e.message); }
+          },
+        }, "Delete")),
+    ])));
+  },
+
+  async locks(main) {
+    const ls = await api("GET", "/locks");
+    main.append(el("h2", {}, "Locks"));
+    main.append(el("div", { class: "row" }, el("button", {
+      onclick: async () => {
+        const target = prompt("Lock target (username/bot):");
+        if (!target) return;
+        const reason = prompt("Reason:", "") || "";
+        try { await api("POST", "/locks", { target, reason }); render(); } catch (e) { alert(e.message); }
+      },
+    }, "+ New lock")));
+    main.append(table(["Target", "Reason", ""], ls.map((l) => [
+      l.target,
+      l.reason || "—",
+      el("button", {
+        class: "danger",
+        onclick: async () => {
+          try { await api("DELETE", `/locks/${encodeURIComponent(l.target)}`); render(); } catch (e) { alert(e.message); }
+        },
+      }, "Unlock"),
+    ])));
   },
 
   async config(main) {
@@ -233,6 +328,14 @@ const views = {
       );
     }
     main.append(mut);
+    // Per-field mutability annotation (which present fields can change at runtime).
+    const mutable = Object.entries(c.mutability || {}).filter(([, v]) => v).map(([k]) => k);
+    if (mutable.length) {
+      main.append(
+        el("h3", {}, "Runtime-mutable fields"),
+        el("div", { class: "row" }, ...mutable.map((p) => badge(p, "editable"))),
+      );
+    }
     main.append(el("h3", {}, "Effective (secrets redacted)"));
     main.append(el("pre", {}, JSON.stringify(c.effective, null, 2)));
   },
@@ -292,17 +395,18 @@ const NAV = [
   ["pathways", "Pathways"],
   ["connectors", "Connectors"],
   ["roles", "Roles"],
-  ["users", "Users"],
+  ["webusers", "Web users"],
+  ["users", "Users / groups"],
   ["config", "Configuration"],
   ["audit", "Audit log"],
+  ["locks", "Locks"],
 ];
 
 let session = null;
 let pollTimer = null;
 
 function current() {
-  const h = location.hash.replace(/^#\/?/, "");
-  return views[h] ? h : "dashboard";
+  return currentRoute(location.hash, Object.keys(views));
 }
 
 async function render() {

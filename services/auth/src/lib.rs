@@ -66,6 +66,12 @@ pub struct AuthState {
     /// The Pathways orchestrator, when the feature is enabled (specs/pathways). `None` disables the
     /// `/auth/v1/pathways` routes.
     pub pathways: Option<Arc<pw_pathways_svc::Orchestrator>>,
+    /// The cluster authorization checker — the same shared `DynamicChecker` the orchestrator uses, so
+    /// console role edits affect auth decisions live (specs/admin-console-completion R11).
+    pub checker: Arc<dyn pw_rbac::Checker>,
+    /// When true, app-scoped cert issuance is gated by `checker.check_app_access`. Off by default so
+    /// existing deployments are unchanged until an operator opts in to RBAC app enforcement.
+    pub enforce_app_rbac: bool,
 }
 
 /// Build the auth API router.
@@ -229,6 +235,8 @@ mod tests {
             caps: TtlCaps::default(),
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: None,
+            checker: Arc::new(pw_rbac::RoleChecker::new(vec![])),
+            enforce_app_rbac: false,
         });
         (state, ca)
     }
@@ -331,6 +339,8 @@ mod tests {
             caps: TtlCaps::default(),
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: Some(orch),
+            checker: Arc::new(pw_rbac::RoleChecker::new(vec![])),
+            enforce_app_rbac: false,
         });
         (state, ca)
     }
@@ -386,6 +396,84 @@ mod tests {
     }
 
     use axum::http::StatusCode;
+
+    /// With RBAC app enforcement on, a role created through the shared store flips the app-access
+    /// decision live — no restart (specs/admin-console-completion R11).
+    async fn build_with_app_rbac() -> (Arc<AuthState>, Arc<CertAuthority>, Arc<pw_rbac::BackendRoleStore>) {
+        let backend = MemoryBackend::new();
+        let ca = Arc::new(
+            CertAuthority::new("test", Encryptor::from_master(b"unit-key").unwrap()).unwrap(),
+        );
+        let store = pw_rbac::BackendRoleStore::new(backend.clone(), vec![]).await.unwrap();
+        let (jwt_priv, jwt_pubs) = ca.jwt_signing_material().unwrap();
+        let web_sessions = Arc::new(
+            pw_websession::Manager::new(backend.clone(), jwt_priv.as_bytes(), &to_byte_vecs(&jwt_pubs), "test")
+                .unwrap(),
+        );
+        let state = Arc::new(AuthState {
+            ca: ca.clone(),
+            validator: Arc::new(TokenValidator::new(vec![], backend.clone())),
+            rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
+            locks: Arc::new(BackendLockStore::new(backend.clone())),
+            registry: Arc::new(BackendRegistry::new(backend.clone())),
+            webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
+            backend,
+            audit: Arc::new(pw_audit::BufferLog::new(256)),
+            web_sessions,
+            group_role_bindings: Default::default(),
+            cluster: "test".into(),
+            caps: TtlCaps::default(),
+            join_cert_ttl: Duration::from_secs(12 * 3600),
+            pathways: None,
+            checker: store.checker(),
+            enforce_app_rbac: true,
+        });
+        (state, ca, store)
+    }
+
+    #[tokio::test]
+    async fn app_access_reflects_store_role_edits_live() {
+        use pw_rbac::{Action, LabelSelector, ResourceKind, Role, RoleStore, Rule};
+        let (state, ca, store) = build_with_app_rbac().await;
+        let auth = bearer(&ca, "alice", vec!["appuser".to_string()], false, None).await;
+        let body = serde_json::json!({ "app_name": "grafana" });
+        let req = || {
+            http::Request::builder()
+                .method("POST")
+                .uri("/auth/v1/issue/tls/app")
+                .header("content-type", "application/json")
+                .header("authorization", auth.clone())
+                .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+
+        // No allow rule for `appuser` → app access denied.
+        let (status, _) = send(&state, req()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Grant App access to `appuser` through the shared store...
+        store
+            .put(Role {
+                name: "appuser".into(),
+                allow: vec![Rule {
+                    resources: vec![ResourceKind::App],
+                    actions: vec![Action::Read],
+                    labels: LabelSelector::default(),
+                }],
+                deny: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // ...and the next issuance is authorized, with no restart.
+        let (status, _) = send(&state, req()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Revoking the role denies again, live.
+        store.delete("appuser").await.unwrap();
+        let (status, _) = send(&state, req()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
 
     #[tokio::test]
     async fn join_with_valid_token_returns_cert_and_roles() {

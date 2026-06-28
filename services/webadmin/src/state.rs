@@ -2,6 +2,7 @@
 //! router. Spans proxy-side state (relays) and auth-side state (orchestrator, audit, sessions, KV)
 //! because both run in one binary (specs/admin-web-ui §Architecture).
 
+use crate::health::HealthSource;
 use pw_audit::Log;
 use pw_backend::Backend;
 use pw_config::ConfigHandle;
@@ -42,5 +43,9 @@ pub struct AdminState {
     pub audit: Arc<dyn Log>,
     pub backend: Arc<dyn Backend>,
     pub locks: Arc<dyn LockStore>,
+    /// Local web-user store for console login + management (specs/admin-console-completion).
+    pub web_users: Arc<pw_webuser::WebUserStore>,
+    /// Live service-health source for the dashboard overview (Requirement 8).
+    pub health: Arc<dyn HealthSource>,
     pub cluster: String,
 }
