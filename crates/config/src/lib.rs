@@ -19,7 +19,9 @@ use serde_yaml::Value;
 use std::path::Path;
 
 mod handle;
-pub use handle::{ApplyOutcome, ConfigHandle, ConfigPatch, RUNTIME_MUTABLE_PATHS};
+pub use handle::{
+    is_runtime_mutable, ApplyOutcome, ConfigHandle, ConfigPatch, RUNTIME_MUTABLE_PATHS,
+};
 
 /// Top-level configuration document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -43,6 +45,61 @@ pub struct Root {
     pub debug: Option<DebugConfig>,
     #[serde(default)]
     pub pathways: Option<PathwaysConfig>,
+    #[serde(default)]
+    pub sso: Option<SsoConfig>,
+}
+
+/// Optional OIDC SSO federation (specs/admin-console-completion; Requirement 14). Absent → no SSO.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SsoConfig {
+    #[serde(default)]
+    pub connectors: Vec<SsoConnectorConfig>,
+}
+
+fn default_scopes() -> String {
+    "openid email profile groups".to_string()
+}
+fn default_username_claim() -> String {
+    "sub".to_string()
+}
+fn default_claim_key() -> String {
+    "groups".to_string()
+}
+
+/// One configured OIDC connector. Endpoints are discovered from `issuer` when not given explicitly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SsoConnectorConfig {
+    pub name: String,
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    #[serde(default = "default_scopes")]
+    pub scopes: String,
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+    #[serde(default = "default_claim_key")]
+    pub claim_key: String,
+    #[serde(default)]
+    pub claim_mappings: Vec<ClaimMappingConfig>,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+}
+
+/// Maps an IdP claim value to cluster roles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimMappingConfig {
+    pub claim: String,
+    pub value: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

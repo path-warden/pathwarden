@@ -1880,6 +1880,7 @@ dependencies = [
  "pw-webadmin",
  "pw-webauthn",
  "pw-websession",
+ "pw-webuser",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2502,7 +2503,6 @@ dependencies = [
  "pw-identity",
  "pw-mux",
  "pw-pathways-remote",
- "pw-sso",
  "pw-tunnel",
  "rcgen",
  "rustls",
@@ -2630,12 +2630,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "hex",
  "http",
  "pw-audit",
  "pw-backend",
  "pw-config",
  "pw-errs",
  "pw-identity",
+ "pw-join",
  "pw-locks",
  "pw-metrics",
  "pw-pathways",
@@ -2643,8 +2645,11 @@ dependencies = [
  "pw-pathways-svc",
  "pw-rbac",
  "pw-scim",
+ "pw-sso",
  "pw-tunnel",
  "pw-websession",
+ "pw-webuser",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",
@@ -2680,6 +2685,20 @@ dependencies = [
  "pw-errs",
  "pw-identity",
  "rcgen",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "pw-webuser"
+version = "0.1.0"
+dependencies = [
+ "bcrypt",
+ "hex",
+ "pw-backend",
+ "pw-errs",
  "ring",
  "serde",
  "serde_json",

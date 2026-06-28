@@ -417,6 +417,18 @@ pub async fn issue_tls_app(
     }
     state.locks.check(&id.identity.username).await?;
 
+    // Optional cluster-wide RBAC: when enabled, app access is decided by the shared dynamic checker,
+    // so a role edited in the admin console takes effect here live (Requirement 11).
+    if state.enforce_app_rbac {
+        state.checker.check_app_access(
+            &id.identity,
+            &pw_rbac::App {
+                name: req.app_name.clone(),
+                labels: Default::default(),
+            },
+        )?;
+    }
+
     let session_id = if req.session_id.is_empty() {
         random_id()
     } else {
@@ -874,7 +886,23 @@ async fn merge_group_roles(state: &AuthState, username: &str, base_roles: Vec<St
         .iter()
         .filter_map(|i| serde_json::from_slice(&i.value).ok())
         .collect();
-    let group_roles = pw_scim::resolve_group_roles(&groups, username, &state.group_role_bindings);
+    // Static config bindings, overlaid with any runtime bindings the admin console has persisted at
+    // `/group_bindings/<group>`, so console edits take effect live (specs/admin-console-completion R10).
+    let mut bindings = state.group_role_bindings.clone();
+    if let Ok(binding_items) = state
+        .backend
+        .get_range("/group_bindings/", "/group_bindings0", 0)
+        .await
+    {
+        for item in binding_items {
+            if let Some(group) = item.key.strip_prefix("/group_bindings/") {
+                if let Ok(roles) = serde_json::from_slice::<Vec<String>>(&item.value) {
+                    bindings.insert(group.to_string(), roles);
+                }
+            }
+        }
+    }
+    let group_roles = pw_scim::resolve_group_roles(&groups, username, &bindings);
     pw_scim::merge_roles(&base_roles, &group_roles)
 }
 

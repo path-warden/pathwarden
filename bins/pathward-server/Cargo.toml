@@ -32,6 +32,7 @@ pw-pathways-qemu = { path = "../../crates/pathways-qemu" }
 pw-pathways-kata = { path = "../../crates/pathways-kata" }
 pw-rbac = { path = "../../crates/rbac" }
 pw-metrics = { path = "../../crates/metrics" }
+pw-webuser = { path = "../../crates/webuser" }
 pw-webadmin = { path = "../../services/webadmin" }
 pw-debug = { path = "../../services/debug" }
 pw-supervisor = { path = "../../services/supervisor" }

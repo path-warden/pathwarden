@@ -17,6 +17,9 @@ moment a lock appears.
   - `async fn create(&self, lock: Lock) -> Result<()>`
   - `async fn delete(&self, target: &str) -> Result<()>`
   - `async fn watch(&self, principal: &str) -> Result<Box<dyn Watcher>>`
+  - `async fn list(&self) -> Result<Vec<Lock>>` — all currently-active locks
+    (specs/admin-console-completion; Requirement 9), used by the admin console to enumerate
+    revocations.
 - `pub struct BackendLockStore` with `pub fn new(backend: Arc<dyn Backend>) -> Self`.
 
 ## Architecture & Implementation
@@ -42,6 +45,11 @@ propagate.
 
 `watch`: delegates to `backend.watch(lock_key(principal))`, returning the backend's `Box<dyn Watcher>`.
 Callers loop on `Watcher::next()` and tear down sessions when a `Put` arrives for the principal.
+
+`list`: range-scans every key under `LOCK_PREFIX` (`lock_range` computes the half-open `[start, end)`
+covering all lock keys), JSON-decodes each item into a `Lock` (decode failure → `Error::internal`),
+and **filters out expired locks** with `is_active(now)` so the caller sees only locks still in effect.
+The admin console uses this to enumerate active revocations.
 
 Active vs. expired: `is_active` treats a lock with no `expires_at` as permanently active; with an
 `expires_at` it is active only while `now < expires_at`. Expiry is enforced both by the backend TTL
@@ -69,5 +77,6 @@ expired record still reads as unlocked.
 Inline tests over `MemoryBackend`: an unlocked principal passes; a locked principal is denied with
 `AccessDenied`; deleting a lock restores access; an expired lock reads as inactive (put directly to
 avoid the backend TTL sweep, then asserted `Ok`); `watch` observes a lock creation as an `Event::Put`.
-A `FailingBackend` whose every operation returns `Unavailable` proves `check` fails closed with a 503
-(`Error::Unavailable`) rather than allowing access.
+`list_returns_active_locks` confirms `list` enumerates both created locks and drops a target after it
+is deleted. A `FailingBackend` whose every operation returns `Unavailable` proves `check` fails closed
+with a 503 (`Error::Unavailable`) rather than allowing access.

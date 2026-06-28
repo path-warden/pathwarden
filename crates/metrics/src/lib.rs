@@ -64,6 +64,13 @@ pub struct HostUtil {
     pub capacity: u32,
 }
 
+/// One live Pathway's metric dimensions (status + backend), for the snapshot breakdowns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathwayMetric {
+    pub status: String,
+    pub backend: String,
+}
+
 /// A point-in-time view of cluster metrics for the admin console.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
@@ -73,6 +80,10 @@ pub struct MetricsSnapshot {
     pub host_capacity_total: u32,
     /// Live Pathway counts keyed by status string (e.g. `ready`, `pending`).
     pub pathways_by_status: BTreeMap<String, usize>,
+    /// Live Pathway counts keyed by backend name (e.g. `mock`, `firecracker`, `remote`).
+    pub pathways_by_backend: BTreeMap<String, usize>,
+    /// Connected relay counts keyed by kind (`cluster_node`, `pathway`).
+    pub relays_by_kind: BTreeMap<String, usize>,
     pub connectors_configured: usize,
     pub auth_certs_issued: u64,
     pub auth_failures: u64,
@@ -81,26 +92,35 @@ pub struct MetricsSnapshot {
 
 impl MetricsSnapshot {
     /// Assemble a snapshot from the cumulative counters plus primitives extracted from the live
-    /// structures. `pathway_statuses` is one status string per live Pathway.
+    /// structures: one [`PathwayMetric`] per live Pathway, one kind string per connected relay, and
+    /// per-host utilization.
     pub fn assemble(
         m: &Metrics,
-        relays_connected: usize,
+        relay_kinds: &[String],
         hosts: &[HostUtil],
-        pathway_statuses: &[String],
+        pathways: &[PathwayMetric],
         connectors_configured: usize,
     ) -> Self {
         let host_capacity_in_use = hosts.iter().map(|h| h.in_use).sum();
         let host_capacity_total = hosts.iter().map(|h| h.capacity).sum();
         let mut pathways_by_status: BTreeMap<String, usize> = BTreeMap::new();
-        for s in pathway_statuses {
-            *pathways_by_status.entry(s.clone()).or_insert(0) += 1;
+        let mut pathways_by_backend: BTreeMap<String, usize> = BTreeMap::new();
+        for p in pathways {
+            *pathways_by_status.entry(p.status.clone()).or_insert(0) += 1;
+            *pathways_by_backend.entry(p.backend.clone()).or_insert(0) += 1;
+        }
+        let mut relays_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+        for k in relay_kinds {
+            *relays_by_kind.entry(k.clone()).or_insert(0) += 1;
         }
         MetricsSnapshot {
-            relays_connected,
+            relays_connected: relay_kinds.len(),
             hosts_connected: hosts.len(),
             host_capacity_in_use,
             host_capacity_total,
             pathways_by_status,
+            pathways_by_backend,
+            relays_by_kind,
             connectors_configured,
             auth_certs_issued: m.certs_issued(),
             auth_failures: m.auth_failures(),
@@ -126,6 +146,16 @@ impl MetricsSnapshot {
         out.push_str("# HELP pathwarden_pathways Live Pathways by status\n# TYPE pathwarden_pathways gauge\n");
         for (status, count) in &self.pathways_by_status {
             out.push_str(&format!("pathwarden_pathways{{status=\"{status}\"}} {count}\n"));
+        }
+        // Per-backend Pathway gauges.
+        out.push_str("# HELP pathwarden_pathways_backend Live Pathways by backend\n# TYPE pathwarden_pathways_backend gauge\n");
+        for (backend, count) in &self.pathways_by_backend {
+            out.push_str(&format!("pathwarden_pathways_backend{{backend=\"{backend}\"}} {count}\n"));
+        }
+        // Per-kind relay gauges.
+        out.push_str("# HELP pathwarden_relays Connected relays by kind\n# TYPE pathwarden_relays gauge\n");
+        for (kind, count) in &self.relays_by_kind {
+            out.push_str(&format!("pathwarden_relays{{kind=\"{kind}\"}} {count}\n"));
         }
         counter(&mut out, "pathwarden_auth_certs_issued", "Certificates issued", self.auth_certs_issued);
         counter(&mut out, "pathwarden_auth_failures", "Authentication failures", self.auth_failures);
@@ -160,6 +190,13 @@ mod tests {
         assert_eq!(m.pathways_created(), 1);
     }
 
+    fn pw(status: &str, backend: &str) -> PathwayMetric {
+        PathwayMetric {
+            status: status.to_string(),
+            backend: backend.to_string(),
+        }
+    }
+
     #[test]
     fn assemble_derives_gauges_consistently() {
         let m = Metrics::new();
@@ -168,39 +205,48 @@ mod tests {
             HostUtil { in_use: 1, capacity: 4 },
             HostUtil { in_use: 2, capacity: 0 }, // unbounded contributes 0 to total
         ];
-        let statuses = vec![
-            "ready".to_string(),
-            "ready".to_string(),
-            "pending".to_string(),
+        let relays = vec![
+            "cluster_node".to_string(),
+            "cluster_node".to_string(),
+            "pathway".to_string(),
         ];
-        let snap = MetricsSnapshot::assemble(&m, 3, &hosts, &statuses, 2);
+        let pathways = vec![pw("ready", "mock"), pw("ready", "firecracker"), pw("pending", "mock")];
+        let snap = MetricsSnapshot::assemble(&m, &relays, &hosts, &pathways, 2);
 
         assert_eq!(snap.relays_connected, 3);
+        assert_eq!(snap.relays_by_kind.get("cluster_node"), Some(&2));
+        assert_eq!(snap.relays_by_kind.get("pathway"), Some(&1));
         assert_eq!(snap.hosts_connected, 2);
         assert_eq!(snap.host_capacity_in_use, 3); // 1 + 2
         assert_eq!(snap.host_capacity_total, 4); // 4 + 0
         assert_eq!(snap.pathways_by_status.get("ready"), Some(&2));
         assert_eq!(snap.pathways_by_status.get("pending"), Some(&1));
+        assert_eq!(snap.pathways_by_backend.get("mock"), Some(&2));
+        assert_eq!(snap.pathways_by_backend.get("firecracker"), Some(&1));
         assert_eq!(snap.connectors_configured, 2);
         assert_eq!(snap.auth_certs_issued, 1);
     }
 
     #[test]
     fn empty_snapshot_has_zero_gauges() {
-        let snap = MetricsSnapshot::assemble(&Metrics::new(), 0, &[], &[], 0);
+        let snap = MetricsSnapshot::assemble(&Metrics::new(), &[], &[], &[], 0);
         assert_eq!(snap.relays_connected, 0);
         assert_eq!(snap.host_capacity_total, 0);
         assert!(snap.pathways_by_status.is_empty());
+        assert!(snap.pathways_by_backend.is_empty());
     }
 
     #[test]
     fn prometheus_text_includes_metrics() {
         let hosts = [HostUtil { in_use: 1, capacity: 4 }];
-        let statuses = vec!["ready".to_string()];
-        let snap = MetricsSnapshot::assemble(&Metrics::new(), 5, &hosts, &statuses, 1);
+        let relays = vec!["cluster_node".to_string(); 5];
+        let pathways = vec![pw("ready", "mock")];
+        let snap = MetricsSnapshot::assemble(&Metrics::new(), &relays, &hosts, &pathways, 1);
         let text = snap.to_prometheus();
         assert!(text.contains("pathwarden_relays_connected 5"));
         assert!(text.contains("pathwarden_pathways{status=\"ready\"} 1"));
+        assert!(text.contains("pathwarden_pathways_backend{backend=\"mock\"} 1"));
+        assert!(text.contains("pathwarden_relays{kind=\"cluster_node\"} 5"));
         assert!(text.contains("# TYPE pathwarden_auth_certs_issued counter"));
     }
 }

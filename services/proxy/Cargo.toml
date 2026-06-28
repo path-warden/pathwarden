@@ -10,7 +10,6 @@ pw-errs = { path = "../../crates/errs" }
 pw-mux = { path = "../../crates/mux" }
 pw-tunnel = { path = "../../crates/tunnel" }
 pw-identity = { path = "../../crates/identity" }
-pw-sso = { path = "../../crates/sso" }
 pw-pathways-remote = { path = "../../crates/pathways-remote" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

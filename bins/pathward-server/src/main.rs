@@ -133,12 +133,29 @@ fn pathway_user_role() -> pw_rbac::Role {
     }
 }
 
-/// Build the effective `Root` for an env-configured (no `--config`) deployment, from the env-derived
-/// settings. Used as the config the admin console inspects and stages changes against
-/// (specs/admin-web-ui Requirements 10, 11). For `--config` deployments the real parsed `Root` is
-/// used instead (see [`load_settings`]).
+/// Build the effective `Root` for an env-configured (no `--config`) deployment. The required fields
+/// come from the env-derived `settings`; every other field is filled by applying the same
+/// `PATHWARD_*` env overrides the loader uses, so the console's config view reflects *all*
+/// env-derived fields, not a synthetic subset (Requirement 12). For `--config` deployments the real
+/// parsed `Root` is used instead (see [`load_settings`]).
 fn env_effective_root(settings: &Settings) -> pw_config::Root {
-    pw_config::Root {
+    let public_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
+    let auth_addr = dial_addr(&settings.auth_listen);
+    let base = format!(
+        "version: v1\n\
+         cluster_name: {cluster}\n\
+         auth:\n  listen_addr: \"{auth_listen}\"\n\
+         proxy:\n  listen_addr: \"{proxy_listen}\"\n  public_addr: \"{public_addr}\"\n  auth_addr: \"{auth_addr}\"\n\
+         debug:\n  listen_addr: \"{debug_listen}\"\n\
+         pathways:\n  enabled: false\n",
+        cluster = settings.cluster,
+        auth_listen = settings.auth_listen,
+        proxy_listen = settings.proxy_listen,
+        debug_listen = settings.debug_listen,
+    );
+    // Apply env overrides through the real loader; fall back to the bare base if an override is
+    // malformed (the console still shows the required fields).
+    pw_config::Root::load_str_with_env(&base, std::env::vars()).unwrap_or_else(|_| pw_config::Root {
         version: "v1".to_string(),
         cluster_name: settings.cluster.clone(),
         auth: Some(pw_config::AuthConfig {
@@ -148,8 +165,8 @@ fn env_effective_root(settings: &Settings) -> pw_config::Root {
         }),
         proxy: Some(pw_config::ProxyConfig {
             listen_addr: settings.proxy_listen.clone(),
-            public_addr: format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen)),
-            auth_addr: dial_addr(&settings.auth_listen),
+            public_addr,
+            auth_addr,
             join_token: None,
             data_dir: None,
             admin_ui_enabled: env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true",
@@ -161,12 +178,9 @@ fn env_effective_root(settings: &Settings) -> pw_config::Root {
         debug: Some(pw_config::DebugConfig {
             listen_addr: settings.debug_listen.clone(),
         }),
-        pathways: Some(pw_config::PathwaysConfig {
-            enabled: env_or("PATHWARD_PATHWAYS_ENABLED", "false") == "true",
-            default_backend: Some(env_or("PATHWARD_PATHWAYS_DEFAULT_BACKEND", "mock")),
-            ..Default::default()
-        }),
-    }
+        pathways: Some(pw_config::PathwaysConfig::default()),
+        sso: None,
+    })
 }
 
 /// Strip any `:port` from an address, returning the host.
@@ -420,6 +434,10 @@ async fn run() -> Result<()> {
         caps: TtlCaps::default(),
         join_cert_ttl: Duration::from_secs(12 * 3600),
         pathways: pathways.clone(),
+        // The same shared dynamic checker the orchestrator uses, so console role edits affect auth
+        // decisions live (Requirement 11). App RBAC enforcement is opt-in.
+        checker: role_store.checker(),
+        enforce_app_rbac: env_or("PATHWARD_RBAC_ENFORCE_APP", "false") == "true",
     });
 
     // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
@@ -445,12 +463,38 @@ async fn run() -> Result<()> {
 
     let mut debug_state = DebugState::new();
 
-    // Assemble the admin console when enabled (specs/admin-web-ui Task 15). All handles are shared
-    // with the running services so the console reflects live state. Off by default; when off the
-    // proxy ingress keeps its prior behavior and none of this is reachable.
+    // Local web-user store + bootstrap (specs/admin-console-completion Req 1-3). Ensures a fresh
+    // cluster is loginable from a browser: an env-provided admin, else a generated one logged once.
+    let web_users = Arc::new(pw_webuser::WebUserStore::new(backend.clone(), BCRYPT_COST));
+    let env_admin = match (
+        std::env::var("PATHWARD_WEB_ADMIN_USER"),
+        std::env::var("PATHWARD_WEB_ADMIN_PASSWORD"),
+    ) {
+        (Ok(u), Ok(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
+        _ => None,
+    };
+    if let Some(password) = web_users.ensure_admin_bootstrap(env_admin).await? {
+        tracing::warn!(
+            "no web admin configured; created web user 'admin' with generated password: {password} \
+             — log in and change it immediately (set PATHWARD_WEB_ADMIN_USER/PASSWORD to avoid this)"
+        );
+    }
+
+    // Optional OIDC SSO connectors (Requirement 14). Resolved from config (explicit endpoints or
+    // discovery); shared by the login flow and the connectors view. Empty when no SSO is configured.
+    let sso_cfg = config_root.sso.clone().unwrap_or_default();
+    let (oidc_connectors, connector_infos) = pw_webadmin::build_connectors(&sso_cfg).await;
+    let oidc = Arc::new(oidc_connectors);
+    let connectors = Arc::new(connector_infos);
+    if !connectors.is_empty() {
+        tracing::info!("loaded {} SSO connector(s)", connectors.len());
+    }
+
+    // Assemble the admin console when enabled. All handles are shared with the running services so
+    // the console reflects live state. Login always works (below) regardless of this flag.
     let admin_ui_enabled = env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true";
     let console = if admin_ui_enabled {
-        // Inspect/stage against the real effective config (Requirement 10), merging any previously
+        // Inspect/stage against the real effective config (Requirement 12), merging any previously
         // staged pending-restart patches over it.
         let config_handle = Arc::new(
             pw_config::ConfigHandle::restore(config_root, backend.clone()).await?,
@@ -463,12 +507,16 @@ async fn run() -> Result<()> {
             relays: pool.clone(),
             hosts: hosts.clone(),
             pathways: pathways.clone(),
-            connectors: Arc::new(Vec::new()),
+            connectors: connectors.clone(),
             config: config_handle,
             metrics: metrics.clone(),
             audit: audit.clone(),
             backend: backend.clone(),
             locks: locks.clone(),
+            web_users: web_users.clone(),
+            health: Arc::new(pw_webadmin::BackendHealth {
+                backend: backend.clone(),
+            }),
             cluster: settings.cluster.clone(),
         });
         // The debug `/metrics` endpoint serves the same snapshot the console does.
@@ -482,6 +530,23 @@ async fn run() -> Result<()> {
     };
     let debug_state = Arc::new(debug_state);
 
+    // The unified browser web app: login/portal always, console merged when enabled.
+    let web_state = Arc::new(pw_webadmin::WebState {
+        sessions: web_sessions.clone(),
+        web_users: web_users.clone(),
+        connectors: connectors.clone(),
+        oidc,
+        login_state: Arc::new(pw_webadmin::LoginStateStore::new(
+            backend.clone(),
+            Duration::from_secs(600),
+        )),
+        // Throttle failed local logins: 10 attempts per 60s per username.
+        login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
+        login_ttl: Duration::from_secs(12 * 3600),
+        cluster: settings.cluster.clone(),
+    });
+    let web = Some(pw_webadmin::web_app(web_state, console));
+
     let mut supervisor = Supervisor::new();
     supervisor.register(Box::new(AuthSvc {
         state: auth_state,
@@ -494,7 +559,7 @@ async fn run() -> Result<()> {
         hosts: pathways.as_ref().map(|_| hosts.clone()),
         listen: settings.proxy_listen.clone(),
         auth_addr: dial_addr(&settings.auth_listen),
-        console,
+        web,
     }));
     if let Some(orch) = &pathways {
         supervisor.register(Box::new(PathwaysSvc::new(orch.clone())));
@@ -581,9 +646,9 @@ struct ProxySvc {
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     listen: String,
     auth_addr: String,
-    /// The admin console axum app, served on the public ingress when the feature is enabled
-    /// (specs/admin-web-ui). `None` keeps the ingress at its prior behavior.
-    console: Option<axum::Router>,
+    /// The unified browser web app (login/portal always; admin console merged when enabled), served
+    /// on the public ingress (specs/admin-console-completion). `None` serves a 503 for `/web`.
+    web: Option<axum::Router>,
 }
 
 #[async_trait]
@@ -598,7 +663,7 @@ impl Service for ProxySvc {
             self.auth_addr.clone(),
             self.pool.clone(),
             self.hosts.clone(),
-            self.console.clone(),
+            self.web.clone(),
             shutdown,
         )
         .await

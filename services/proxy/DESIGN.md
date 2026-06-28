@@ -12,8 +12,9 @@ TCP-forward to the auth service; `pathward-tunnel(-tls)` → register the inboun
 reverse tunnel — and, **driven by the verified peer cert**, route it to the host
 registry, a pathway pool key, or the relay pool (see `register_tunnel`);
 `pathward-proxy-{app,ssh,kube}` → open a channel through a relay *or* a specific
-pathway tunnel and bridge the user stream to it; `h2`/`http/1.1` → the browser
-web UI + OIDC SSO flow. It terminates TLS for everything and owns no app protocol
+pathway tunnel and bridge the user stream to it; `h2`/`http/1.1` → bridge the
+whole browser connection into the unified Axum web app (login/SSO + admin console)
+built in `pathward-server`. It terminates TLS for everything and owns no app protocol
 logic beyond routing — the relay's verifier resolves upstream targets. The
 Pathways dispatch/routing additions below are cert-driven and additive: when no
 pathway route is present the original relay registration and single-relay routing
@@ -50,6 +51,7 @@ pub async fn serve(
     auth_addr: String,
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,   // Pathways host-agent registry (None disables host dispatch)
+    web: Option<axum::Router>,                              // unified web app (login+console) from pathward-server (None => 503)
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()>;
 
@@ -57,19 +59,8 @@ pub async fn serve(
 pub async fn handle_auth_conn<S>(client: S, auth_addr: &str) -> Result<()>
 where S: AsyncRead + AsyncWrite + Unpin;
 
-// web.rs
-pub struct OidcConnector {
-    pub name, issuer, client_id, client_secret, redirect_uri, scopes: String,
-    pub endpoints: pw_sso::oidc::OidcEndpoints,
-    pub username_claim: String,                       // claim naming the user (e.g. sub/email)
-    pub claim_key: String,                            // claim whose values map to roles (e.g. groups)
-    pub claim_mappings: Vec<pw_sso::ClaimMapping>,
-}
-impl OidcConnector {
-    pub fn login_redirect(&self, state: &str, nonce: &str) -> String;
-    pub async fn handle_callback(&self, code: &str) -> Result<(String, Vec<String>)>; // (username, roles)
-}
-pub async fn serve_web<S>(stream: S, connectors: &[OidcConnector]) -> Result<()>
+// web.rs — browser ingress bridge into the injected Axum web app.
+pub async fn serve_web<S>(stream: S, web: Option<axum::Router>) -> Result<()>
 where S: AsyncRead + AsyncWrite + Unpin;
 ```
 
@@ -124,7 +115,10 @@ serve unverified") — the proxy must never run tunnel mTLS unverified.
 into a `tokio::spawn` that runs `ingress.accept(tcp)` and then `dispatch`. Accept
 errors are logged and skipped; the loop exits cleanly on cancellation. `serve`
 also threads an optional `hosts: Option<Arc<pw_pathways_remote::HostRegistry>>`
-through to `dispatch` for the Pathways host-agent path.
+through to `dispatch` for the Pathways host-agent path, and an optional
+`web: Option<axum::Router>` — the unified web app (login+console) assembled in
+`pathward-server` — which `dispatch` hands to the Web-ALPN branch (the prior
+`console` parameter is renamed to `web`). Both are cloned per accepted connection.
 
 `dispatch` maps `accepted.alpn()` through `pw_mux::route_for` to a `Route`:
 
@@ -135,8 +129,8 @@ through to `dispatch` for the Pathways host-agent path.
   (all three bridge through a relay *or* pathway channel; the relay's verifier
   resolves the target — app upstream, node SSH service, or kube API — from the
   cert, while a pathway-routed cert targets a specific pathway tunnel).
-- `Route::Web` → `web::serve_web(stream, &[])` (the combined server loads no OIDC
-  connectors by default).
+- `Route::Web` → `web::serve_web(stream, web)` — bridge the browser connection into
+  the injected `axum::Router` (login/SSO + console); `None` yields a minimal 503.
 - `None` → log "unrecognized ALPN".
 
 ### `register_tunnel` — cert-driven inbound-tunnel registration
@@ -196,31 +190,33 @@ The auth service runs no TLS of its own. `handle_auth_conn` dials `auth_addr`
 closes. The proxy is a pure L4 splice here; HTTP semantics live in the auth
 service.
 
-### `web.rs` — browser UI + OIDC SSO
+### `web.rs` — browser ingress bridge into the Axum web app
 
-`serve_web` is a minimal HTTP/1.1 responder over the terminated TLS stream. It
-reads the request head byte-by-byte until `\r\n\r\n` (capped at 16 KiB),
-extracts the request-line path, calls `handle(path, connectors)`, and writes a
-`Response` (`Connection: close`, optional `Location` / `Set-Cookie`).
+The bespoke single-shot web responder (and the OIDC connector, login/portal HTML,
+and SSO callback handling it carried) has been **retired** from the proxy and moved
+into `pw-webadmin`, which builds the unified web app. `web.rs` is now purely a
+*bridge*: it adapts one terminated-TLS browser connection into an injected
+`axum::Router` via a `tower` oneshot.
 
-`handle` routes:
-- `/web/sso/oidc/<name>/login` → find connector by `name` → 302 to
-  `conn.login_redirect("state","nonce")` (state/nonce are placeholders here;
-  production generates+stores them for CSRF). Unknown name → 404.
-- `/web/sso/oidc/<name>/callback?code=…` → `conn.handle_callback(code)`; on
-  success 302 to `/web/` with a placeholder `pathward_session=<user>` cookie
-  (`HttpOnly; Path=/; SameSite=Lax`); on failure 403. Unknown name → 404.
-- `/`, `/web`, `/web/login` → embedded `LOGIN_HTML`; `/web/` → `PORTAL_HTML`;
-  `/web/healthz` → `ok`; else 404.
+`serve_web(stream, web: Option<axum::Router>)`:
+1. Reads the request head byte-by-byte until `\r\n\r\n`, capped at 16 KiB.
+2. Parses the request line (method + path) from the head.
+3. If `web` is `None`, writes a minimal `503 Service Unavailable` and returns.
+4. Otherwise reads the request body. The body length is bounded by the
+   `MAX_BODY_BYTES` cap (1 MiB): if the client's `Content-Length` exceeds it the
+   request is rejected with `413 Payload Too Large` **before any body allocation**,
+   so an attacker-controlled `Content-Length` cannot drive an unbounded allocation
+   (login forms and admin JSON are tiny). The declared length is then `read_exact`.
+5. `bridge` rebuilds an `http::Request` (method, path, forwarded headers minus the
+   framing `connection`/`content-length`, body), runs it through the router via
+   `router.oneshot(req)`, and writes the response back over the stream with
+   `Connection: close` and a recomputed `Content-Length` (response framing headers
+   from the router are dropped and re-derived). The response body is bounded when
+   collected (8 MiB cap).
 
-`OidcConnector::login_redirect` delegates to `pw_sso::oidc::authorization_url`.
-`handle_callback` drives the full authorization-code flow via `pw_sso::oidc`:
-`exchange_code` → `fetch_jwks` → `verify_id_token` (issuer + client_id audience),
-reads `username_claim`, then `claims_to_traits` + `pw_sso::map_roles(claim_mappings,
-traits, claim_key)` to produce `(username, roles)`. `query_param` does minimal
-parsing (`+`→space only). Doc comments note production replaces the placeholder
-state/nonce and cookie with backend-stored CSRF tokens and a signed web-session
-token from the auth `DirectAuthClient`.
+All routing — login, SSO/OIDC, portal, the admin console — now lives behind that
+router in `pw-webadmin`/`pathward-server`; the proxy no longer knows any of those
+paths and carries no SSO or HTML logic.
 
 ## Data / Control Flow
 
@@ -236,9 +232,9 @@ token from the auth `DirectAuthClient`.
  Auth            Tunnel        ProxyApp/Ssh/Kube              Web            None
    │               │                   │                       │             │
  dial auth   parse cert, dispatch:     pathway route? →        serve_web   log
- + copy      host role→host registry   contains(key); ssh→     (OIDC /     drop
- bi-dir      pathway/<id>→pool key      open_raw, app→open;     portal)
-             else CN→pool.register     else pool.any()→open;
+ + copy      host role→host registry   contains(key); ssh→     (bridge     drop
+ bi-dir      pathway/<id>→pool key      open_raw, app→open;     into axum
+             else CN→pool.register     else pool.any()→open;    web app)
                                        copy_bidirectional
                                        user.stream <-> channel
 ```
@@ -278,6 +274,14 @@ End-to-end (the join, then a user reaching an app):
   channel and stays ignorant of app protocols; the relay's `ChannelVerifier`
   resolves the target from the cert and `ChannelBridge` forwards. App/ssh/kube
   share one code path because they differ only in what the relay does downstream.
+- **Browser ingress is a bridge, not a web server.** The proxy no longer hand-rolls
+  HTML/SSO responses; it reads one HTTP/1.1 request off the terminated TLS stream and
+  oneshots it into the unified `axum::Router` built in `pathward-server` (login +
+  console), writing the response with `Connection: close`. This keeps all web/SSO
+  logic in one place (`pw-webadmin`) and out of the ingress, and let the stale
+  `pw-sso` dependency be dropped. A `None` router yields a minimal 503, and the body
+  is capped at `MAX_BODY_BYTES` (1 MiB → 413) so a client `Content-Length` cannot
+  force an unbounded allocation in the ingress.
 - **ALPN routing table in `pw_mux`.** Centralizing ALPN constants, `route_for`,
   `is_tunnel`, and the tunnel/open ALPN lists keeps ingress policy and dispatch in
   sync and testable in isolation.
@@ -301,14 +305,16 @@ End-to-end (the join, then a user reaching an app):
   `RwStream` seams used by tests, plus `ChannelHandler`/`serve_relay_with` and
   `RelayPool::{contains, open_raw}` for the pathway path), `pw-identity`
   (`parse_cert_der`, `RouteToApp`, `OID_ROUTE_TO_APP`), `pw-pathways-remote`
-  (`HostRegistry`, `register_host` for the host-agent control tunnel), `pw-sso`
-  (`oidc` flow, `ClaimMapping`, `map_roles`).
+  (`HostRegistry`, `register_host` for the host-agent control tunnel). The stale
+  `pw-sso` dependency was **dropped**: the OIDC/SSO flow now lives in `pw-webadmin`,
+  reached through the injected web router, not in the proxy.
 - **External:** `rustls` (`ServerConfig`, `RootCertStore`, `WebPkiClientVerifier`,
   `Acceptor`, ring crypto provider, `pki_types`), `tokio-rustls`
   (`LazyConfigAcceptor`, `server::TlsStream`), `tokio` (TCP, `copy_bidirectional`,
   `select!`, `spawn`), `tokio-util` (`CancellationToken`), `rustls-pemfile`
-  (PEM parsing), `tracing`, `async-trait`. Tests use `rcgen` to mint a CA + server
-  + client certs.
+  (PEM parsing), `axum`/`http`/`tower` (the injected web `Router` and the oneshot
+  bridge), `tracing`, `async-trait`. Tests use `rcgen` to mint a CA + server +
+  client certs.
 
 ## Testing
 
@@ -317,9 +323,11 @@ End-to-end (the join, then a user reaching an app):
   returned (with the EOF/`shutdown` note explaining `copy_bidirectional`).
 - `unreachable_auth_is_unavailable` — dialing a dead port → `Error::Unavailable`.
 
-`web.rs`: `serves_login_page`, `oidc_login_redirects_to_idp` (302 +
-`Location: …/authorize?response_type=code`), `unknown_connector_404`,
-`login_redirect_builds_authorization_url`, `query_param_extracts_code`.
+`web.rs` (the bridge): `bridges_request_into_router` (a GET is routed to the
+injected app and its HTML returned), `posts_body_through_to_router` (a POST body is
+forwarded intact), `oversized_content_length_is_rejected_without_allocating` (a huge
+`Content-Length` → 413 before any body read), `no_web_app_returns_503` (`None` web →
+minimal 503).
 
 `lib.rs` ingress/routing (using a `make_pki` CA→server+client cert helper, with a
 sentinel-byte success signal robust to TLS 1.2 vs 1.3 timing). For the pathway

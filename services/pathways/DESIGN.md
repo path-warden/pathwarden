@@ -33,7 +33,8 @@ pub use service::PathwaysSvc;
 `Orchestrator` is constructed from an `OrchestratorDeps` bundle (mirroring `AuthState`'s
 construction style) and holds the backend registry, record store, RBAC checker, lock store, audit
 sink, delegator, readiness probe, resource policy, proxy address/SNI (stamped into the injected
-identity), a `readiness_timeout`, and an optional `default_backend`.
+identity), a `readiness_timeout`, an optional `default_backend`, and an optional live
+`config: Option<Arc<pw_config::ConfigHandle>>`.
 
 ```rust
 pub struct CreateReq {
@@ -45,7 +46,7 @@ pub struct CreateReq {
 pub struct OrchestratorDeps {
     pub backends: BackendRegistry,
     pub store: PathwayStore,
-    pub rbac: Arc<RoleChecker>,
+    pub rbac: Arc<dyn Checker>,
     pub locks: Arc<dyn LockStore>,
     pub audit: Arc<dyn Log>,
     pub delegator: Arc<dyn Delegator>,
@@ -55,6 +56,7 @@ pub struct OrchestratorDeps {
     pub proxy_sni: String,
     pub readiness_timeout: Duration,
     pub default_backend: Option<String>,
+    pub config: Option<Arc<pw_config::ConfigHandle>>,   // live config snapshot for runtime limits
 }
 
 impl Orchestrator {
@@ -71,8 +73,14 @@ impl Orchestrator {
     /// List Pathways visible to the caller (owner-scoped; admin sees all).
     pub async fn list(&self, caller: &CertIdentity) -> Result<Vec<Pathway>>;
 
+    /// Every Pathway across all owners — for the admin console (caller does its own admin gate).
+    pub async fn list_all(&self) -> Result<Vec<Pathway>>;
+
     /// Delete a Pathway: tear down then remove the record.
     pub async fn delete(&self, caller: &CertIdentity, id: &str) -> Result<()>;
+
+    /// Admin teardown of any Pathway by id, reusing the system teardown path (caller gates admin).
+    pub async fn admin_terminate(&self, id: &str) -> Result<()>;
 
     // Background maintenance, also public for direct driving + tests:
     pub async fn reap_once(&self) -> Result<()>;
@@ -82,9 +90,15 @@ impl Orchestrator {
 }
 ```
 
-Note the RBAC checker is held as a **concrete `Arc<RoleChecker>`**, not `Arc<dyn Checker>`: the
-`Checker` trait is not object-safe (its `check_access` takes generic/borrowed selectors that prevent
-`dyn`), so the orchestrator names the concrete type.
+The RBAC checker is held as `Arc<dyn Checker>` so the orchestrator can be wired with the **shared
+cluster `DynamicChecker`** — the same instance the auth service holds — letting runtime role edits
+made through the admin console take effect on Pathway authorization decisions live, with no restart
+(specs/admin-console-completion R11). The static `RoleChecker` still satisfies `dyn Checker` for tests
+and simple deployments.
+
+The optional `config: Option<Arc<pw_config::ConfigHandle>>` makes the Pathways resource limits
+runtime-mutable: when present, per-create limit checks read the *current* Pathways config from the
+live snapshot; when `None`, the static `policy` built at construction is used (unchanged behavior).
 
 ### The background Service (`src/service.rs`)
 ```rust
@@ -228,8 +242,13 @@ and any failure after provisioning tears the runtime down:
    `owner: {{internal.username}}` resolve against the caller's cert subject CN. On denial, emit
    `PATHWAY_DENIED` (detail `rbac`) and return.
 2. **Lock check.** A locked owner cannot create → emit `PATHWAY_DENIED` (`locked`).
-3. **Policy limits.** `policy.effective(owner.roles).check_spec(&spec)` enforces backend allow-set,
-   vcpu/mem/disk ceilings, and egress-mode allow-set → emit `PATHWAY_DENIED` (`policy`) on violation.
+3. **Policy limits.** `live_policy().effective(owner.roles).check_spec(&spec)` enforces backend
+   allow-set, vcpu/mem/disk ceilings, and egress-mode allow-set → emit `PATHWAY_DENIED` (`policy`) on
+   violation. `live_policy()` reads the **current** Pathways limits from the wired `ConfigHandle`
+   snapshot (rebuilding a `PathwayPolicy::from_config` per decision) when one is present, so an admin's
+   runtime limit change applies to the very next create without a restart; absent a handle it returns
+   the static `policy` built at construction. The cluster-wide `max_total` quota in step 4 reads from
+   the same live policy.
 4. **Quota.** Per-owner: if `limits.max_per_owner` is set and `count_owner_live >= max`, deny
    (`AccessDenied`, detail `owner_quota`). Cluster-wide: if `policy.max_total()` is set and
    `count_live >= max`, deny (`Unavailable`, detail `cluster_quota`).
@@ -278,6 +297,11 @@ non-owners cannot probe for existence. If found, `authorize_action(caller, p, Re
 bypass, else `rbac.check_access` against the record's labels); a failure maps to the same generic
 denial. `list` returns all records for an admin, else only those whose `owner` matches the caller.
 
+`list_all` (specs/admin-web-ui R5.2) returns **every** Pathway across all owners with no caller
+identity and no per-owner filter — it exists for the admin console, which performs its own `admin`-role
+gate before calling. It is a thin pass-through to `store.list()` (the same scan `list` uses for an
+admin), kept as a distinct method so the console need not synthesize a cert identity.
+
 ### delete (caller-initiated teardown)
 `delete` loads the record (missing → generic `AccessDenied`), authorizes `Delete` (mapping denial to
 the same generic message), resolves the backend, `set_status(Terminating)`, and — if a handle exists —
@@ -293,6 +317,13 @@ and the system-initiated `teardown` path.
 `teardown` is the system-initiated (caller-less) counterpart of `delete`: same `Terminating` →
 `destroy` → `delete_record` flow, but on `destroy` failure it leaves the record `Failed` so the
 **next** maintenance pass retries.
+
+`admin_terminate(id)` (specs/admin-web-ui R5.4) is the admin console's teardown entry point: it loads
+the record by id (a missing id surfaces the store's `NotFound`) and runs the same `teardown` path with
+reason `admin`, emitting `pathway.terminated` on success and keeping the record `Failed` on destroy
+failure. It carries no caller identity and does no RBAC of its own — the admin console gates on the
+`admin` role before calling — so it deliberately reuses the system teardown rather than the
+owner-scoped `delete`.
 
 - **Reaper (`reap_once`).** Walks all records: a `Ready` Pathway whose `expires_at` is in the past is
   torn down (`expired`); any `Failed` record is reclaimed (`reclaim_failed`).
@@ -381,8 +412,18 @@ stateDiagram-v2
   cannot exceed resource policy.
 - **Most-permissive union with a restrictive baseline.** Limits widen across a caller's roles, but a
   caller with no limit-granting role gets nothing — Pathways are opt-in per role, fail-closed.
-- **Concrete `Arc<RoleChecker>`, not `Arc<dyn Checker>`.** `Checker` is not object-safe, so the
-  orchestrator names the concrete checker rather than a trait object.
+- **`Arc<dyn Checker>` for a shared, live checker.** The orchestrator holds the RBAC checker as a
+  trait object so it can be wired with the cluster's shared `DynamicChecker` (the same instance the
+  auth service uses); a console role edit then affects Pathway decisions live, with no restart. A
+  static `RoleChecker` still satisfies `dyn Checker` for tests and simple deployments.
+- **Runtime-mutable limits via an optional `ConfigHandle`.** When a live `config` handle is wired,
+  `live_policy()` rebuilds the effective `PathwayPolicy` from the current config snapshot on each
+  create, so an admin can raise/lower Pathways limits at runtime without a restart; with no handle the
+  static construction-time policy is used, preserving existing behavior.
+- **Admin console surfaces reuse existing paths.** `list_all` is the unfiltered counterpart of `list`
+  and `admin_terminate` reuses the system `teardown`, so the admin console gains cross-owner read and
+  teardown without a parallel code path — the console owns the `admin`-role gate, the orchestrator owns
+  the mechanics.
 - **Delegated identity, no static secrets.** Each Pathway is bound to a freshly minted, non-renewable,
   bot-name-less, route-scoped cert; nothing static is injected, so a captured runtime yields only a
   short-lived owner-subset identity.
@@ -410,11 +451,13 @@ stateDiagram-v2
 Internal pw-* crates: `pw-pathways` (the `VmBackend`/`Delegator` traits, `PathwaySpec`,
 `Capabilities`, `ComputeStatus` + `can_transition`, `BackendRegistry`, `InjectedIdentity`,
 `ConnectInfo`, `VmHandle`, `MockBackend`), `pw-errs` (`Error`/`Result`), `pw-backend` (`Backend`,
-`Item` — record persistence), `pw-rbac` (`RoleChecker`, `Action`, `ResourceKind`, `Labels`),
+`Item` — record persistence), `pw-rbac` (`Checker` — held as `Arc<dyn Checker>` for the shared
+cluster checker — plus `Action`, `ResourceKind`, `Labels`; `RoleChecker` is one concrete impl),
 `pw-identity` (`CertIdentity`, `Identity`, `RouteToApp`), `pw-locks` (`LockStore`), `pw-audit`
 (`Log`, `AuditEvent`, `events`), `pw-ca` (`Issuer`, `TlsCertReq`, `CaType` — used by `CaDelegator`),
 `pw-tunnel` (`RelayPool` — used by `PoolReadiness`), `pw-config` (`PathwaysConfig`,
-`PathwayLimitsConfig`), `pw-supervisor` (the `Service` trait).
+`PathwayLimitsConfig`, and `ConfigHandle` for the optional live-snapshot limit reads),
+`pw-supervisor` (the `Service` trait).
 External: `tokio` / `tokio-util` (`CancellationToken`, timers), `async-trait`, `serde` /
 `serde_json` (record + request encoding, spec digest), `uuid` (Pathway ids), `tracing`
 (maintenance-loop logging).
@@ -425,8 +468,9 @@ Dev: `pw-ca` (`CertAuthority`, `Encryptor`), `pw-backend` (`MemoryBackend`), `pw
 Unit tests are colocated in each module; full lifecycle integration tests live in
 `src/orchestrator_tests.rs` (declared `#[cfg(test)]` in `lib.rs`). They build an `Orchestrator` over
 in-memory pieces — `MemoryBackend`, `CertAuthority`, `BackendLockStore`, `BufferLog`, a real
-`RoleChecker` with an owner-scoped `pathway-user` role, `CaDelegator`, and a `MockBackend` driven by
-`MockControls` — with a 200ms readiness timeout, and exercise:
+`RoleChecker` (wired as `Arc<dyn Checker>`) with an owner-scoped `pathway-user` role, `CaDelegator`,
+and a `MockBackend` driven by `MockControls` — with a 200ms readiness timeout and `config: None` (the
+static policy path), and exercise:
 
 - **Happy path** (`create_reaches_ready_then_get_list_delete`) — create reaches `Ready` with a handle
   and `connect.tunnel_key == pathway/<id>`; owner-scoped `get`/`list` see it; `delete` tears down and

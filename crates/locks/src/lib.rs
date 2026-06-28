@@ -52,10 +52,25 @@ pub trait LockStore: Send + Sync {
     async fn delete(&self, target: &str) -> Result<()>;
     /// Watch for lock changes affecting `principal` (used to kill live sessions).
     async fn watch(&self, principal: &str) -> Result<Box<dyn Watcher>>;
+    /// All currently-active locks (specs/admin-console-completion; Requirement 9). Used by the admin
+    /// console to enumerate revocations.
+    async fn list(&self) -> Result<Vec<Lock>>;
 }
 
 fn lock_key(target: &str) -> String {
     format!("{LOCK_PREFIX}{target}")
+}
+
+/// The half-open `[start, end)` range covering every lock key.
+fn lock_range() -> (String, String) {
+    let mut end = LOCK_PREFIX.as_bytes().to_vec();
+    if let Some(last) = end.last_mut() {
+        *last = last.saturating_add(1);
+    }
+    (
+        LOCK_PREFIX.to_string(),
+        String::from_utf8(end).unwrap_or_else(|_| format!("{LOCK_PREFIX}\u{7f}")),
+    )
 }
 
 /// A [`LockStore`] backed by the key-value backend.
@@ -107,6 +122,21 @@ impl LockStore for BackendLockStore {
     async fn watch(&self, principal: &str) -> Result<Box<dyn Watcher>> {
         self.backend.watch(&lock_key(principal)).await
     }
+
+    async fn list(&self) -> Result<Vec<Lock>> {
+        let (start, end) = lock_range();
+        let items = self.backend.get_range(&start, &end, 0).await?;
+        let now = SystemTime::now();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let lock: Lock = serde_json::from_slice(&item.value)
+                .map_err(|e| Error::internal(format!("lock decode: {e}")))?;
+            if lock.is_active(now) {
+                out.push(lock);
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +168,24 @@ mod tests {
         store.create(Lock::new("bob", "x")).await.unwrap();
         store.delete("bob").await.unwrap();
         assert!(store.check("bob").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_returns_active_locks() {
+        let store = BackendLockStore::new(MemoryBackend::new());
+        assert!(store.list().await.unwrap().is_empty());
+        store.create(Lock::new("alice", "incident")).await.unwrap();
+        store.create(Lock::new("bob", "review")).await.unwrap();
+        let locks = store.list().await.unwrap();
+        assert_eq!(locks.len(), 2);
+        let targets: std::collections::BTreeSet<_> =
+            locks.iter().map(|l| l.target.as_str()).collect();
+        assert!(targets.contains("alice") && targets.contains("bob"));
+        // Deleting removes it from the listing.
+        store.delete("alice").await.unwrap();
+        let locks = store.list().await.unwrap();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].target, "bob");
     }
 
     #[tokio::test]

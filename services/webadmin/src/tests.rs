@@ -24,11 +24,26 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 
-/// A SessionManager stub: `admin-tok` -> admin session, `user-tok` -> non-admin, else invalid.
-/// Records revocations so logout can be asserted.
-#[derive(Default)]
+/// A stateful in-memory `SessionManager` for tests: `issue` mints a token and stores the session;
+/// `validate` looks it up; `revoke` removes it (so a revoked/logged-out token then fails). Pre-seeded
+/// with `admin-tok` (admin) and `user-tok` (viewer) so the existing gating tests still work.
 struct StubSessions {
+    sessions: std::sync::Mutex<std::collections::HashMap<String, Session>>,
     revoked: std::sync::Mutex<Vec<String>>,
+    counter: std::sync::atomic::AtomicU64,
+}
+
+impl StubSessions {
+    fn new() -> Self {
+        let mut m = std::collections::HashMap::new();
+        m.insert("admin-tok".to_string(), session("sess-admin", "root", &["admin"]));
+        m.insert("user-tok".to_string(), session("sess-user", "alice", &["viewer"]));
+        StubSessions {
+            sessions: std::sync::Mutex::new(m),
+            revoked: std::sync::Mutex::new(Vec::new()),
+            counter: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 fn session(id: &str, user: &str, roles: &[&str]) -> Session {
@@ -50,18 +65,35 @@ impl SessionManager for StubSessions {
         &self,
         username: &str,
         roles: Vec<String>,
-        _traits: Traits,
-        _ttl: Duration,
-        _connector_id: &str,
+        traits: Traits,
+        ttl: Duration,
+        connector_id: &str,
     ) -> pw_errs::Result<(String, Session)> {
-        Ok(("tok".into(), session("s", username, &roles.iter().map(|s| s.as_str()).collect::<Vec<_>>())))
+        let n = self.counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let token = format!("issued-{n}");
+        let now = SystemTime::now();
+        let s = Session {
+            id: format!("sess-{username}-{n}"),
+            username: username.to_string(),
+            roles,
+            traits,
+            issued_at: now,
+            expires_at: now + ttl,
+            renewed_at: None,
+            connector_id: connector_id.to_string(),
+        };
+        if let Ok(mut g) = self.sessions.lock() {
+            g.insert(token.clone(), s.clone());
+        }
+        Ok((token, s))
     }
     async fn validate(&self, token: &str) -> pw_errs::Result<ValidateResult> {
-        let s = match token {
-            "admin-tok" => session("sess-admin", "root", &["admin"]),
-            "user-tok" => session("sess-user", "alice", &["viewer"]),
-            _ => return Err(pw_errs::Error::unauthenticated("unknown token")),
-        };
+        let s = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(token).cloned())
+            .ok_or_else(|| pw_errs::Error::unauthenticated("unknown token"))?;
         Ok(ValidateResult {
             session: s,
             renewed_token: None,
@@ -74,9 +106,16 @@ impl SessionManager for StubSessions {
         if let Ok(mut g) = self.revoked.lock() {
             g.push(session_id.to_string());
         }
+        // Remove the token whose session has this id, so subsequent validation fails.
+        if let Ok(mut g) = self.sessions.lock() {
+            g.retain(|_, s| s.id != session_id);
+        }
         Ok(())
     }
-    async fn revoke_all(&self, _username: &str) -> pw_errs::Result<()> {
+    async fn revoke_all(&self, username: &str) -> pw_errs::Result<()> {
+        if let Ok(mut g) = self.sessions.lock() {
+            g.retain(|_, s| s.username != username);
+        }
         Ok(())
     }
     async fn get_by_id(&self, _session_id: &str) -> pw_errs::Result<Session> {
@@ -98,10 +137,18 @@ pathways:
 "#;
 
 async fn state() -> (Arc<AdminState>, Arc<StubSessions>) {
+    state_inner(None).await
+}
+
+async fn state_inner(
+    health: Option<Arc<dyn crate::HealthSource>>,
+) -> (Arc<AdminState>, Arc<StubSessions>) {
     let backend = MemoryBackend::new();
     let roles = BackendRoleStore::new(backend.clone(), Vec::new()).await.unwrap();
     let checker: Arc<dyn Checker> = roles.checker();
-    let sessions = Arc::new(StubSessions::default());
+    let sessions = Arc::new(StubSessions::new());
+    let health = health
+        .unwrap_or_else(|| Arc::new(crate::BackendHealth { backend: backend.clone() }));
     let root = Root::from_yaml_str(ROOT_YAML).unwrap();
     let st = Arc::new(AdminState {
         sessions: sessions.clone(),
@@ -123,7 +170,9 @@ async fn state() -> (Arc<AdminState>, Arc<StubSessions>) {
         metrics: Arc::new(Metrics::new()),
         audit: Arc::new(BufferLog::new(256)) as Arc<dyn Log>,
         backend: backend.clone(),
-        locks: Arc::new(BackendLockStore::new(backend)),
+        locks: Arc::new(BackendLockStore::new(backend.clone())),
+        web_users: Arc::new(pw_webuser::WebUserStore::new(backend, 4)),
+        health,
         cluster: "test-cluster".into(),
     });
     (st, sessions)
@@ -255,6 +304,33 @@ async fn overview_reports_zero_counts() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["relays"], 0);
     assert_eq!(body["connectors"], 1);
+    // The default BackendHealth probes a reachable backend → healthy.
+    assert_eq!(body["auth_healthy"], true);
+    assert_eq!(body["proxy_healthy"], true);
+}
+
+struct StubHealth(crate::HealthReport);
+#[async_trait]
+impl crate::HealthSource for StubHealth {
+    async fn report(&self) -> crate::HealthReport {
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+async fn overview_reflects_degraded_and_unknown_health() {
+    // A failing auth check flips the flag; an unknown proxy probe is surfaced as null, not healthy.
+    let report = crate::HealthReport {
+        auth_healthy: Some(false),
+        proxy_healthy: None,
+        details: vec!["auth backend: unavailable".into()],
+    };
+    let (st, _) = state_inner(Some(Arc::new(StubHealth(report)))).await;
+    let (status, body) = call(st, "GET", "/admin/v1/overview", Some("admin-tok"), false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["auth_healthy"], false);
+    assert!(body["proxy_healthy"].is_null(), "unknown is null, not healthy");
+    assert_eq!(body["health_details"][0], "auth backend: unavailable");
 }
 
 #[tokio::test]
@@ -297,6 +373,42 @@ async fn users_are_projected_to_typed_records() {
 }
 
 #[tokio::test]
+async fn scim_user_and_group_create_delete_and_binding() {
+    let (st, _) = state().await;
+
+    // Create a SCIM user.
+    let u = serde_json::json!({ "username": "dana", "display_name": "Dana" });
+    let (s1, _) = call(st.clone(), "POST", "/admin/v1/users", Some("admin-tok"), true, Some(u)).await;
+    assert_eq!(s1, StatusCode::OK);
+    let (_, users) = call(st.clone(), "GET", "/admin/v1/users", Some("admin-tok"), false, None).await;
+    assert!(users.as_array().unwrap().iter().any(|u| u["userName"] == "dana"));
+
+    // Create a group with a member, set its role binding, and confirm both persisted.
+    let g = serde_json::json!({ "name": "eng", "members": ["dana"] });
+    let (s2, _) = call(st.clone(), "POST", "/admin/v1/groups", Some("admin-tok"), true, Some(g)).await;
+    assert_eq!(s2, StatusCode::OK);
+    let bind = serde_json::json!({ "roles": ["developer", "viewer"] });
+    let (s3, _) = call(st.clone(), "PUT", "/admin/v1/groups/eng/binding", Some("admin-tok"), true, Some(bind)).await;
+    assert_eq!(s3, StatusCode::OK);
+    let stored = st.backend.get("/group_bindings/eng").await.unwrap();
+    let roles: Vec<String> = serde_json::from_slice(&stored.value).unwrap();
+    assert_eq!(roles, vec!["developer".to_string(), "viewer".to_string()]);
+
+    // Delete user + group.
+    let (s4, _) = call(st.clone(), "DELETE", "/admin/v1/users/dana", Some("admin-tok"), true, None).await;
+    assert_eq!(s4, StatusCode::OK);
+    let (s5, _) = call(st.clone(), "DELETE", "/admin/v1/groups/eng", Some("admin-tok"), true, None).await;
+    assert_eq!(s5, StatusCode::OK);
+    let (_, users) = call(st.clone(), "GET", "/admin/v1/users", Some("admin-tok"), false, None).await;
+    assert!(users.as_array().unwrap().is_empty());
+
+    // Validation: bad name → 400.
+    let bad = serde_json::json!({ "username": "../x", "display_name": "" });
+    let (s6, _) = call(st, "POST", "/admin/v1/users", Some("admin-tok"), true, Some(bad)).await;
+    assert_eq!(s6, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn config_view_redacts_secrets_and_lists_mutable_paths() {
     let (st, _) = state().await;
     let (status, body) = call(st, "GET", "/admin/v1/config", Some("admin-tok"), false, None).await;
@@ -308,6 +420,9 @@ async fn config_view_redacts_secrets_and_lists_mutable_paths() {
         .unwrap()
         .iter()
         .any(|p| p == "pathways.max_total"));
+    // Per-field mutability annotation: a runtime-mutable field is true, a restart-only field false.
+    assert_eq!(body["mutability"]["pathways.max_total"], true);
+    assert_eq!(body["mutability"]["proxy.public_addr"], false);
 }
 
 #[tokio::test]
@@ -367,6 +482,58 @@ async fn cannot_create_role_shadowing_builtin() {
 }
 
 #[tokio::test]
+async fn webuser_create_list_update_delete_with_audit() {
+    let (st, _) = state().await;
+    let body = serde_json::json!({ "username": "ops", "roles": ["admin"], "password": "pw1" });
+    let (s1, _) = call(st.clone(), "POST", "/admin/v1/webusers", Some("admin-tok"), true, Some(body.clone())).await;
+    assert_eq!(s1, StatusCode::OK);
+    // The new user can authenticate against the store.
+    assert_eq!(st.web_users.verify("ops", "pw1").await.unwrap(), Some(vec!["admin".to_string()]));
+
+    // Duplicate create → 409.
+    let (s2, _) = call(st.clone(), "POST", "/admin/v1/webusers", Some("admin-tok"), true, Some(body)).await;
+    assert_eq!(s2, StatusCode::CONFLICT);
+
+    // List shows the user with no password hash.
+    let (s3, list) = call(st.clone(), "GET", "/admin/v1/webusers", Some("admin-tok"), false, None).await;
+    assert_eq!(s3, StatusCode::OK);
+    let text = list.to_string();
+    assert!(text.contains("ops"));
+    assert!(!text.contains("$2") && !text.contains("password"));
+
+    // Update password + roles.
+    let upd = serde_json::json!({ "roles": ["viewer"], "password": "pw2" });
+    let (s4, _) = call(st.clone(), "PUT", "/admin/v1/webusers/ops", Some("admin-tok"), true, Some(upd)).await;
+    assert_eq!(s4, StatusCode::OK);
+    assert_eq!(st.web_users.verify("ops", "pw1").await.unwrap(), None);
+    assert_eq!(st.web_users.verify("ops", "pw2").await.unwrap(), Some(vec!["viewer".to_string()]));
+
+    // Validation: empty username/password → 400, no write.
+    let bad = serde_json::json!({ "username": "", "roles": [], "password": "x" });
+    let (s5, _) = call(st.clone(), "POST", "/admin/v1/webusers", Some("admin-tok"), true, Some(bad)).await;
+    assert_eq!(s5, StatusCode::BAD_REQUEST);
+
+    // Delete.
+    let (s6, _) = call(st.clone(), "DELETE", "/admin/v1/webusers/ops", Some("admin-tok"), true, None).await;
+    assert_eq!(s6, StatusCode::OK);
+    assert_eq!(st.web_users.verify("ops", "pw2").await.unwrap(), None);
+
+    // Audited.
+    let (s7, events) = call(st, "GET", "/admin/v1/audit?kind=webuser.created", Some("admin-tok"), false, None).await;
+    assert_eq!(s7, StatusCode::OK);
+    assert!(!events.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn webuser_routes_reject_non_admin_and_unauth() {
+    let (st, _) = state().await;
+    let (s401, _) = call(st.clone(), "GET", "/admin/v1/webusers", None, false, None).await;
+    assert_eq!(s401, StatusCode::UNAUTHORIZED);
+    let (s403, _) = call(st, "GET", "/admin/v1/webusers", Some("user-tok"), false, None).await;
+    assert_eq!(s403, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn config_put_applies_live_subset() {
     let (st, _) = state().await;
     let patch = serde_json::json!({ "path": "pathways.max_total", "value": 9 });
@@ -386,16 +553,24 @@ async fn config_put_invalid_is_rejected() {
 }
 
 #[tokio::test]
-async fn lock_create_and_delete() {
+async fn lock_create_list_and_delete() {
     let (st, _) = state().await;
     let req = serde_json::json!({ "target": "mallory", "reason": "incident" });
     let (s1, _) = call(st.clone(), "POST", "/admin/v1/locks", Some("admin-tok"), true, Some(req)).await;
     assert_eq!(s1, StatusCode::OK);
-    // The lock is active.
+    // The lock is active and appears in the listing.
     assert!(st.locks.check("mallory").await.is_err());
+    let (sl, locks) = call(st.clone(), "GET", "/admin/v1/locks", Some("admin-tok"), false, None).await;
+    assert_eq!(sl, StatusCode::OK);
+    assert_eq!(locks.as_array().unwrap().len(), 1);
+    assert_eq!(locks[0]["target"], "mallory");
+    assert_eq!(locks[0]["reason"], "incident");
+
     let (s2, _) = call(st.clone(), "DELETE", "/admin/v1/locks/mallory", Some("admin-tok"), true, None).await;
     assert_eq!(s2, StatusCode::OK);
     assert!(st.locks.check("mallory").await.is_ok());
+    let (_, locks) = call(st, "GET", "/admin/v1/locks", Some("admin-tok"), false, None).await;
+    assert!(locks.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -456,9 +631,11 @@ async fn all_routes_reject_non_admin_and_unauthenticated() {
         ("GET", "/admin/v1/roles"),
         ("GET", "/admin/v1/users"),
         ("GET", "/admin/v1/groups"),
+        ("GET", "/admin/v1/webusers"),
         ("GET", "/admin/v1/config"),
         ("GET", "/admin/v1/metrics"),
         ("GET", "/admin/v1/audit"),
+        ("GET", "/admin/v1/locks"),
     ];
     for (method, uri) in routes {
         let (st, _) = state().await;
@@ -476,11 +653,20 @@ async fn all_routes_reject_non_admin_and_unauthenticated() {
 #[tokio::test]
 async fn no_endpoint_leaks_secrets() {
     let (st, _) = state().await;
-    for uri in ["/admin/v1/config", "/admin/v1/connectors", "/admin/v1/roles"] {
+    // Seed a web user so the webusers listing is exercised against hash leakage.
+    st.web_users.put("ops", vec!["admin".into()], "s3cret-pw").await.unwrap();
+    for uri in [
+        "/admin/v1/config",
+        "/admin/v1/connectors",
+        "/admin/v1/roles",
+        "/admin/v1/webusers",
+    ] {
         let (status, body) = call(st.clone(), "GET", uri, Some("admin-tok"), false, None).await;
         assert_eq!(status, StatusCode::OK, "{uri}");
         let text = body.to_string();
         assert!(!text.contains("super-secret"), "{uri} leaked join token");
+        assert!(!text.contains("s3cret-pw"), "{uri} leaked a password");
+        assert!(!text.contains("$2"), "{uri} leaked a bcrypt hash");
     }
 }
 
@@ -496,4 +682,235 @@ async fn mutations_are_audited_with_actor() {
     let evs = events.as_array().unwrap();
     assert!(!evs.is_empty());
     assert_eq!(evs[0]["fields"]["actor"], "root");
+}
+
+// --- unified web layer: local login (Requirements 1, 4, 7) -----------------------------------
+
+/// Build the merged web app (login + console) sharing one session manager and backend, with a
+/// seeded `root`/`pw` admin web user. Returns the app and the shared sessions.
+async fn web_harness() -> (axum::Router, Arc<StubSessions>) {
+    let (admin_state, sessions) = state().await;
+    // Login (WebState) and management (AdminState) share one web-user store.
+    let web_users = admin_state.web_users.clone();
+    web_users.put("root", vec!["admin".into()], "pw").await.unwrap();
+    let web = Arc::new(crate::WebState {
+        sessions: sessions.clone(),
+        web_users,
+        connectors: admin_state.connectors.clone(),
+        oidc: Arc::new(Vec::new()),
+        login_state: Arc::new(crate::LoginStateStore::new(
+            admin_state.backend.clone(),
+            Duration::from_secs(300),
+        )),
+        login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
+        login_ttl: Duration::from_secs(3600),
+        cluster: "test-cluster".into(),
+    });
+    let app = crate::web_app(web, Some(crate::console_app(admin_state)));
+    (app, sessions)
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: Option<&str>,
+    form: Option<&str>,
+) -> http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    let req = match form {
+        Some(f) => b
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(f.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    app.clone().oneshot(req).await.unwrap()
+}
+
+fn set_cookie(resp: &http::Response<Body>) -> Option<String> {
+    resp.headers()
+        .get(http::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+}
+
+#[tokio::test]
+async fn login_valid_issues_session_cookie_and_redirects() {
+    let (app, _) = web_harness().await;
+    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=pw")).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers().get(http::header::LOCATION).unwrap(), "/web/admin");
+    let cookie = set_cookie(&resp).expect("session cookie set");
+    assert!(cookie.starts_with("pathward_session=issued-"), "got: {cookie}");
+    assert!(cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax"));
+    // No placeholder `=username` cookie.
+    assert!(!cookie.contains("pathward_session=root;"));
+}
+
+#[tokio::test]
+async fn login_throttles_repeated_failures() {
+    // A tight limiter: 2 attempts/window. The 3rd failed attempt is throttled with 429.
+    let (admin_state, sessions) = state().await;
+    admin_state.web_users.put("root", vec!["admin".into()], "pw").await.unwrap();
+    let web = Arc::new(crate::WebState {
+        sessions,
+        web_users: admin_state.web_users.clone(),
+        connectors: Arc::new(Vec::new()),
+        oidc: Arc::new(Vec::new()),
+        login_state: Arc::new(crate::LoginStateStore::new(
+            admin_state.backend.clone(),
+            Duration::from_secs(300),
+        )),
+        login_rate: Arc::new(pw_join::RateLimiter::new(2, Duration::from_secs(60))),
+        login_ttl: Duration::from_secs(3600),
+        cluster: "test-cluster".into(),
+    });
+    let app = crate::web_app(web, None);
+
+    // Two wrong-password attempts are allowed (401)...
+    for _ in 0..2 {
+        let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=wrong")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    // ...the third is throttled.
+    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=wrong")).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn scim_create_rejects_duplicate() {
+    let (st, _) = state().await;
+    let u = serde_json::json!({ "username": "dana", "display_name": "" });
+    let (s1, _) = call(st.clone(), "POST", "/admin/v1/users", Some("admin-tok"), true, Some(u.clone())).await;
+    assert_eq!(s1, StatusCode::OK);
+    let (s2, _) = call(st.clone(), "POST", "/admin/v1/users", Some("admin-tok"), true, Some(u)).await;
+    assert_eq!(s2, StatusCode::CONFLICT);
+
+    let g = serde_json::json!({ "name": "eng", "members": [] });
+    let (s3, _) = call(st.clone(), "POST", "/admin/v1/groups", Some("admin-tok"), true, Some(g.clone())).await;
+    assert_eq!(s3, StatusCode::OK);
+    let (s4, _) = call(st, "POST", "/admin/v1/groups", Some("admin-tok"), true, Some(g)).await;
+    assert_eq!(s4, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn login_invalid_is_401_with_no_cookie() {
+    let (app, _) = web_harness().await;
+    // Wrong password.
+    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=nope")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&resp).is_none());
+    // Unknown user.
+    let resp = send(&app, "POST", "/web/login", None, Some("username=ghost&password=pw")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&resp).is_none());
+}
+
+#[tokio::test]
+async fn end_to_end_login_then_authorized_console_call() {
+    let (app, _) = web_harness().await;
+    // Log in, capture the issued session token.
+    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=pw")).await;
+    let cookie = set_cookie(&resp).unwrap();
+    let token = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .trim_start_matches("pathward_session=")
+        .to_string();
+
+    // The cookie authenticates a gated console call, which also sets the csrf cookie.
+    let resp = send(&app, "GET", "/admin/v1/session", Some(&format!("pathward_session={token}")), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csrf = set_cookie(&resp).expect("csrf cookie set by /session");
+    assert!(csrf.starts_with("csrf="));
+
+    // After logout the same token is rejected.
+    let _ = send(&app, "POST", "/web/logout", Some(&format!("pathward_session={token}")), None).await;
+    let resp = send(&app, "GET", "/admin/v1/session", Some(&format!("pathward_session={token}")), None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sso_login_redirects_and_callback_rejects_bad_state() {
+    let (admin_state, sessions) = state().await;
+    let sso_cfg = pw_config::SsoConfig {
+        connectors: vec![pw_config::SsoConnectorConfig {
+            name: "okta".into(),
+            issuer: "https://okta.example.com".into(),
+            client_id: "client-1".into(),
+            client_secret: "shhh".into(),
+            redirect_uri: "https://proxy/web/sso/oidc/okta/callback".into(),
+            scopes: "openid email".into(),
+            username_claim: "email".into(),
+            claim_key: "groups".into(),
+            claim_mappings: vec![],
+            authorization_endpoint: Some("https://okta.example.com/authorize".into()),
+            token_endpoint: Some("https://okta.example.com/token".into()),
+            jwks_uri: Some("https://okta.example.com/jwks".into()),
+        }],
+    };
+    let (oidc, infos) = crate::build_connectors(&sso_cfg).await;
+    let web = Arc::new(crate::WebState {
+        sessions,
+        web_users: admin_state.web_users.clone(),
+        connectors: Arc::new(infos),
+        oidc: Arc::new(oidc),
+        login_state: Arc::new(crate::LoginStateStore::new(
+            admin_state.backend.clone(),
+            Duration::from_secs(300),
+        )),
+        login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
+        login_ttl: Duration::from_secs(3600),
+        cluster: "test-cluster".into(),
+    });
+    let app = crate::web_app(web, None);
+
+    // Login redirects to the IdP authorization endpoint with a state param.
+    let resp = send(&app, "GET", "/web/sso/oidc/okta/login", None, None).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let loc = resp.headers().get(http::header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.starts_with("https://okta.example.com/authorize?"));
+    assert!(loc.contains("state="));
+    assert!(loc.contains("client_id=client-1"));
+
+    // A callback with an unknown state is rejected (no IdP call attempted).
+    let resp = send(&app, "GET", "/web/sso/oidc/okta/callback?code=x&state=bogus", None, None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // The login page advertises the SSO connector.
+    let resp = send(&app, "GET", "/web/login", None, None).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("Sign in with okta"));
+}
+
+#[tokio::test]
+async fn login_works_without_console_mounted() {
+    // web_app with console = None still serves login (admin_ui disabled case).
+    let (admin_state, sessions) = state().await;
+    let web_users = Arc::new(pw_webuser::WebUserStore::new(admin_state.backend.clone(), 4));
+    web_users.put("root", vec!["admin".into()], "pw").await.unwrap();
+    let web = Arc::new(crate::WebState {
+        sessions,
+        web_users,
+        connectors: Arc::new(Vec::new()),
+        oidc: Arc::new(Vec::new()),
+        login_state: Arc::new(crate::LoginStateStore::new(
+            admin_state.backend.clone(),
+            Duration::from_secs(300),
+        )),
+        login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
+        login_ttl: Duration::from_secs(3600),
+        cluster: "test-cluster".into(),
+    });
+    let app = crate::web_app(web, None);
+    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=pw")).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    // But the console API is not mounted.
+    let resp = send(&app, "GET", "/admin/v1/session", Some("pathward_session=admin-tok"), None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

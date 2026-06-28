@@ -132,6 +132,22 @@ impl ConfigHandle {
         let mut doc = to_doc(&self.current.load())?;
         redact(&mut doc, &["proxy", "join_token"]);
         redact(&mut doc, &["app", "join_token"]);
+        // Redact every SSO connector's client secret.
+        if let Some(connectors) = doc
+            .get_mut("sso")
+            .and_then(|s| s.get_mut("connectors"))
+            .and_then(|c| c.as_array_mut())
+        {
+            for conn in connectors {
+                if let Some(obj) = conn.as_object_mut() {
+                    if let Some(secret) = obj.get_mut("client_secret") {
+                        if !secret.is_null() {
+                            *secret = Value::String(REDACTED.to_string());
+                        }
+                    }
+                }
+            }
+        }
         Ok(doc)
     }
 
@@ -340,6 +356,28 @@ pathways:
         // Non-secret fields are untouched.
         assert_eq!(doc["cluster_name"], serde_json::json!("test-cluster"));
         assert_eq!(doc["proxy"]["public_addr"], serde_json::json!("cluster.example.com:443"));
+    }
+
+    #[tokio::test]
+    async fn redacted_value_hides_sso_client_secrets() {
+        const SSO: &str = r#"
+version: v1
+cluster_name: c
+sso:
+  connectors:
+    - name: okta
+      issuer: "https://okta.example.com"
+      client_id: "abc"
+      client_secret: "TOP-SECRET"
+      redirect_uri: "https://proxy/web/sso/oidc/okta/callback"
+"#;
+        let backend = pw_backend::MemoryBackend::new();
+        let h = ConfigHandle::new(Root::from_yaml_str(SSO).unwrap(), backend);
+        let doc = h.redacted_value().unwrap();
+        assert_eq!(doc["sso"]["connectors"][0]["client_secret"], serde_json::json!(REDACTED));
+        // Non-secret connector fields remain.
+        assert_eq!(doc["sso"]["connectors"][0]["client_id"], serde_json::json!("abc"));
+        assert!(!doc.to_string().contains("TOP-SECRET"));
     }
 
     #[test]

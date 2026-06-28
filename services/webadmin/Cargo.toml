@@ -20,6 +20,11 @@ pw-websession = { path = "../../crates/websession" }
 pw-backend = { path = "../../crates/backend" }
 pw-locks = { path = "../../crates/locks" }
 pw-scim = { path = "../../crates/scim" }
+pw-webuser = { path = "../../crates/webuser" }
+pw-sso = { path = "../../crates/sso" }
+pw-join = { path = "../../crates/join" }
+ring = { workspace = true }
+hex = { workspace = true }
 axum = "0.7"
 http = { workspace = true }
 tokio = { workspace = true }

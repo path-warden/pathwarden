@@ -21,28 +21,58 @@ Type aliases and core data model:
 
 Traits and the decision contract:
 - `pub trait Labeled { fn labels(&self) -> &Labels; }` — implemented for `Node`, `App`, `KubeCluster`.
-- `pub trait Checker: Send + Sync` with:
+- `pub trait Checker: Send + Sync` — **object-safe** (usable as `Arc<dyn Checker>`). Only
+  `check_access` is required; the convenience checks are **defaulted in terms of it** so every
+  implementation shares one decision algorithm:
   - `fn check_access(&self, id: &Identity, kind: ResourceKind, action: Action, labels: &Labels) -> Result<()>`
-  - `fn check_login(&self, id: &Identity, node: &Node, login: &str) -> Result<()>`
-  - `fn check_kube_access(&self, id: &Identity, cluster: &KubeCluster, groups: &[String]) -> Result<()>`
-  - `fn check_app_access(&self, id: &Identity, app: &App) -> Result<()>`
+    (the only required method)
+  - `fn check_login(&self, id: &Identity, node: &Node, login: &str) -> Result<()>` (default)
+  - `fn check_kube_access(&self, id: &Identity, cluster: &KubeCluster, groups: &[String]) -> Result<()>` (default)
+  - `fn check_app_access(&self, id: &Identity, app: &App) -> Result<()>` (default)
   - `fn filter_resources<'a, T: Labeled>(&self, id: &Identity, kind: ResourceKind, rs: &'a [T]) -> Vec<&'a T>`
+    `where Self: Sized` — the generic method carries `where Self: Sized` so it does not break object
+    safety; the rest of the trait remains callable through `dyn Checker`, which the admin console
+    relies on (specs/admin-web-ui).
 
 Implementation and helpers:
 - `pub struct RoleChecker` with `pub fn new(roles: Vec<Role>) -> Self`.
 - `pub fn builtin_roles() -> Vec<Role>`.
 - `pub fn assemble_roles(operator: Vec<Role>) -> Vec<Role>`.
 
-## Architecture & Implementation
-`RoleChecker` holds `roles: BTreeMap<String, Role>`. `new` inserts each role by name, so later
-definitions win on collision.
+Runtime-editable role catalog (specs/admin-web-ui; Requirements 7, 8):
+- `pub enum RoleOrigin { Builtin, Config, Editable }` (`snake_case` serde) — where a role originates,
+  governing whether the console may edit it. `RoleOrigin::editable(self) -> bool` is true only for
+  `Editable`.
+- `pub struct StoredRole { pub role: Role, pub origin: RoleOrigin }` — a role plus its origin, as
+  surfaced to the console.
+- `pub trait RoleStore: Send + Sync` (`#[async_trait]`):
+  - `async fn list(&self) -> Result<Vec<StoredRole>>` / `async fn get(&self, name: &str) -> Result<Option<StoredRole>>`
+    expose every role (immutable and editable).
+  - `async fn put(&self, role: Role) -> Result<()>` / `async fn delete(&self, name: &str) -> Result<()>`
+    affect only editable roles and reject shadowing or mutating an immutable one.
+- `pub struct DynamicChecker` — a `Checker` whose catalog can be swapped atomically at runtime:
+  - `pub fn new(roles: Vec<Role>) -> Self`, `pub fn replace(&self, roles: Vec<Role>)`,
+    `pub fn role_names(&self) -> Vec<String>`.
+- `pub struct BackendRoleStore` (a `RoleStore`):
+  - `pub async fn new(backend: Arc<dyn Backend>, config_roles: Vec<Role>) -> Result<Arc<Self>>`.
+  - `pub fn checker(&self) -> Arc<DynamicChecker>` — the owned checker whose catalog tracks this store;
+    share it as the cluster's `Checker`.
 
-Decision flow (`check_access`):
-1. `rules_for(id)` walks `id.roles`, looks each up in the catalog, and concatenates all `allow` and all
-   `deny` rules into two flat `Vec<&Rule>` (unknown role names are silently skipped).
+## Architecture & Implementation
+`RoleChecker` holds `roles: BTreeMap<String, Role>`. `new` calls `into_catalog`, inserting each role by
+name so later definitions win on collision. Its `check_access` simply delegates to the shared
+`decide_access` free function.
+
+Decision flow (`decide_access(roles, id, kind, action, labels)` — shared by every `Checker`):
+1. Walk `id.roles`, look each up in the catalog, and concatenate all `allow` and all `deny` rules into
+   two flat `Vec<&Rule>` (unknown role names are silently skipped).
 2. Deny precedence: if any deny rule matches, return `Error::access_denied("denied by deny rule: ...")`.
 3. Otherwise, if any allow rule matches, return `Ok(())`.
 4. Otherwise default-deny: `Error::access_denied("no allow rule grants ...")`.
+
+Factoring the algorithm into `decide_access` (taking the catalog by reference) is what lets both the
+static `RoleChecker` and the hot-swappable `DynamicChecker` decide **identically** over the same
+catalog.
 
 Rule matching (`rule_matches`) requires all three: `rule.resources.contains(&kind)` AND
 `rule.actions.contains(&action)` AND `selector_matches(&rule.labels, labels, traits)`.
@@ -82,6 +112,32 @@ caller's `username` trait. The effect is that a non-admin can act only on the Pa
 {owner: "bob"})` is denied — while creation remains default-deny for any identity lacking a
 Pathway-granting role.
 
+### Runtime-editable role catalog
+The admin console can create, edit, and delete roles and have those changes affect authorization
+**without a restart**. Three pieces make that work:
+
+- **`DynamicChecker`** holds the catalog in an `arc_swap::ArcSwap<BTreeMap<String, Role>>`.
+  `check_access` reads a lock-free `snapshot` and runs the same `decide_access`, so the hot path
+  matches `RoleChecker`. `replace(roles)` atomically stores a new catalog, so the very next decision
+  sees it; `role_names` snapshots the current names.
+- **`RoleOrigin` / `StoredRole`** classify each role as `Builtin`, `Config`, or `Editable`. Only
+  `Editable` roles (created through the console, persisted in the backend) may be changed or deleted;
+  built-in and config-derived roles are immutable and cannot be shadowed.
+- **`BackendRoleStore`** seeds an in-memory `immutable` map from `builtin_roles()` then `config_roles`
+  (config overrides built-ins by name) and persists editable roles in the backend under
+  `ROLE_PREFIX = "/roles/"`. It owns a `DynamicChecker`; `new` calls `refresh` to build the initial
+  snapshot (immutable ∪ editable), and **every successful `put`/`delete` calls `refresh` again**,
+  rebuilding the catalog and `replace`-ing it on the owned checker so edits take effect live. This is
+  what makes console role edits affect authorization without restart: services share the store's
+  `checker()` as their `Arc<dyn Checker>`.
+  - `put` runs `validate_role_name` (non-empty; only `[A-Za-z0-9_-]`, so a name can never escape
+    `ROLE_PREFIX`) and rejects any name already present in `immutable` with `AlreadyExists` (no
+    shadowing a built-in/config role).
+  - `delete` rejects an immutable name with `BadParameter`; a missing editable role surfaces the
+    backend `NotFound`.
+  - `get` checks `immutable` first, then the backend; `list` returns immutable ∪ editable sorted by
+    name. `role_range` computes the half-open `[start, end)` prefix scan over `ROLE_PREFIX`.
+
 ## Key Design Decisions & Rationale
 - **Default-deny + deny-precedence**: the only path to `Ok` is an explicit allow with no overriding
   deny. Unknown roles, missing rules, and empty catalogs all fail closed. Deny rules let an operator
@@ -92,10 +148,25 @@ Pathway-granting role.
   `X`, so the same selector works regardless of trait origin namespace.
 - **`#![forbid(unsafe_code)]` and `deny(unwrap/expect/panic)`**: a security decision point must not
   panic; errors are always values.
+- **Object-safe `Checker`**: defaulting the convenience methods on `check_access` and confining the
+  generic `filter_resources` behind `where Self: Sized` keeps the trait usable as `Arc<dyn Checker>`,
+  which the admin console (and the hot-swappable `DynamicChecker`) need. It also means every
+  implementation shares one decision algorithm rather than re-deriving login/kube/app checks.
+- **One decision algorithm via `decide_access`**: static and dynamic checkers must never diverge, so
+  the algorithm is a single free function over a catalog reference. Changing where the catalog comes
+  from (fixed vs. `ArcSwap`) cannot change authorization semantics.
+- **Immutable built-in/config roles vs. editable backend roles**: making console-managed roles a
+  distinct, name-disjoint set (validated, prefix-scoped) means runtime edits can never weaken or
+  redefine a built-in or operator-config role — only add/adjust new ones.
+- **Live refresh on write**: rebuilding and atomically swapping the checker's catalog on every
+  `put`/`delete` is what lets the console change authorization without a restart, while reads stay
+  lock-free.
 
 ## Dependencies
-- Internal: `pw-errs` (`Error`, `Result`, `Error::access_denied`), `pw-identity` (`Identity`, `Traits`).
-- External: `serde` (derive on the model types). Dev: `serde_json` (serialization tests).
+- Internal: `pw-errs` (`Error`, `Result`, `Error::access_denied`/`bad_parameter`/`already_exists`),
+  `pw-identity` (`Identity`, `Traits`), `pw-backend` (`Backend`, `Item` — persisting editable roles).
+- External: `serde` (derive on the model types), `arc-swap` (the `DynamicChecker` catalog snapshot),
+  `async-trait` (the `RoleStore` trait). Dev: `serde_json` (serialization tests), `tokio`.
 
 ## Testing
 Inline `#[cfg(test)]` unit tests cover: an allow rule granting access; default-deny when no rule
@@ -106,3 +177,14 @@ appending operator roles alongside built-ins; `ResourceKind` serializing to `sna
 `Pathway` → `"pathway"`); the Pathway owner-label scope (an owner may act on their own Pathway via
 `owner: {{internal.username}}` but not on another user's); and Pathway creation being denied by default
 without a granting role.
+
+The runtime-editable catalog adds: `dynamic_checker_matches_role_checker` — `DynamicChecker` decides
+identically to `RoleChecker` across a matrix of identities/resources/labels (so the dynamic path does
+not change authorization semantics); `dynamic_checker_replace_changes_next_decision` — `replace`
+makes the very next decision see the new (or removed) role. The `BackendRoleStore` tests (over
+`MemoryBackend`) cover: `store_seeds_builtin_and_config_roles` (origins + the seeded checker knowing
+config roles); `store_put_get_delete_roundtrip_and_live_effect` (a created role authorizes on the
+shared checker immediately and deletion revokes live); `store_rejects_shadowing_immutable`
+(`AlreadyExists` for a built-in/config name); `store_rejects_deleting_immutable` (`BadParameter`);
+`store_rejects_malformed_name_with_no_write` (empty / prefix-escaping names rejected, nothing
+persisted); and `store_delete_missing_editable_is_not_found`.
