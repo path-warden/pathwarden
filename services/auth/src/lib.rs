@@ -72,6 +72,13 @@ pub struct AuthState {
     /// When true, app-scoped cert issuance is gated by `checker.check_app_access`. Off by default so
     /// existing deployments are unchanged until an operator opts in to RBAC app enforcement.
     pub enforce_app_rbac: bool,
+    /// Trusted-cluster (federation) record store — leaf↔root trust (specs/trusted-clusters).
+    pub trust: Arc<pw_federation::TrustStore>,
+    /// Single-use trusted-cluster join tokens (Requirement 1).
+    pub fed_tokens: Arc<pw_federation::FederationTokens>,
+    /// Whether the CA is durable. Federation requires it; trust establishment is refused when false
+    /// (Requirement 2.8, 14.3).
+    pub persistent_ca: bool,
 }
 
 /// Build the auth API router.
@@ -155,6 +162,33 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
             put(handlers::put_resource).delete(handlers::delete_resource),
         )
         .route("/auth/v1/resources/:kind/:ns", get(handlers::list_resources))
+        // Trusted clusters (federation): mint token (admin), leaf join (token), list/delete remote
+        // clusters (admin) (specs/trusted-clusters; Requirements 1, 2, 7).
+        .route(
+            "/auth/v1/federation/tokens",
+            post(handlers::federation_mint_token),
+        )
+        .route(
+            "/auth/v1/issue/tls/cluster",
+            post(handlers::issue_tls_cluster),
+        )
+        .route("/auth/v1/federation/join", post(handlers::federation_join))
+        .route(
+            "/auth/v1/federation/remote_clusters",
+            get(handlers::list_remote_clusters),
+        )
+        .route(
+            "/auth/v1/federation/remote_clusters/:name",
+            delete(handlers::delete_remote_cluster),
+        )
+        .route(
+            "/auth/v1/federation/trusted",
+            post(handlers::federation_create_trusted).get(handlers::list_trusted_clusters),
+        )
+        .route(
+            "/auth/v1/federation/trusted/:name",
+            delete(handlers::delete_trusted_cluster),
+        )
         .with_state(state)
 }
 
@@ -200,6 +234,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn build() -> (Arc<AuthState>, Arc<CertAuthority>) {
+        build_state(true)
+    }
+
+    fn build_state(persistent_ca: bool) -> (Arc<AuthState>, Arc<CertAuthority>) {
         let backend = MemoryBackend::new();
         let ca = Arc::new(
             CertAuthority::new("test", Encryptor::from_master(b"unit-key").unwrap()).unwrap(),
@@ -218,6 +256,9 @@ mod tests {
         );
         let state = Arc::new(AuthState {
             ca: ca.clone(),
+            trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
+            fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
+            persistent_ca,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -326,6 +367,9 @@ mod tests {
         let validator = Arc::new(TokenValidator::new(vec![], backend.clone()));
         let state = Arc::new(AuthState {
             ca: ca.clone(),
+            trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
+            fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
+            persistent_ca: true,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks,
@@ -413,6 +457,9 @@ mod tests {
         );
         let state = Arc::new(AuthState {
             ca: ca.clone(),
+            trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
+            fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
+            persistent_ca: true,
             validator: Arc::new(TokenValidator::new(vec![], backend.clone())),
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -1292,5 +1339,193 @@ mod tests {
             .unwrap();
         let (status2, _) = send(&state, req2).await;
         assert_eq!(status2, StatusCode::FORBIDDEN);
+    }
+
+    // --- trusted clusters (federation) ----------------------------------------------------------
+
+    fn fed_join_req(leaf_name: &str, token: Option<&str>) -> http::Request<axum::body::Body> {
+        let body = serde_json::json!({
+            "leaf_name": leaf_name,
+            "leaf_host_ca_pems": ["LEAF-HOST-CA"],
+        });
+        let mut b = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/federation/join")
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("x-federation-token", t);
+        }
+        b.body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn federation_mint_token_requires_admin() {
+        let (state, ca) = build();
+        // Non-admin is forbidden.
+        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/federation/tokens")
+            .header("authorization", &user)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin gets a token back.
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/federation/tokens")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: FederationTokenResp = serde_json::from_slice(&body).unwrap();
+        assert!(!resp.token.is_empty());
+    }
+
+    #[tokio::test]
+    async fn federation_join_bad_token_persists_nothing() {
+        let (state, _ca) = build();
+        // No token header.
+        let (status, _) = send(&state, fed_join_req("leaf1", None)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Wrong token.
+        let (status, _) = send(&state, fed_join_req("leaf1", Some("not-a-real-token"))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Nothing was recorded on the root.
+        assert!(state.trust.list_remote().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn federation_mint_then_join_happy_path_single_use() {
+        let (state, ca) = build();
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        // Mint a token.
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/federation/tokens")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = serde_json::from_slice::<FederationTokenResp>(&body).unwrap().token;
+
+        // Join with it: the leaf gets back the root's CA PEMs and the remote is recorded.
+        let (status, body) = send(&state, fed_join_req("leaf-east", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        let accepted: pw_federation::JoinAccepted = serde_json::from_slice(&body).unwrap();
+        assert!(!accepted.root_user_ca_pems.is_empty());
+        assert!(!accepted.root_host_ca_pems.is_empty());
+        let remotes = state.trust.list_remote().await.unwrap();
+        assert_eq!(remotes.len(), 1);
+        assert_eq!(remotes[0].name, "leaf-east");
+
+        // The token is single-use: a second join with it is rejected.
+        let (status, _) = send(&state, fed_join_req("leaf-west", Some(&token))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn federation_refused_when_ca_not_persistent() {
+        // An ephemeral (dev) cluster must refuse to mint tokens or accept joins (Requirement 14.3).
+        let (state, ca) = build_state(false);
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/federation/tokens")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Join is refused too.
+        let (status, _) = send(&state, fed_join_req("leaf1", Some("anything"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The leaf-side create-trusted handler is also gated on a persistent CA (Requirement 2.8).
+        let body = serde_json::json!({
+            "name": "root1",
+            "root_proxy_addr": "root:8443",
+            "tunnel_addr": "root:8443",
+            "token": "anything",
+        });
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/federation/trusted")
+            .header("authorization", &admin)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn issue_tls_cluster_denied_without_gate_role() {
+        // The default test checker grants nothing, so the root cluster gate denies routing.
+        let (state, ca) = build();
+        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls/cluster")
+            .header("authorization", &user)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"cluster": "leaf-east"})).unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no Cluster-granting role -> denied");
+    }
+
+    #[tokio::test]
+    async fn federation_list_and_delete_remote_admin_gated() {
+        let (state, ca) = build();
+        // Seed a remote directly.
+        state
+            .trust
+            .create_remote(pw_federation::RemoteCluster {
+                name: "leaf1".into(),
+                leaf_host_ca_pems: vec!["CA".into()],
+                enabled: true,
+                created_at: SystemTime::UNIX_EPOCH,
+            })
+            .await
+            .unwrap();
+        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .uri("/auth/v1/federation/remote_clusters")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: RemoteClustersResp = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.clusters.len(), 1);
+
+        // Delete it.
+        let req = http::Request::builder()
+            .method("DELETE")
+            .uri("/auth/v1/federation/remote_clusters/leaf1")
+            .header("authorization", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.trust.list_remote().await.unwrap().is_empty());
+
+        // Non-admin cannot list.
+        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .uri("/auth/v1/federation/remote_clusters")
+            .header("authorization", &user)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

@@ -11,6 +11,8 @@ pw-backend = { path = "../../crates/backend" }
 pw-ca = { path = "../../crates/ca" }
 pw-identity = { path = "../../crates/identity" }
 pw-rbac = { path = "../../crates/rbac" }
+pw-federation = { path = "../../crates/federation" }
+pw-authclient = { path = "../../crates/authclient" }
 pw-join = { path = "../../crates/join" }
 pw-locks = { path = "../../crates/locks" }
 pw-inventory = { path = "../../crates/inventory" }

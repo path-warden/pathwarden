@@ -74,6 +74,27 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/locks", get(handlers::list_locks))
         .route("/admin/v1/locks", post(handlers::create_lock))
         .route("/admin/v1/locks/:target", delete(handlers::delete_lock))
+        // Trusted clusters (federation) (specs/trusted-clusters; Requirement 10).
+        .route(
+            "/admin/v1/federation/remote_clusters",
+            get(handlers::federation_remote_clusters),
+        )
+        .route(
+            "/admin/v1/federation/remote_clusters/:name",
+            delete(handlers::federation_delete_remote),
+        )
+        .route(
+            "/admin/v1/federation/trusted",
+            get(handlers::federation_trusted_clusters),
+        )
+        .route(
+            "/admin/v1/federation/trusted/:name",
+            delete(handlers::federation_delete_trusted),
+        )
+        .route(
+            "/admin/v1/federation/tokens",
+            post(handlers::federation_mint_token),
+        )
         .layer(from_fn_with_state(state.clone(), auth::require_admin))
         .with_state(state)
 }

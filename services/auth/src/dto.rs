@@ -226,5 +226,75 @@ pub struct PutResourceReq {
     pub ttl_secs: u64,
 }
 
+// --- trusted clusters (federation) -----------------------------------------------------------
+
+/// Admin request to mint a trusted-cluster join token.
+#[derive(Debug, Default, Deserialize)]
+pub struct FederationTokenReq {
+    /// Token lifetime in seconds; `0`/absent uses the default.
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+/// The minted token, returned exactly once.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FederationTokenResp {
+    pub token: String,
+}
+
+/// Leaf-admin request to establish trust with a root (the leaf side of the handshake).
+#[derive(Debug, Deserialize)]
+pub struct FederationTrustedReq {
+    /// Root cluster name (local record key).
+    pub name: String,
+    /// Root proxy/auth address for the handshake and CA fetch.
+    pub root_proxy_addr: String,
+    /// Root tunnel address the leaf will dial.
+    pub tunnel_addr: String,
+    /// Single-use join token minted by the root.
+    pub token: String,
+    #[serde(default)]
+    pub role_map: pw_federation::RoleMap,
+}
+
+/// A user's request for a cross-cluster certificate to reach a resource in leaf `cluster`.
+#[derive(Debug, Default, Deserialize)]
+pub struct IssueClusterReq {
+    pub cluster: String,
+    /// Optional target app name on the leaf.
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+/// One remote cluster (leaf) as seen by the root, without live tunnel status (the console joins in
+/// tunnel state from the relay pool).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RemoteClusterInfo {
+    pub name: String,
+    pub enabled: bool,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RemoteClustersResp {
+    pub clusters: Vec<RemoteClusterInfo>,
+}
+
+/// One trusted cluster (root) as seen by a leaf.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TrustedClusterInfo {
+    pub name: String,
+    pub enabled: bool,
+    pub tunnel_addr: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TrustedClustersResp {
+    pub clusters: Vec<TrustedClusterInfo>,
+}
+
 /// Convenience alias for handler results.
 pub type ApiResult<T> = std::result::Result<Json<T>, ApiError>;

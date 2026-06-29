@@ -52,6 +52,15 @@ enum Command {
     },
     /// Obtain a short-lived TLS client certificate for Kubernetes access.
     Kube,
+    /// Obtain a certificate to access a resource in a trusted leaf cluster (cross-cluster).
+    Cluster {
+        /// Target leaf cluster name.
+        #[arg(long)]
+        cluster: String,
+        /// Optional target app on the leaf.
+        #[arg(long)]
+        app: Option<String>,
+    },
     /// Manage ephemeral Pathways (create/list/get/delete).
     Pathway {
         #[command(subcommand)]
@@ -242,6 +251,41 @@ async fn run() -> Result<String> {
             write_file(&keys_dir.join("kube-key.pem"), &key, 0o600)?;
             Ok(format!(
                 "kube client certificate written to {}",
+                keys_dir.display()
+            ))
+        }
+        Command::Cluster { cluster, app } => {
+            let bearer = bearer(&keys_dir)?;
+            let mut body = serde_json::json!({ "cluster": cluster });
+            if let Some(a) = &app {
+                body["app"] = serde_json::json!(a);
+            }
+            let resp = client
+                .post(format!("{base}/issue/tls/cluster"))
+                .header("authorization", &bearer)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| Error::unavailable(format!("cluster cert request: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                // 403 means the root denies routing to this cluster (unknown or not permitted).
+                // "Offline" is reported at connection time by the proxy, not here.
+                return Err(Error::access_denied(format!(
+                    "cross-cluster cert failed ({status}): {text}"
+                )));
+            }
+            let b: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| Error::internal(format!("decode cluster cert: {e}")))?;
+            let cert = field(&b, "cert_pem")?;
+            let key = field(&b, "key_pem")?;
+            write_file(&keys_dir.join(format!("cluster-{cluster}-cert.pem")), &cert, 0o644)?;
+            write_file(&keys_dir.join(format!("cluster-{cluster}-key.pem")), &key, 0o600)?;
+            Ok(format!(
+                "cross-cluster certificate for {cluster} written to {}",
                 keys_dir.display()
             ))
         }

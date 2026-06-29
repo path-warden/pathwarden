@@ -48,4 +48,7 @@ pub struct AdminState {
     /// Live service-health source for the dashboard overview (Requirement 8).
     pub health: Arc<dyn HealthSource>,
     pub cluster: String,
+    /// Whether the CA is durable; trusted-cluster token minting is refused when false
+    /// (specs/trusted-clusters; Requirement 14.3).
+    pub persistent_ca: bool,
 }

@@ -2,7 +2,8 @@
 	import { onMount } from 'svelte';
 	import { base } from '$app/paths';
 	import { page } from '$app/state';
-	import { getSession, AuthError, type Session } from '$lib/api/client';
+	import { api, getSession, AuthError, type Session } from '$lib/api/client';
+	import type { TrustedCluster } from '$lib/api/types';
 	import { logout } from '$lib/api/auth';
 	import { goto } from '$app/navigation';
 	import { Button } from '$lib/components/ui/button/index.js';
@@ -17,9 +18,18 @@
 	type State = 'loading' | 'ok' | 'forbidden';
 	let status = $state<State>('loading');
 	let session = $state<Session | null>(null);
+	// A cluster is a "leaf" once it trusts at least one root; a root/default cluster trusts none.
+	// This drives which federation view is offered: leaves manage the roots they trust, roots/default
+	// clusters manage the leaves connected to them.
+	let isLeaf = $state(false);
 
-	const nav = [
+	// Federation entry sits directly below the dashboard, and is role-specific: leaves see only
+	// "Trusted clusters" (the roots they trust); roots/default clusters see only "Remote clusters".
+	const nav = $derived([
 		{ href: '', label: 'Dashboard' },
+		isLeaf
+			? { href: '/trusted-clusters', label: 'Trusted clusters' }
+			: { href: '/remote-clusters', label: 'Remote clusters' },
 		{ href: '/relays', label: 'Relays' },
 		{ href: '/hosts', label: 'Host agents' },
 		{ href: '/pathways', label: 'Pathways' },
@@ -30,7 +40,7 @@
 		{ href: '/config', label: 'Configuration' },
 		{ href: '/audit', label: 'Audit log' },
 		{ href: '/locks', label: 'Locks' }
-	];
+	]);
 
 	function isActive(href: string): boolean {
 		const full = `${base}/admin${href}`;
@@ -40,6 +50,14 @@
 	onMount(async () => {
 		try {
 			session = await getSession();
+			// Classify this cluster's federation role. Any failure (e.g. federation disabled on a
+			// non-durable cluster) leaves it as a root/default cluster, which is the safe default.
+			try {
+				const trusted = await api.get<TrustedCluster[]>('/federation/trusted');
+				isLeaf = trusted.length > 0;
+			} catch {
+				isLeaf = false;
+			}
 			status = 'ok';
 		} catch (e) {
 			if (e instanceof AuthError && e.status === 403) status = 'forbidden';

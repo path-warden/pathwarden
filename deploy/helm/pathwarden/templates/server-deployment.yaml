@@ -76,6 +76,31 @@ spec:
                 secretKeyRef:
                   name: {{ include "pathwarden.secretName" . }}
                   key: web-admin-password
+            {{- if .Values.server.dev }}
+            # Development mode: ephemeral in-memory store + ephemeral CA (trusted clusters disabled).
+            - name: PATHWARD_DEV
+              value: "true"
+            {{- else }}
+            # Production mode: durable SQLite store under a writable data dir (mounted below).
+            - name: PATHWARD_PROXY_DATA_DIR
+              value: {{ .Values.server.dataDir | quote }}
+            {{- end }}
+            {{- if .Values.federation.token }}
+            # Declarative trusted-cluster join: this server (a leaf) trusts the named root at startup.
+            - name: PATHWARD_FEDERATION_NAME
+              value: {{ .Values.federation.name | quote }}
+            - name: PATHWARD_FEDERATION_ROOT_ADDR
+              value: {{ .Values.federation.rootAddr | quote }}
+            - name: PATHWARD_FEDERATION_TUNNEL_ADDR
+              value: {{ .Values.federation.tunnelAddr | quote }}
+            - name: PATHWARD_FEDERATION_ROLE_MAP
+              value: {{ .Values.federation.roleMap | quote }}
+            - name: PATHWARD_FEDERATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: federation-token
+            {{- end }}
           # Readiness gates on the proxy actually accepting connections (a "serving" signal), so the
           # Service only routes once the ingress is up. Liveness uses the debug /healthz process
           # check to restart a wedged process.
@@ -100,5 +125,18 @@ spec:
             capabilities:
               drop:
                 - ALL
+          {{- if not .Values.server.dev }}
+          # The root filesystem is read-only; the durable SQLite store needs a writable mount.
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.server.dataDir | quote }}
+          {{- end }}
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
+      {{- if not .Values.server.dev }}
+      volumes:
+        # emptyDir is sufficient for integration testing (persists for the pod's lifetime). Use a
+        # PersistentVolumeClaim for state that must survive pod rescheduling.
+        - name: data
+          emptyDir: {}
+      {{- end }}

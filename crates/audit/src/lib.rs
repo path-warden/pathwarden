@@ -34,6 +34,15 @@ pub mod events {
     pub const PATHWAY_TERMINATED: &str = "pathway.terminated";
     pub const PATHWAY_DENIED: &str = "pathway.denied";
     pub const PATHWAY_FAILED: &str = "pathway.failed";
+
+    // Trusted clusters / federation (specs/trusted-clusters; Requirement 2.7, 7.5).
+    pub const FEDERATION_TOKEN_CREATED: &str = "federation.token.created";
+    pub const FEDERATION_JOINED: &str = "federation.joined";
+    pub const FEDERATION_JOIN_FAILURE: &str = "federation.join.failure";
+    /// Root-side: a root revoked/deleted a connected leaf (remote-cluster record).
+    pub const FEDERATION_REMOTE_DELETED: &str = "federation.remote.deleted";
+    /// Leaf-side: a leaf removed its trust in a root (trusted-cluster record).
+    pub const FEDERATION_TRUSTED_DELETED: &str = "federation.trusted.deleted";
 }
 
 /// A structured audit event: a type, a timestamp, and string-valued fields.

@@ -51,6 +51,63 @@ enum Command {
         #[command(subcommand)]
         action: PathwayAction,
     },
+    /// Trusted-cluster (federation) operations.
+    Federation {
+        #[command(subcommand)]
+        action: FederationAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FederationAction {
+    /// Mint a single-use trusted-cluster join token (printed once). Run on the ROOT.
+    Token {
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+    },
+    /// List connected remote (leaf) clusters. Run on the ROOT.
+    Ls,
+    /// Revoke a remote (leaf) cluster. Run on the ROOT.
+    Rm { name: String },
+    /// Establish trust with a root (performs the join handshake). Run on the LEAF.
+    Join {
+        /// Local name for the root.
+        #[arg(long)]
+        name: String,
+        /// Root proxy/auth address (host:port).
+        #[arg(long)]
+        root_addr: String,
+        /// Root tunnel address (host:port).
+        #[arg(long)]
+        tunnel_addr: String,
+        /// Single-use join token minted by the root.
+        #[arg(long)]
+        token: String,
+        /// Role mapping `remote=local1,local2` (repeatable).
+        #[arg(long = "map")]
+        maps: Vec<String>,
+    },
+    /// List the roots this cluster trusts. Run on the LEAF.
+    Trusted,
+    /// Remove trust in a root. Run on the LEAF.
+    Untrust { name: String },
+}
+
+/// Parse `remote=local1,local2` entries into a role-map JSON array.
+fn parse_role_map(maps: &[String]) -> Result<serde_json::Value> {
+    let mut entries = Vec::new();
+    for m in maps {
+        let (remote, locals) = m.split_once('=').ok_or_else(|| {
+            Error::bad_parameter(format!("invalid --map '{m}' (want remote=local1,local2)"))
+        })?;
+        let local: Vec<String> = locals
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        entries.push(serde_json::json!({ "remote": remote, "local": local }));
+    }
+    Ok(serde_json::Value::Array(entries))
 }
 
 #[derive(Subcommand)]
@@ -171,6 +228,79 @@ async fn run() -> Result<String> {
                 )
                 .await?;
                 Ok(format!("deleted pathway {id}"))
+            }
+        },
+        Command::Federation { action } => match action {
+            FederationAction::Token { ttl_secs } => {
+                let body = serde_json::json!({ "ttl_secs": ttl_secs });
+                let resp = send(
+                    client
+                        .post(format!("{base}/federation/tokens"))
+                        .header("authorization", &bearer)
+                        .json(&body),
+                )
+                .await?;
+                Ok(resp)
+            }
+            FederationAction::Ls => {
+                let body = send(
+                    client
+                        .get(format!("{base}/federation/remote_clusters"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(body)
+            }
+            FederationAction::Rm { name } => {
+                send(
+                    client
+                        .delete(format!("{base}/federation/remote_clusters/{name}"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(format!("revoked remote cluster {name}"))
+            }
+            FederationAction::Join {
+                name,
+                root_addr,
+                tunnel_addr,
+                token,
+                maps,
+            } => {
+                let role_map = parse_role_map(&maps)?;
+                let body = serde_json::json!({
+                    "name": name,
+                    "root_proxy_addr": root_addr,
+                    "tunnel_addr": tunnel_addr,
+                    "token": token,
+                    "role_map": role_map,
+                });
+                send(
+                    client
+                        .post(format!("{base}/federation/trusted"))
+                        .header("authorization", &bearer)
+                        .json(&body),
+                )
+                .await?;
+                Ok(format!("established trust with root {name}"))
+            }
+            FederationAction::Trusted => {
+                let body = send(
+                    client
+                        .get(format!("{base}/federation/trusted"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(body)
+            }
+            FederationAction::Untrust { name } => {
+                send(
+                    client
+                        .delete(format!("{base}/federation/trusted/{name}"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(format!("removed trust in root {name}"))
             }
         },
     }

@@ -137,11 +137,17 @@ pathways:
 "#;
 
 async fn state() -> (Arc<AdminState>, Arc<StubSessions>) {
-    state_inner(None).await
+    state_inner(None, true).await
+}
+
+/// State for an ephemeral-CA (dev) cluster, where federation mutations must be refused.
+async fn state_ephemeral_ca() -> (Arc<AdminState>, Arc<StubSessions>) {
+    state_inner(None, false).await
 }
 
 async fn state_inner(
     health: Option<Arc<dyn crate::HealthSource>>,
+    persistent_ca: bool,
 ) -> (Arc<AdminState>, Arc<StubSessions>) {
     let backend = MemoryBackend::new();
     let roles = BackendRoleStore::new(backend.clone(), Vec::new()).await.unwrap();
@@ -174,6 +180,7 @@ async fn state_inner(
         web_users: Arc::new(pw_webuser::WebUserStore::new(backend, 4)),
         health,
         cluster: "test-cluster".into(),
+        persistent_ca,
     });
     (st, sessions)
 }
@@ -325,7 +332,7 @@ async fn overview_reflects_degraded_and_unknown_health() {
         proxy_healthy: None,
         details: vec!["auth backend: unavailable".into()],
     };
-    let (st, _) = state_inner(Some(Arc::new(StubHealth(report)))).await;
+    let (st, _) = state_inner(Some(Arc::new(StubHealth(report))), true).await;
     let (status, body) = call(st, "GET", "/admin/v1/overview", Some("admin-tok"), false, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["auth_healthy"], false);
@@ -946,4 +953,101 @@ async fn login_works_without_console_mounted() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(ctype.starts_with("text/html"), "API path should serve the SPA fallback, got {ctype}");
+}
+
+// --- trusted clusters (federation) (specs/trusted-clusters; Requirement 10) -------------------
+
+#[tokio::test]
+async fn federation_lists_require_admin() {
+    let (st, _) = state().await;
+    let (status, _) = call(
+        st.clone(),
+        "GET",
+        "/admin/v1/federation/remote_clusters",
+        Some("user-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn federation_remote_and_trusted_empty_for_admin() {
+    let (st, _) = state().await;
+    let (status, body) = call(
+        st.clone(),
+        "GET",
+        "/admin/v1/federation/remote_clusters",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().map(|a| a.len()), Some(0));
+
+    let (status, body) = call(
+        st,
+        "GET",
+        "/admin/v1/federation/trusted",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().map(|a| a.len()), Some(0));
+}
+
+#[tokio::test]
+async fn federation_mint_token_returns_token_once() {
+    let (st, _) = state().await;
+    // Admin + CSRF -> mints a token (the test state has a persistent CA).
+    let (status, body) = call(
+        st,
+        "POST",
+        "/admin/v1/federation/tokens",
+        Some("admin-tok"),
+        true,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["token"].as_str().map(|t| !t.is_empty()).unwrap_or(false),
+        "mint must return a non-empty token"
+    );
+}
+
+#[tokio::test]
+async fn federation_mint_token_refused_without_persistent_ca() {
+    // An ephemeral-CA (dev) cluster must refuse to mint federation tokens (Requirement 14.3).
+    let (st, _) = state_ephemeral_ca().await;
+    let (status, _) = call(
+        st,
+        "POST",
+        "/admin/v1/federation/tokens",
+        Some("admin-tok"),
+        true,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn federation_mint_token_needs_csrf() {
+    let (st, _) = state().await;
+    // Mutation without the CSRF double-submit is forbidden by the middleware.
+    let (status, _) = call(
+        st,
+        "POST",
+        "/admin/v1/federation/tokens",
+        Some("admin-tok"),
+        false,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
