@@ -12,7 +12,9 @@
 pub mod auth_proxy;
 pub mod web;
 
+use arc_swap::ArcSwap;
 use pw_errs::{Error, Result};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{Acceptor, WebPkiClientVerifier};
 use rustls::{RootCertStore, ServerConfig};
@@ -53,59 +55,93 @@ impl Accepted {
     }
 }
 
-/// The proxy's port-443 ingress.
+/// Build a RootCertStore from CA DER certs.
+fn roots_from_ders(ders: &[CertificateDer<'static>]) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for der in ders {
+        roots
+            .add(der.clone())
+            .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
+    }
+    Ok(roots)
+}
+
+/// Build the tunnel `ServerConfig`: mandatory client-cert verification against `ca_ders`.
+fn build_tunnel_cfg(
+    provider: &Arc<CryptoProvider>,
+    server_chain: &[CertificateDer<'static>],
+    server_key: &PrivateKeyDer<'static>,
+    ca_ders: &[CertificateDer<'static>],
+) -> Result<ServerConfig> {
+    let roots = Arc::new(roots_from_ders(ca_ders)?);
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+        .build()
+        .map_err(|e| Error::internal(format!("tunnel verifier: {e}")))?;
+    let mut cfg = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_chain.to_vec(), server_key.clone_key())
+        .map_err(|e| Error::internal(format!("tunnel server cert: {e}")))?;
+    cfg.alpn_protocols = pw_mux::tunnel_alpns();
+    Ok(cfg)
+}
+
+/// The proxy's port-443 ingress. The tunnel TLS config is swappable so the set of trusted client
+/// CAs can grow/shrink at runtime as trusted-cluster (leaf) host CAs are added/removed, without
+/// rebuilding the listener (specs/trusted-clusters; Requirement 3.2, 7.2).
 pub struct Ingress {
-    tunnel_cfg: Arc<ServerConfig>,
+    tunnel_cfg: ArcSwap<ServerConfig>,
     open_cfg: Arc<ServerConfig>,
+    // Inputs retained so the tunnel config can be rebuilt on a roots reload.
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+    provider: Arc<CryptoProvider>,
+    /// The cluster's own CA, always trusted on the tunnel listener.
+    base_ca_ders: Vec<CertificateDer<'static>>,
 }
 
 impl Ingress {
-    /// Build the ingress from the proxy's server certificate chain/key and the cluster CA used to
-    /// verify relay client certificates. Returns an error when the cluster CA is absent — tunnel
-    /// mTLS must never run unverified (Requirement 1.6).
+    /// Build the ingress from the proxy's server certificate chain/key and the cluster CA DERs used
+    /// to verify relay client certificates. Returns an error when no CA is provided — tunnel mTLS
+    /// must never run unverified (Requirement 1.6).
     pub fn new(
         server_chain: Vec<CertificateDer<'static>>,
         server_key: PrivateKeyDer<'static>,
-        cluster_ca: Option<RootCertStore>,
+        base_ca_ders: Vec<CertificateDer<'static>>,
     ) -> Result<Self> {
-        let roots = cluster_ca.ok_or_else(|| {
-            Error::bad_parameter(
+        if base_ca_ders.is_empty() {
+            return Err(Error::bad_parameter(
                 "proxy: cluster CA certs required for tunnel mTLS; refusing to serve unverified",
-            )
-        })?;
-        let roots = Arc::new(roots);
+            ));
+        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
 
-        // Tunnel connections require a verified client cert.
-        let tunnel_verifier =
-            WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-                .build()
-                .map_err(|e| Error::internal(format!("tunnel verifier: {e}")))?;
-        let mut tunnel_cfg = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Error::internal(format!("tls versions: {e}")))?
-            .with_client_cert_verifier(tunnel_verifier)
-            .with_single_cert(server_chain.clone(), server_key.clone_key())
-            .map_err(|e| Error::internal(format!("tunnel server cert: {e}")))?;
-        tunnel_cfg.alpn_protocols = pw_mux::tunnel_alpns();
+        let tunnel_cfg = build_tunnel_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
 
-        // Everything else: client cert optional (browser-compatible).
-        let open_verifier =
-            WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| Error::internal(format!("open verifier: {e}")))?;
-        let mut open_cfg = ServerConfig::builder_with_provider(provider)
+        // Everything else: client cert optional (browser-compatible), verified against the base CA.
+        let open_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots_from_ders(&base_ca_ders)?),
+            provider.clone(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .map_err(|e| Error::internal(format!("open verifier: {e}")))?;
+        let mut open_cfg = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::internal(format!("tls versions: {e}")))?
             .with_client_cert_verifier(open_verifier)
-            .with_single_cert(server_chain, server_key)
+            .with_single_cert(server_chain.clone(), server_key.clone_key())
             .map_err(|e| Error::internal(format!("open server cert: {e}")))?;
         open_cfg.alpn_protocols = pw_mux::open_alpns();
 
         Ok(Ingress {
-            tunnel_cfg: Arc::new(tunnel_cfg),
+            tunnel_cfg: ArcSwap::from_pointee(tunnel_cfg),
             open_cfg: Arc::new(open_cfg),
+            server_chain,
+            server_key,
+            provider,
+            base_ca_ders,
         })
     }
 
@@ -125,17 +161,23 @@ impl Ingress {
             .map_err(|e| Error::bad_parameter(format!("proxy key pem: {e}")))?
             .ok_or_else(|| Error::bad_parameter("proxy key pem: no private key"))?;
 
-        let mut roots = RootCertStore::empty();
-        for pem in ca_pems {
-            let mut reader = std::io::BufReader::new(pem.as_bytes());
-            for cert in rustls_pemfile::certs(&mut reader) {
-                let cert = cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
-                roots
-                    .add(cert)
-                    .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
-            }
-        }
-        Ingress::new(chain, key, Some(roots))
+        Ingress::new(chain, key, parse_ca_ders(ca_pems)?)
+    }
+
+    /// Rebuild the tunnel TLS config so its trusted client CAs are the cluster's own CA plus
+    /// `extra_ca_ders` (enabled trusted-cluster leaf host CAs). Disabling/removing a leaf and
+    /// reloading immediately stops accepting its tunnels (Requirement 7.2).
+    pub fn reload_tunnel_roots(&self, extra_ca_ders: Vec<CertificateDer<'static>>) -> Result<()> {
+        let mut all = self.base_ca_ders.clone();
+        all.extend(extra_ca_ders);
+        let cfg = build_tunnel_cfg(&self.provider, &self.server_chain, &self.server_key, &all)?;
+        self.tunnel_cfg.store(Arc::new(cfg));
+        Ok(())
+    }
+
+    /// As [`Ingress::reload_tunnel_roots`], taking PEM strings (e.g. `RemoteCluster.leaf_host_ca_pems`).
+    pub fn reload_tunnel_root_pems(&self, extra_pems: &[String]) -> Result<()> {
+        self.reload_tunnel_roots(parse_ca_ders(extra_pems)?)
     }
 
     /// Accept one TCP connection: peek the ClientHello ALPN, pick the matching TLS policy, and
@@ -151,7 +193,7 @@ impl Ingress {
             .map(|mut it| it.any(pw_mux::is_tunnel))
             .unwrap_or(false);
         let cfg = if offers_tunnel {
-            self.tunnel_cfg.clone()
+            self.tunnel_cfg.load_full()
         } else {
             self.open_cfg.clone()
         };
@@ -162,6 +204,18 @@ impl Ingress {
         let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
         Ok(Accepted { stream, alpn })
     }
+}
+
+/// Parse CA PEM strings into DER certs.
+fn parse_ca_ders(ca_pems: &[String]) -> Result<Vec<CertificateDer<'static>>> {
+    let mut ders = Vec::new();
+    for pem in ca_pems {
+        let mut reader = std::io::BufReader::new(pem.as_bytes());
+        for cert in rustls_pemfile::certs(&mut reader) {
+            ders.push(cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?);
+        }
+    }
+    Ok(ders)
 }
 
 /// Serve the proxy ingress on `listen_addr`, routing each accepted connection by negotiated ALPN:
@@ -276,6 +330,19 @@ async fn register_tunnel(
         return Ok(());
     }
 
+    // Trusted-cluster leaf: a tunnel cert carrying the `leaf` role registers under `leaf/<cluster>`
+    // so cross-cluster routing can find it (specs/trusted-clusters; Requirement 3.3).
+    if cert.identity.roles.iter().any(|r| r == "leaf") {
+        if cn.is_empty() {
+            return Err(Error::access_denied("leaf certificate has no CN"));
+        }
+        let handle = pw_tunnel::connect_proxy(accepted.stream).await?;
+        let relay_id = format!("leaf/{cn}");
+        tracing::info!(leaf = %cn, "leaf cluster tunnel registered");
+        pool.register(relay_id, std::sync::Arc::new(handle));
+        return Ok(());
+    }
+
     // Pathway in-VM agent (delegated cert routed to a pathway) → key by the pathway; relay otherwise.
     let relay_id = match &cert.route_to_app {
         Some(route) if route.name.starts_with("pathway/") => route.name.clone(),
@@ -303,6 +370,23 @@ async fn route_relay(
         .peer_cert_der()
         .ok_or_else(|| Error::access_denied("proxy access requires a client certificate"))?;
     let cert = pw_identity::parse_cert_der(&der)?;
+
+    // Cross-cluster: a cert routed to a leaf is bridged over that leaf's reverse tunnel, writing the
+    // user's cert as the channel header so the leaf re-validates it against the root user CA and
+    // applies its role map + RBAC (specs/trusted-clusters; Requirement 5.3-5.4).
+    if let Some(cluster) = &cert.route_to_cluster {
+        let relay_id = format!("leaf/{cluster}");
+        if !pool.contains(&relay_id) {
+            return Err(Error::unavailable(format!("cluster {cluster} offline")));
+        }
+        let channel = pool.open(&relay_id, &der).await?;
+        let mut chan_stream = channel.into_stream();
+        tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream)
+            .await
+            .map_err(|e| Error::unavailable(format!("cross-cluster bridge: {e}")))?;
+        return Ok(());
+    }
+
     let pathway_target = cert
         .route_to_app
         .as_ref()
@@ -462,7 +546,7 @@ mod tests {
             Ingress::new(
                 pki.server_chain.clone(),
                 pki.server_key.clone_key(),
-                Some(cluster_roots(&pki.ca_der)),
+                vec![pki.ca_der.clone()],
             )
             .unwrap(),
         );
@@ -514,7 +598,7 @@ mod tests {
     #[test]
     fn empty_cluster_ca_is_rejected() {
         let pki = make_pki();
-        let result = Ingress::new(pki.server_chain, pki.server_key, None);
+        let result = Ingress::new(pki.server_chain, pki.server_key, vec![]);
         assert!(matches!(result, Err(Error::BadParameter(_))));
     }
 
@@ -549,11 +633,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dynamic_tunnel_roots_gate_leaf_certs() {
+        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+        let pki = make_pki();
+        let (addr, ingress) = spawn_ingress(&pki).await;
+
+        // A separate "leaf" CA (NOT the cluster CA) and a client cert signed by it.
+        let leaf_ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "leaf CA");
+        ca_params.distinguished_name = dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let leaf_ca = ca_params.self_signed(&leaf_ca_key).unwrap();
+        let leaf_ca_der = CertificateDer::from(leaf_ca.der().to_vec());
+
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut lp = CertificateParams::new(Vec::new()).unwrap();
+        let mut ldn = DistinguishedName::new();
+        ldn.push(DnType::CommonName, "leaf-east");
+        lp.distinguished_name = ldn;
+        let leaf_cert = lp.signed_by(&leaf_key, &leaf_ca, &leaf_ca_key).unwrap();
+        let leaf_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+        let leaf_client_key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
+
+        // Client trusts the cluster CA for the server cert; presents the leaf cert as client auth.
+        let mk_cfg = || {
+            client_config(
+                &pki.ca_der,
+                pw_mux::ALPN_TUNNEL_TLS,
+                Some((leaf_chain.clone(), leaf_client_key.clone_key())),
+            )
+        };
+
+        // Before reload: the leaf CA is not trusted on the tunnel listener -> rejected.
+        assert!(
+            !matches!(handshake_read_byte(addr, mk_cfg()).await, Ok(Some(1))),
+            "leaf cert must be rejected before its CA is added"
+        );
+
+        // Add the leaf host CA -> accepted.
+        ingress.reload_tunnel_roots(vec![leaf_ca_der.clone()]).unwrap();
+        assert_eq!(
+            handshake_read_byte(addr, mk_cfg()).await.ok().flatten(),
+            Some(1),
+            "leaf cert must be accepted once its CA is trusted"
+        );
+
+        // Remove it again (leaf disabled/revoked) -> rejected.
+        ingress.reload_tunnel_roots(vec![]).unwrap();
+        assert!(
+            !matches!(handshake_read_byte(addr, mk_cfg()).await, Ok(Some(1))),
+            "leaf cert must be rejected after its CA is removed"
+        );
+    }
+
+    #[tokio::test]
     async fn open_alpn_without_client_cert_succeeds() {
         let pki = make_pki();
         let (addr, _ing) = spawn_ingress(&pki).await;
-        // Browser-style: h2 ALPN, no client cert -> must succeed.
-        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_H2, None);
+        // Browser-style: http/1.1 ALPN (the open listener no longer advertises h2), no client cert
+        // -> must succeed.
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_HTTP11, None);
         let got = handshake_read_byte(addr, cfg).await;
         assert_eq!(
             got.ok().flatten(),
@@ -624,7 +765,7 @@ mod tests {
             Ingress::new(
                 pki.server_chain.clone(),
                 pki.server_key.clone_key(),
-                Some(cluster_roots(&pki.ca_der)),
+                vec![pki.ca_der.clone()],
             )
             .unwrap(),
         );
@@ -725,7 +866,7 @@ mod tests {
             Ingress::new(
                 pki.server_chain.clone(),
                 pki.server_key.clone_key(),
-                Some(cluster_roots(&pki.ca_der)),
+                vec![pki.ca_der.clone()],
             )
             .unwrap(),
         );
@@ -813,7 +954,7 @@ mod tests {
             Ingress::new(
                 pki.server_chain.clone(),
                 pki.server_key.clone_key(),
-                Some(cluster_roots(&pki.ca_der)),
+                vec![pki.ca_der.clone()],
             )
             .unwrap(),
         );

@@ -39,6 +39,9 @@ pub enum ResourceKind {
     /// An ephemeral Pathways runtime (specs/pathways; Requirement 11.1). Gated with owner-scoped
     /// label selectors so a non-admin can act only on the Pathways they own.
     Pathway,
+    /// A trusted (leaf) cluster, used by the root-side gate that decides whether a user may route to
+    /// a given leaf before any cross-cluster cert/tunnel work (specs/trusted-clusters; Requirement 8).
+    Cluster,
 }
 
 /// Operations an identity may attempt on a resource.

@@ -10,7 +10,7 @@ use pw_audit::{events, AuditEvent};
 use pw_backend::Item;
 use pw_ca::{CaType, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
 use pw_errs::Error;
-use pw_identity::{cap_ttl, extract_client_cert, CertIdentity};
+use pw_identity::{cap_ttl, extract_client_cert, CertIdentity, RouteToApp};
 use pw_inventory::Resource;
 use pw_join::JoinCtx;
 use std::sync::Arc;
@@ -801,6 +801,349 @@ pub async fn search_audit(
         .search(query.kind, query.limit.unwrap_or(100))
         .await?;
     Ok(Json(events))
+}
+
+// --- trusted clusters (federation) -----------------------------------------------------------
+
+const DEFAULT_FED_TOKEN_TTL_SECS: u64 = 3600;
+
+/// Generate a random 256-bit token secret as hex.
+fn random_token() -> Result<String, ApiError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut buf = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| ApiError(Error::internal("rng failure")))?;
+    Ok(hex::encode(buf))
+}
+
+/// `POST /auth/v1/federation/tokens` — admin mints a single-use trusted-cluster join token,
+/// returned exactly once (Requirement 1.1). Refused when the CA is not persistent (Requirement 14.3).
+pub async fn federation_mint_token(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    body: Option<Json<FederationTokenReq>>,
+) -> ApiResult<FederationTokenResp> {
+    require_admin(&state, &headers).await?;
+    if !state.persistent_ca {
+        return Err(ApiError(Error::bad_parameter(
+            "trusted clusters require a persistent CA: start without --dev and with a stable \
+             PATHWARD_ENCRYPTION_KEY",
+        )));
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let ttl = if req.ttl_secs == 0 {
+        DEFAULT_FED_TOKEN_TTL_SECS
+    } else {
+        req.ttl_secs
+    };
+    let token = random_token()?;
+    state
+        .fed_tokens
+        .mint(&token, Some(SystemTime::now() + Duration::from_secs(ttl)))
+        .await?;
+    emit(&state, AuditEvent::new(events::FEDERATION_TOKEN_CREATED)).await;
+    Ok(Json(FederationTokenResp { token }))
+}
+
+/// `POST /auth/v1/federation/join` — a leaf joins this root. The token is taken from the
+/// `x-federation-token` header (kept out of the request body), validated single-use, then the root
+/// records the remote cluster and returns its public CAs (Requirement 2.3–2.5). Fail-closed and
+/// generic on token errors (Requirement 1.5).
+pub async fn federation_join(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<pw_federation::JoinRequest>,
+) -> Result<Json<pw_federation::JoinAccepted>, Response> {
+    let ip = client_ip(&headers);
+    if !state.rate.check(&ip) {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
+    }
+    if !state.persistent_ca {
+        return Err(
+            ApiError(Error::bad_parameter("trusted clusters require a persistent CA"))
+                .into_response(),
+        );
+    }
+    // Validate the leaf's claimed name and CA bundle *before* consuming the single-use token, so an
+    // ill-formed request cannot burn a valid token without establishing trust (Requirement 2.6).
+    if let Err(e) = pw_federation::validate_cluster_name(&req.leaf_name) {
+        return Err(ApiError(e).into_response());
+    }
+    if req.leaf_host_ca_pems.is_empty()
+        || req.leaf_host_ca_pems.len() > pw_federation::MAX_PEER_CA_PEMS
+    {
+        return Err(ApiError(Error::bad_parameter("invalid leaf host CA bundle")).into_response());
+    }
+    let token = headers
+        .get("x-federation-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| !t.is_empty());
+    let token = match token {
+        Some(t) => t,
+        None => {
+            state.rate.record_failure(&ip);
+            emit(
+                &state,
+                AuditEvent::new(events::FEDERATION_JOIN_FAILURE).with("reason", "missing_token"),
+            )
+            .await;
+            return Err(ApiError(Error::access_denied("invalid join token")).into_response());
+        }
+    };
+    if let Err(e) = state.fed_tokens.consume(token, SystemTime::now()).await {
+        state.rate.record_failure(&ip);
+        emit(
+            &state,
+            AuditEvent::new(events::FEDERATION_JOIN_FAILURE).with("reason", "invalid_token"),
+        )
+        .await;
+        return Err(ApiError(e).into_response());
+    }
+    state.rate.record_success(&ip);
+
+    // In pathwarden the TLS CA signs both user and host certificates, so it serves as both the
+    // user CA (validate routed user certs) and host CA (authenticate the root proxy) for the leaf.
+    let ca_pems = match state.ca.ca_certs(CaType::Tls).await {
+        Ok(c) => c,
+        Err(e) => return Err(ApiError(e).into_response()),
+    };
+    let leaf_name = req.leaf_name.clone();
+    let accepted = match pw_federation::accept_leaf(
+        &state.trust,
+        req,
+        ca_pems.clone(),
+        ca_pems,
+        SystemTime::now(),
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            emit(
+                &state,
+                AuditEvent::new(events::FEDERATION_JOIN_FAILURE).with("leaf", &leaf_name),
+            )
+            .await;
+            return Err(ApiError(e).into_response());
+        }
+    };
+    emit(
+        &state,
+        AuditEvent::new(events::FEDERATION_JOINED).with("leaf", &leaf_name),
+    )
+    .await;
+    Ok(Json(accepted))
+}
+
+/// `POST /auth/v1/issue/tls/cluster` — a user requests a certificate to reach a resource in a leaf
+/// cluster. The root applies its cluster-access gate (Requirement 8.2) before issuing a cert that
+/// carries `route_to_cluster` (and an optional `route_to_app` for the leaf resource).
+pub async fn issue_tls_cluster(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<IssueClusterReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    state.locks.check(&id.identity.username).await?;
+    if req.cluster.is_empty() {
+        return Err(ApiError(Error::bad_parameter("cluster must not be empty")));
+    }
+    // Root-side gate: may this user route to the named leaf at all (Requirement 8.2)?
+    pw_federation::cluster_route_allowed(&*state.checker, &id.identity, &req.cluster)?;
+
+    let ttl = req_ttl(req.ttl_secs, state.caps.app_cert);
+    let route_to_app = match req.app.as_ref() {
+        Some(app) => {
+            let session_id = random_token()?;
+            Some(RouteToApp {
+                name: app.clone(),
+                session_id: session_id[..16.min(session_id.len())].to_string(),
+                target_port: 0,
+                cluster: req.cluster.clone(),
+            })
+        }
+        None => None,
+    };
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: id.identity.username.clone(),
+            roles: id.identity.roles.clone(),
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: id.pinned_ip,
+            route_to_app,
+            route_to_cluster: Some(req.cluster.clone()),
+        })
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new(events::CERT_ISSUED)
+            .with("user", &id.identity.username)
+            .with("cert_type", "tls")
+            .with("route_to_cluster", &req.cluster),
+    )
+    .await;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+    }))
+}
+
+/// `POST /auth/v1/federation/trusted` — leaf admin establishes trust with a root (the leaf side of
+/// the handshake, Requirement 2.1-2.5): TOFU-fetch the root CA, post the leaf host CA + token to the
+/// root's join endpoint, then persist the local `TrustedCluster` with the returned root CAs.
+pub async fn federation_create_trusted(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<FederationTrustedReq>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    if !state.persistent_ca {
+        return Err(ApiError(Error::bad_parameter(
+            "trusted clusters require a persistent CA: start without --dev and with a stable \
+             PATHWARD_ENCRYPTION_KEY",
+        )));
+    }
+
+    // 1. TOFU-fetch the root's CA bundle so subsequent traffic is verified (Requirement 2.2).
+    let bootstrap = pw_authclient::Client::new(&req.root_proxy_addr, None, None)
+        .map_err(ApiError)?;
+    let resp = bootstrap
+        .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
+        .await
+        .map_err(ApiError)?;
+    let root_ca: CaCertsResp = serde_json::from_slice(&resp.into_result().map_err(ApiError)?)
+        .map_err(|e| ApiError(Error::internal(format!("root ca decode: {e}"))))?;
+    if root_ca.certs.is_empty() {
+        return Err(ApiError(Error::unavailable("root returned no CA certificates")));
+    }
+    let root_ca_pem = root_ca.certs.join("\n");
+
+    // 2. Post the leaf's host CA + token to the root, verifying the root against its fetched CA.
+    let client = pw_authclient::Client::new(&req.root_proxy_addr, None, Some(root_ca_pem.as_bytes()))
+        .map_err(ApiError)?;
+    let leaf_host_ca_pems = state.ca.ca_certs(CaType::Tls).await.map_err(ApiError)?;
+    let join_req = pw_federation::JoinRequest {
+        leaf_name: state.cluster.clone(),
+        leaf_host_ca_pems,
+    };
+    let body = serde_json::to_vec(&join_req)
+        .map_err(|e| ApiError(Error::internal(format!("join req encode: {e}"))))?;
+    let resp = client
+        .do_with_headers(
+            http::Method::POST,
+            "/auth/v1/federation/join",
+            &body,
+            &[
+                ("x-federation-token", req.token.as_str()),
+                ("content-type", "application/json"),
+            ],
+        )
+        .await
+        .map_err(ApiError)?;
+    let accepted: pw_federation::JoinAccepted =
+        serde_json::from_slice(&resp.into_result().map_err(ApiError)?)
+            .map_err(|e| ApiError(Error::internal(format!("join accepted decode: {e}"))))?;
+
+    // 3. Persist the trusted-cluster record locally (Requirement 2.4).
+    pw_federation::complete_trusted(
+        &state.trust,
+        pw_federation::TrustedClusterInput {
+            name: req.name.clone(),
+            root_proxy_addr: req.root_proxy_addr,
+            tunnel_addr: req.tunnel_addr,
+            role_map: req.role_map,
+        },
+        accepted,
+        SystemTime::now(),
+    )
+    .await
+    .map_err(ApiError)?;
+    emit(
+        &state,
+        AuditEvent::new(events::FEDERATION_JOINED).with("root", &req.name),
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
+/// `GET /auth/v1/federation/remote_clusters` — admin lists connected leaves (records only; the
+/// console overlays live tunnel status from the relay pool).
+pub async fn list_remote_clusters(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+) -> ApiResult<RemoteClustersResp> {
+    require_admin(&state, &headers).await?;
+    let clusters = state
+        .trust
+        .list_remote()
+        .await?
+        .into_iter()
+        .map(|rc| RemoteClusterInfo {
+            name: rc.name,
+            enabled: rc.enabled,
+            created_at: unix_secs(rc.created_at),
+        })
+        .collect();
+    Ok(Json(RemoteClustersResp { clusters }))
+}
+
+/// `GET /auth/v1/federation/trusted` — leaf admin lists the roots this cluster trusts.
+pub async fn list_trusted_clusters(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+) -> ApiResult<TrustedClustersResp> {
+    require_admin(&state, &headers).await?;
+    let clusters = state
+        .trust
+        .list_trusted()
+        .await?
+        .into_iter()
+        .map(|tc| TrustedClusterInfo {
+            name: tc.name,
+            enabled: tc.enabled,
+            tunnel_addr: tc.tunnel_addr,
+            created_at: unix_secs(tc.created_at),
+        })
+        .collect();
+    Ok(Json(TrustedClustersResp { clusters }))
+}
+
+/// `DELETE /auth/v1/federation/trusted/:name` — leaf admin removes trust in a root (Requirement 7.1).
+pub async fn delete_trusted_cluster(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    state.trust.delete_trusted(&name).await?;
+    emit(
+        &state,
+        AuditEvent::new(events::FEDERATION_TRUSTED_DELETED).with("root", &name),
+    )
+    .await;
+    Ok(StatusCode::OK)
+}
+
+/// `DELETE /auth/v1/federation/remote_clusters/:name` — admin revokes a leaf (Requirement 7.2).
+pub async fn delete_remote_cluster(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    state.trust.delete_remote(&name).await?;
+    emit(
+        &state,
+        AuditEvent::new(events::FEDERATION_REMOTE_DELETED).with("leaf", &name),
+    )
+    .await;
+    Ok(StatusCode::OK)
 }
 
 // --- WebAuthn ---------------------------------------------------------------------------------

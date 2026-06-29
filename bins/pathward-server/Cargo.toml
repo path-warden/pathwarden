@@ -32,6 +32,15 @@ pw-pathways-cloud-hypervisor = { path = "../../crates/pathways-cloud-hypervisor"
 pw-pathways-qemu = { path = "../../crates/pathways-qemu" }
 pw-pathways-kata = { path = "../../crates/pathways-kata" }
 pw-rbac = { path = "../../crates/rbac" }
+pw-federation = { path = "../../crates/federation" }
+pw-identity = { path = "../../crates/identity" }
+pw-mux = { path = "../../crates/mux" }
+pw-authclient = { path = "../../crates/authclient" }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
 pw-metrics = { path = "../../crates/metrics" }
 pw-webuser = { path = "../../crates/webuser" }
 pw-webadmin = { path = "../../services/webadmin" }

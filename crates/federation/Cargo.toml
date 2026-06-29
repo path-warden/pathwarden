@@ -8,9 +8,13 @@ rust-version.workspace = true
 [dependencies]
 pw-errs = { path = "../errs" }
 pw-backend = { path = "../backend" }
+pw-rbac = { path = "../rbac" }
+pw-identity = { path = "../identity" }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

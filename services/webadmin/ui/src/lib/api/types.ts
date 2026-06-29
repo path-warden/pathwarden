@@ -95,3 +95,31 @@ export interface LoginConnector {
 	name: string;
 	login_path: string;
 }
+
+// --- trusted clusters (federation) -----------------------------------------------------------
+
+/** A leaf cluster connected to this (root) cluster. */
+export interface RemoteCluster {
+	name: string;
+	enabled: boolean;
+	online: boolean;
+	created_at_unix: number;
+}
+
+export interface RoleMapEntry {
+	remote: string;
+	local: string[];
+}
+
+/** A root cluster this (leaf) cluster trusts. `role_map` is a transparent array of entries. */
+export interface TrustedCluster {
+	name: string;
+	enabled: boolean;
+	tunnel_addr: string;
+	role_map: RoleMapEntry[];
+	created_at_unix: number;
+}
+
+export interface FederationToken {
+	token: string;
+}

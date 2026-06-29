@@ -23,6 +23,13 @@ use std::time::SystemTime;
 pub const TRUSTED_PREFIX: &str = "/trusted_clusters/";
 /// Root-side keyspace: one record per connected leaf.
 pub const REMOTE_PREFIX: &str = "/remote_clusters/";
+/// Root-side keyspace: single-use trusted-cluster join tokens, keyed by SHA-256 of the secret.
+pub const FED_TOKEN_PREFIX: &str = "/federation_tokens/";
+
+/// Upper bound on the number of CA PEMs a cluster will accept/retain for a single peer. A handful
+/// suffices even across rotations (newest-first multi-key grace); the cap stops a misbehaving or
+/// compromised peer from unboundedly growing a backend record over repeated exchanges.
+pub const MAX_PEER_CA_PEMS: usize = 16;
 
 /// One mapping from a root role-name pattern to a set of leaf-local role names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,7 +109,7 @@ pub struct RemoteCluster {
 /// Validate a cluster name is safe as a backend-key segment (Requirement 13.5): non-empty and
 /// limited to `[A-Za-z0-9._-]` so it can never contain a `/` and escape its key prefix. Dots are
 /// allowed so DNS-style cluster names (`root.example.com`) work.
-fn validate_cluster_name(name: &str) -> Result<()> {
+pub fn validate_cluster_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::bad_parameter("cluster name must not be empty"));
     }
@@ -221,6 +228,42 @@ impl TrustStore {
         self.backend.delete(&trusted_key(name)).await
     }
 
+    /// Merge newly-observed root CA public certs into a trusted cluster, additively and deduped, so
+    /// a root CA rotation propagates to the leaf while the old key is retained for the grace period
+    /// (Requirement 9.1, 9.3, 9.4). In pathwarden the TLS CA is both the user and host CA, so the
+    /// certs are merged into both sets. Only public certs cross (Requirement 9.5). Returns whether
+    /// anything changed.
+    pub async fn merge_root_cas(&self, name: &str, new_pems: &[String]) -> Result<bool> {
+        let key = trusted_key(name);
+        let current = self
+            .backend
+            .get(&key)
+            .await
+            .map_err(|_| Error::not_found(format!("trusted cluster '{name}' not found")))?;
+        let mut tc: TrustedCluster = serde_json::from_slice(&current.value)
+            .map_err(|e| Error::internal(format!("federation decode: {e}")))?;
+        let mut changed = false;
+        for p in new_pems {
+            if !tc.root_user_ca_pems.contains(p) && tc.root_user_ca_pems.len() < MAX_PEER_CA_PEMS {
+                tc.root_user_ca_pems.push(p.clone());
+                changed = true;
+            }
+            if !tc.root_host_ca_pems.contains(p) && tc.root_host_ca_pems.len() < MAX_PEER_CA_PEMS {
+                tc.root_host_ca_pems.push(p.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let value = serde_json::to_vec(&tc)
+            .map_err(|e| Error::internal(format!("federation encode: {e}")))?;
+        self.backend
+            .compare_and_swap(current, Item::new(key, value))
+            .await?;
+        Ok(true)
+    }
+
     // --- remote clusters (root side) ------------------------------------------------------------
 
     /// Persist a new remote-cluster record (root accepting a leaf). No-clobber on the leaf name.
@@ -277,6 +320,207 @@ impl TrustStore {
 
     pub async fn delete_remote(&self, name: &str) -> Result<()> {
         self.backend.delete(&remote_key(name)).await
+    }
+}
+
+// --- authorization (leaf role mapping + root cluster gate) ------------------------------------
+
+use pw_identity::Identity;
+use pw_rbac::{Action, Checker, Labels, ResourceKind};
+
+/// Leaf-side authorization for a root user routed over the trust boundary (Requirement 5.4):
+/// translate the root roles into local roles via the trusted cluster's role map, then run the
+/// leaf's own [`Checker`]. Denies (fail-closed) when the mapped local-role set is empty
+/// (Requirement 4.5). Traits carry through unchanged for label interpolation.
+pub fn authorize(
+    checker: &dyn Checker,
+    tc: &TrustedCluster,
+    root_identity: &Identity,
+    kind: ResourceKind,
+    action: Action,
+    labels: &Labels,
+) -> Result<()> {
+    let local_roles = map_roles(&tc.role_map, &root_identity.roles);
+    if local_roles.is_empty() {
+        return Err(Error::access_denied(
+            "no leaf-local roles mapped from the root user's roles",
+        ));
+    }
+    let local = Identity {
+        username: root_identity.username.clone(),
+        roles: local_roles,
+        traits: root_identity.traits.clone(),
+    };
+    checker.check_access(&local, kind, action, labels)
+}
+
+/// Root-side gate (Requirement 8): may this root user route to leaf `cluster_name` at all? Checks
+/// `ResourceKind::Cluster` with a `cluster: <name>` label against the user's root roles. This is an
+/// independent, additional gate to the leaf's own role map + RBAC.
+pub fn cluster_route_allowed(
+    checker: &dyn Checker,
+    root_identity: &Identity,
+    cluster_name: &str,
+) -> Result<()> {
+    let mut labels = Labels::new();
+    labels.insert("cluster".to_string(), cluster_name.to_string());
+    checker.check_access(root_identity, ResourceKind::Cluster, Action::Read, &labels)
+}
+
+// --- handshake (leaf joins root, public CAs exchanged) ----------------------------------------
+
+/// The leaf's request to a root during the join handshake. Carries only the leaf's *host* CA public
+/// certs (never a user CA), keeping trust one-directional (Requirement 12).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JoinRequest {
+    pub leaf_name: String,
+    pub leaf_host_ca_pems: Vec<String>,
+}
+
+/// What the root returns to the leaf on a successful join: the root's *public* user and host CAs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JoinAccepted {
+    pub root_user_ca_pems: Vec<String>,
+    pub root_host_ca_pems: Vec<String>,
+}
+
+/// Leaf-side inputs for the trusted-cluster record, known before the handshake completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedClusterInput {
+    pub name: String,
+    pub root_proxy_addr: String,
+    pub tunnel_addr: String,
+    pub role_map: RoleMap,
+}
+
+/// Root side of the handshake: persist a [`RemoteCluster`] for the joining leaf and return the
+/// root's public CAs to hand back. The caller has already validated/consumed the join token; this
+/// function only performs the trust-record side effects. Fails (without persisting) on a duplicate
+/// leaf name (Requirement 2.6).
+pub async fn accept_leaf(
+    store: &TrustStore,
+    req: JoinRequest,
+    root_user_ca_pems: Vec<String>,
+    root_host_ca_pems: Vec<String>,
+    now: SystemTime,
+) -> Result<JoinAccepted> {
+    validate_cluster_name(&req.leaf_name)?;
+    if req.leaf_host_ca_pems.is_empty() {
+        return Err(Error::bad_parameter("leaf must present at least one host CA"));
+    }
+    if req.leaf_host_ca_pems.len() > MAX_PEER_CA_PEMS {
+        return Err(Error::bad_parameter(format!(
+            "leaf presented too many host CAs (max {MAX_PEER_CA_PEMS})"
+        )));
+    }
+    store
+        .create_remote(RemoteCluster {
+            name: req.leaf_name,
+            leaf_host_ca_pems: req.leaf_host_ca_pems,
+            enabled: true,
+            created_at: now,
+        })
+        .await?;
+    Ok(JoinAccepted {
+        root_user_ca_pems,
+        root_host_ca_pems,
+    })
+}
+
+/// Leaf side of the handshake: persist the [`TrustedCluster`] record from the local inputs plus the
+/// root CAs returned by [`accept_leaf`]. Fails (without persisting) on a duplicate root name.
+pub async fn complete_trusted(
+    store: &TrustStore,
+    input: TrustedClusterInput,
+    accepted: JoinAccepted,
+    now: SystemTime,
+) -> Result<()> {
+    store
+        .create_trusted(TrustedCluster {
+            name: input.name,
+            root_proxy_addr: input.root_proxy_addr,
+            tunnel_addr: input.tunnel_addr,
+            enabled: true,
+            role_map: input.role_map,
+            root_user_ca_pems: accepted.root_user_ca_pems,
+            root_host_ca_pems: accepted.root_host_ca_pems,
+            created_at: now,
+        })
+        .await
+}
+
+// --- single-use trusted-cluster join tokens (root side) ---------------------------------------
+
+/// Persisted token record. Only an expiry is stored; the secret itself lives only as the key hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FedTokenRecord {
+    /// Unix seconds; `None` means no expiry.
+    expires_at: Option<u64>,
+}
+
+fn fed_token_key(plaintext: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, plaintext.as_bytes());
+    format!("{FED_TOKEN_PREFIX}{}", hex::encode(digest.as_ref()))
+}
+
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Backend-stored, single-use trusted-cluster join tokens. A token's secret is never persisted —
+/// only the SHA-256 of it is the key — so the store cannot leak token values (Requirement 1.6).
+/// Living in its own keyspace, these tokens are usable only by the federation join path and a
+/// node/bot join (which checks the static token list) can never consume one, and vice versa
+/// (Requirement 1.2).
+pub struct FederationTokens {
+    backend: Arc<dyn Backend>,
+}
+
+impl FederationTokens {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        FederationTokens { backend }
+    }
+
+    /// Persist a freshly-minted token secret with an optional expiry. The caller generates the
+    /// random secret and shows it to the operator exactly once.
+    pub async fn mint(&self, plaintext: &str, expires_at: Option<SystemTime>) -> Result<()> {
+        let record = FedTokenRecord {
+            expires_at: expires_at.map(unix_secs),
+        };
+        let value = serde_json::to_vec(&record)
+            .map_err(|e| Error::internal(format!("federation token encode: {e}")))?;
+        self.backend
+            .create(Item::new(fed_token_key(plaintext), value))
+            .await?;
+        Ok(())
+    }
+
+    /// Validate and atomically consume a token (single-use). Returns a generic [`Error::AccessDenied`]
+    /// for an unknown, expired, or already-used token without revealing which (Requirement 1.5).
+    pub async fn consume(&self, plaintext: &str, now: SystemTime) -> Result<()> {
+        let key = fed_token_key(plaintext);
+        let item = match self.backend.get(&key).await {
+            Ok(item) => item,
+            Err(_) => return Err(Error::access_denied("invalid join token")),
+        };
+        let record: FedTokenRecord = serde_json::from_slice(&item.value)
+            .map_err(|e| Error::internal(format!("federation token decode: {e}")))?;
+        if let Some(exp) = record.expires_at {
+            if unix_secs(now) >= exp {
+                // Best-effort cleanup; ignore the result.
+                let _ = self.backend.delete(&key).await;
+                return Err(Error::access_denied("invalid join token"));
+            }
+        }
+        // Deleting is the atomic single-use gate: a concurrent consumer that loses the race sees
+        // NotFound and is rejected.
+        self.backend
+            .delete(&key)
+            .await
+            .map_err(|_| Error::access_denied("invalid join token"))?;
+        Ok(())
     }
 }
 
@@ -418,6 +662,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_root_cas_is_additive_and_idempotent() {
+        let store = TrustStore::new(MemoryBackend::new());
+        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        // sample_trusted starts with user/host CA = ["USER-CA"]/["HOST-CA"].
+        // Rotation: root now advertises old + new.
+        let changed = store
+            .merge_root_cas("root1", &["USER-CA".into(), "HOST-CA".into(), "NEW-CA".into()])
+            .await
+            .unwrap();
+        assert!(changed, "new CA should be merged");
+        let tc = store.get_trusted("root1").await.unwrap().unwrap();
+        // Old retained for grace + new added; deduped.
+        assert!(tc.root_user_ca_pems.contains(&"USER-CA".to_string()));
+        assert!(tc.root_user_ca_pems.contains(&"NEW-CA".to_string()));
+        assert!(tc.root_host_ca_pems.contains(&"NEW-CA".to_string()));
+        // Re-merging the same set changes nothing.
+        assert!(!store.merge_root_cas("root1", &["NEW-CA".into()]).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn trusted_delete_removes() {
         let store = TrustStore::new(MemoryBackend::new());
         store.create_trusted(sample_trusted("root1")).await.unwrap();
@@ -462,5 +726,167 @@ mod tests {
         assert_eq!(store.list_remote().await.unwrap().len(), 1);
         store.delete_remote("leaf1").await.unwrap();
         assert!(store.get_remote("leaf1").await.unwrap().is_none());
+    }
+
+    // --- handshake ------------------------------------------------------------------------------
+
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)
+    }
+
+    #[tokio::test]
+    async fn handshake_persists_both_records_and_only_public_cas_cross() {
+        // Two independent backends model the two clusters.
+        let root = TrustStore::new(MemoryBackend::new());
+        let leaf = TrustStore::new(MemoryBackend::new());
+
+        let req = JoinRequest {
+            leaf_name: "leaf-east".into(),
+            leaf_host_ca_pems: vec!["LEAF-HOST-CA".into()],
+        };
+        // Root accepts, returning its PUBLIC user + host CAs.
+        let accepted = accept_leaf(
+            &root,
+            req,
+            vec!["ROOT-USER-CA".into()],
+            vec!["ROOT-HOST-CA".into()],
+            t0(),
+        )
+        .await
+        .unwrap();
+
+        // Leaf records the trust with the role map and the returned root CAs.
+        let input = TrustedClusterInput {
+            name: "root-main".into(),
+            root_proxy_addr: "root:443".into(),
+            tunnel_addr: "root:443".into(),
+            role_map: RoleMap(vec![entry("admin", &["readonly"])]),
+        };
+        complete_trusted(&leaf, input, accepted, t0()).await.unwrap();
+
+        // Root side: a remote cluster with ONLY the leaf host CA (no user CA stored anywhere).
+        let rc = root.get_remote("leaf-east").await.unwrap().unwrap();
+        assert_eq!(rc.leaf_host_ca_pems, vec!["LEAF-HOST-CA".to_string()]);
+        assert!(rc.enabled);
+
+        // Leaf side: a trusted cluster with the root's user + host CAs and the role map.
+        let tc = leaf.get_trusted("root-main").await.unwrap().unwrap();
+        assert_eq!(tc.root_user_ca_pems, vec!["ROOT-USER-CA".to_string()]);
+        assert_eq!(tc.root_host_ca_pems, vec!["ROOT-HOST-CA".to_string()]);
+        assert_eq!(map_roles(&tc.role_map, &roles(&["admin"])), roles(&["readonly"]));
+
+        // The exchanged material is exactly the public PEMs we passed — no private key crossed.
+        assert!(!format!("{rc:?}{tc:?}").contains("PRIVATE"));
+    }
+
+    #[tokio::test]
+    async fn accept_leaf_duplicate_does_not_persist_twice() {
+        let root = TrustStore::new(MemoryBackend::new());
+        let req = || JoinRequest {
+            leaf_name: "leaf1".into(),
+            leaf_host_ca_pems: vec!["CA".into()],
+        };
+        accept_leaf(&root, req(), vec!["U".into()], vec!["H".into()], t0())
+            .await
+            .unwrap();
+        assert!(matches!(
+            accept_leaf(&root, req(), vec!["U".into()], vec!["H".into()], t0()).await,
+            Err(Error::AlreadyExists(_))
+        ));
+        assert_eq!(root.list_remote().await.unwrap().len(), 1);
+    }
+
+    // --- federation tokens ----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn token_mint_then_consume_once() {
+        let toks = FederationTokens::new(MemoryBackend::new());
+        toks.mint("s3cret-token", None).await.unwrap();
+        // First consume succeeds...
+        toks.consume("s3cret-token", t0()).await.unwrap();
+        // ...second is rejected (single use).
+        assert!(matches!(
+            toks.consume("s3cret-token", t0()).await,
+            Err(Error::AccessDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn token_unknown_is_access_denied() {
+        let toks = FederationTokens::new(MemoryBackend::new());
+        assert!(matches!(
+            toks.consume("never-minted", t0()).await,
+            Err(Error::AccessDenied(_))
+        ));
+    }
+
+    // --- authorization (role mapping + cluster gate) --------------------------------------------
+
+    use pw_rbac::{LabelSelector, Role, RoleChecker, Rule};
+
+    fn ident(roles: &[&str]) -> Identity {
+        Identity {
+            username: "u".into(),
+            roles: roles.iter().map(|s| s.to_string()).collect(),
+            traits: Default::default(),
+        }
+    }
+
+    #[test]
+    fn authorize_maps_root_roles_then_runs_leaf_rbac() {
+        // Leaf "readonly" grants App Read only.
+        let readonly = Role {
+            name: "readonly".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::App],
+                actions: vec![Action::Read],
+                labels: LabelSelector::default(),
+            }],
+            deny: vec![],
+        };
+        let checker = RoleChecker::new(vec![readonly]);
+        let tc = sample_trusted("root"); // role_map: admin -> readonly
+
+        // Root admin -> mapped to readonly -> App Read allowed.
+        assert!(authorize(&checker, &tc, &ident(&["admin"]), ResourceKind::App, Action::Read, &Labels::new()).is_ok());
+        // App Write denied (readonly has no write).
+        assert!(authorize(&checker, &tc, &ident(&["admin"]), ResourceKind::App, Action::Write, &Labels::new()).is_err());
+        // An unmapped root role yields an empty local set -> deny-by-default.
+        assert!(authorize(&checker, &tc, &ident(&["developer"]), ResourceKind::App, Action::Read, &Labels::new()).is_err());
+    }
+
+    #[test]
+    fn cluster_gate_allows_only_with_matching_role() {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("cluster".to_string(), "leaf-east".to_string());
+        let gate = Role {
+            name: "router".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Cluster],
+                actions: vec![Action::Read],
+                labels: LabelSelector(m),
+            }],
+            deny: vec![],
+        };
+        let checker = RoleChecker::new(vec![gate]);
+        assert!(cluster_route_allowed(&checker, &ident(&["router"]), "leaf-east").is_ok());
+        // Wrong leaf name -> denied.
+        assert!(cluster_route_allowed(&checker, &ident(&["router"]), "leaf-west").is_err());
+        // No granting role -> deny by default.
+        assert!(cluster_route_allowed(&checker, &ident(&["nobody"]), "leaf-east").is_err());
+    }
+
+    #[tokio::test]
+    async fn token_expired_is_rejected_and_cleaned() {
+        let toks = FederationTokens::new(MemoryBackend::new());
+        let exp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        toks.mint("expiring", Some(exp)).await.unwrap();
+        // now (t0 = 1_000_000s) is well past expiry.
+        assert!(matches!(
+            toks.consume("expiring", t0()).await,
+            Err(Error::AccessDenied(_))
+        ));
+        // The record was cleaned up; a re-mint of the same secret succeeds (no leftover key).
+        toks.mint("expiring", None).await.unwrap();
     }
 }

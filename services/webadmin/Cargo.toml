@@ -23,6 +23,7 @@ pw-scim = { path = "../../crates/scim" }
 pw-webuser = { path = "../../crates/webuser" }
 pw-sso = { path = "../../crates/sso" }
 pw-join = { path = "../../crates/join" }
+pw-federation = { path = "../../crates/federation" }
 ring = { workspace = true }
 hex = { workspace = true }
 axum = "0.7"

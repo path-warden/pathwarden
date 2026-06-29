@@ -122,6 +122,7 @@ pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
         .map(|r| match r.kind {
             pw_tunnel::RelayKind::ClusterNode => "cluster_node".to_string(),
             pw_tunnel::RelayKind::Pathway => "pathway".to_string(),
+            pw_tunnel::RelayKind::Leaf => "leaf".to_string(),
         })
         .collect();
     let hosts = state.hosts.list().await;
@@ -204,6 +205,7 @@ pub async fn relays(State(state): State<Arc<AdminState>>) -> Json<Vec<RelayDto>>
             kind: match r.kind {
                 pw_tunnel::RelayKind::ClusterNode => "cluster_node".into(),
                 pw_tunnel::RelayKind::Pathway => "pathway".into(),
+                pw_tunnel::RelayKind::Leaf => "leaf".into(),
             },
             connected_at_unix: unix(r.connected_at),
         })
@@ -215,6 +217,156 @@ pub async fn hosts(
     State(state): State<Arc<AdminState>>,
 ) -> Json<Vec<pw_pathways_remote::HostInfo>> {
     Json(state.hosts.list().await)
+}
+
+// --- trusted clusters (federation) -----------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct RemoteClusterDto {
+    pub name: String,
+    pub enabled: bool,
+    /// Whether a live reverse tunnel from this leaf is currently registered.
+    pub online: bool,
+    pub created_at_unix: u64,
+}
+
+#[derive(Serialize)]
+pub struct TrustedClusterDto {
+    pub name: String,
+    pub enabled: bool,
+    pub tunnel_addr: String,
+    pub role_map: pw_federation::RoleMap,
+    pub created_at_unix: u64,
+}
+
+#[derive(Serialize)]
+pub struct FederationTokenDto {
+    pub token: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct MintTokenReq {
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+const DEFAULT_FED_TOKEN_TTL_SECS: u64 = 3600;
+
+fn trust_store(state: &AdminState) -> pw_federation::TrustStore {
+    pw_federation::TrustStore::new(state.backend.clone())
+}
+
+/// `GET /admin/v1/federation/remote_clusters` — leaves connected to this (root) cluster, annotated
+/// with live tunnel status from the relay pool (Requirement 10.1).
+pub async fn federation_remote_clusters(
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<RemoteClusterDto>>> {
+    let remotes = trust_store(&state).list_remote().await?;
+    let out = remotes
+        .into_iter()
+        .map(|rc| RemoteClusterDto {
+            online: state.relays.contains(&format!("leaf/{}", rc.name)),
+            name: rc.name,
+            enabled: rc.enabled,
+            created_at_unix: unix(rc.created_at),
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+/// `GET /admin/v1/federation/trusted` — roots this (leaf) cluster trusts, with the role map
+/// (Requirement 10.2).
+pub async fn federation_trusted_clusters(
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<TrustedClusterDto>>> {
+    let trusted = trust_store(&state).list_trusted().await?;
+    let out = trusted
+        .into_iter()
+        .map(|tc| TrustedClusterDto {
+            name: tc.name,
+            enabled: tc.enabled,
+            tunnel_addr: tc.tunnel_addr,
+            role_map: tc.role_map,
+            created_at_unix: unix(tc.created_at),
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+/// `POST /admin/v1/federation/tokens` — mint a single-use trusted-cluster join token, returned once
+/// (Requirement 10.3). Refused when the CA is not persistent (Requirement 14.3).
+pub async fn federation_mint_token(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    body: Option<Json<MintTokenReq>>,
+) -> AdminResult<Json<FederationTokenDto>> {
+    if !state.persistent_ca {
+        return Err(AdminError(Error::bad_parameter(
+            "trusted clusters require a persistent CA (start without --dev and with a stable \
+             PATHWARD_ENCRYPTION_KEY)",
+        )));
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let ttl = if req.ttl_secs == 0 {
+        DEFAULT_FED_TOKEN_TTL_SECS
+    } else {
+        req.ttl_secs
+    };
+    let token = random_token()?;
+    pw_federation::FederationTokens::new(state.backend.clone())
+        .mint(&token, Some(SystemTime::now() + std::time::Duration::from_secs(ttl)))
+        .await?;
+    audit(
+        &state,
+        AuditEvent::new(events::FEDERATION_TOKEN_CREATED),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(FederationTokenDto { token }))
+}
+
+/// `DELETE /admin/v1/federation/remote_clusters/:name` — revoke a leaf (Requirement 7.2).
+pub async fn federation_delete_remote(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> AdminResult<Json<Value>> {
+    validate_scim_name(&name)?;
+    trust_store(&state).delete_remote(&name).await?;
+    audit(
+        &state,
+        AuditEvent::new(events::FEDERATION_REMOTE_DELETED).with("leaf", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
+}
+
+/// `DELETE /admin/v1/federation/trusted/:name` — remove trust in a root (Requirement 7.1).
+pub async fn federation_delete_trusted(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> AdminResult<Json<Value>> {
+    validate_scim_name(&name)?;
+    trust_store(&state).delete_trusted(&name).await?;
+    audit(
+        &state,
+        AuditEvent::new(events::FEDERATION_TRUSTED_DELETED).with("root", &name),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
+}
+
+/// Generate a random 256-bit token as hex.
+fn random_token() -> Result<String, AdminError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut buf = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| AdminError(Error::internal("rng failure")))?;
+    Ok(hex::encode(buf))
 }
 
 // --- pathways --------------------------------------------------------------------------------

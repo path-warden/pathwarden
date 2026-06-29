@@ -77,6 +77,8 @@ where
 pub enum RelayKind {
     ClusterNode,
     Pathway,
+    /// A trusted-cluster (leaf) reverse tunnel, keyed `leaf/<cluster>` (specs/trusted-clusters).
+    Leaf,
 }
 
 impl RelayKind {
@@ -84,6 +86,8 @@ impl RelayKind {
     pub fn of(relay_id: &str) -> RelayKind {
         if relay_id.starts_with("pathway/") {
             RelayKind::Pathway
+        } else if relay_id.starts_with("leaf/") {
+            RelayKind::Leaf
         } else {
             RelayKind::ClusterNode
         }
@@ -365,9 +369,11 @@ mod tests {
     #[test]
     fn relay_kind_classifies_by_prefix() {
         assert_eq!(RelayKind::of("pathway/abc123"), RelayKind::Pathway);
+        assert_eq!(RelayKind::of("leaf/root-east"), RelayKind::Leaf);
         assert_eq!(RelayKind::of("prod/node-7"), RelayKind::ClusterNode);
-        // A bare "pathway" without the slash is NOT a pathway tunnel.
+        // A bare prefix without the slash is NOT classified as that kind.
         assert_eq!(RelayKind::of("pathway"), RelayKind::ClusterNode);
+        assert_eq!(RelayKind::of("leaf"), RelayKind::ClusterNode);
     }
 
     #[tokio::test]

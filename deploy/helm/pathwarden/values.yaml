@@ -23,13 +23,19 @@ cluster:
 #    webAdminPassword. (NOTES.txt prints a warning while the default join token is in use.)
 secrets:
   joinToken: "dev-token"
-  # Empty => server uses an ephemeral encryption key (logs a warning). Setting it stabilizes
-  # encryption but does NOT make the in-memory backend durable across restarts.
+  # Empty => server uses an ephemeral encryption key (logs a warning). A stable value is REQUIRED to
+  # run with server.dev=false (a durable, federation-capable deployment).
   encryptionKey: ""
   webAdminPassword: "admin-dev-password"
 
 server:
   replicas: 1
+  # Development mode (default): ephemeral in-memory store + ephemeral CA, zero-config. Trusted
+  # clusters require a durable CA, so set dev=false (+ a persistent secrets.encryptionKey) to use
+  # federation. dev=false mounts a writable emptyDir for the SQLite store at server.dataDir.
+  dev: true
+  # Durable store location (used when dev=false). Mounted as a writable volume.
+  dataDir: "/var/lib/pathwarden"
   # Non-privileged proxy port (the nonroot container cannot bind <1024). Clients and the Service all
   # use this port; it is also advertised as the proxy public address.
   proxyPort: 8443
@@ -64,6 +70,21 @@ relay:
     requests:
       cpu: 50m
       memory: 64Mi
+
+# Trusted-cluster (federation) startup join. When `token` is set, this server acts as a LEAF and
+# establishes trust with the named root at startup (requires server.dev=false). The token is read
+# from secrets.federationToken; the other fields are non-secret addresses + role map.
+federation:
+  # Local name for the root cluster.
+  name: "root"
+  # Root proxy/auth address (host:port) for the handshake + CA fetch.
+  rootAddr: ""
+  # Root tunnel address (host:port) the leaf dials for the reverse tunnel (usually the root proxy).
+  tunnelAddr: ""
+  # Role map "remote=local1,local2;remote2=local3".
+  roleMap: ""
+  # Set to the minted token to trigger the startup join (or use secrets.federationToken directly).
+  token: ""
 
 connector:
   replicas: 1

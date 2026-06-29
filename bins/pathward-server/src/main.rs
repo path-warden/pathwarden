@@ -7,6 +7,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod leaf_tunnel;
+
 use async_trait::async_trait;
 use pw_auth::{AuthState, TtlCaps};
 use pw_backend::{Backend, MemoryBackend};
@@ -489,6 +491,11 @@ async fn run() -> Result<()> {
     // additional editable roles. Its `DynamicChecker` is the cluster's authoritative checker.
     let role_store = pw_rbac::BackendRoleStore::new(backend.clone(), vec![pathway_user_role()]).await?;
 
+    // Trusted-cluster (federation) trust store + single-use join tokens, shared with the auth
+    // handlers (and, later, the leaf tunnel dialer and the dynamic tunnel verifier).
+    let trust = Arc::new(pw_federation::TrustStore::new(backend.clone()));
+    let fed_tokens = Arc::new(pw_federation::FederationTokens::new(backend.clone()));
+
     let pathways = build_orchestrator(
         &settings,
         backend.clone(),
@@ -522,6 +529,9 @@ async fn run() -> Result<()> {
         // decisions live (Requirement 11). App RBAC enforcement is opt-in.
         checker: role_store.checker(),
         enforce_app_rbac: env_or("PATHWARD_RBAC_ENFORCE_APP", "false") == "true",
+        trust: trust.clone(),
+        fed_tokens: fed_tokens.clone(),
+        persistent_ca,
     });
 
     // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
@@ -545,6 +555,12 @@ async fn run() -> Result<()> {
         &proxy_cert.key_pem,
         &ca_pems,
     )?);
+
+    // Trust the host CAs of every currently-enabled remote cluster on the tunnel listener, and keep
+    // that set live by watching the `/remote_clusters/` keyspace: enabling/disabling/deleting a leaf
+    // (via the auth API) reloads the verifier, so a revoked leaf's tunnels stop being accepted with
+    // no restart (specs/trusted-clusters; Requirement 3.2, 6.2, 7.2).
+    reload_remote_ca_anchors(&ingress, &trust, &pool).await;
 
     let mut debug_state = DebugState::new();
 
@@ -603,6 +619,7 @@ async fn run() -> Result<()> {
                 backend: backend.clone(),
             }),
             cluster: settings.cluster.clone(),
+            persistent_ca,
         });
         // The debug `/metrics` endpoint serves the same snapshot the console does.
         debug_state.set_metrics(Arc::new(pw_webadmin::AdminMetricsSource {
@@ -638,7 +655,7 @@ async fn run() -> Result<()> {
         listen: settings.auth_listen.clone(),
     }));
     supervisor.register(Box::new(ProxySvc {
-        ingress,
+        ingress: ingress.clone(),
         pool: pool.clone(),
         // Only register host agents into the registry when Pathways is enabled.
         hosts: pathways.as_ref().map(|_| hosts.clone()),
@@ -657,6 +674,57 @@ async fn run() -> Result<()> {
     let shutdown = CancellationToken::new();
     spawn_signal_handler(shutdown.clone());
 
+    // Keep the tunnel verifier + relay pool live by watching the `/remote_clusters/` keyspace:
+    // enabling/disabling/deleting a leaf reloads the verifier and evicts revoked tunnels with no
+    // restart (specs/trusted-clusters; Requirement 3.2, 6.2, 7.2).
+    spawn_remote_ca_watcher(
+        ingress.clone(),
+        trust.clone(),
+        backend.clone(),
+        pool.clone(),
+        shutdown.clone(),
+    );
+
+    // When this server is a leaf (has enabled trusted clusters), maintain outbound reverse tunnels
+    // to each root and serve cross-cluster channels into the local relay pool. Only enabled with a
+    // persistent CA — federation cannot be established otherwise (Requirement 14.3).
+    // Declarative startup join: if configured to trust a root via env (Helm/config), perform the
+    // handshake once before bringing up the dialer (specs/trusted-clusters; Requirement 2).
+    if persistent_ca {
+        if let Ok(token) = std::env::var("PATHWARD_FEDERATION_TOKEN") {
+            if !token.is_empty() {
+                let join = leaf_tunnel::BootstrapJoin {
+                    name: env_or("PATHWARD_FEDERATION_NAME", "root"),
+                    root_proxy_addr: env_or("PATHWARD_FEDERATION_ROOT_ADDR", ""),
+                    tunnel_addr: env_or("PATHWARD_FEDERATION_TUNNEL_ADDR", ""),
+                    token,
+                    role_map: leaf_tunnel::parse_role_map(&env_or(
+                        "PATHWARD_FEDERATION_ROLE_MAP",
+                        "",
+                    )),
+                };
+                let ca_dyn: Arc<dyn pw_ca::Issuer> = ca.clone();
+                if let Err(e) =
+                    leaf_tunnel::bootstrap_join(&ca_dyn, &trust, &settings.cluster, join).await
+                {
+                    tracing::warn!("federation: bootstrap join failed: {e}");
+                }
+            }
+        }
+    }
+
+    if persistent_ca {
+        Arc::new(leaf_tunnel::LeafTunnels {
+            ca: ca.clone(),
+            checker: role_store.checker(),
+            trust: trust.clone(),
+            pool: pool.clone(),
+            backend: backend.clone(),
+            cluster: settings.cluster.clone(),
+        })
+        .spawn(shutdown.clone());
+    }
+
     tracing::info!(
         auth = %settings.auth_listen,
         proxy = %settings.proxy_listen,
@@ -664,6 +732,103 @@ async fn run() -> Result<()> {
         "services starting"
     );
     supervisor.run(shutdown).await
+}
+
+/// Reconcile the proxy tunnel verifier and relay pool with the current remote (leaf) clusters:
+/// trust the host CAs of every *enabled* remote on the tunnel listener, and evict any live leaf
+/// tunnel whose remote is now disabled or deleted so the root both refuses new tunnels AND closes
+/// existing ones and stops routing to it (Requirement 7.2).
+async fn reload_remote_ca_anchors(
+    ingress: &Arc<Ingress>,
+    trust: &Arc<pw_federation::TrustStore>,
+    pool: &Arc<pw_tunnel::RelayPool>,
+) {
+    let remotes = match trust.list_remote().await {
+        Ok(remotes) => remotes,
+        Err(e) => {
+            tracing::warn!("federation: listing remote clusters failed: {e}");
+            return;
+        }
+    };
+    let enabled: std::collections::HashSet<String> = remotes
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.name.clone())
+        .collect();
+    let pems = remotes
+        .into_iter()
+        .filter(|r| r.enabled)
+        .flat_map(|r| r.leaf_host_ca_pems)
+        .collect::<Vec<_>>();
+    if let Err(e) = ingress.reload_tunnel_root_pems(&pems) {
+        tracing::warn!("federation: reloading tunnel CA anchors failed: {e}");
+    }
+    // Close any leaf tunnel whose remote record is no longer enabled (disabled or deleted).
+    let ids: Vec<String> = pool.list().into_iter().map(|r| r.id).collect();
+    for id in leaf_tunnels_to_evict(&ids, &enabled) {
+        tracing::info!(relay = %id, "federation: closing tunnel for disabled/removed leaf");
+        pool.remove(&id);
+    }
+}
+
+/// Pure tear-down decision (Requirement 7.2): of the relay-pool ids, return the `leaf/<name>`
+/// tunnels whose `<name>` is not in the currently-enabled remote-cluster set, so a disabled or
+/// deleted leaf's existing tunnel is closed (not just refused on the next connect).
+fn leaf_tunnels_to_evict(
+    pool_ids: &[String],
+    enabled: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    pool_ids
+        .iter()
+        .filter(|id| {
+            id.strip_prefix("leaf/")
+                .map(|name| !enabled.contains(name))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Watch the remote-cluster keyspace and reconcile on any change, so trust add/enable/disable/delete
+/// take effect with no restart (Requirement 7.2). The watch is re-established with a short backoff if
+/// the backend stream ends, so a transient backend blip does not permanently freeze reconciliation.
+fn spawn_remote_ca_watcher(
+    ingress: Arc<Ingress>,
+    trust: Arc<pw_federation::TrustStore>,
+    backend: Arc<dyn Backend>,
+    pool: Arc<pw_tunnel::RelayPool>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            let mut watcher = match backend.watch(pw_federation::REMOTE_PREFIX).await {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!("federation: cannot watch remote clusters: {e}");
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
+                    }
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    ev = watcher.next() => match ev {
+                        Some(_) => reload_remote_ca_anchors(&ingress, &trust, &pool).await,
+                        None => {
+                            tracing::warn!("federation: remote-cluster watch ended; re-establishing");
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+        }
+    });
 }
 
 /// Turn a listen address into a dial address (replace a wildcard host with loopback).
@@ -816,5 +981,35 @@ mod tests {
     fn dev_with_durable_and_key_is_persistent() {
         // dev on but durable + stable key => still persistent (federation allowed).
         assert!(resolve_storage(true, false, BackendKind::Sqlite).unwrap());
+    }
+
+    #[test]
+    fn evicts_only_disabled_or_deleted_leaf_tunnels() {
+        let ids = vec![
+            "leaf/east".to_string(),   // enabled -> keep
+            "leaf/west".to_string(),   // disabled -> evict
+            "relay-1".to_string(),     // ordinary relay -> never touched
+            "pathway/abc".to_string(), // pathway -> never touched
+        ];
+        let enabled: std::collections::HashSet<String> =
+            ["east".to_string()].into_iter().collect();
+        let evict = leaf_tunnels_to_evict(&ids, &enabled);
+        assert_eq!(evict, vec!["leaf/west".to_string()]);
+    }
+
+    #[test]
+    fn evicts_all_leaf_tunnels_when_none_enabled() {
+        let ids = vec!["leaf/a".to_string(), "leaf/b".to_string(), "relay-x".to_string()];
+        let enabled = std::collections::HashSet::new();
+        let mut evict = leaf_tunnels_to_evict(&ids, &enabled);
+        evict.sort();
+        assert_eq!(evict, vec!["leaf/a".to_string(), "leaf/b".to_string()]);
+    }
+
+    #[test]
+    fn dev_memory_with_stable_key_is_still_non_persistent() {
+        // dev on + in-memory backend + stable key: starts, but the CA is NOT persistent because the
+        // store is not durable — federation stays disabled regardless of the encryption key.
+        assert!(!resolve_storage(true, false, BackendKind::Memory).unwrap());
     }
 }
