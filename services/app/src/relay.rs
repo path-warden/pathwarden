@@ -269,6 +269,7 @@ mod tests {
                     target_port: route_port,
                     cluster: "test".into(),
                 }),
+                route_to_cluster: None,
             })
             .await
             .unwrap();

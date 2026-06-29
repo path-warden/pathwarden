@@ -14,10 +14,18 @@ pub use seal::Encryptor;
 use async_trait::async_trait;
 use base64::Engine;
 use parking_lot::RwLock;
+use pw_backend::{Backend, Item};
 use pw_errs::{Error, Result};
 use pw_identity::{Identity, RouteToApp, Traits};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// Backend keys under which the sealed CA material for each class is persisted (Requirement 14).
+const CA_TLS_KEY: &str = "/ca/tls";
+const CA_JWT_KEY: &str = "/ca/jwt";
+const CA_SSH_KEY: &str = "/ca/ssh";
 
 /// The three CA classes pathwarden manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +54,9 @@ pub struct TlsCertReq {
     pub bot_name: Option<String>,
     pub pinned_ip: Option<std::net::IpAddr>,
     pub route_to_app: Option<RouteToApp>,
+    /// Target leaf cluster for a cross-cluster (trusted-clusters) request; encoded as
+    /// `OID_ROUTE_TO_CLUSTER` (Requirement 5.1). `None` for ordinary local certs.
+    pub route_to_cluster: Option<String>,
 }
 
 /// Request for an SSH user certificate.
@@ -105,17 +116,20 @@ pub trait Issuer: Send + Sync {
 
 // --- concrete in-backend-less CA used by the auth service -------------------------------------
 
+#[derive(Clone, Serialize, Deserialize)]
 struct TlsCa {
     cert_pem: String,
     key_sealed: Vec<u8>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct JwtCa {
     kid: String,
     public_pem: String,
     private_sealed: Vec<u8>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct SshCa {
     /// Sealed OpenSSH-format Ed25519 CA private key.
     private_sealed: Vec<u8>,
@@ -123,17 +137,25 @@ struct SshCa {
     public_openssh: String,
 }
 
-/// In-memory certificate authority. Holds active keys per class, newest last.
+/// In-memory certificate authority. Holds active keys per class, newest last. When constructed via
+/// [`CertAuthority::load_or_init`], the sealed key material is persisted to (and reloaded from) a
+/// [`Backend`], so the same CA survives a restart — required for trusted-cluster federation, where a
+/// leaf stores the root's CA (Requirement 14). [`CertAuthority::new`] keeps the prior in-memory-only
+/// behavior for tests and dev.
 pub struct CertAuthority {
     cluster: String,
     enc: Encryptor,
     tls: RwLock<Vec<TlsCa>>,
     jwt: RwLock<Vec<JwtCa>>,
     ssh: RwLock<Vec<SshCa>>,
+    /// When set, key material is persisted here on init and on rotation.
+    store: Option<Arc<dyn Backend>>,
 }
 
 impl CertAuthority {
-    /// Construct a CA, generating one key of each class. `enc` seals all private material.
+    /// Construct an in-memory-only CA, generating one key of each class. `enc` seals all private
+    /// material. Key material is **not** persisted; a restart produces a fresh CA. Use
+    /// [`CertAuthority::load_or_init`] for a durable CA.
     pub fn new(cluster: impl Into<String>, enc: Encryptor) -> Result<Self> {
         let cluster = cluster.into();
         let tls = generate_tls_ca(&cluster, &enc)?;
@@ -145,6 +167,74 @@ impl CertAuthority {
             tls: RwLock::new(vec![tls]),
             jwt: RwLock::new(vec![jwt]),
             ssh: RwLock::new(vec![ssh]),
+            store: None,
+        })
+    }
+
+    /// Load the sealed CA material for each class from `store`; if a class is absent, generate it,
+    /// seal it with `enc`, and persist it. On a restart against the same backend and the same
+    /// `PATHWARD_ENCRYPTION_KEY`, the identical CA keys are restored, so certificates signed before
+    /// the restart still validate and a leaf's stored copy of this cluster's CA stays valid
+    /// (Requirement 14).
+    ///
+    /// If a class is present but cannot be decrypted with `enc`, this returns
+    /// [`Error::AccessDenied`] (the sealing key changed) rather than silently regenerating — the
+    /// caller surfaces it as a fatal startup error.
+    pub async fn load_or_init(
+        cluster: impl Into<String>,
+        enc: Encryptor,
+        store: Arc<dyn Backend>,
+    ) -> Result<Self> {
+        let cluster = cluster.into();
+
+        let tls = match load_class::<TlsCa>(&store, CA_TLS_KEY).await? {
+            Some(v) => {
+                // Probe the newest key to detect a changed sealing key before serving any request.
+                if let Some(last) = v.last() {
+                    enc.open(&last.key_sealed)?;
+                }
+                v
+            }
+            None => {
+                let v = vec![generate_tls_ca(&cluster, &enc)?];
+                persist_class(&store, CA_TLS_KEY, &v).await?;
+                v
+            }
+        };
+        let jwt = match load_class::<JwtCa>(&store, CA_JWT_KEY).await? {
+            Some(v) => {
+                if let Some(last) = v.last() {
+                    enc.open(&last.private_sealed)?;
+                }
+                v
+            }
+            None => {
+                let v = vec![generate_jwt_ca(&enc)?];
+                persist_class(&store, CA_JWT_KEY, &v).await?;
+                v
+            }
+        };
+        let ssh = match load_class::<SshCa>(&store, CA_SSH_KEY).await? {
+            Some(v) => {
+                if let Some(last) = v.last() {
+                    enc.open(&last.private_sealed)?;
+                }
+                v
+            }
+            None => {
+                let v = vec![generate_ssh_ca(&enc)?];
+                persist_class(&store, CA_SSH_KEY, &v).await?;
+                v
+            }
+        };
+
+        Ok(CertAuthority {
+            cluster,
+            enc,
+            tls: RwLock::new(tls),
+            jwt: RwLock::new(jwt),
+            ssh: RwLock::new(ssh),
+            store: Some(store),
         })
     }
 
@@ -170,6 +260,34 @@ impl CertAuthority {
             .map_err(|e| Error::internal(format!("ca key utf8: {e}")))?;
         Ok((ca.cert_pem.clone(), key_pem))
     }
+}
+
+/// Load and JSON-decode a persisted CA class (`Vec<T>`) from `store`, or `None` if absent.
+async fn load_class<T: DeserializeOwned>(
+    store: &Arc<dyn Backend>,
+    key: &str,
+) -> Result<Option<Vec<T>>> {
+    match store.get(key).await {
+        Ok(item) => {
+            let v: Vec<T> = serde_json::from_slice(&item.value)
+                .map_err(|e| Error::internal(format!("ca persist decode {key}: {e}")))?;
+            Ok(Some(v))
+        }
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// JSON-encode and upsert a CA class (`&[T]`) into `store` under `key`.
+async fn persist_class<T: Serialize>(
+    store: &Arc<dyn Backend>,
+    key: &str,
+    v: &[T],
+) -> Result<()> {
+    let bytes =
+        serde_json::to_vec(v).map_err(|e| Error::internal(format!("ca persist encode {key}: {e}")))?;
+    store.put(Item::new(key.to_string(), bytes)).await?;
+    Ok(())
 }
 
 fn now_secs() -> Result<u64> {
@@ -317,6 +435,12 @@ impl Issuer for CertAuthority {
                 route_json,
             ));
         }
+        if let Some(cluster) = &req.route_to_cluster {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_ROUTE_TO_CLUSTER),
+                cluster.as_bytes().to_vec(),
+            ));
+        }
 
         let leaf = params
             .signed_by(&leaf_key, &ca_cert, &ca_key)
@@ -380,18 +504,41 @@ impl Issuer for CertAuthority {
     }
 
     async fn rotate(&self, t: CaType) -> Result<()> {
+        // Append the new key under the write lock, snapshot the class, then (if durable) re-persist
+        // the whole class outside the lock — the guard is not held across the await.
         match t {
             CaType::Tls => {
                 let ca = generate_tls_ca(&self.cluster, &self.enc)?;
-                self.tls.write().push(ca);
+                let snapshot = {
+                    let mut g = self.tls.write();
+                    g.push(ca);
+                    g.clone()
+                };
+                if let Some(store) = &self.store {
+                    persist_class(store, CA_TLS_KEY, &snapshot).await?;
+                }
             }
             CaType::Jwt => {
                 let ca = generate_jwt_ca(&self.enc)?;
-                self.jwt.write().push(ca);
+                let snapshot = {
+                    let mut g = self.jwt.write();
+                    g.push(ca);
+                    g.clone()
+                };
+                if let Some(store) = &self.store {
+                    persist_class(store, CA_JWT_KEY, &snapshot).await?;
+                }
             }
             CaType::Ssh => {
                 let ca = generate_ssh_ca(&self.enc)?;
-                self.ssh.write().push(ca);
+                let snapshot = {
+                    let mut g = self.ssh.write();
+                    g.push(ca);
+                    g.clone()
+                };
+                if let Some(store) = &self.store {
+                    persist_class(store, CA_SSH_KEY, &snapshot).await?;
+                }
             }
         }
         Ok(())
@@ -534,6 +681,7 @@ mod tests {
             bot_name: Some("bot-7".into()),
             pinned_ip: Some("10.0.0.5".parse().unwrap()),
             route_to_app: Some(route.clone()),
+            route_to_cluster: Some("leaf-east".into()),
         };
         let pair = ca.issue_tls(req).await.unwrap();
         let der = pem_to_der(&pair.cert_pem).unwrap();
@@ -547,6 +695,7 @@ mod tests {
         assert_eq!(parsed.bot_name.as_deref(), Some("bot-7"));
         assert_eq!(parsed.pinned_ip, Some("10.0.0.5".parse().unwrap()));
         assert_eq!(parsed.route_to_app, Some(route));
+        assert_eq!(parsed.route_to_cluster.as_deref(), Some("leaf-east"));
     }
 
     #[tokio::test]
@@ -562,6 +711,7 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
+            route_to_cluster: None,
         };
         let pair = ca.issue_tls(req).await.unwrap();
         let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
@@ -605,6 +755,90 @@ mod tests {
         assert_eq!(data.claims.sub, "carol");
         assert_eq!(data.claims.app_name, "grafana");
         assert_eq!(data.claims.iss, "test-cluster");
+    }
+
+    fn tls_req(username: &str) -> TlsCertReq {
+        TlsCertReq {
+            username: username.into(),
+            roles: vec!["viewer".into()],
+            traits: Traits::new(),
+            cluster: "c".into(),
+            ttl: Duration::from_secs(3600),
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+            route_to_cluster: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn load_or_init_persists_then_reloads_identical_keys() {
+        let backend = pw_backend::MemoryBackend::new();
+        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"persist-key").unwrap(), backend.clone())
+            .await
+            .unwrap();
+        let tls1 = ca1.ca_certs(CaType::Tls).await.unwrap();
+        let ssh1 = ca1.ca_certs(CaType::Ssh).await.unwrap();
+        let jwt1 = ca1.ca_certs(CaType::Jwt).await.unwrap();
+        // A cert issued before the "restart".
+        let pre = ca1.issue_tls(tls_req("alice")).await.unwrap();
+        drop(ca1);
+
+        // Reload with the SAME sealing key + backend: every class must come back identical.
+        let ca2 = CertAuthority::load_or_init("c", Encryptor::from_master(b"persist-key").unwrap(), backend.clone())
+            .await
+            .unwrap();
+        assert_eq!(ca2.ca_certs(CaType::Tls).await.unwrap(), tls1, "TLS CA persists");
+        assert_eq!(ca2.ca_certs(CaType::Ssh).await.unwrap(), ssh1, "SSH CA persists");
+        assert_eq!(ca2.ca_certs(CaType::Jwt).await.unwrap(), jwt1, "JWT CA persists");
+
+        // The pre-restart cert chains to the reloaded CA: its issuer CA cert is byte-identical (so
+        // the signing key is preserved), and the reloaded CA can still open its sealed key to issue.
+        let _ = pre;
+        assert!(ca2.issue_tls(tls_req("bob")).await.is_ok(), "reloaded CA still issues");
+    }
+
+    #[tokio::test]
+    async fn load_or_init_changed_sealing_key_is_access_denied() {
+        let backend = pw_backend::MemoryBackend::new();
+        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"key-1").unwrap(), backend.clone())
+            .await
+            .unwrap();
+        drop(ca1);
+        // A different sealing key must NOT silently regenerate the CA — it must fail closed.
+        let err = CertAuthority::load_or_init("c", Encryptor::from_master(b"key-2").unwrap(), backend.clone()).await;
+        assert!(matches!(err, Err(Error::AccessDenied(_))), "changed key denies, not regenerates");
+    }
+
+    #[tokio::test]
+    async fn rotation_history_survives_reload() {
+        let backend = pw_backend::MemoryBackend::new();
+        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k").unwrap(), backend.clone())
+            .await
+            .unwrap();
+        ca1.rotate(CaType::Tls).await.unwrap();
+        let before = ca1.ca_certs(CaType::Tls).await.unwrap();
+        assert_eq!(before.len(), 2, "old + new TLS CA after rotate");
+        drop(ca1);
+
+        let ca2 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k").unwrap(), backend.clone())
+            .await
+            .unwrap();
+        let after = ca2.ca_certs(CaType::Tls).await.unwrap();
+        assert_eq!(after, before, "rotated CA set (both keys, newest-first) persists across reload");
+    }
+
+    #[tokio::test]
+    async fn new_ca_does_not_persist() {
+        // The in-memory constructor must not touch a backend; two `new` CAs differ.
+        let a = CertAuthority::new("c", Encryptor::from_master(b"k").unwrap()).unwrap();
+        let b = CertAuthority::new("c", Encryptor::from_master(b"k").unwrap()).unwrap();
+        assert_ne!(
+            a.ca_certs(CaType::Tls).await.unwrap(),
+            b.ca_certs(CaType::Tls).await.unwrap(),
+            "non-persistent CAs generate fresh keys each time"
+        );
     }
 
     #[tokio::test]

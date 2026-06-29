@@ -11,6 +11,7 @@ members = [
     "crates/ca",
     "crates/rbac",
     "crates/join",
+    "crates/federation",
     "crates/locks",
     "crates/audit",
     "crates/metrics",

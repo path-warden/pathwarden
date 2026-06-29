@@ -139,6 +139,7 @@ pub async fn join(
             bot_name: req.bot_name.clone(),
             pinned_ip: None,
             route_to_app: None,
+            route_to_cluster: None,
         })
         .await
     {
@@ -215,6 +216,7 @@ pub async fn issue_tls(
             bot_name: id.bot_name.clone(),
             pinned_ip: id.pinned_ip,
             route_to_app: None,
+            route_to_cluster: None,
         })
         .await?;
     emit(
@@ -387,6 +389,7 @@ pub async fn issue_tls_impersonate(
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
+            route_to_cluster: None,
         })
         .await?;
     emit(
@@ -453,6 +456,7 @@ pub async fn issue_tls_app(
             bot_name: None,
             pinned_ip: None,
             route_to_app: Some(route),
+            route_to_cluster: None,
         })
         .await?;
     emit(
@@ -526,6 +530,7 @@ pub async fn issue_tls_delegated(
             bot_name: None,
             pinned_ip: None,
             route_to_app: Some(route),
+            route_to_cluster: None,
         })
         .await?;
     emit(

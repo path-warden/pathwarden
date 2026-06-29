@@ -25,6 +25,10 @@ pub const OID_ROUTE_TO_APP: &str = "1.3.9999.1.5";
 /// attributes because not every X.509 builder preserves duplicate RDNs of the same type; `O` is
 /// still populated best-effort for human readability and used as a fallback when this is absent.
 pub const OID_ROLES: &str = "1.3.9999.1.6";
+/// Target leaf cluster for a cross-cluster (trusted-clusters) request (UTF-8 cluster name). Set by
+/// the root when a user routes to a leaf; the root proxy bridges the connection over that leaf's
+/// reverse tunnel (specs/trusted-clusters; Requirement 5.1).
+pub const OID_ROUTE_TO_CLUSTER: &str = "1.3.9999.1.7";
 
 /// Standard subject attribute OIDs we read.
 const OID_CN: &str = "2.5.4.3";
@@ -63,6 +67,8 @@ pub struct CertIdentity {
     pub bot_name: Option<String>,
     pub pinned_ip: Option<IpAddr>,
     pub route_to_app: Option<RouteToApp>,
+    /// Target leaf cluster for a cross-cluster request (Requirement 5.1); `None` for local requests.
+    pub route_to_cluster: Option<String>,
     pub not_after: SystemTime,
 }
 
@@ -133,6 +139,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
     let mut bot_name = None;
     let mut pinned_ip = None;
     let mut route_to_app = None;
+    let mut route_to_cluster = None;
     for ext in cert.extensions() {
         match ext.oid.to_id_string().as_str() {
             OID_TRAITS => {
@@ -156,6 +163,9 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
             OID_ROUTE_TO_APP => {
                 route_to_app = serde_json::from_slice(ext.value).ok();
             }
+            OID_ROUTE_TO_CLUSTER => {
+                route_to_cluster = std::str::from_utf8(ext.value).ok().map(str::to_string);
+            }
             _ => {}
         }
     }
@@ -173,6 +183,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
         bot_name,
         pinned_ip,
         route_to_app,
+        route_to_cluster,
         not_after,
     })
 }

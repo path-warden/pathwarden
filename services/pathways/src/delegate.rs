@@ -106,6 +106,7 @@ impl Delegator for CaDelegator {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: Some(route),
+                route_to_cluster: None,
             })
             .await?;
         let ca_pem = self
@@ -145,6 +146,7 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
+            route_to_cluster: None,
             not_after: SystemTime::now() + Duration::from_secs(3600),
         }
     }

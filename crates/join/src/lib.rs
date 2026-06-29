@@ -20,6 +20,16 @@ use std::time::SystemTime;
 
 const USED_PREFIX: &str = "/join_tokens/used/";
 
+/// What a join token is allowed to bootstrap. A `trusted_cluster` token may only be used to
+/// establish a leaf↔root trust relationship; every node/bot/relay join requires a `Node` token, so
+/// the two flows cannot consume each other's tokens (Requirement 1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TokenKind {
+    #[default]
+    Node,
+    TrustedCluster,
+}
+
 /// A configured join token. The secret is stored only as a bcrypt hash.
 #[derive(Debug, Clone)]
 pub struct AllowedToken {
@@ -30,6 +40,7 @@ pub struct AllowedToken {
     pub expires_at: Option<SystemTime>,
     pub allowed_node_names: Vec<String>,
     pub allowed_bot_names: Vec<String>,
+    pub kind: TokenKind,
 }
 
 impl AllowedToken {
@@ -45,11 +56,17 @@ impl AllowedToken {
             expires_at: None,
             allowed_node_names: Vec::new(),
             allowed_bot_names: Vec::new(),
+            kind: TokenKind::Node,
         })
     }
 
     pub fn with_impersonate(mut self, roles: Vec<String>) -> Self {
         self.impersonate_roles = roles;
+        self
+    }
+    /// Set the token kind (defaults to [`TokenKind::Node`]).
+    pub fn with_kind(mut self, kind: TokenKind) -> Self {
+        self.kind = kind;
         self
     }
     pub fn single_use(mut self, yes: bool) -> Self {
@@ -84,6 +101,9 @@ pub struct Granted {
     pub roles: Vec<String>,
     pub impersonate_roles: Vec<String>,
     pub bot_name: Option<String>,
+    /// The kind of the token that matched, so the caller can enforce that a join path only accepts
+    /// its own token kind (Requirement 1.2).
+    pub kind: TokenKind,
 }
 
 /// The join-token validation contract.
@@ -152,6 +172,7 @@ impl Validator for TokenValidator {
             roles: token.roles.clone(),
             impersonate_roles: token.impersonate_roles.clone(),
             bot_name: ctx.bot_name,
+            kind: token.kind,
         })
     }
 }
@@ -280,6 +301,42 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "access denied: token_already_used");
+    }
+
+    #[tokio::test]
+    async fn token_kind_defaults_to_node_and_propagates() {
+        let backend = MemoryBackend::new();
+        let v = TokenValidator::new(vec![tok("n")], backend);
+        let g = v
+            .validate(JoinCtx {
+                token: "n".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(g.kind, TokenKind::Node, "default token kind is Node");
+    }
+
+    #[tokio::test]
+    async fn trusted_cluster_token_kind_propagates() {
+        let backend = MemoryBackend::new();
+        let token = AllowedToken::from_plaintext("tc", vec![], COST)
+            .unwrap()
+            .with_kind(TokenKind::TrustedCluster)
+            .single_use(true);
+        let v = TokenValidator::new(vec![token], backend);
+        let g = v
+            .validate(JoinCtx {
+                token: "tc".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            g.kind,
+            TokenKind::TrustedCluster,
+            "trusted-cluster token surfaces its kind so the handler can gate on it"
+        );
     }
 
     #[tokio::test]

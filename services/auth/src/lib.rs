@@ -363,6 +363,7 @@ mod tests {
                 bot_name,
                 pinned_ip: None,
                 route_to_app: None,
+                route_to_cluster: None,
             })
             .await
             .unwrap();
