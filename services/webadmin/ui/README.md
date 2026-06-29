@@ -1,39 +1,43 @@
 # pathwarden admin console (frontend)
 
-The console UI is a small, dependency-free, framework-free bundle in `dist/` — the same shape Svelte
-compiles to (tiny vanilla JS), kept hand-authored so the embedded payload stays minimal and the
-single-binary build needs no Node toolchain. **`dist/` is the canonical source of the UI** (there is
-no separate framework source that compiles to it).
+A **SvelteKit** single-page app (adapter-static, SPA mode) built with **shadcn-svelte** + Tailwind v4.
+It is compiled to static assets in `build/` and embedded into the `pw-webadmin` binary via rust-embed
+(`#[folder = "ui/build"]`), served under `/web` on the proxy public ingress. One app owns **login,
+portal, and the admin console**; it talks to the existing `/admin/v1/*` API (session cookie + CSRF).
 
-## Files
+- **Stack:** SvelteKit · shadcn-svelte (vendored under `src/lib/components/ui`) · Tailwind v4 ·
+  `@tanstack/table-core` (data tables) · `lightweight-charts` (dashboard) · `mode-watcher`
+  (light/dark) · `svelte-sonner` (toasts) · self-hosted **Inter** via `@fontsource/inter`.
+- **Theme:** green primary, light/dark, defined in `src/app.css` (shadcn CSS variables).
+- **Offline:** no external/CDN assets — fonts, JS, CSS are all bundled and served from the binary.
 
-- `dist/index.html` — SPA shell.
-- `dist/app.js` — the application: API client (session + CSRF), router, and every view.
-- `dist/app.css` — styles.
-- `dist/util.js` — pure helpers (cookie parsing, CSRF/mutation logic), unit-tested.
-
-## Embedding
-
-`dist/` is embedded into the `pw-webadmin` binary at compile time via `rust-embed`
-(`#[folder = "ui/dist"]`) and served under `/web/admin` on the proxy public ingress. Editing files in
-`dist/` and rebuilding the crate is all that is required — `cargo build` needs no Node.
-
-## Tests
+## Commands
 
 ```
-npm test     # node --test over ui/test (pure-helper unit tests)
+npm install        # or npm ci
+npm run dev        # local dev server
+npm run check      # svelte-check (type/compile)
+npm test           # vitest unit tests (pure helpers + auth client)
+npm run build      # → build/  (the rust-embed embed folder)
 ```
 
-## API client conventions
+## Build → embed contract
 
-- Session is a cookie (`pathward_session`); requests use `credentials: same-origin`.
-- Mutations send the CSRF double-submit header `X-CSRF-Token` read from the non-`HttpOnly` `csrf`
-  cookie (bootstrapped by `GET /admin/v1/session`).
-- `401` routes to `/web/login`; `403` renders the "insufficient privileges" screen.
-- The dashboard polls `/admin/v1/overview` every 5s; other views fetch on navigation.
+`build/` is **committed** so `cargo build` needs no Node. After changing the UI, run `npm run build`
+and commit `build/`. CI (`scripts/ci.sh`) rebuilds and runs `git diff --exit-code build/` to ensure
+the committed output matches source. The container image rebuilds the SPA from source in a Node
+stage (`deploy/docker/Dockerfile`), so images are reproducible regardless of local state.
 
-## Views
+## Layout
 
-dashboard · relays · host agents · pathways (terminate) · connectors · roles (create/edit/delete) ·
-web users (create/edit/delete) · users/groups (SCIM create/delete + role binding) · configuration
-(runtime-mutable edit + pending-restart) · audit log · locks (create/delete).
+- `src/routes/` — `/` portal, `/login`, `/admin/*` console views (one file per view).
+- `src/lib/api/` — `client.ts` (`/admin/v1` fetch + CSRF + 401/403), `auth.ts` (login/logout/connectors),
+  `util.ts` (pure helpers, unit-tested), `types.ts`.
+- `src/lib/components/` — `data-table.svelte` (generic table), `metric-chart.svelte`,
+  `theme-toggle.svelte`, and the vendored shadcn primitives under `ui/`.
+
+## CSP
+
+`svelte.config.js` configures a hash-mode CSP emitted as a `<meta>` in the document (scripts
+hash-pinned; styles allow inline). The Rust server omits the CSP *header* on SPA documents so the
+meta governs, while keeping a strict header on `/admin/v1` JSON. See `pw-webadmin/src/lib.rs`.

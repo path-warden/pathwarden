@@ -1,0 +1,82 @@
+# Default values for the pathwarden integration chart. Defaults are tuned for local kind testing;
+# override secrets and replica counts for anything beyond a throwaway environment.
+
+image:
+  # Images are referenced as <prefix>/pathward-server, <prefix>/relay, <prefix>/connector at <tag>.
+  prefix: pathwarden
+  tag: dev
+  # Images are loaded into kind (kind load docker-image); never pull from a registry.
+  pullPolicy: Never
+
+cluster:
+  # PATHWARD_CLUSTER_NAME
+  name: pathwarden
+  # PATHWARD_JOIN_ROLES — must include the roles relay (node, app, proxy) and connector (bot) need.
+  joinRoles: "node,app,proxy,bot,pathway-user"
+
+# Secrets are delivered through one Kubernetes Secret (templates/secret.yaml) and referenced via
+# secretKeyRef, so no secret value appears literally in a pod spec. Dev defaults keep `helm install`
+# zero-setup for local testing.
+#
+# ⚠  LOCAL TESTING ONLY: these defaults are well-known development credentials. NEVER deploy this
+#    chart unchanged to a shared or internet-reachable cluster — override joinToken and
+#    webAdminPassword. (NOTES.txt prints a warning while the default join token is in use.)
+secrets:
+  joinToken: "dev-token"
+  # Empty => server uses an ephemeral encryption key (logs a warning). Setting it stabilizes
+  # encryption but does NOT make the in-memory backend durable across restarts.
+  encryptionKey: ""
+  webAdminPassword: "admin-dev-password"
+
+server:
+  replicas: 1
+  # Non-privileged proxy port (the nonroot container cannot bind <1024). Clients and the Service all
+  # use this port; it is also advertised as the proxy public address.
+  proxyPort: 8443
+  service:
+    # ClusterIP (default) — reach the proxy/admin UI via `kubectl port-forward`.
+    # NodePort — exposes the proxy on the kind node at nodePort 30443, mapped to host localhost:8443.
+    type: ClusterIP
+    nodePort: 30443
+  # PATHWARD_PROXY_ADMIN_UI_ENABLED
+  adminUiEnabled: true
+  # PATHWARD_WEB_ADMIN_USER (password comes from secrets.webAdminPassword)
+  webAdminUser: "admin"
+  # PATHWARD_RBAC_ENFORCE_APP
+  rbacEnforceApp: false
+  pathways:
+    enabled: true
+    defaultBackend: "mock"
+    # Mock/dev backend has no in-VM agent, so do not wait for a tunnel on create.
+    requireTunnel: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+relay:
+  replicas: 1
+  # CLI flags for the relay binary.
+  nodeName: "relay-1"
+  appName: "echo"
+  appUri: "tcp://127.0.0.1:9000"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+
+connector:
+  replicas: 1
+  # CLI flags for the connector binary.
+  botName: "bot-1"
+  destDir: "/var/run/pathwarden"
+  # Rendered as repeated --app flags; each entry is "name:role1,role2". Illustrative: roles must
+  # exist in the cluster (built-ins: bot, app, proxy, node). A missing role/app is logged and skipped
+  # by the connector — the bot credential is still issued either way.
+  apps:
+    - "grafana:app"
+  renewSecs: 1800
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "pathwarden integration chart values",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["image", "cluster", "secrets", "server", "relay", "connector"],
+  "properties": {
+    "image": {
+      "type": "object",
+      "required": ["prefix", "tag", "pullPolicy"],
+      "properties": {
+        "prefix": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "type": "string", "enum": ["Never", "IfNotPresent", "Always"] }
+      }
+    },
+    "cluster": {
+      "type": "object",
+      "required": ["name", "joinRoles"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "joinRoles": { "type": "string", "minLength": 1 }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "required": ["joinToken", "webAdminPassword"],
+      "properties": {
+        "joinToken": { "type": "string", "minLength": 1 },
+        "encryptionKey": { "type": "string" },
+        "webAdminPassword": { "type": "string", "minLength": 1 }
+      }
+    },
+    "server": {
+      "type": "object",
+      "required": ["replicas", "proxyPort", "service"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "proxyPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "service": {
+          "type": "object",
+          "required": ["type", "nodePort"],
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort"] },
+            "nodePort": { "type": "integer", "minimum": 30000, "maximum": 32767 }
+          }
+        },
+        "adminUiEnabled": { "type": "boolean" },
+        "webAdminUser": { "type": "string", "minLength": 1 },
+        "rbacEnforceApp": { "type": "boolean" },
+        "pathways": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "defaultBackend": { "type": "string", "minLength": 1 },
+            "requireTunnel": { "type": "boolean" }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
+    "relay": {
+      "type": "object",
+      "required": ["replicas", "nodeName", "appName", "appUri"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 0 },
+        "nodeName": { "type": "string", "minLength": 1 },
+        "appName": { "type": "string", "minLength": 1 },
+        "appUri": { "type": "string", "minLength": 1 },
+        "resources": { "type": "object" }
+      }
+    },
+    "connector": {
+      "type": "object",
+      "required": ["replicas", "botName", "destDir", "apps", "renewSecs"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 0 },
+        "botName": { "type": "string", "minLength": 1 },
+        "destDir": { "type": "string", "minLength": 1 },
+        "apps": { "type": "array", "items": { "type": "string" } },
+        "renewSecs": { "type": "integer", "minimum": 1 },
+        "resources": { "type": "object" }
+      }
+    }
+  }
+}

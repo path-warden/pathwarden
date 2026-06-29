@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-relay
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: relay
+spec:
+  replicas: {{ .Values.relay.replicas }}
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "relay") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "relay") | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # Numeric UID/GID of the distroless "nonroot" user; kubelet cannot verify a named user
+        # against runAsNonRoot, so it must be given explicitly.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: "{{ .Values.image.prefix }}/relay:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # --token is read from PATHWARD_JOIN_TOKEN (the relay's clap arg binds that env var). The
+          # dial host and SNI both use pathwarden.proxyHost so the proxy server cert validates.
+          args:
+            - "--proxy-addr"
+            - {{ include "pathwarden.proxyHostPort" . | quote }}
+            - "--proxy-sni"
+            - {{ include "pathwarden.proxyHost" . | quote }}
+            - "--node-name"
+            - {{ .Values.relay.nodeName | quote }}
+            - "--app-name"
+            - {{ .Values.relay.appName | quote }}
+            - "--app-uri"
+            - {{ .Values.relay.appUri | quote }}
+          env:
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: join-token
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.relay.resources | nindent 12 }}

@@ -578,31 +578,37 @@ async fn console_app_serves_public_spa_and_gates_api() {
     let (st, _) = state().await;
     let app = crate::console_app(st);
 
-    // The SPA shell is public (carries no cluster data) and gets hardening headers.
+    // The SPA shell is public (carries no cluster data) and gets hardening headers — but NOT a CSP
+    // header (the SvelteKit document carries its own hash-based CSP via <meta>; a header would break
+    // the inline bootstrap). X-Frame-Options still guards framing.
     let resp = app
         .clone()
         .oneshot(Request::builder().uri("/web/admin").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers().get("x-content-type-options").unwrap(),
-        "nosniff"
+    assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(
+        resp.headers().get("content-security-policy").is_none(),
+        "SPA documents must not carry a CSP header (meta CSP governs)"
     );
-    assert!(resp
-        .headers()
-        .get("content-security-policy")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("default-src 'self'"));
 
-    // The API is still gated even within the merged console app.
+    // The API is still gated even within the merged console app, and keeps the strict CSP header.
     let resp = app
         .oneshot(Request::builder().uri("/admin/v1/relays").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        resp.headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("default-src 'self'"),
+        "the /admin/v1 API must keep its strict CSP header"
+    );
 }
 
 #[tokio::test]
@@ -715,20 +721,25 @@ async fn send(
     method: &str,
     uri: &str,
     cookie: Option<&str>,
-    form: Option<&str>,
+    json: Option<&str>,
 ) -> http::Response<Body> {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(c) = cookie {
         b = b.header("cookie", c);
     }
-    let req = match form {
+    let req = match json {
         Some(f) => b
-            .header("content-type", "application/x-www-form-urlencoded")
+            .header("content-type", "application/json")
             .body(Body::from(f.to_string()))
             .unwrap(),
         None => b.body(Body::empty()).unwrap(),
     };
     app.clone().oneshot(req).await.unwrap()
+}
+
+/// JSON login body helper.
+fn creds(user: &str, pass: &str) -> String {
+    format!(r#"{{"username":"{user}","password":"{pass}"}}"#)
 }
 
 fn set_cookie(resp: &http::Response<Body>) -> Option<String> {
@@ -739,11 +750,11 @@ fn set_cookie(resp: &http::Response<Body>) -> Option<String> {
 }
 
 #[tokio::test]
-async fn login_valid_issues_session_cookie_and_redirects() {
+async fn login_valid_issues_session_cookie_and_204() {
     let (app, _) = web_harness().await;
-    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=pw")).await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    assert_eq!(resp.headers().get(http::header::LOCATION).unwrap(), "/web/admin");
+    let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("root", "pw"))).await;
+    // SPA login: 204 + Set-Cookie (no redirect; the client navigates).
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let cookie = set_cookie(&resp).expect("session cookie set");
     assert!(cookie.starts_with("pathward_session=issued-"), "got: {cookie}");
     assert!(cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax"));
@@ -773,11 +784,11 @@ async fn login_throttles_repeated_failures() {
 
     // Two wrong-password attempts are allowed (401)...
     for _ in 0..2 {
-        let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=wrong")).await;
+        let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("root", "wrong"))).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
     // ...the third is throttled.
-    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=wrong")).await;
+    let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("root", "wrong"))).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -801,11 +812,11 @@ async fn scim_create_rejects_duplicate() {
 async fn login_invalid_is_401_with_no_cookie() {
     let (app, _) = web_harness().await;
     // Wrong password.
-    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=nope")).await;
+    let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("root", "nope"))).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert!(set_cookie(&resp).is_none());
     // Unknown user.
-    let resp = send(&app, "POST", "/web/login", None, Some("username=ghost&password=pw")).await;
+    let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("ghost", "pw"))).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert!(set_cookie(&resp).is_none());
 }
@@ -814,7 +825,8 @@ async fn login_invalid_is_401_with_no_cookie() {
 async fn end_to_end_login_then_authorized_console_call() {
     let (app, _) = web_harness().await;
     // Log in, capture the issued session token.
-    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=pw")).await;
+    let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("root", "pw"))).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let cookie = set_cookie(&resp).unwrap();
     let token = cookie
         .split(';')
@@ -829,8 +841,10 @@ async fn end_to_end_login_then_authorized_console_call() {
     let csrf = set_cookie(&resp).expect("csrf cookie set by /session");
     assert!(csrf.starts_with("csrf="));
 
-    // After logout the same token is rejected.
-    let _ = send(&app, "POST", "/web/logout", Some(&format!("pathward_session={token}")), None).await;
+    // Logout returns 204 + clears the cookie, and the same token is then rejected.
+    let lo = send(&app, "POST", "/web/auth/logout", Some(&format!("pathward_session={token}")), None).await;
+    assert_eq!(lo.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&lo).unwrap().contains("Max-Age=0"));
     let resp = send(&app, "GET", "/admin/v1/session", Some(&format!("pathward_session={token}")), None).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
@@ -882,10 +896,15 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() {
     let resp = send(&app, "GET", "/web/sso/oidc/okta/callback?code=x&state=bogus", None, None).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // The login page advertises the SSO connector.
-    let resp = send(&app, "GET", "/web/login", None, None).await;
+    // The public connectors endpoint advertises the SSO connector (secret-free) for the SPA.
+    let resp = send(&app, "GET", "/web/auth/connectors", None, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    assert!(String::from_utf8_lossy(&bytes).contains("Sign in with okta"));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("\"okta\""), "got: {text}");
+    assert!(text.contains("/web/sso/oidc/okta/login"));
+    // Never leaks the client secret.
+    assert!(!text.contains("shhh"));
 }
 
 #[tokio::test]
@@ -908,9 +927,23 @@ async fn login_works_without_console_mounted() {
         cluster: "test-cluster".into(),
     });
     let app = crate::web_app(web, None);
-    let resp = send(&app, "POST", "/web/login", None, Some("username=root&password=pw")).await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    // But the console API is not mounted.
+    let resp = send(&app, "POST", "/web/auth/login", None, Some(&creds("root", "pw"))).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    // The SPA (login UI included) is still served even with the console API disabled — login is
+    // public and part of the SPA, so its document must load regardless of admin_ui_enabled.
+    let resp = send(&app, "GET", "/web/login", None, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes).to_lowercase().contains("<!doctype html>"));
+    // The console API handler is not mounted: /admin/v1/session falls through to the SPA asset
+    // fallback (HTML), not the real JSON session handler (which would set a csrf cookie).
     let resp = send(&app, "GET", "/admin/v1/session", Some("pathward_session=admin-tok"), None).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(set_cookie(&resp).is_none(), "the real session handler (csrf cookie) must not be active");
+    let ctype = resp
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ctype.starts_with("text/html"), "API path should serve the SPA fallback, got {ctype}");
 }

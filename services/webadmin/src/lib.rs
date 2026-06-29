@@ -88,14 +88,24 @@ pub fn console_app(state: Arc<AdminState>) -> Router {
         .layer(from_fn(security_headers))
 }
 
-/// Apply standard single-origin SPA hardening headers to every console response (Requirement 16.5).
+/// Apply single-origin hardening headers to every web response.
+///
+/// CSP is content-aware (specs/shadcn-console-ui §5): the SvelteKit SPA documents carry their own
+/// hash-based CSP in a build-time `<meta>` (scripts hash-pinned, no `'unsafe-inline'` for scripts),
+/// so we must NOT also send a `content-security-policy` *header* on SPA documents/assets — a header
+/// `script-src 'self'` would not include the inline-bootstrap hash and would break the app. The
+/// JSON `/admin/v1` API carries no HTML/scripts, so it keeps the strict header. `X-Frame-Options:
+/// DENY` is sent on everything (meta CSP cannot express `frame-ancestors`).
 async fn security_headers(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/admin/v1");
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    h.insert(
-        "content-security-policy",
-        HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
-    );
+    if is_api {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+        );
+    }
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
