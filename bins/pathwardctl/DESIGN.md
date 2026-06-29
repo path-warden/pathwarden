@@ -3,7 +3,8 @@
 ## Purpose
 `pathwardctl` is the pathwarden administrator CLI. It is run by cluster admins to
 perform privileged operations against the Auth Service: locking/unlocking users,
-rotating certificate authorities, and searching the audit log. It authenticates
+rotating certificate authorities, searching the audit log, administering Pathways
+and trusted-cluster (federation) trust, and managing RBAC roles. It authenticates
 with an admin certificate (typically the one written by the server's
 `PATHWARD_BOOTSTRAP_ADMIN_DIR` bootstrap) presented as an HTTP bearer token.
 
@@ -37,6 +38,17 @@ Subcommands (`Command`):
     Pathway, all owners).
   - `pathway delete <ID>` — `DELETE /pathways/{id}` for any Pathway by id;
     prints `deleted pathway <id>`.
+- `federation` — trusted-cluster (federation) operations (`FederationAction`):
+  root-side `token`/`ls`/`rm` and leaf-side `join`/`trusted`/`untrust` against the
+  `/federation/*` endpoints (`--map remote=local1,local2` parsed by `parse_role_map`).
+- `role` — manage RBAC roles (`RoleAction`), the command-line equivalent of the
+  admin console's role CRUD:
+  - `role create <name> --allow <rule>…` — each `--allow` is
+    `resource[,resource]:action[,action]` (repeatable, e.g. `--allow app:read`).
+    `parse_allow_rules` builds the allow-rule JSON; `POST /roles` with
+    `{"name", "allow": […]}`; prints `created role <name>`.
+  - `role ls` — `GET /roles`; prints the raw response body.
+  - `role rm <name>` — `DELETE /roles/{name}`; prints `deleted role <name>`.
 
 ## Architecture & Implementation
 `main()` runs `run().await`, printing the returned message on success or
@@ -60,9 +72,17 @@ Subcommands (`Command`):
 
 `lock`/`ca` commands return a synthesized confirmation string (`"locked alice"`,
 `"rotated tls CA"`); `audit` returns the server's raw body so the operator sees
-the matched events directly. `pathway list` likewise returns the server's raw
-body (the full cross-owner Pathway listing), while `pathway delete` returns a
-synthesized `"deleted pathway <id>"` confirmation.
+the matched events directly. `pathway list`/`role ls`/`federation ls` likewise
+return the server's raw body (the full listing), while mutating commands
+(`pathway delete`, `role create`/`rm`, federation join/rm/untrust) return a
+synthesized confirmation.
+
+`parse_allow_rules` (for `role create`) splits each `--allow` spec on a single
+colon into resources and actions (each comma-separated), rejecting a spec without
+exactly one colon (a second colon would forward a bogus action to the server) or
+with an empty resource/action list, and requires at least one rule. Resource/action
+names pass through verbatim (snake_case); the server's serde enums reject invalid
+ones.
 
 ## Key Design Decisions & Rationale
 - **Cert-as-bearer-token.** Rather than configuring mutual TLS in `reqwest`, the
@@ -86,9 +106,13 @@ Internal: `pw-errs` (Error/Result), `pw-ca` (`pem_to_der`). External: `clap`
 (derive + env), `reqwest`, `tokio`, `base64`, `serde_json`.
 
 ## Testing
-Smoke-tested live via `test/e2e.sh`: after the server boots with a bootstrap
-admin dir, the script runs `pathwardctl --auth-addr $AUTH --cert
-$WORK/admin/admin-cert.pem` to lock a user (asserts `locked alice`) and to rotate
-the CA (asserts exit 0). There are no in-binary unit tests; correctness of the
-underlying lock/CA/audit operations is covered by the Auth Service and `pw-ca`
-tests.
+Unit tests cover the argument parsers: `parse_allow_rules` (single/multi
+resource+action, multiple rules, and rejection of no-colon / empty-part /
+multi-colon specs) and `parse_role_map`. Smoke-tested live via `test/e2e.sh`:
+after the server boots with a bootstrap admin dir, the script runs `pathwardctl
+--auth-addr $AUTH --cert $WORK/admin/admin-cert.pem` to lock a user (asserts
+`locked alice`) and to rotate the CA (asserts exit 0). The `role create` workflow
+is additionally exercised live by `deploy/scripts/mock-e2e.sh`, which runs the CLI
+from an in-cluster Job to create the access role for the second (CLI-configured)
+resource set. Correctness of the underlying lock/CA/audit/role operations is
+covered by the Auth Service and `pw-ca` tests.

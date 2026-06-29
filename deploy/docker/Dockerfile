@@ -55,11 +55,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && export CARGO_TARGET_"$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')"_LINKER=musl-gcc \
  && export CC_"$(echo "$TRIPLE" | tr '-' '_')"=musl-gcc \
  && cargo build --release --target "$TRIPLE" \
-      -p pathward-server -p pw-relay-bin -p pw-connector-bin \
+      -p pathward-server -p pw-relay-bin -p pw-connector-bin -p pw-mock-bin -p pathwardctl \
  && mkdir -p /out \
  && cp "target/$TRIPLE/release/pathward-server" /out/ \
  && cp "target/$TRIPLE/release/relay" /out/ \
- && cp "target/$TRIPLE/release/connector" /out/
+ && cp "target/$TRIPLE/release/connector" /out/ \
+ && cp "target/$TRIPLE/release/pathward-mock" /out/ \
+ && cp "target/$TRIPLE/release/pathwardctl" /out/
 
 # --- Final images: one static binary each on distroless/static (no shell, no libc, nonroot). ---
 
@@ -77,3 +79,13 @@ FROM gcr.io/distroless/static-debian12:nonroot AS connector
 COPY --from=builder /out/connector /usr/local/bin/connector
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/connector"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS mock
+COPY --from=builder /out/pathward-mock /usr/local/bin/pathward-mock
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/pathward-mock"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS ctl
+COPY --from=builder /out/pathwardctl /usr/local/bin/pathwardctl
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/pathwardctl"]

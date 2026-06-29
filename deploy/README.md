@@ -1,8 +1,10 @@
 # pathwarden — containers & local kind integration environment
 
-This directory packages the three pathwarden deployables as container images and provides a
-scripted, Helm-configured [kind](https://kind.sigs.k8s.io/) (Kubernetes-in-Docker) environment for
-local integration testing of the full control-plane ↔ relay ↔ connector topology.
+This directory packages the pathwarden deployables as container images — the three production
+components (`pathward-server`, `relay`, `connector`) plus two test aids (`pathward-mock` and
+`pathwardctl`) — and provides a scripted, Helm-configured
+[kind](https://kind.sigs.k8s.io/) (Kubernetes-in-Docker) environment for local integration testing
+of the full control-plane ↔ relay ↔ connector topology, including the end-to-end mock traffic path.
 
 > Scope is **local integration testing**, not production. The control plane uses an in-memory backend
 > (state is lost on restart), images are built locally and loaded into kind (no registry), and the
@@ -12,10 +14,13 @@ local integration testing of the full control-plane ↔ relay ↔ connector topo
 
 ```
 deploy/
-  docker/Dockerfile          multi-stage, static-musl → distroless/static, 3 targets
+  docker/Dockerfile          multi-stage, static-musl → distroless/static, 5 targets
+                             (pathward-server, relay, connector, mock, ctl)
   kind/cluster.yaml          single-node kind cluster definition
-  helm/pathwarden/           Helm chart (control plane + relay + connector)
-  scripts/                   build-images.sh, up.sh, down.sh, clean.sh, smoke.sh, lint-chart.sh, lib.sh
+  helm/pathwarden/           Helm chart (control plane + relay + connector + optional
+                             mock responder/initiator + optional role-setup Job)
+  scripts/                   build-images.sh, up.sh, down.sh, clean.sh, smoke.sh,
+                             mock-e2e.sh, lint-chart.sh, lib.sh
 ```
 
 ## Prerequisites
@@ -58,12 +63,16 @@ deploy/scripts/lint-chart.sh
 
 | Component | Workload | Notes |
 |---|---|---|
-| control plane (`pathward-server`) | Deployment + Service `pathwarden-server` | proxy `:8443`, debug/health `:3434` |
+| control plane (`pathward-server`) | Deployment + Service `pathwarden-server` | proxy `:8443`, debug/health `:3434` (auth `:3025` published only when `roleSetup.enabled`) |
 | relay | Deployment `pathwarden-relay` | joins outbound, opens a reverse tunnel, advertises an app |
-| connector | Deployment `pathwarden-connector` | joins as a workload identity, writes renewable creds to an emptyDir |
+| connector | Deployment `pathwarden-connector` (gated on `connector.enabled`) | joins as a workload identity, writes renewable creds to an emptyDir; optionally hosts `--forward` listeners + a Service |
+| mock responder *(optional)* | Deployment + Service `pathwarden-mock-responder` | plain-TCP echo behind the relay (`mock.responder.enabled`) |
+| mock initiator *(optional)* | Deployment `pathwarden-mock-initiator` | drives sustained plain-TCP traffic at a connector forward (`mock.initiator.enabled`) |
+| role-setup Job *(optional)* | PVC + Job `pathwarden-role-setup` | `pathwardctl role create` against the auth API using a bootstrap admin cert (`roleSetup.enabled`) |
 
-All three share one join token (delivered via a Kubernetes Secret), so the relay and connector join
-the control plane automatically.
+The core components share one join token (delivered via a Kubernetes Secret), so the relay and
+connector join the control plane automatically. The mock and role-setup components are disabled by
+default and exist for the integration harness (`scripts/mock-e2e.sh`).
 
 ## Configuration
 
@@ -76,12 +85,18 @@ Everything is configured through Helm values (`helm/pathwarden/values.yaml`). Th
 | `secrets.encryptionKey` | `""` | empty → ephemeral key (warning); set to stabilize encryption |
 | `secrets.webAdminPassword` | `admin-dev-password` | local web-admin login password |
 | `cluster.joinRoles` | `node,app,proxy,bot,pathway-user` | roles granted to joiners |
+| `cluster.impersonateRoles` | `""` | roles a bot on the dev token may impersonate (`PATHWARD_JOIN_IMPERSONATE_ROLES`); set e.g. `app` so a connector can mint app certs / forward |
 | `server.proxyPort` | `8443` | non-privileged proxy port (nonroot cannot bind <1024) |
 | `server.service.type` | `ClusterIP` | set `NodePort` to expose the proxy on the kind node (host `localhost:8443`) |
 | `server.adminUiEnabled` | `true` | serve the admin web console on the proxy ingress |
+| `server.rbacEnforceApp` | `false` | gate app-cert issuance on RBAC (`PATHWARD_RBAC_ENFORCE_APP`) |
 | `server.pathways.*` | enabled / `mock` / no-tunnel | Pathways orchestrator settings |
-| `relay.*` | `relay-1` / `echo` / ... | relay node name and advertised app |
-| `connector.*` | `bot-1` / `["grafana:reader"]` / `1800` | connector bot name, apps, renew interval |
+| `relay.*` | `relay-1` / `echo` / ... | relay node name and advertised app (point `appUri` at a mock responder for the traffic e2e) |
+| `connector.enabled` | `true` | deploy the connector at all (disable to stage a production-like rollout) |
+| `connector.*` | `bot-1` / `["grafana:app"]` / `1800` | connector bot name, apps, renew interval |
+| `connector.forwards` | `[]` | local-forward listeners (`[{app, port}]`); each binds `0.0.0.0:<port>` and is published via a Service so other pods reach it as `<release>-connector:<port>`. The referenced app must also be in `connector.apps` |
+| `mock.responder.*` / `mock.initiator.*` | disabled | plain-TCP echo responder (behind the relay) and traffic initiator (in front of a connector forward) for the integration harness |
+| `roleSetup.*` | disabled | **DEV/TEST ONLY** — write a bootstrap admin cert to a PVC, publish the auth port, and run a `pathwardctl role create` Job to verify the CLI configuration workflow |
 
 The deploy scripts honor these environment overrides (see `scripts/lib.sh`):
 `CLUSTER_NAME`, `IMAGE_PREFIX`, `IMAGE_TAG`, `NAMESPACE`, `RELEASE`, `PROXY_PORT`.
@@ -127,6 +142,36 @@ through (Advanced → proceed) to reach the sign-in page.
 3. the connector obtained credentials (`credentials written` in the connector log).
 
 On failure it prints pod status and recent logs and exits non-zero.
+
+## Mock traffic end-to-end (`scripts/mock-e2e.sh`)
+
+`scripts/mock-e2e.sh` exercises the **full data path** — a service in front of a connector, through
+the cluster, to a service behind a relay — using the `pathward-mock` binary and connector forward
+mode, with production-like RBAC (`PATHWARD_RBAC_ENFORCE_APP=true`). It stands up two independent
+stacks in namespace `pathwarden-mock`, one per cluster-role configuration workflow:
+
+- **Set 1 (release `pw`)** — the access role is created via the **admin API** (browser login + CSRF +
+  the console's role endpoint).
+- **Set 2 (release `pw2`)** — the access role is created via the **command-line tool**: the in-chart
+  `roleSetup` Job runs `pathwardctl role create` with a bootstrap admin cert from a shared PVC
+  (`kubectl wait --for=condition=complete` gates on it, since `helm --wait` does not block on
+  non-hook Jobs).
+
+Each stack proves the same flow:
+
+```
+mock-initiator ──plain TCP──▶ connector (forward listener :9100)
+     └▶ proxy-app TLS ▶ proxy ▶ relay tunnel ▶ relay upstream (app)
+          └▶ mock-responder :9000 (echoes) ──▶ … ──▶ back to the initiator
+```
+
+Both are staged like a production rollout: control plane + relay-side service first, then the access
+role is created **in the cluster**, then the connector (which impersonates that role to mint its app
+cert — `cluster.impersonateRoles`) and the initiator. Without the role no app cert is issued, so the
+role genuinely gates access. The script asserts traffic flowed by reading the mock health endpoints
+(responder `conns_accepted >= 1`, initiator `round_trips_ok >= MIN_ROUND_TRIPS`, default 5) over
+per-set port-forwards. Run it with `deploy/scripts/mock-e2e.sh [--no-build]`; tear down with
+`deploy/scripts/clean.sh`.
 
 ## Limitations (by design, for local testing)
 

@@ -87,6 +87,18 @@ Admin operations (admin-gated):
 - `POST /auth/v1/ca/rotate` — rotate the CA of `ca_type` (`tls`/`ssh`/`jwt`); emits `ca.rotation`.
 - `GET /auth/v1/audit` — search audit events by optional `kind` and `limit` (default 100).
 
+RBAC roles (admin-gated; mirror the admin console's role CRUD so `pathwardctl role` can configure a
+cluster from the command line):
+- `POST /auth/v1/roles` — create an editable role from a `pw_rbac::Role` body (serde rejects invalid
+  resource/action enums before the handler runs). Rejects a duplicate name (get-then-put) with
+  **409 Conflict**; on success persists via `roles.put` and emits `role.created` with the acting
+  `admin`, returning **201 Created**.
+- `GET /auth/v1/roles` — list every role; returns `Vec<pw_rbac::Role>` (the stored `origin` is
+  omitted).
+- `DELETE /auth/v1/roles/:name` — delete an editable role; the store rejects deleting an immutable
+  (built-in/config) role, and a missing name returns **404**. On success emits `role.deleted` with
+  the acting `admin` and returns **204 No Content**.
+
 WebAuthn:
 - `POST /auth/v1/webauthn/credentials` — store a credential for a user. **Admin-gated.**
 - `GET /auth/v1/webauthn/credential_ids/:user` — list credential ids + names (no public key).
@@ -137,6 +149,9 @@ Resources (inventory):
   `DynamicChecker` instance the orchestrator uses**, so a role edited through the admin console affects
   auth decisions live, with no restart (specs/admin-console-completion R11). Used by `issue_tls_app`
   when `enforce_app_rbac` is set.
+- `roles: Arc<dyn pw_rbac::RoleStore>` — the cluster role store backing the admin-gated `/roles`
+  CRUD endpoints. It is the same store the shared `checker` reads from, so a role created via
+  `pathwardctl role create` is immediately visible to app-access enforcement (no restart).
 - `enforce_app_rbac: bool` — opt-in flag for cluster-wide app-access RBAC at `issue_tls_app`.
   **Default off** so existing deployments are unchanged until an operator opts in; when off, app
   issuance keeps its prior impersonated-cert-only gating.
@@ -243,8 +258,13 @@ maps `pw_errs::Error::http_status` to an HTTP status with a plain-text body.
   the defaults.
 - **Silent TTL capping.** Over-cap requests succeed but are clamped, so clients need not know exact
   caps yet cannot exceed policy.
-- **Admin gating via cert role.** Locks, CA rotation, audit search, and WebAuthn credential storage
-  require the `admin` role on the presented cert (`require_admin`).
+- **Admin gating via cert role.** Locks, CA rotation, audit search, WebAuthn credential storage, and
+  role CRUD require the `admin` role on the presented cert (`require_admin`).
+- **Role CRUD mirrors the console for CLI parity.** The `/roles` endpoints let `pathwardctl` create/
+  list/delete editable roles against the *same* store the console and the shared `checker` use, so
+  the command-line configuration workflow and the browser workflow converge on one role table.
+  Mutations emit `role.created`/`role.deleted` attributed to the acting admin; deleting a built-in/
+  config role is refused by the store.
 - **Two-step web-session validation / consume-on-read login tokens.** Browser sessions are issued
   with merged group roles and validated out of band; login-token creds are deleted on first
   fulfilled read to minimize key exposure.
@@ -256,13 +276,14 @@ maps `pw_errs::Error::http_status` to an HTTP status with a plain-text body.
 
 ## Dependencies
 Internal pw-* crates: `pw-errs`, `pw-backend`, `pw-ca`, `pw-identity`, `pw-rbac` (the shared
-`Checker`/`DynamicChecker` used for live app-access enforcement at `issue_tls_app`; group→role
+`Checker`/`DynamicChecker` used for live app-access enforcement at `issue_tls_app`, plus the
+`RoleStore`/`Role` types behind the `/roles` CRUD endpoints; group→role
 resolution at issuance is via `pw-scim`), `pw-join`, `pw-locks`, `pw-inventory`,
 `pw-audit`, `pw-websession`, `pw-webauthn`, `pw-scim`, `pw-pathways-svc` (the `Orchestrator` plus its
 `CreateReq`/`Pathway` DTOs reused by the Pathways handlers).
 External: `axum` 0.7 (router/handlers), `tokio` (async runtime, TCP listener), `serde`/`serde_json`
 (DTOs), `http` (status/headers), `hex` + `ring` (token hashing, random ids), `base64` (cert decode).
-Dev: `tower` (`oneshot` for router tests).
+Dev: `tower` (`oneshot` for router tests), `async-trait` (the in-test `MemRoleStore` stub).
 
 ## Testing
 Tests live in `src/lib.rs` under `#[cfg(test)]`. They build an `AuthState` over in-memory
@@ -282,6 +303,11 @@ A dedicated fixture, `build_with_app_rbac`, wires `enforce_app_rbac: true` with 
 path: with no allow rule for the caller's role `issue_tls/app` is 403; granting an `App` read rule
 through the shared store flips the next issuance to 200; deleting the role denies again — all without
 a restart (specs/admin-console-completion R11).
+
+Role-endpoint coverage uses a `MemRoleStore` stub wired into `AuthState.roles` (its `delete` returns
+`NotFound` for an absent key, matching the real store). `role_endpoints_admin_gated_and_roundtrip`
+asserts: a non-admin POST/GET/DELETE all 403; create → 201; duplicate create → 409; list reflects the
+created role; delete → 204; and re-delete → 404.
 
 Pathways coverage uses a second fixture, `build_with_pathways`, that wires an `Orchestrator` over an
 in-memory VM `BackendRegistry` (a `MockBackend`), an owner-scoped `pathway-user` RBAC role, a

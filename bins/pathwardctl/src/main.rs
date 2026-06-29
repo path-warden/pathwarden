@@ -56,6 +56,55 @@ enum Command {
         #[command(subcommand)]
         action: FederationAction,
     },
+    /// Manage RBAC roles.
+    Role {
+        #[command(subcommand)]
+        action: RoleAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoleAction {
+    /// Create an editable role. Each `--allow` is `resource[,resource]:action[,action]`
+    /// (e.g. `--allow app:read`), repeatable.
+    Create {
+        /// Role name.
+        name: String,
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+    },
+    /// List roles.
+    Ls,
+    /// Delete an editable role.
+    Rm { name: String },
+}
+
+/// Parse `--allow resource[,resource]:action[,action]` specs into a role's allow-rule JSON array.
+/// Resource/action names are passed through verbatim (snake_case); the server validates them.
+fn parse_allow_rules(allow: &[String]) -> Result<serde_json::Value> {
+    let mut rules = Vec::new();
+    for spec in allow {
+        if spec.matches(':').count() != 1 {
+            return Err(Error::bad_parameter(format!(
+                "invalid --allow '{spec}' (want exactly one ':' as in resource:action)"
+            )));
+        }
+        let (res, acts) = spec.split_once(':').ok_or_else(|| {
+            Error::bad_parameter(format!("invalid --allow '{spec}' (want resource:action)"))
+        })?;
+        let resources: Vec<&str> = res.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let actions: Vec<&str> = acts.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if resources.is_empty() || actions.is_empty() {
+            return Err(Error::bad_parameter(format!(
+                "invalid --allow '{spec}' (need at least one resource and action)"
+            )));
+        }
+        rules.push(serde_json::json!({ "resources": resources, "actions": actions }));
+    }
+    if rules.is_empty() {
+        return Err(Error::bad_parameter("role create needs at least one --allow rule"));
+    }
+    Ok(serde_json::Value::Array(rules))
 }
 
 #[derive(Subcommand)]
@@ -303,6 +352,34 @@ async fn run() -> Result<String> {
                 Ok(format!("removed trust in root {name}"))
             }
         },
+        Command::Role { action } => match action {
+            RoleAction::Create { name, allow } => {
+                let rules = parse_allow_rules(&allow)?;
+                let body = serde_json::json!({ "name": name, "allow": rules });
+                send(
+                    client
+                        .post(format!("{base}/roles"))
+                        .header("authorization", &bearer)
+                        .json(&body),
+                )
+                .await?;
+                Ok(format!("created role {name}"))
+            }
+            RoleAction::Ls => {
+                let body = send(
+                    client.get(format!("{base}/roles")).header("authorization", &bearer),
+                )
+                .await?;
+                Ok(body)
+            }
+            RoleAction::Rm { name } => {
+                send(
+                    client.delete(format!("{base}/roles/{name}")).header("authorization", &bearer),
+                )
+                .await?;
+                Ok(format!("deleted role {name}"))
+            }
+        },
     }
 }
 
@@ -333,5 +410,40 @@ async fn send(req: reqwest::RequestBuilder) -> Result<String> {
         Err(Error::unauthenticated(body))
     } else {
         Err(Error::internal(format!("status {status}: {body}")))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_allow_rules_builds_expected_json() {
+        let rules = parse_allow_rules(&["app:read".to_string()]).unwrap();
+        assert_eq!(
+            rules,
+            serde_json::json!([{ "resources": ["app"], "actions": ["read"] }])
+        );
+        // Multiple resources/actions and multiple rules.
+        let rules =
+            parse_allow_rules(&["app,node:read,list".to_string(), "node:ssh".to_string()]).unwrap();
+        assert_eq!(
+            rules,
+            serde_json::json!([
+                { "resources": ["app", "node"], "actions": ["read", "list"] },
+                { "resources": ["node"], "actions": ["ssh"] },
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_allow_rules_rejects_bad_specs() {
+        assert!(parse_allow_rules(&[]).is_err());
+        assert!(parse_allow_rules(&["no-colon".to_string()]).is_err());
+        assert!(parse_allow_rules(&["app:".to_string()]).is_err());
+        assert!(parse_allow_rules(&[":read".to_string()]).is_err());
+        // A second colon would otherwise pass a bogus action through to the server.
+        assert!(parse_allow_rules(&["app:read:extra".to_string()]).is_err());
     }
 }

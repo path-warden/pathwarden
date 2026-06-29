@@ -69,6 +69,9 @@ pub struct AuthState {
     /// The cluster authorization checker — the same shared `DynamicChecker` the orchestrator uses, so
     /// console role edits affect auth decisions live (specs/admin-console-completion R11).
     pub checker: Arc<dyn pw_rbac::Checker>,
+    /// The runtime-editable role catalog, so admin tooling (pathwardctl) can manage roles over the
+    /// auth API — the same store the console and orchestrator use, so edits take effect live.
+    pub roles: Arc<dyn pw_rbac::RoleStore>,
     /// When true, app-scoped cert issuance is gated by `checker.check_app_access`. Off by default so
     /// existing deployments are unchanged until an operator opts in to RBAC app enforcement.
     pub enforce_app_rbac: bool,
@@ -128,6 +131,8 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         )
         .route("/auth/v1/locks", post(handlers::create_lock))
         .route("/auth/v1/locks/:target", delete(handlers::delete_lock))
+        .route("/auth/v1/roles", post(handlers::create_role).get(handlers::list_roles))
+        .route("/auth/v1/roles/:name", delete(handlers::delete_role))
         .route("/auth/v1/ca/rotate", post(handlers::rotate_ca))
         .route("/auth/v1/audit", get(handlers::search_audit))
         .route(
@@ -233,6 +238,42 @@ mod tests {
     use std::time::SystemTime;
     use tower::ServiceExt;
 
+    /// A minimal in-memory [`pw_rbac::RoleStore`] for fixtures (synchronously constructible, unlike
+    /// the backend-backed store) — enough to exercise the `/auth/v1/roles` admin endpoints.
+    #[derive(Default)]
+    struct MemRoleStore(std::sync::Mutex<std::collections::BTreeMap<String, pw_rbac::Role>>);
+
+    #[async_trait::async_trait]
+    impl pw_rbac::RoleStore for MemRoleStore {
+        async fn list(&self) -> Result<Vec<pw_rbac::StoredRole>, pw_errs::Error> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .map(|role| pw_rbac::StoredRole { role, origin: pw_rbac::RoleOrigin::Editable })
+                .collect())
+        }
+        async fn get(&self, name: &str) -> Result<Option<pw_rbac::StoredRole>, pw_errs::Error> {
+            Ok(self.0.lock().unwrap().get(name).cloned().map(|role| pw_rbac::StoredRole {
+                role,
+                origin: pw_rbac::RoleOrigin::Editable,
+            }))
+        }
+        async fn put(&self, role: pw_rbac::Role) -> Result<(), pw_errs::Error> {
+            self.0.lock().unwrap().insert(role.name.clone(), role);
+            Ok(())
+        }
+        async fn delete(&self, name: &str) -> Result<(), pw_errs::Error> {
+            // Mirror the real store: deleting a missing role is NotFound (so the handler 404s).
+            if self.0.lock().unwrap().remove(name).is_none() {
+                return Err(pw_errs::Error::not_found(format!("role '{name}'")));
+            }
+            Ok(())
+        }
+    }
+
     fn build() -> (Arc<AuthState>, Arc<CertAuthority>) {
         build_state(true)
     }
@@ -277,6 +318,7 @@ mod tests {
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: None,
             checker: Arc::new(pw_rbac::RoleChecker::new(vec![])),
+            roles: Arc::new(MemRoleStore::default()),
             enforce_app_rbac: false,
         });
         (state, ca)
@@ -384,6 +426,7 @@ mod tests {
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: Some(orch),
             checker: Arc::new(pw_rbac::RoleChecker::new(vec![])),
+            roles: Arc::new(MemRoleStore::default()),
             enforce_app_rbac: false,
         });
         (state, ca)
@@ -440,6 +483,74 @@ mod tests {
         (status, bytes)
     }
 
+    #[tokio::test]
+    async fn role_endpoints_admin_gated_and_roundtrip() {
+        let (state, ca) = build();
+        let admin = bearer(&ca, "admin", vec!["admin".into()], false, None).await;
+        let viewer = bearer(&ca, "joe", vec!["viewer".into()], false, None).await;
+        let role_json = serde_json::json!({
+            "name": "echo-access",
+            "allow": [{ "resources": ["app"], "actions": ["read"] }],
+        });
+        let role_req = |auth: &str| {
+            http::Request::builder()
+                .method("POST")
+                .uri("/auth/v1/roles")
+                .header("authorization", auth)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&role_json).unwrap()))
+                .unwrap()
+        };
+
+        // Helpers to probe the list/delete routes with a chosen identity.
+        let list_req = |auth: &str| {
+            http::Request::builder()
+                .method("GET")
+                .uri("/auth/v1/roles")
+                .header("authorization", auth)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let del_req = |auth: &str, name: &str| {
+            http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/auth/v1/roles/{name}"))
+                .header("authorization", auth)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        // A non-admin cert is rejected from all three routes.
+        let (status, _) = send(&state, role_req(&viewer)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&state, list_req(&viewer)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&state, del_req(&viewer, "echo-access")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin creates the role.
+        let (status, _) = send(&state, role_req(&admin)).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // Duplicate create is rejected.
+        let (status, _) = send(&state, role_req(&admin)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // It appears in the list with the allow rule intact.
+        let (status, body) = send(&state, list_req(&admin)).await;
+        assert_eq!(status, StatusCode::OK);
+        let roles: Vec<pw_rbac::Role> = serde_json::from_slice(&body).unwrap();
+        let echo = roles.iter().find(|r| r.name == "echo-access").expect("role present");
+        assert_eq!(echo.allow[0].resources, vec![pw_rbac::ResourceKind::App]);
+        assert_eq!(echo.allow[0].actions, vec![pw_rbac::Action::Read]);
+
+        // Delete it; deleting again is a 404 (the store reports NotFound).
+        let (status, _) = send(&state, del_req(&admin, "echo-access")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&state, del_req(&admin, "echo-access")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     use axum::http::StatusCode;
 
     /// With RBAC app enforcement on, a role created through the shared store flips the app-access
@@ -474,6 +585,7 @@ mod tests {
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: None,
             checker: store.checker(),
+            roles: store.clone(),
             enforce_app_rbac: true,
         });
         (state, ca, store)

@@ -765,6 +765,61 @@ pub async fn delete_lock(
     Ok(StatusCode::OK)
 }
 
+/// `POST /auth/v1/roles` — create an editable RBAC role (admin only). Mirrors the console's
+/// create-role so the same role catalog can be managed from `pathwardctl`.
+pub async fn create_role(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(role): Json<pw_rbac::Role>,
+) -> Result<StatusCode, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    if state.roles.get(&role.name).await?.is_some() {
+        return Err(ApiError(Error::already_exists(format!(
+            "role '{}' already exists",
+            role.name
+        ))));
+    }
+    let name = role.name.clone();
+    state.roles.put(role).await?;
+    emit(
+        &state,
+        AuditEvent::new("role.created")
+            .with("role", &name)
+            .with("admin", &admin.identity.username),
+    )
+    .await;
+    Ok(StatusCode::CREATED)
+}
+
+/// `GET /auth/v1/roles` — list every role (admin only).
+pub async fn list_roles(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<pw_rbac::Role>>, ApiError> {
+    require_admin(&state, &headers).await?;
+    let roles = state.roles.list().await?;
+    Ok(Json(roles.into_iter().map(|sr| sr.role).collect()))
+}
+
+/// `DELETE /auth/v1/roles/:name` — delete an editable role (admin only). The store rejects deleting
+/// an immutable (built-in/config) role.
+pub async fn delete_role(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    state.roles.delete(&name).await?;
+    emit(
+        &state,
+        AuditEvent::new("role.deleted")
+            .with("role", &name)
+            .with("admin", &admin.identity.username),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn rotate_ca(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,

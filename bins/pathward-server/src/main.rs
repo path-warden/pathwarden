@@ -453,10 +453,23 @@ async fn run() -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    let validator = Arc::new(TokenValidator::new(
-        vec![AllowedToken::from_plaintext(&token, roles, BCRYPT_COST)?],
-        backend.clone(),
-    ));
+    // Roles a bot joining with this token may impersonate (the authority for app-cert issuance). Empty
+    // by default; set PATHWARD_JOIN_IMPERSONATE_ROLES (e.g. "app") to let a connector mint app certs.
+    let impersonate_roles = env_or("PATHWARD_JOIN_IMPERSONATE_ROLES", "")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    if !impersonate_roles.is_empty() {
+        tracing::warn!(
+            "PATHWARD_JOIN_IMPERSONATE_ROLES is set ({}): every bot joining with this token may \
+             impersonate these roles — intended for dev/test, not production",
+            impersonate_roles.join(",")
+        );
+    }
+    let allowed = AllowedToken::from_plaintext(&token, roles, BCRYPT_COST)?
+        .with_impersonate(impersonate_roles);
+    let validator = Arc::new(TokenValidator::new(vec![allowed], backend.clone()));
 
     let (jwt_priv, jwt_pubs) = ca.jwt_signing_material()?;
     let jwt_pub_vecs: Vec<Vec<u8>> = jwt_pubs.iter().map(|p| p.as_bytes().to_vec()).collect();
@@ -528,6 +541,7 @@ async fn run() -> Result<()> {
         // The same shared dynamic checker the orchestrator uses, so console role edits affect auth
         // decisions live (Requirement 11). App RBAC enforcement is opt-in.
         checker: role_store.checker(),
+        roles: role_store.clone(),
         enforce_app_rbac: env_or("PATHWARD_RBAC_ENFORCE_APP", "false") == "true",
         trust: trust.clone(),
         fed_tokens: fed_tokens.clone(),

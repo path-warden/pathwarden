@@ -1,3 +1,4 @@
+{{- if .Values.connector.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,6 +45,23 @@ spec:
             - "--app"
             - {{ . | quote }}
             {{- end }}
+            {{- range .Values.connector.forwards }}
+            - "--forward"
+            - {{ printf "%s=0.0.0.0:%v" .app .port | quote }}
+            {{- end }}
+            {{- if .Values.connector.forwards }}
+            # SNI for the forward's proxy-app TLS dial — the chart-wide proxy host (`.` is the root
+            # context here, not the forwards range item above), matching the proxy server cert.
+            - "--proxy-sni"
+            - {{ include "pathwarden.proxyHost" . | quote }}
+            {{- end }}
+          {{- if .Values.connector.forwards }}
+          ports:
+            {{- range .Values.connector.forwards }}
+            - name: {{ printf "fwd-%v" .port }}
+              containerPort: {{ .port }}
+            {{- end }}
+          {{- end }}
           env:
             - name: PATHWARD_JOIN_TOKEN
               valueFrom:
@@ -66,3 +84,4 @@ spec:
       volumes:
         - name: creds
           emptyDir: {}
+{{- end }}

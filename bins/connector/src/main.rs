@@ -9,10 +9,12 @@
 use base64::Engine;
 use clap::Parser;
 use pw_authclient::Client;
-use pw_connector::{CredentialStore, Credentials, StartupAction};
+use pw_connector::{forward, CredentialStore, Credentials, StartupAction};
 use pw_errs::{Error, Result};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -32,6 +34,14 @@ struct Cli {
     /// Renewal interval in seconds.
     #[arg(long, default_value_t = 1800)]
     renew_secs: u64,
+    /// Local forward as `app=host:port` (repeatable). Binds a local plain-TCP listener and bridges
+    /// each connection through the cluster (proxy-app) using that app's issued certificate, so a
+    /// service in front of the connector reaches the relay-hosted resource with no TLS awareness.
+    #[arg(long = "forward")]
+    forwards: Vec<String>,
+    /// SNI to present to the proxy on the forward path (must match its server cert).
+    #[arg(long, default_value = "localhost")]
+    proxy_sni: String,
     /// Run a single join+save then exit (for testing).
     #[arg(long, default_value_t = false)]
     once: bool,
@@ -88,6 +98,10 @@ async fn run() -> Result<()> {
             sd.cancel();
         });
     }
+
+    // Bring up any configured local-forward listeners. They reload the (renewing) app credentials
+    // per connection, so they keep working across renewals without being restarted.
+    spawn_forwards(&cli, shutdown.clone());
 
     let interval = Duration::from_secs(cli.renew_secs);
     loop {
@@ -179,6 +193,113 @@ async fn issue_one_app(
     )
     .map_err(|e| Error::internal(format!("app decode: {e}")))?;
     Ok((field(&app, "cert_pem")?, field(&app, "key_pem")?))
+}
+
+/// Parse an `app=host:port` forward spec.
+fn parse_forward(spec: &str) -> Result<(String, String)> {
+    match spec.split_once('=') {
+        Some((app, addr)) => {
+            let (app, addr) = (app.trim(), addr.trim());
+            if app.is_empty() || addr.is_empty() {
+                return Err(Error::bad_parameter(format!(
+                    "forward '{spec}' must be 'app=host:port'"
+                )));
+            }
+            // The app name is interpolated into a filesystem path (<dest>/<app>/tls-cert.pem) when
+            // loading credentials, so constrain it to a safe set (no '/', '..', etc.) — the same
+            // allowlist the RBAC crate applies to role names.
+            if !app.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err(Error::bad_parameter(format!(
+                    "forward app '{app}' has invalid characters (allowed: A-Z a-z 0-9 - _)"
+                )));
+            }
+            Ok((app.to_string(), addr.to_string()))
+        }
+        None => Err(Error::bad_parameter(format!(
+            "forward '{spec}' must be 'app=host:port'"
+        ))),
+    }
+}
+
+/// Spawn a local-forward listener per `--forward` spec. A bad entry is logged and skipped so the
+/// remaining forwards still come up.
+fn spawn_forwards(cli: &Cli, shutdown: CancellationToken) {
+    for spec in &cli.forwards {
+        let (app, listen_addr) = match parse_forward(spec) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("invalid --forward '{spec}': {e}");
+                continue;
+            }
+        };
+        let dest_dir = cli.dest_dir.clone();
+        let proxy_addr = cli.proxy_addr.clone();
+        let proxy_sni = cli.proxy_sni.clone();
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                run_forward_listener(&dest_dir, &app, &listen_addr, &proxy_addr, &proxy_sni, sd).await
+            {
+                tracing::error!(app = %app, listen = %listen_addr, "forward listener failed: {e}");
+            }
+        });
+    }
+}
+
+/// Bind `listen_addr` and bridge each accepted plain-TCP connection through the cluster as a
+/// proxy-app client for `app`. Credentials are reloaded per connection so renewals are picked up.
+async fn run_forward_listener(
+    dest_dir: &str,
+    app: &str,
+    listen_addr: &str,
+    proxy_addr: &str,
+    proxy_sni: &str,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| Error::unavailable(format!("forward bind {listen_addr}: {e}")))?;
+    tracing::info!(app = %app, listen = %listen_addr, "forward listener up");
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            accepted = listener.accept() => {
+                let (local, peer) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => { tracing::warn!("forward accept error: {e}"); continue; }
+                };
+                let (dest_dir, app) = (dest_dir.to_string(), app.to_string());
+                let (proxy_addr, proxy_sni) = (proxy_addr.to_string(), proxy_sni.to_string());
+                tokio::spawn(async move {
+                    let (ca, cert, key) = match read_app_creds(&dest_dir, &app) {
+                        Ok(v) => v,
+                        Err(e) => { tracing::error!(app = %app, "forward creds load failed: {e}"); return; }
+                    };
+                    let config = match forward::proxy_app_client_config(&ca, &cert, &key) {
+                        Ok(c) => Arc::new(c),
+                        Err(e) => { tracing::error!(app = %app, "forward config build failed: {e}"); return; }
+                    };
+                    if let Err(e) = forward::bridge(local, &proxy_addr, &proxy_sni, config).await {
+                        tracing::debug!(app = %app, %peer, "forward bridge ended: {e}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Read the cluster CA and the app's issued cert/key from the connector's destination directory.
+/// Synchronous `std::fs` reads are acceptable here: this runs in the per-connection spawned task
+/// (never the accept loop), the files are small local PEMs, and reloading per connection picks up
+/// credential renewals. `app` is validated by `parse_forward`, so it cannot escape `dest_dir`.
+fn read_app_creds(dest_dir: &str, app: &str) -> Result<(String, String, String)> {
+    let read = |path: String| {
+        std::fs::read_to_string(&path).map_err(|e| Error::unavailable(format!("read {path}: {e}")))
+    };
+    let ca = read(format!("{dest_dir}/tls-ca-cert.pem"))?;
+    let cert = read(format!("{dest_dir}/{app}/tls-cert.pem"))?;
+    let key = read(format!("{dest_dir}/{app}/tls-key.pem"))?;
+    Ok((ca, cert, key))
 }
 
 fn bearer_of(cert_pem: &str) -> Result<String> {
@@ -283,4 +404,25 @@ fn field(v: &serde_json::Value, key: &str) -> Result<String> {
 fn hex_sha256(s: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
     hex::encode(digest.as_ref())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_forward_valid_and_invalid() {
+        assert_eq!(
+            parse_forward("echo=0.0.0.0:9100").unwrap(),
+            ("echo".to_string(), "0.0.0.0:9100".to_string())
+        );
+        assert_eq!(parse_forward(" db = host:5432 ").unwrap().0, "db");
+        assert!(parse_forward("no-equals").is_err());
+        assert!(parse_forward("=host:9100").is_err());
+        assert!(parse_forward("app=").is_err());
+        // App names that could escape the credential directory are rejected.
+        assert!(parse_forward("../etc=host:9100").is_err());
+        assert!(parse_forward("a/b=host:9100").is_err());
+    }
 }

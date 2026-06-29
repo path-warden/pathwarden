@@ -11,6 +11,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod forward;
+
 use pw_errs::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

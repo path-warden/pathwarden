@@ -1,0 +1,66 @@
+{{- if .Values.mock.responder.enabled }}
+# Mock responder (relay side): a plain-TCP echo service that stands in for the real service behind
+# the relay. The relay's app upstream (relay.appUri) points at this Deployment's Service so traffic
+# routed through the cluster is echoed back. Independently deployed and scaled.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-mock-responder
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mock-responder
+spec:
+  replicas: {{ .Values.mock.responder.replicas }}
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "mock-responder") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "mock-responder") | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-responder
+          image: "{{ .Values.image.prefix }}/pathward-mock:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "respond"
+            {{- range .Values.mock.responder.ports }}
+            - "--bind"
+            - {{ printf "0.0.0.0:%v" . | quote }}
+            {{- end }}
+            {{- if .Values.mock.responder.healthPort }}
+            - "--health"
+            - {{ printf "0.0.0.0:%v" .Values.mock.responder.healthPort | quote }}
+            {{- end }}
+          ports:
+            {{- range .Values.mock.responder.ports }}
+            - name: {{ printf "echo-%v" . }}
+              containerPort: {{ . }}
+            {{- end }}
+            {{- if .Values.mock.responder.healthPort }}
+            - name: health
+              containerPort: {{ .Values.mock.responder.healthPort }}
+            {{- end }}
+          {{- if .Values.mock.responder.healthPort }}
+          readinessProbe:
+            tcpSocket:
+              port: {{ .Values.mock.responder.healthPort }}
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          {{- end }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.mock.responder.resources | nindent 12 }}
+{{- end }}

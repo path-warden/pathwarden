@@ -53,6 +53,7 @@ Additional environment variables read outside `load_settings`:
 | `PATHWARD_BOOTSTRAP_ADMIN_DIR` | (unset) | If set, write a dev admin cert/key pair into this directory |
 | `PATHWARD_JOIN_TOKEN` | `dev-token` | Plaintext join token accepted for cluster joins |
 | `PATHWARD_JOIN_ROLES` | `node,app,proxy,bot` | Comma-separated roles granted to that join token |
+| `PATHWARD_JOIN_IMPERSONATE_ROLES` | (unset → none) | Comma-separated roles a bot joining with that token may impersonate (recorded in its `BotRecord`); required for a connector to mint app certs / forward. Logs a startup warning when non-empty (dev/test convenience) |
 | `PATHWARD_PATHWAYS_ENABLED` | `false` | When `true`, `build_orchestrator` constructs the Pathways `Orchestrator` and wires it into `AuthState`; otherwise the orchestrator is `None` and the Pathways routes 404 |
 | `PATHWARD_PATHWAYS_DEFAULT_BACKEND` | `mock` | Default VM backend used when a Pathway create request omits one |
 | `PATHWARD_PATHWAYS_READINESS_TIMEOUT_SECS` | `60` | Max seconds `create` waits for a Pathway to become `Ready` (non-positive/unparseable falls back to 60) |
@@ -83,7 +84,11 @@ Startup sequence (`run()`):
    logged as a warning).
 6. **Join validator** — a `TokenValidator` holding one `AllowedToken`
    (bcrypt-hashed `PATHWARD_JOIN_TOKEN` at `BCRYPT_COST = 12`) granting
-   `PATHWARD_JOIN_ROLES`.
+   `PATHWARD_JOIN_ROLES`, and — when `PATHWARD_JOIN_IMPERSONATE_ROLES` is non-empty —
+   `with_impersonate(...)` so a joining bot's `BotRecord` permits those impersonation
+   roles (a connector needs this to reach `issue/tls/impersonate → issue/tls/app`). A
+   `tracing::warn!` is logged when the impersonate set is non-empty (dev/test only —
+   it widens impersonation for every bot on the shared token).
 7. **Web sessions / webauthn** — JWT signing material from the CA seeds a
    `pw_websession::Manager`; a `pw_webauthn::BackendManager` is built with the
    proxy hostname as the relying-party ID.
@@ -115,8 +120,10 @@ Startup sequence (`run()`):
    cluster name, default `TtlCaps`, a 12h `join_cert_ttl`, and the `pathways`
    orchestrator handle from step 8 (`None` when disabled). Its `checker` is the
    *same* shared `DynamicChecker` the orchestrator uses, so console role edits
-   affect auth decisions live; `enforce_app_rbac` comes from
-   `PATHWARD_RBAC_ENFORCE_APP` (default off).
+   affect auth decisions live; `roles` is the *same* shared `BackendRoleStore`, so a
+   role created through the admin-gated `/roles` endpoints (e.g. via `pathwardctl
+   role create`) is immediately visible to app-access enforcement; `enforce_app_rbac`
+   comes from `PATHWARD_RBAC_ENFORCE_APP` (default off).
 10. **Proxy ingress** — the proxy's own TLS server certificate is self-provisioned
    in-process: `ca.issue_tls` mints a 12h `proxy`-role cert for the proxy
    hostname, and `Ingress::from_pem` is built from that cert/key plus the TLS CA
@@ -181,9 +188,10 @@ Startup sequence (`run()`):
   extra config.
 - **Env-first, config-optional.** Twelve-factor-style env configuration keeps
   containerized/dev deploys simple, while `--config` supports richer TOML.
-- **Dev-token + bootstrap-admin escape hatches.** A default `dev-token` and the
-  `PATHWARD_BOOTSTRAP_ADMIN_DIR` admin cert make the cluster usable out of the
-  box for tests/e2e; both are explicitly logged as dev-only.
+- **Dev-token + bootstrap-admin escape hatches.** A default `dev-token`, the
+  `PATHWARD_BOOTSTRAP_ADMIN_DIR` admin cert, and `PATHWARD_JOIN_IMPERSONATE_ROLES`
+  make the cluster usable out of the box for tests/e2e (the last lets a connector
+  mint app certs under the shared dev token); all are explicitly logged as dev-only.
 - **Ephemeral encryption warning, not error.** The server still starts without
   `PATHWARD_ENCRYPTION_KEY`, but loudly warns that state won't survive restart.
 - **Pathways is opt-in and shares the server's core deps.** The orchestrator is built only when

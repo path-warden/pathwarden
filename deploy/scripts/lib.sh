@@ -28,7 +28,9 @@ export CLUSTER_NAME IMAGE_PREFIX IMAGE_TAG NAMESPACE RELEASE PROXY_PORT
 IMG_SERVER="${IMAGE_PREFIX}/pathward-server:${IMAGE_TAG}"
 IMG_RELAY="${IMAGE_PREFIX}/relay:${IMAGE_TAG}"
 IMG_CONNECTOR="${IMAGE_PREFIX}/connector:${IMAGE_TAG}"
-export IMG_SERVER IMG_RELAY IMG_CONNECTOR
+IMG_MOCK="${IMAGE_PREFIX}/pathward-mock:${IMAGE_TAG}"
+IMG_CTL="${IMAGE_PREFIX}/pathwardctl:${IMAGE_TAG}"
+export IMG_SERVER IMG_RELAY IMG_CONNECTOR IMG_MOCK IMG_CTL
 
 log()  { printf '[deploy] %s\n' "$*" >&2; }
 die()  { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }

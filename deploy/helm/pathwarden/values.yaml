@@ -13,6 +13,10 @@ cluster:
   name: pathwarden
   # PATHWARD_JOIN_ROLES — must include the roles relay (node, app, proxy) and connector (bot) need.
   joinRoles: "node,app,proxy,bot,pathway-user"
+  # PATHWARD_JOIN_IMPERSONATE_ROLES — roles a bot joining with the dev token may impersonate so a
+  # connector can mint app certificates (required for connector app access / forwarding). Empty by
+  # default; set e.g. "app" to enable. Dev convenience only — use real token grants in production.
+  impersonateRoles: ""
 
 # Secrets are delivered through one Kubernetes Secret (templates/secret.yaml) and referenced via
 # secretKeyRef, so no secret value appears literally in a pod spec. Dev defaults keep `helm install`
@@ -87,6 +91,9 @@ federation:
   token: ""
 
 connector:
+  # Deploy the connector at all. Disable to stage a production-like rollout (create roles/config in
+  # the cluster first, then bring the connector up against them).
+  enabled: true
   replicas: 1
   # CLI flags for the connector binary.
   botName: "bot-1"
@@ -97,7 +104,66 @@ connector:
   apps:
     - "grafana:app"
   renewSecs: 1800
+  # Local-forward listeners: each binds 0.0.0.0:<port> on the connector and bridges plain-TCP
+  # connections through the cluster (proxy-app) using app <app>'s issued cert. A Service publishes
+  # each port so other pods (e.g. a mock initiator) can reach it as <release>-connector:<port>. The
+  # referenced app must also appear in `apps` so its certificate is issued. Empty = no forwarding.
+  forwards: []
+  #  - app: echo
+  #    port: 9100
   resources:
     requests:
       cpu: 50m
       memory: 64Mi
+
+# Mock traffic service (image <prefix>/pathward-mock:<tag>) for integration-testing the full path
+# service -> connector -> cluster -> relay -> service. Both roles speak plain TCP. Disabled by
+# default; enable the responder behind the relay and the initiator in front of the connector.
+mock:
+  responder:
+    enabled: false
+    replicas: 1
+    # Ports to bind and echo on; each is exposed via the mock-responder Service. Point the relay's
+    # appUri at one of these (e.g. relay.appUri = tcp://<release>-mock-responder:9000).
+    ports:
+      - 9000
+    # HTTP health+metrics port (0 disables); also used as the readiness tcpSocket probe.
+    healthPort: 8080
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+  initiator:
+    enabled: false
+    replicas: 1
+    # Targets to drive, each "name=host:port" (typically the connector forward Service), e.g.
+    #   - "echo=<release>-connector:9100"
+    targets: []
+    intervalMs: 1000
+    payload: "pathwarden-mock-traffic"
+    healthPort: 8080
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+
+# Cluster role configuration via pathwardctl (an in-cluster Job), as an alternative to the admin
+# console / API. When enabled: the server writes a bootstrap admin cert to a PVC, its auth port is
+# published internally, and a Job runs `pathwardctl role create <name> --allow <rule>...`. This
+# verifies the CLI configuration workflow end-to-end; pair it with cluster.impersonateRoles and
+# connector.apps referencing the same role name.
+#
+# ⚠  DEV/TEST ONLY: enabling this writes a real bootstrap ADMIN certificate to a PVC (readable by any
+#    pod that can mount it) and publishes the internal auth port (3025) on the Service. The auth API
+#    is certificate-authenticated, but do NOT enable this on a shared or production cluster — manage
+#    roles via the admin console / a properly credentialed pathwardctl instead.
+roleSetup:
+  enabled: false
+  # Storage class for the admin-cred PVC. "" uses the cluster default (kind's local-path). Set this
+  # if the default class is unavailable/unsuitable.
+  storageClass: ""
+  role:
+    name: "echo-access"
+    # Allow rules, each "resource[,resource]:action[,action]" (e.g. "app:read").
+    allow:
+      - "app:read"
