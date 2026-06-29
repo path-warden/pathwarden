@@ -1858,6 +1858,7 @@ dependencies = [
  "pw-audit",
  "pw-auth",
  "pw-backend",
+ "pw-backend-sqlite",
  "pw-ca",
  "pw-config",
  "pw-debug",
@@ -2234,6 +2235,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "parking_lot",
+ "pw-backend",
  "pw-errs",
  "pw-identity",
  "rand_core 0.6.4",
@@ -2310,6 +2312,18 @@ version = "0.1.0"
 dependencies = [
  "http",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "pw-federation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "pw-backend",
+ "pw-errs",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

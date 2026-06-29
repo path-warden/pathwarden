@@ -13,6 +13,7 @@ path = "src/main.rs"
 pw-errs = { path = "../../crates/errs" }
 pw-config = { path = "../../crates/config" }
 pw-backend = { path = "../../crates/backend" }
+pw-backend-sqlite = { path = "../../crates/backend-sqlite" }
 pw-ca = { path = "../../crates/ca" }
 pw-join = { path = "../../crates/join" }
 pw-locks = { path = "../../crates/locks" }

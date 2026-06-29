@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use pw_auth::{AuthState, TtlCaps};
-use pw_backend::MemoryBackend;
+use pw_backend::{Backend, MemoryBackend};
 use pw_ca::{CertAuthority, Encryptor};
 use pw_debug::DebugState;
 use pw_errs::{Error, Result};
@@ -31,6 +31,54 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const BCRYPT_COST: u32 = 12;
+
+/// Default directory for the durable store when `proxy.data_dir` is not configured.
+const DEFAULT_DATA_DIR: &str = "/var/lib/pathwarden";
+
+/// Which persistence backend the server runs on. Durable kinds survive a restart (required for a
+/// persistent CA and therefore for trusted clusters, Requirement 14); `Memory` does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    Memory,
+    Sqlite,
+    // Reserved for config-selected stores; not yet constructible from this binary.
+    #[allow(dead_code)]
+    Postgres,
+    #[allow(dead_code)]
+    Dynamo,
+}
+
+impl BackendKind {
+    /// Whether state written to this backend survives a process restart.
+    fn is_durable(self) -> bool {
+        !matches!(self, BackendKind::Memory)
+    }
+}
+
+/// Decide whether the CA is persistent and enforce the production safety gate (Requirement 14).
+///
+/// Out of dev mode the server must run on a durable backend with a stable (non-ephemeral) encryption
+/// key, so it refuses to start otherwise. In dev mode an ephemeral CA / in-memory backend is allowed
+/// but the returned `persistent_ca` is `false`, which the trust-establishment path uses to refuse
+/// federation (Requirement 2.8, 14.3). Returns `Ok(persistent_ca)`.
+fn resolve_storage(dev: bool, ephemeral: bool, kind: BackendKind) -> Result<bool> {
+    if !dev {
+        if !kind.is_durable() {
+            return Err(Error::bad_parameter(
+                "refusing to start: a non-durable backend was selected without dev mode. Use a \
+                 durable store (SQLite is the default) or pass --dev / PATHWARD_DEV=true.",
+            ));
+        }
+        if ephemeral {
+            return Err(Error::bad_parameter(
+                "refusing to start: PATHWARD_ENCRYPTION_KEY is not set, so the CA would be \
+                 ephemeral. Set a persistent encryption key, or pass --dev / PATHWARD_DEV=true for \
+                 a development server (trusted clusters will be disabled).",
+            ));
+        }
+    }
+    Ok(!ephemeral && kind.is_durable())
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -209,7 +257,7 @@ fn port_of(addr: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_orchestrator(
     settings: &Settings,
-    backend: Arc<MemoryBackend>,
+    backend: Arc<dyn Backend>,
     ca: Arc<CertAuthority>,
     locks: Arc<BackendLockStore>,
     audit: Arc<dyn pw_audit::Log>,
@@ -325,16 +373,51 @@ async fn run() -> Result<()> {
     let (settings, config_root) = load_settings()?;
     tracing::info!(cluster = %settings.cluster, "starting pathward-server");
 
-    let backend = MemoryBackend::new();
+    // Dev mode (default off) permits an ephemeral in-memory deployment; production defaults to a
+    // durable SQLite store (Requirement 14.5). Recognized via `--dev` or `PATHWARD_DEV=true`.
+    let dev = env_or("PATHWARD_DEV", "false") == "true"
+        || std::env::args().any(|a| a == "--dev");
+    let kind = if dev {
+        BackendKind::Memory
+    } else {
+        BackendKind::Sqlite
+    };
+
+    // Select the backend. SQLite lives under the configured `data_dir` (created if missing).
+    let backend: Arc<dyn Backend> = match kind {
+        BackendKind::Memory => MemoryBackend::new(),
+        BackendKind::Sqlite => {
+            let data_dir = config_root
+                .proxy
+                .as_ref()
+                .and_then(|p| p.data_dir.clone())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| DEFAULT_DATA_DIR.to_string());
+            std::fs::create_dir_all(&data_dir)
+                .map_err(|e| Error::internal(format!("create data_dir {data_dir}: {e}")))?;
+            let path = format!("{data_dir}/pathwarden.db");
+            tracing::info!(%path, "opening durable SQLite store");
+            pw_backend_sqlite::SqliteBackend::open(&path).await?
+        }
+        BackendKind::Postgres | BackendKind::Dynamo => {
+            return Err(Error::bad_parameter(
+                "Postgres/Dynamo backends are not yet selectable from this binary; use SQLite (default)",
+            ));
+        }
+    };
 
     let enc = Encryptor::from_env()?;
-    if enc.ephemeral {
+    // Enforce the production safety gate and learn whether the CA is durable (Requirement 14).
+    let persistent_ca = resolve_storage(dev, enc.ephemeral, kind)?;
+    if !persistent_ca {
         tracing::warn!(
-            "PATHWARD_ENCRYPTION_KEY is not set; using an ephemeral key — cluster state will be \
-             unreadable after restart"
+            "running with an EPHEMERAL CA (dev mode): cluster state will not survive a restart and \
+             trusted clusters are disabled"
         );
     }
-    let ca = Arc::new(CertAuthority::new(settings.cluster.clone(), enc)?);
+    // Load-or-init the CA from the backend so the same CA keys are restored across restarts
+    // (Requirement 14). On a durable backend with a stable encryption key this is persistent.
+    let ca = Arc::new(CertAuthority::load_or_init(settings.cluster.clone(), enc, backend.clone()).await?);
 
     // Optional bootstrap: write an admin certificate for pathwardctl to a directory.
     if let Ok(dir) = std::env::var("PATHWARD_BOOTSTRAP_ADMIN_DIR") {
@@ -349,6 +432,7 @@ async fn run() -> Result<()> {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
+                route_to_cluster: None,
             })
             .await?;
         std::fs::create_dir_all(&dir)
@@ -452,6 +536,7 @@ async fn run() -> Result<()> {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
+            route_to_cluster: None,
         })
         .await?;
     let ca_pems = ca.ca_certs(pw_ca::CaType::Tls).await?;
@@ -685,5 +770,51 @@ impl Service for DebugSvc {
         pw_debug::serve(self.state.clone(), &self.listen, shutdown.cancelled_owned())
             .await
             .map_err(|e| Error::internal(format!("debug service: {e}")))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_kind_durability() {
+        assert!(!BackendKind::Memory.is_durable(), "memory is not durable");
+        assert!(BackendKind::Sqlite.is_durable());
+        assert!(BackendKind::Postgres.is_durable());
+        assert!(BackendKind::Dynamo.is_durable());
+    }
+
+    #[test]
+    fn production_refuses_ephemeral_key() {
+        // dev off + durable backend but ephemeral key -> refuse to start.
+        assert!(resolve_storage(false, true, BackendKind::Sqlite).is_err());
+    }
+
+    #[test]
+    fn production_refuses_non_durable_backend() {
+        // dev off + memory -> refuse to start.
+        assert!(resolve_storage(false, false, BackendKind::Memory).is_err());
+    }
+
+    #[test]
+    fn production_durable_with_key_is_persistent() {
+        assert!(
+            resolve_storage(false, false, BackendKind::Sqlite).unwrap(),
+            "durable backend + stable key => persistent CA"
+        );
+    }
+
+    #[test]
+    fn dev_allows_ephemeral_memory_but_marks_non_persistent() {
+        // dev on: starts, but persistent_ca is false (federation disabled).
+        assert!(!resolve_storage(true, true, BackendKind::Memory).unwrap());
+    }
+
+    #[test]
+    fn dev_with_durable_and_key_is_persistent() {
+        // dev on but durable + stable key => still persistent (federation allowed).
+        assert!(resolve_storage(true, false, BackendKind::Sqlite).unwrap());
     }
 }

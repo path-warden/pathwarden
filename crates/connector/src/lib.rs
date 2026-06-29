@@ -172,6 +172,7 @@ mod tests {
                 bot_name: Some("bot".into()),
                 pinned_ip: None,
                 route_to_app: None,
+                route_to_cluster: None,
             })
             .await
             .unwrap();
