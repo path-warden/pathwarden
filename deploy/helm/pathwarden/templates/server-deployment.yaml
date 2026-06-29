@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.serverName" . }}
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  replicas: {{ .Values.server.replicas }}
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "server") | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # Numeric UID/GID of the distroless "nonroot" user; kubelet cannot verify a named user
+        # against runAsNonRoot, so it must be given explicitly.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pathward-server
+          image: "{{ .Values.image.prefix }}/pathward-server:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: proxy
+              containerPort: {{ .Values.server.proxyPort }}
+            - name: debug
+              containerPort: 3434
+          env:
+            - name: PATHWARD_CLUSTER_NAME
+              value: {{ .Values.cluster.name | quote }}
+            # Bind all listeners on 0.0.0.0 so the proxy is reachable by other pods and the debug
+            # health endpoint is reachable by the kubelet probe (it defaults to loopback otherwise).
+            - name: PATHWARD_PROXY_LISTEN_ADDR
+              value: {{ printf "0.0.0.0:%v" .Values.server.proxyPort | quote }}
+            - name: PATHWARD_AUTH_LISTEN_ADDR
+              value: "0.0.0.0:3025"
+            - name: PATHWARD_DEBUG_LISTEN_ADDR
+              value: "0.0.0.0:3434"
+            # Public address — its host is the CA-issued proxy cert identity and must match the host
+            # relay/connector dial and the relay SNI (all derived from pathwarden.proxyHost).
+            - name: PATHWARD_PROXY_PUBLIC_ADDR
+              value: {{ include "pathwarden.proxyHostPort" . | quote }}
+            - name: PATHWARD_JOIN_ROLES
+              value: {{ .Values.cluster.joinRoles | quote }}
+            - name: PATHWARD_PROXY_ADMIN_UI_ENABLED
+              value: {{ .Values.server.adminUiEnabled | quote }}
+            - name: PATHWARD_WEB_ADMIN_USER
+              value: {{ .Values.server.webAdminUser | quote }}
+            - name: PATHWARD_RBAC_ENFORCE_APP
+              value: {{ .Values.server.rbacEnforceApp | quote }}
+            - name: PATHWARD_PATHWAYS_ENABLED
+              value: {{ .Values.server.pathways.enabled | quote }}
+            - name: PATHWARD_PATHWAYS_DEFAULT_BACKEND
+              value: {{ .Values.server.pathways.defaultBackend | quote }}
+            - name: PATHWARD_PATHWAYS_REQUIRE_TUNNEL
+              value: {{ .Values.server.pathways.requireTunnel | quote }}
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: join-token
+            - name: PATHWARD_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: encryption-key
+            - name: PATHWARD_WEB_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: web-admin-password
+          # Readiness gates on the proxy actually accepting connections (a "serving" signal), so the
+          # Service only routes once the ingress is up. Liveness uses the debug /healthz process
+          # check to restart a wedged process.
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3434
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}

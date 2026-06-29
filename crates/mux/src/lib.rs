@@ -55,13 +55,18 @@ pub fn tunnel_alpns() -> Vec<Vec<u8>> {
 }
 
 /// ALPN values served with optional (browser-compatible) client certificates.
+///
+/// `h2` is deliberately NOT advertised: the proxy's web bridge (`pw_proxy::web::serve_web`) speaks
+/// HTTP/1.1 only, and rustls selects ALPN by server preference — advertising `h2` would make every
+/// browser (which offers `h2, http/1.1`) negotiate HTTP/2 and then fail on the HTTP/1.1 response.
+/// Offering only `http/1.1` makes browsers fall back to it. Re-add `ALPN_H2` here only once the
+/// bridge actually serves HTTP/2.
 pub fn open_alpns() -> Vec<Vec<u8>> {
     vec![
         ALPN_AUTH.to_vec(),
         ALPN_PROXY_SSH.to_vec(),
         ALPN_PROXY_KUBE.to_vec(),
         ALPN_PROXY_APP.to_vec(),
-        ALPN_H2.to_vec(),
         ALPN_HTTP11.to_vec(),
     ]
 }
@@ -91,6 +96,15 @@ mod tests {
         assert_eq!(route_for(ALPN_H2), Some(Route::Web));
         assert_eq!(route_for(ALPN_HTTP11), Some(Route::Web));
         assert_eq!(route_for(b"unknown"), None);
+    }
+
+    #[test]
+    fn open_alpns_advertise_http11_but_not_h2() {
+        // The web bridge is HTTP/1.1-only; advertising h2 would make browsers negotiate HTTP/2 and
+        // fail. Guard both directions so a regression is caught.
+        let open = open_alpns();
+        assert!(open.contains(&ALPN_HTTP11.to_vec()), "http/1.1 must be offered for browsers");
+        assert!(!open.contains(&ALPN_H2.to_vec()), "h2 must not be offered until the bridge speaks it");
     }
 
     #[test]
