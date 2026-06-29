@@ -33,5 +33,6 @@ base64 = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+async-trait = { workspace = true }
 pw-config = { path = "../../crates/config" }
 pw-pathways = { path = "../../crates/pathways" }

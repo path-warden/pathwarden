@@ -24,8 +24,12 @@ build_one() {
 build_one server    "$IMG_SERVER"
 build_one relay     "$IMG_RELAY"
 build_one connector "$IMG_CONNECTOR"
+build_one mock      "$IMG_MOCK"
+build_one ctl       "$IMG_CTL"
 
 log "built images:"
 log "  $IMG_SERVER"
 log "  $IMG_RELAY"
 log "  $IMG_CONNECTOR"
+log "  $IMG_MOCK"
+log "  $IMG_CTL"

@@ -1,0 +1,23 @@
+{{- if and .Values.connector.enabled .Values.connector.forwards }}
+# Service exposing the connector's local-forward listeners so a mock initiator (or any service) in a
+# different pod can reach them by DNS (e.g. target <release>-connector:<port>). Each forward entry's
+# port is published; the connector binds 0.0.0.0:<port> for it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-connector
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: connector
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "connector") | nindent 4 }}
+  ports:
+    {{- range .Values.connector.forwards }}
+    - name: {{ printf "fwd-%v" .port }}
+      port: {{ .port }}
+      targetPort: {{ .port }}
+      protocol: TCP
+    {{- end }}
+{{- end }}

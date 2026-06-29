@@ -9,6 +9,8 @@ rust-version.workspace = true
 pw-errs = { path = "../errs" }
 pw-identity = { path = "../identity" }
 pw-ca = { path = "../ca" }
-
-[dev-dependencies]
+pw-mux = { path = "../mux" }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }

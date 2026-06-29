@@ -51,6 +51,7 @@ members = [
     "bins/connector",
     "bins/pathways-host",
     "bins/pathway-agent",
+    "bins/pathward-mock",
 ]
 
 [workspace.package]

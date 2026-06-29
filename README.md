@@ -76,15 +76,16 @@ cd pathwarden
 cargo build --release
 ```
 
-This produces five binaries in `target/release/`:
+This produces six binaries in `target/release/`:
 
 | Binary | Who runs it | Purpose |
 |---|---|---|
 | `pathward-server` | operator (control plane) | Runs Auth + Proxy + Debug. The CA and ingress. |
 | `relay` | next to an app/host | Reverse-tunnel agent; bridges proxy → your upstream. |
-| `connector` | a workload/CI host | Machine-identity agent; writes per-app certs to disk. |
+| `connector` | a workload/CI host | Machine-identity agent; writes per-app certs to disk, optionally forwards local TCP through the cluster. |
 | `pathward` | end users | CLI to log in and get app/SSH/Kube credentials. |
-| `pathwardctl` | admins | CLI to lock users, rotate the CA, read the audit log. |
+| `pathwardctl` | admins | CLI to lock users, rotate the CA, read the audit log, and manage RBAC roles. |
+| `pathward-mock` | integration tests | Plain-TCP echo responder / sustained initiator for exercising the full traffic path (see [`deploy/`](deploy/README.md)). |
 
 > The optional DynamoDB backend lives in `crates/backend-dynamo` and is **excluded from the default
 > build** (it pulls in the AWS SDK). Build it on demand with
@@ -188,6 +189,9 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `lock create --user <u> [--reason <r>]` / `lock delete --user <u>` — revoke / restore access.
 - `ca rotate [--ca-type tls|ssh|jwt]` — rotate a CA key (default `tls`).
 - `audit [--kind <k>] [--limit <n>]` — read the audit log (default limit 50).
+- `role create <name> --allow <resource[,resource]:action[,action]>…` / `role ls` / `role rm <name>` — manage editable RBAC roles (the same roles the admin console edits).
+- `pathway list` / `pathway delete <id>` — administer Pathways across all owners.
+- `federation …` — trusted-cluster (root/leaf) operations (`token`, `ls`, `rm`, `join`, `trusted`, `untrust`).
 
 ### `relay` (app reverse-tunnel agent)
 - `--proxy-addr` (default `127.0.0.1:443`), `--proxy-sni` (default `localhost`; **must match the proxy cert hostname**).
@@ -198,7 +202,12 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `--proxy-addr` (default `127.0.0.1:443`), `--token` (or `PATHWARD_JOIN_TOKEN`, required), `--bot-name <name>` (required).
 - `--dest-dir` (default `/var/run/pathwarden`) — where credentials are written.
 - `--app <name:role1,role2>` — repeatable; issues per-app impersonated→app certs into `<dest-dir>/<app>/`.
+- `--forward <app=host:port>` — repeatable; binds a local plain-TCP listener and bridges each connection through the cluster as a proxy-app client for `app` (the front service stays transport-agnostic). `--proxy-sni <host>` (default `localhost`) must match the proxy cert hostname.
 - `--renew-secs` (default `1800`), `--once` (join + write once, then exit).
+
+### `pathward-mock` (integration-test traffic service)
+- `respond --bind <host:port>… [--health <addr>] [--config <file.yaml>]` — echo every byte received (stands in for a service behind a relay).
+- `initiate --target <name=host:port>… [--interval-ms <n>] [--read-timeout-ms <n>] [--payload <s>] [--health <addr>] [--config <file.yaml>]` — open plain-TCP connections, send a payload, verify the echo, and sustain it (stands in for a service in front of a connector). Both roles are pure plain TCP; see [`deploy/`](deploy/README.md) for the end-to-end harness.
 
 ---
 
@@ -233,9 +242,12 @@ crates/      deep library modules (errs, config, identity, mux, audit, backend[-
              ca, authclient, connector, rbac, join, locks, inventory, session,
              websession, webauthn, sso, scim, tunnel)
 services/    thin service wiring (auth, proxy, app, ssh, kube, supervisor, debug)
-bins/        executables (pathward-server, pathward, pathwardctl, relay, connector)
+bins/        executables (pathward-server, pathward, pathwardctl, relay, connector,
+             pathward-mock)
 specs/       the requirements / design / tasks spec for the Rust port
 test/        e2e.sh — full end-to-end test against the real binaries
+deploy/      container images + Helm chart + kind integration scripts (incl. the
+             mock-traffic two-workflow e2e)
 ```
 
 Each crate and service has a `DESIGN.md`; the system-level view is in

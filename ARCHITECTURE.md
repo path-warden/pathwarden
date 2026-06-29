@@ -86,7 +86,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 |---|---|---|
 | `pw-ca` | The CA: TLS (rcgen ECDSA P-256), SSH (ssh-key Ed25519), JWT (ES256) issuance; private keys sealed at rest (AES-256-GCM via HKDF over `PATHWARD_ENCRYPTION_KEY`, `ring`); graceful multi-key rotation. | [→](crates/ca/DESIGN.md) |
 | `pw-authclient` | Client every non-proxy component uses to reach the auth API over ALPN `pathward-auth`; TOFU CA bootstrap (`NoVerify` for the first `/ca/certs` only) then pinned mTLS via `ArcSwap`. | [→](crates/authclient/DESIGN.md) |
-| `pw-connector` | Connector credential lifecycle: persist creds (0600), decide join-vs-renew (`StartupAction`) from cert expiry + `token_hash` change. | [→](crates/connector/DESIGN.md) |
+| `pw-connector` | Connector credential lifecycle: persist creds (0600), decide join-vs-renew (`StartupAction`) from cert expiry + `token_hash` change; plus the local-forward primitives (`forward`: proxy-app client config + per-connection bridge). | [→](crates/connector/DESIGN.md) |
 
 ### Access control & presence
 | Crate | Role | Design |
@@ -114,7 +114,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 ### Services
 | Service | Role | Design |
 |---|---|---|
-| `pw-auth` | The `axum` identity API: join, certificate/JWT issuance, the hardened bot-impersonation model, locks/audit/CA-rotate (admin-gated), web sessions, login tokens, WebAuthn, SCIM, inventory. | [→](services/auth/DESIGN.md) |
+| `pw-auth` | The `axum` identity API: join, certificate/JWT issuance, the hardened bot-impersonation model, locks/audit/CA-rotate/role-CRUD (admin-gated), web sessions, login tokens, WebAuthn, SCIM, inventory. | [→](services/auth/DESIGN.md) |
 | `pw-app` | App relay: `pick_dial_target` (multi-port), `ConnLimiter`, `AppCertVerifier`, `AppBridge` (TCP copy or `serve_http` w/ JWT injection), session tracking + `monitor_lock`. | [→](services/app/DESIGN.md) |
 | `pw-ssh` | SSH access: `validate_user_cert` (the trust decision), IP pinning, `run_command`, and a `russh` handler with exec + interactive PTY shell. | [→](services/ssh/DESIGN.md) |
 | `pw-kube` | Maps identity+roles → Kubernetes `Impersonate-User`/`Impersonate-Group` headers. | [→](services/kube/DESIGN.md) |
@@ -125,10 +125,11 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 | Binary | Role | Design |
 |---|---|---|
 | `pathward-server` | Control plane: wires backend→CA→AuthState→Ingress→RelayPool and runs Auth+Proxy+Debug under the supervisor. | [→](bins/pathward-server/DESIGN.md) |
-| `pathwardctl` | Admin CLI (lock, ca rotate, audit) via an admin Bearer cert. | [→](bins/pathwardctl/DESIGN.md) |
+| `pathwardctl` | Admin CLI (lock, ca rotate, audit, pathway, federation, role) via an admin Bearer cert. | [→](bins/pathwardctl/DESIGN.md) |
 | `pathward` | End-user CLI (login/whoami/app/ssh/kube), stores creds in `~/.pathward/keys/<cluster>/`. | [→](bins/pathward/DESIGN.md) |
 | `relay` | Reverse-tunnel app agent: join, inventory heartbeat, run the tunnel + bridge. | [→](bins/relay/DESIGN.md) |
-| `connector` | Machine/workload identity agent: join/renew, per-app impersonate→app certs. | [→](bins/connector/DESIGN.md) |
+| `connector` | Machine/workload identity agent: join/renew, per-app impersonate→app certs, optional local-forward (plain-TCP listener bridged through the cluster). | [→](bins/connector/DESIGN.md) |
+| `pathward-mock` | Transport-agnostic plain-TCP mock (echo responder / sustained initiator) for integration-testing the full service→connector→cluster→relay→service path. | [→](bins/pathward-mock/DESIGN.md) |
 
 ---
 
@@ -214,6 +215,15 @@ Connectors get a **bot** cert (roles = `["bot"]` only). To act as a workload the
 This three-hop design means a leaked app cert can't be escalated back to the bot, and a leaked bot
 cert can only obtain roles the operator pre-authorized in the bot record.
 
+**Connector local-forward.** A connector can additionally bind a local plain-TCP listener per
+`--forward app=host:port` and bridge each connection into the cluster as a `pathward-proxy-app`
+client, presenting the app cert it issued above. A service in front of the connector then reaches a
+relay-hosted upstream with **no TLS/proxy awareness of its own** — the connector owns the
+authenticated tunnel (`forward::proxy_app_client_config` always verifies the proxy cert against the
+cluster CA; credentials are reloaded per connection so renewals are picked up). This is the same
+proxy-app path as §5.3, just driven by the connector on behalf of an agnostic front service rather
+than by a user's client.
+
 ### 5.6 Browser SSO (OIDC) and WebAuthn
 The proxy's web handler serves the login/portal pages and drives the OIDC authorization-code flow:
 `/web/sso/oidc/<name>/login` → 302 to the IdP (`authorization_url`); `/callback` →
@@ -254,6 +264,7 @@ All durable state flows through the `Backend` trait. Notable keys:
 
 | Key prefix | Owner | Contents |
 |---|---|---|
+| `/roles/<name>` | pw-rbac | editable RBAC roles (admin console / `pathwardctl role`); built-ins are immutable |
 | `/bots/<name>` | auth | server-authoritative bot record (allowed roles) |
 | `/join_tokens/used/<hex>` | pw-join | single-use marker for a consumed join token |
 | `/locks/<target>` | pw-locks | active access lock (TTL-mirrored) |

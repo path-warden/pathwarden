@@ -4,9 +4,14 @@
 `pw-connector` owns the connector's (the machine-identity agent's) credential lifecycle: persisting
 its short-lived credentials to a destination directory and deciding, at startup, whether to re-join
 the cluster or renew existing credentials. It implements the on-disk persistence and the
-renew-vs-rejoin decision only; the network lifecycle (join → fetch bot roles → impersonate → app
+renew-vs-rejoin decision; the network lifecycle (join → fetch bot roles → impersonate → app
 certs → reverse tunnel, plus the renewal loop) is composed elsewhere on top of these primitives
 using `pw-authclient` against the auth endpoints.
+
+It also provides the connector's **local-forward** primitives (the `forward` module): building the
+`pathward-proxy-app` rustls client config and bridging one accepted plain-TCP connection through the
+cluster. The binary owns the listener/accept loop and per-connection credential reload; this crate
+owns the (pure, testable) config construction and the single-connection bridge.
 
 ## Public API
 
@@ -32,6 +37,16 @@ File names written under the destination directory:
 
 - `enum StartupAction { Join, Renew(Credentials) }` — `Join` = no valid creds, re-join with the
   token; `Renew(creds)` = valid creds exist, renew immediately and continue.
+
+Forward module (`forward`):
+- `pub fn proxy_app_client_config(ca_pem, cert_pem, key_pem) -> Result<ClientConfig>` — build a
+  rustls client config for the `pathward-proxy-app` path: verify the proxy's server cert against the
+  cluster CA (`ca_pem`), present the app cert/key (`cert_pem`/`key_pem`) as the client identity, and
+  set ALPN to `pw_mux::ALPN_PROXY_APP`. Fail-closed: errors on zero CA certs, an empty client chain,
+  or a missing key; it never calls `.dangerous()` / disables verification.
+- `pub async fn bridge(local: TcpStream, proxy_addr, sni, config: Arc<ClientConfig>) -> Result<()>` —
+  open a proxy-app TLS connection to `proxy_addr` (SNI `sni`) and `copy_bidirectional` the local
+  plain-TCP stream against it until either side closes.
 
 ## Architecture & Implementation
 
@@ -81,20 +96,28 @@ token.
   operator rotated the join token and re-join cleanly, rather than trying to renew under stale trust.
 - **Renew-by-default, join-on-doubt.** Any uncertainty (no creds, changed token, expired,
   unparseable) collapses to `Join`; only a clearly valid, same-token, unexpired credential renews.
-- **Persistence/decision split from networking.** This crate is pure local-filesystem + parsing
-  logic with no async networking, keeping it small and trivially testable; the join/impersonate/
-  tunnel/renew-loop orchestration lives in the binary that drives it.
+- **Persistence/decision split from networking.** The credential-store half is pure local-filesystem
+  + parsing logic with no async networking, keeping it small and trivially testable; the join/
+  impersonate/tunnel/renew-loop orchestration lives in the binary that drives it.
+- **Forward config is fail-closed and verification-preserving.** `proxy_app_client_config` always
+  builds a verifying client (proxy cert checked against the cluster CA) and rejects malformed/empty
+  PEM material up front, so a misconfigured forward fails to build rather than silently dialing
+  without verification. The bridge is a thin per-connection primitive so the binary can reload
+  credentials per connection and keep working across renewals.
 
 ## Dependencies
 
 Internal:
 - `pw-errs` — `Error`/`Result`.
-- `pw-ca` — `pem_to_der` (used to extract DER from the stored cert before parsing); the dev-tests
-  also use `CertAuthority`/`Encryptor`/`Issuer`/`TlsCertReq` to mint real certs.
+- `pw-ca` — `pem_to_der` (used to extract DER from the stored cert before parsing); the forward
+  tests (and the credential-store dev-tests) also use `CertAuthority`/`Encryptor`/`Issuer`/
+  `TlsCertReq` to mint real CA + leaf certs.
 - `pw-identity` — `parse_cert_der`, which yields the parsed cert's `not_after`.
+- `pw-mux` — `ALPN_PROXY_APP`, the ALPN the forward client negotiates.
 
 External:
-- `tokio` — dev-dependency only, for `#[tokio::test]` (the crate's own code is synchronous).
+- `tokio` + `tokio-rustls` — the forward `bridge` (TLS connect + `copy_bidirectional`).
+- `rustls` + `rustls-pemfile` — the proxy-app client config and PEM parsing.
 
 ## Testing
 
@@ -107,3 +130,11 @@ the actual cert format:
   not under a 1-minute interval, and is not yet expired.
 - `startup_action_rejoin_on_token_change` — same token hash → `Renew(_)`; changed hash → `Join`.
 - `startup_action_rejoin_on_expired_cert` — a 1-second cert evaluated 120s in the future → `Join`.
+
+Forward-module tests (`forward.rs`, test mod `#[allow(clippy::unwrap_used)]`) mint a real CA + leaf
+via `pw_ca`:
+- `config_rejects_bad_ca` — non-PEM CA input → "no CA certificates" error.
+- `config_rejects_missing_client_cert` — a valid CA block but no client cert → "no client
+  certificate" error.
+- `config_built_from_issued_creds_negotiates_proxy_app_alpn` — a config built from freshly issued
+  credentials has `alpn_protocols == [ALPN_PROXY_APP]`.

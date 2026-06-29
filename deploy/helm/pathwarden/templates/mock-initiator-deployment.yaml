@@ -1,0 +1,59 @@
+{{- if .Values.mock.initiator.enabled }}
+# Mock initiator (connector side): a plain-TCP client that opens connections to the connector's
+# local forward address(es) and sustains echo round trips through the cluster. It is agnostic to the
+# connector/cluster — it just dials the configured host:port targets. Independently deployed/scaled.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-mock-initiator
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mock-initiator
+spec:
+  replicas: {{ .Values.mock.initiator.replicas }}
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "mock-initiator") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "mock-initiator") | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-initiator
+          image: "{{ .Values.image.prefix }}/pathward-mock:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "initiate"
+            {{- range .Values.mock.initiator.targets }}
+            - "--target"
+            - {{ . | quote }}
+            {{- end }}
+            - "--interval-ms"
+            - {{ .Values.mock.initiator.intervalMs | quote }}
+            - "--payload"
+            - {{ .Values.mock.initiator.payload | quote }}
+            {{- if .Values.mock.initiator.healthPort }}
+            - "--health"
+            - {{ printf "0.0.0.0:%v" .Values.mock.initiator.healthPort | quote }}
+            {{- end }}
+          {{- if .Values.mock.initiator.healthPort }}
+          ports:
+            - name: health
+              containerPort: {{ .Values.mock.initiator.healthPort }}
+          {{- end }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.mock.initiator.resources | nindent 12 }}
+{{- end }}

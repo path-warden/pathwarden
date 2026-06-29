@@ -21,6 +21,11 @@ spec:
         # against runAsNonRoot, so it must be given explicitly.
         runAsUser: 65532
         runAsGroup: 65532
+        {{- if .Values.roleSetup.enabled }}
+        # Group-own mounted volumes (the admin-creds PVC) so the nonroot server can write the
+        # bootstrap admin cert into it.
+        fsGroup: 65532
+        {{- end }}
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -49,6 +54,12 @@ spec:
               value: {{ include "pathwarden.proxyHostPort" . | quote }}
             - name: PATHWARD_JOIN_ROLES
               value: {{ .Values.cluster.joinRoles | quote }}
+            {{- if .Values.cluster.impersonateRoles }}
+            # Roles a bot joining with the dev token may impersonate, so a connector can mint app
+            # certs (and thus forward). Dev convenience; configure real token grants in production.
+            - name: PATHWARD_JOIN_IMPERSONATE_ROLES
+              value: {{ .Values.cluster.impersonateRoles | quote }}
+            {{- end }}
             - name: PATHWARD_PROXY_ADMIN_UI_ENABLED
               value: {{ .Values.server.adminUiEnabled | quote }}
             - name: PATHWARD_WEB_ADMIN_USER
@@ -76,6 +87,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "pathwarden.secretName" . }}
                   key: web-admin-password
+            {{- if .Values.roleSetup.enabled }}
+            # Write a bootstrap admin cert to the shared PVC so the pathwardctl role-setup Job can
+            # authenticate as admin against the auth API.
+            - name: PATHWARD_BOOTSTRAP_ADMIN_DIR
+              value: "/admin"
+            {{- end }}
             {{- if .Values.server.dev }}
             # Development mode: ephemeral in-memory store + ephemeral CA (trusted clusters disabled).
             - name: PATHWARD_DEV
@@ -125,18 +142,32 @@ spec:
             capabilities:
               drop:
                 - ALL
-          {{- if not .Values.server.dev }}
-          # The root filesystem is read-only; the durable SQLite store needs a writable mount.
+          {{- if or (not .Values.server.dev) .Values.roleSetup.enabled }}
+          # The root filesystem is read-only; the durable SQLite store and the bootstrap admin cert
+          # each need a writable mount.
           volumeMounts:
+            {{- if not .Values.server.dev }}
             - name: data
               mountPath: {{ .Values.server.dataDir | quote }}
+            {{- end }}
+            {{- if .Values.roleSetup.enabled }}
+            - name: admin-creds
+              mountPath: /admin
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
-      {{- if not .Values.server.dev }}
+      {{- if or (not .Values.server.dev) .Values.roleSetup.enabled }}
       volumes:
+        {{- if not .Values.server.dev }}
         # emptyDir is sufficient for integration testing (persists for the pod's lifetime). Use a
         # PersistentVolumeClaim for state that must survive pod rescheduling.
         - name: data
           emptyDir: {}
+        {{- end }}
+        {{- if .Values.roleSetup.enabled }}
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
+        {{- end }}
       {{- end }}
