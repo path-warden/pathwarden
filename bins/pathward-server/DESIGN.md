@@ -21,8 +21,16 @@ service listen addresses; the `Root` is the *effective* configuration the admin
 console inspects and stages against (so its config view reflects the real loaded
 config rather than a synthetic subset).
 
-`--config <path>` — load a `pw_config::Root` TOML file. When present, settings
-come from the file and the real parsed `Root` is returned verbatim:
+`--config <path>` — load a `pw_config::Root` **YAML** file (see `crates/config`).
+When present, settings come from the file and the real parsed `Root` is returned
+verbatim. `Root::load` also applies `PATHWARD_<SECTION>_<KEY>` env overrides on top
+of the file (decoding strictly, `deny_unknown_fields`); the loader **ignores**
+`PATHWARD_*` variables whose section is not a `Root` field — the secrets
+(`PATHWARD_JOIN_TOKEN`, `PATHWARD_ENCRYPTION_KEY`, `PATHWARD_WEB_ADMIN_PASSWORD`)
+and operational toggles (`PATHWARD_JOIN_ROLES`, `PATHWARD_RBAC_ENFORCE_APP`,
+`PATHWARD_BOOTSTRAP_ADMIN_DIR`, `PATHWARD_FEDERATION_*`, …), which the binary reads
+directly from the environment. This is what lets the Helm chart mount the config
+file (`--config`) while still injecting secrets/toggles via env. Fields:
 - `cluster_name`
 - `auth.listen_addr` (default `0.0.0.0:3025`)
 - `proxy.listen_addr` (default `0.0.0.0:443`)

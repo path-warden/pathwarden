@@ -8,16 +8,30 @@ can reach that application without any inbound port being exposed. It also
 registers the app in inventory and heartbeats to keep it discoverable.
 
 ## CLI / Configuration
-Built with `clap` (derive). `Cli`:
+The relay's non-secret settings come from a **YAML config file** (`--config <path>`, the source of
+truth); CLI flags override individual fields, and built-in defaults fill the rest (precedence:
+**flag > file > default**). The join token is a secret and is **never** read from the file — it
+always comes from `--token` / `PATHWARD_JOIN_TOKEN` so it can stay in a Kubernetes Secret rather than
+a mounted ConfigMap.
 
-| Flag / Env | Default | Meaning |
-| --- | --- | --- |
-| `--proxy-addr <host:port>` | `127.0.0.1:443` | Proxy address — the single connection point |
-| `--proxy-sni <host>` | `localhost` | SNI/hostname presented to the proxy (must match its server cert) |
-| `--token <t>` (env `PATHWARD_JOIN_TOKEN`) | (required) | Join token |
-| `--node-name <n>` | `relay-1` | Node name to register as |
-| `--app-name <n>` | (required) | Application name to serve |
-| `--app-uri <uri>` | (required) | Upstream URI, e.g. `tcp://127.0.0.1:8080` |
+Config file schema (`config.rs`, `RelayConfig`, `#[serde(deny_unknown_fields)]`):
+
+```yaml
+proxy_addr: "pathwarden.example.com:443"   # default 127.0.0.1:443
+proxy_sni:  "pathwarden.example.com"       # default localhost
+node_name:  "relay-1"                      # default relay-1
+apps:                                       # one or more; at least one required
+  - name: web
+    uri:  "http://127.0.0.1:8080"
+  - name: range-app
+    uri:  "tcp://127.0.0.1"
+    tcp_ports: [9000, 9001]                # optional single ports for a multi-port app
+```
+
+`Cli` (clap derive): `--config <path>`, `--token` (env `PATHWARD_JOIN_TOKEN`, required), and the
+optional overrides `--proxy-addr` / `--proxy-sni` / `--node-name` / `--app-name` + `--app-uri` (the
+latter pair, given together, replace the file's `apps` with a single app). See
+[`examples/config/relay.yaml`](../../examples/config/relay.yaml).
 
 `RUST_LOG` controls the `tracing-subscriber` filter (default `info`).
 
@@ -26,19 +40,25 @@ Built with `clap` (derive). `Cli`:
 `ExitCode`.
 
 `run()`:
-1. **Bootstrap CA.** Builds a `pw_authclient::Client` against `--proxy-addr` with
-   no CA pinned, then `GET /auth/v1/ca/certs`, decodes the `certs` array, and
-   pins the first CA PEM via `client.set_ca(...)`. Subsequent calls are over the
-   verified TLS path.
+0. **Resolve config.** `load_relay_config(--config)` (or an empty `RelayConfig` if
+   `--config` is absent), then `resolve_relay(file, overrides)` applies the CLI
+   overrides and defaults, producing a `ResolvedRelay { proxy_addr, proxy_sni,
+   node_name, apps }`. Resolution errors (e.g. no app, an empty app field,
+   `--app-name` without `--app-uri`) abort before any network call.
+1. **Bootstrap CA.** Builds a `pw_authclient::Client` against the resolved
+   `proxy_addr` with no CA pinned, then `GET /auth/v1/ca/certs`, decodes the
+   `certs` array, and pins the first CA PEM via `client.set_ca(...)`. Subsequent
+   calls are over the verified TLS path.
 2. **Join.** `POST /auth/v1/join` with `{"token", "node_name"}`; parses
    `cert_pem`, `key_pem`, and `ca_cert_pem` from the response — the relay's own
    certificate.
-3. **App spec.** Builds a `BTreeMap<String, AppSpec>` with one entry mapping
-   `--app-name` → `AppSpec { uri: --app-uri, tcp_ports: [] }`.
+3. **App spec.** Builds a `BTreeMap<String, AppSpec>` from the resolved `apps`
+   (each `AppEntry` → `AppSpec { uri, tcp_ports }`, single config ports mapped to
+   single-port `TcpPort`s).
 4. **Shutdown.** Creates a `CancellationToken`; a signal task cancels it on
    SIGINT (`ctrl_c`).
-5. **Heartbeat.** `spawn_heartbeat` registers the app and re-registers on a loop:
-   `PUT /auth/v1/resources/app/default/{app_name}` with
+5. **Heartbeat.** `spawn_heartbeat` registers **every** app and re-registers all
+   of them on a loop: `PUT /auth/v1/resources/app/default/{app_name}` with
    `{"addr": app_uri, "ttl_secs": 600}`, repeating every `INVENTORY_TTL_SECS/2`
    (300s) until shutdown. Failures are logged and retried; success logs a debug
    heartbeat.
@@ -63,22 +83,27 @@ on missing fields.
   relays while comfortably beating expiry under transient failures.
 - **Heartbeat decoupled from the tunnel.** Inventory registration runs in its own
   task so tunnel reconnects and heartbeats fail/retry independently.
-- **Single app per process.** The CLI serves exactly one `--app-name`/`--app-uri`
-  (though `run_relay` accepts a map); multiple apps are deployed as multiple relay
-  processes, keeping each relay's lifecycle and failure domain small.
+- **Config file as source of truth; secret stays in env.** Non-secret settings
+  live in a versionable YAML file (mounted from a ConfigMap in Kubernetes); only
+  the join token is passed via `--token`/env (a Secret), so the ConfigMap never
+  carries a credential.
+- **Multiple apps per process.** The config `apps` list maps to `run_relay`'s app
+  map, and the heartbeat registers each; a single-app file (one list entry) is the
+  common case and still keeps each relay's failure domain small.
 - **Hardened lints.** `#![deny(clippy::unwrap_used, expect_used, panic)]` and
   `#![forbid(unsafe_code)]`.
 
 ## Dependencies
 Internal: `pw-errs`, `pw-authclient` (`Client`), `pw-app`
-(`relay::run_relay`, `AppSpec`). External: `clap` (derive + env), `tokio`,
-`tokio-util` (CancellationToken), `serde_json`, `http`, `tracing`,
-`tracing-subscriber`.
+(`relay::run_relay`, `AppSpec`, `TcpPort`). External: `clap` (derive + env),
+`serde` + `serde_yaml` (config file), `tokio`, `tokio-util` (CancellationToken),
+`serde_json`, `http`, `tracing`, `tracing-subscriber`.
 
 ## Testing
-Smoke-tested live via `test/e2e.sh`: the script launches `relay --proxy-addr
-localhost:<port> --proxy-sni localhost --token $TOKEN --node-name relay-e2e
---app-name echo --app-uri tcp://127.0.0.1:39999` and then asserts the server log
-shows `relay tunnel registered` (i.e. the relay joined and registered in the
-proxy `RelayPool`). The tunnel transport and app bridging are covered by
-`pw-app` tests.
+`config.rs` unit tests cover the schema (parse, unknown-field rejection) and
+`resolve_relay` (defaults, flag-overrides-file, `--app-name` without `--app-uri`,
+empty-app rejection, at-least-one-app requirement). Smoke-tested live via
+`test/e2e.sh`, which writes a small `relay.yaml` and launches `relay --config
+$WORK/relay.yaml --token $TOKEN`, then asserts the server log shows `relay tunnel
+registered` (the relay joined and registered in the proxy `RelayPool`). The tunnel
+transport and app bridging are covered by `pw-app` tests.

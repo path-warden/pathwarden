@@ -184,6 +184,11 @@ pub struct PathwaysConfig {
     /// How long `create` waits for the runtime to become reachable before failing.
     #[serde(default)]
     pub readiness_timeout_secs: Option<u64>,
+    /// Whether `create` waits for the in-VM agent to register a reverse tunnel before reporting
+    /// ready (`PoolReadiness`); `false` uses `ImmediateReadiness` (mock/e2e). Read by the server from
+    /// `PATHWARD_PATHWAYS_REQUIRE_TUNNEL`; present here so that override is a recognized `Root` field.
+    #[serde(default)]
+    pub require_tunnel: Option<bool>,
     /// Cluster-wide cap on concurrently-live Pathways (`0`/absent = uncapped).
     #[serde(default)]
     pub max_total: Option<u32>,
@@ -259,9 +264,24 @@ impl Root {
     }
 }
 
+/// Top-level `Root` sections that a `PATHWARD_<SECTION>_<KEY>` variable may override. Any other
+/// prefix is **ignored** here: components read those variables directly from the environment (e.g.
+/// the server's secret `PATHWARD_JOIN_TOKEN` / `PATHWARD_ENCRYPTION_KEY` and toggles like
+/// `PATHWARD_JOIN_ROLES` / `PATHWARD_RBAC_ENFORCE_APP` / `PATHWARD_BOOTSTRAP_ADMIN_DIR` /
+/// `PATHWARD_FEDERATION_*` / `PATHWARD_WEB_ADMIN_*`), and they are not part of `Root`. Skipping them
+/// lets a strict `--config` load succeed even when those variables are present in the environment.
+/// (Keep this in sync with the optional section fields on [`Root`].)
+const OVERRIDABLE_SECTIONS: &[&str] = &[
+    "auth", "proxy", "ssh", "kube", "app", "connector", "debug", "pathways", "sso",
+];
+
 /// Apply `PATHWARD_<SECTION>_<KEY>` overrides onto a YAML mapping. `SECTION` is the first
 /// underscore-delimited token after the prefix; the remainder is the (snake_case) key. The value is
-/// re-parsed as a YAML scalar so numbers and booleans keep their type.
+/// re-parsed as a YAML scalar so numbers and booleans keep their type. Variables whose `SECTION` is
+/// not a recognized `Root` section (see [`OVERRIDABLE_SECTIONS`]) are ignored — they are consumed
+/// directly from the environment elsewhere and are not `Root` fields. Overrides that target a real
+/// section but an unknown *key* are still applied, so `deny_unknown_fields` catches the typo on
+/// decode.
 fn apply_env_overrides<I>(doc: &mut Value, env: I) -> Result<()>
 where
     I: IntoIterator<Item = (String, String)>,
@@ -275,6 +295,9 @@ where
             continue;
         };
         let section = section.to_ascii_lowercase();
+        if !OVERRIDABLE_SECTIONS.contains(&section.as_str()) {
+            continue;
+        }
         let key = key.to_ascii_lowercase();
 
         let scalar: Value = serde_yaml::from_str(&value)
@@ -485,5 +508,52 @@ pathways:
         let yaml = "version: v1\ncluster_name: c\npathways:\n  bogus: 1\n";
         let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
         assert!(matches!(err, Error::BadParameter(_)));
+    }
+
+    #[test]
+    fn foreign_env_vars_are_ignored_not_fatal() {
+        // Variables whose section is not a Root section (secrets/toggles the server reads directly
+        // from the environment) must not break a strict --config load, while a real-section override
+        // applied alongside them still takes effect.
+        let env = vec![
+            ("PATHWARD_ENCRYPTION_KEY".to_string(), "deadbeef".to_string()),
+            ("PATHWARD_JOIN_TOKEN".to_string(), "secret".to_string()),
+            ("PATHWARD_JOIN_ROLES".to_string(), "node,app".to_string()),
+            ("PATHWARD_RBAC_ENFORCE_APP".to_string(), "true".to_string()),
+            ("PATHWARD_BOOTSTRAP_ADMIN_DIR".to_string(), "/admin".to_string()),
+            ("PATHWARD_FEDERATION_NAME".to_string(), "root".to_string()),
+            ("PATHWARD_WEB_ADMIN_PASSWORD".to_string(), "pw".to_string()),
+            // A legitimate, real-section override applied at the same time:
+            ("PATHWARD_AUTH_LISTEN_ADDR".to_string(), "0.0.0.0:9999".to_string()),
+        ];
+        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
+        assert_eq!(root.cluster_name, "test-cluster");
+        assert_eq!(root.auth.as_ref().unwrap().listen_addr, "0.0.0.0:9999");
+    }
+
+    #[test]
+    fn known_section_unknown_key_override_still_rejected() {
+        // A typo'd key under a real section is applied and then caught by deny_unknown_fields, so
+        // override typos are not silently swallowed.
+        let env = vec![(
+            "PATHWARD_PROXY_LISTEN_ADDRX".to_string(),
+            "0.0.0.0:1".to_string(),
+        )];
+        let err = Root::load_str_with_env(MINIMAL, env).unwrap_err();
+        assert!(matches!(err, Error::BadParameter(_)));
+    }
+
+    #[test]
+    fn pathways_require_tunnel_parses_and_overrides() {
+        let yaml = "version: v1\ncluster_name: c\npathways:\n  enabled: true\n  require_tunnel: true\n";
+        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
+        assert_eq!(root.pathways.as_ref().unwrap().require_tunnel, Some(true));
+        // And the env override maps cleanly (section `pathways`, key `require_tunnel`).
+        let env = vec![(
+            "PATHWARD_PATHWAYS_REQUIRE_TUNNEL".to_string(),
+            "false".to_string(),
+        )];
+        let root = Root::load_str_with_env(yaml, env).unwrap();
+        assert_eq!(root.pathways.as_ref().unwrap().require_tunnel, Some(false));
     }
 }

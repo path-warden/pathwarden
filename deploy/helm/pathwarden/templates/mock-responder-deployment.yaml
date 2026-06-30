@@ -18,6 +18,9 @@ spec:
     metadata:
       labels:
         {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "mock-responder") | nindent 8 }}
+      annotations:
+        # Roll the pods when the mounted config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/mock-responder-configmap.yaml") . | sha256sum }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -31,14 +34,8 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "respond"
-            {{- range .Values.mock.responder.ports }}
-            - "--bind"
-            - {{ printf "0.0.0.0:%v" . | quote }}
-            {{- end }}
-            {{- if .Values.mock.responder.healthPort }}
-            - "--health"
-            - {{ printf "0.0.0.0:%v" .Values.mock.responder.healthPort | quote }}
-            {{- end }}
+            - "--config"
+            - "/etc/pathwarden/mock-responder.yaml"
           ports:
             {{- range .Values.mock.responder.ports }}
             - name: {{ printf "echo-%v" . }}
@@ -55,6 +52,10 @@ spec:
             initialDelaySeconds: 1
             periodSeconds: 5
           {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -63,4 +64,8 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.mock.responder.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden.fullname" . }}-mock-responder-config
 {{- end }}

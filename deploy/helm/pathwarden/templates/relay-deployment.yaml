@@ -14,6 +14,9 @@ spec:
     metadata:
       labels:
         {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "relay") | nindent 8 }}
+      annotations:
+        # Roll the pods when the mounted config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/relay-configmap.yaml") . | sha256sum }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -27,25 +30,21 @@ spec:
         - name: relay
           image: "{{ .Values.image.prefix }}/relay:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # --token is read from PATHWARD_JOIN_TOKEN (the relay's clap arg binds that env var). The
-          # dial host and SNI both use pathwarden.proxyHost so the proxy server cert validates.
+          # Configuration is the mounted YAML file; the join token is the only secret and stays in
+          # env (--token binds PATHWARD_JOIN_TOKEN).
           args:
-            - "--proxy-addr"
-            - {{ include "pathwarden.proxyHostPort" . | quote }}
-            - "--proxy-sni"
-            - {{ include "pathwarden.proxyHost" . | quote }}
-            - "--node-name"
-            - {{ .Values.relay.nodeName | quote }}
-            - "--app-name"
-            - {{ .Values.relay.appName | quote }}
-            - "--app-uri"
-            - {{ .Values.relay.appUri | quote }}
+            - "--config"
+            - "/etc/pathwarden/relay.yaml"
           env:
             - name: PATHWARD_JOIN_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "pathwarden.secretName" . }}
                   key: join-token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -54,3 +53,7 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.relay.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden.fullname" . }}-relay-config

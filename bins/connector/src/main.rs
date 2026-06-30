@@ -17,31 +17,44 @@ use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+mod config;
+use config::{
+    load_connector_config, resolve_connector, ConnectorConfig, ConnectorOverrides, ResolvedConnector,
+};
+
 #[derive(Parser)]
 #[command(name = "connector", about = "pathwarden machine identity agent")]
 struct Cli {
-    #[arg(long, default_value = "127.0.0.1:443")]
-    proxy_addr: String,
+    /// Path to a YAML config file (the source of truth; CLI flags below override individual fields).
+    #[arg(long)]
+    config: Option<String>,
+    /// Proxy address (host:port). Overrides config `proxy_addr`.
+    #[arg(long)]
+    proxy_addr: Option<String>,
+    /// Join token (secret — never read from the config file).
     #[arg(long, env = "PATHWARD_JOIN_TOKEN")]
     token: String,
+    /// Bot identity to join as. Overrides config `bot_name`.
     #[arg(long)]
-    bot_name: String,
-    #[arg(long, default_value = "/var/run/pathwarden")]
-    dest_dir: String,
-    /// App to serve, as `name:role1,role2` (repeatable). Each gets an impersonated + app cert.
+    bot_name: Option<String>,
+    /// Directory to write credentials into. Overrides config `destination_dir`.
+    #[arg(long)]
+    dest_dir: Option<String>,
+    /// App to serve, as `name:role1,role2` (repeatable). Any given replace config `apps`.
     #[arg(long = "app")]
     apps: Vec<String>,
-    /// Renewal interval in seconds.
-    #[arg(long, default_value_t = 1800)]
-    renew_secs: u64,
+    /// Renewal interval in seconds. Overrides config `renew_secs`.
+    #[arg(long)]
+    renew_secs: Option<u64>,
     /// Local forward as `app=host:port` (repeatable). Binds a local plain-TCP listener and bridges
     /// each connection through the cluster (proxy-app) using that app's issued certificate, so a
     /// service in front of the connector reaches the relay-hosted resource with no TLS awareness.
+    /// Any given replace config `forwards`.
     #[arg(long = "forward")]
     forwards: Vec<String>,
-    /// SNI to present to the proxy on the forward path (must match its server cert).
-    #[arg(long, default_value = "localhost")]
-    proxy_sni: String,
+    /// SNI to present to the proxy on the forward path. Overrides config `proxy_sni`.
+    #[arg(long)]
+    proxy_sni: Option<String>,
     /// Run a single join+save then exit (for testing).
     #[arg(long, default_value_t = false)]
     once: bool,
@@ -66,25 +79,44 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let client = bootstrap(&cli.proxy_addr).await?;
-    let store = CredentialStore::new(&cli.dest_dir);
+
+    // Resolve effective settings: CLI flags override the config file, which overrides defaults.
+    let file = match &cli.config {
+        Some(p) => load_connector_config(p)?,
+        None => ConnectorConfig::default(),
+    };
+    let cfg = resolve_connector(
+        file,
+        ConnectorOverrides {
+            proxy_addr: cli.proxy_addr,
+            proxy_sni: cli.proxy_sni,
+            bot_name: cli.bot_name,
+            dest_dir: cli.dest_dir,
+            renew_secs: cli.renew_secs,
+            apps: cli.apps,
+            forwards: cli.forwards,
+        },
+    )?;
+
+    let client = bootstrap(&cfg.proxy_addr).await?;
+    let store = CredentialStore::new(&cfg.dest_dir);
     let token_hash = hex_sha256(&cli.token);
 
     let mut creds = match store.startup_action(&token_hash, SystemTime::now())? {
         StartupAction::Join => {
-            tracing::info!(bot = %cli.bot_name, "joining");
-            join(&client, &cli).await?
+            tracing::info!(bot = %cfg.bot_name, "joining");
+            join(&client, &cli.token, &cfg.bot_name).await?
         }
         StartupAction::Renew(existing) => {
-            tracing::info!(bot = %cli.bot_name, "renewing existing credentials");
+            tracing::info!(bot = %cfg.bot_name, "renewing existing credentials");
             renew(&client, &existing).await.unwrap_or(existing)
         }
     };
     store.save(&creds)?;
-    tracing::info!(dir = %cli.dest_dir, "credentials written");
+    tracing::info!(dir = %cfg.dest_dir, "credentials written");
 
     // Issue per-app impersonated + app certificates (multi-app output).
-    issue_app_credentials(&client, &creds, &cli).await;
+    issue_app_credentials(&client, &creds, &cfg).await;
 
     if cli.once {
         return Ok(());
@@ -101,9 +133,9 @@ async fn run() -> Result<()> {
 
     // Bring up any configured local-forward listeners. They reload the (renewing) app credentials
     // per connection, so they keep working across renewals without being restarted.
-    spawn_forwards(&cli, shutdown.clone());
+    spawn_forwards(&cfg, shutdown.clone());
 
-    let interval = Duration::from_secs(cli.renew_secs);
+    let interval = Duration::from_secs(cfg.renew_secs);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
@@ -118,28 +150,22 @@ async fn run() -> Result<()> {
                     tracing::info!("credentials renewed");
                 }
                 // Re-issue per-app certs after the bot cert renews (ordering matters).
-                issue_app_credentials(&client, &creds, &cli).await;
+                issue_app_credentials(&client, &creds, &cfg).await;
             }
             Err(e) => tracing::warn!("renewal failed: {e}"),
         }
     }
 }
 
-/// For each configured app, issue an impersonated cert (with the app's roles) then an app cert, and
+/// For each resolved app, issue an impersonated cert (with the app's roles) then an app cert, and
 /// write them under `<dest_dir>/<app>/`. In non-`once` mode a per-app failure is logged and skipped
-/// (resilient isolation) rather than aborting the whole connector.
-async fn issue_app_credentials(client: &Client, bot: &Credentials, cli: &Cli) {
-    for spec in &cli.apps {
-        let (app_name, roles) = match spec.split_once(':') {
-            Some((n, r)) => (
-                n.to_string(),
-                r.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
-            ),
-            None => (spec.clone(), Vec::new()),
-        };
-        match issue_one_app(client, bot, &app_name, &roles).await {
+/// (resilient isolation) rather than aborting the whole connector. App names were validated during
+/// config resolution, so they cannot escape `dest_dir`.
+async fn issue_app_credentials(client: &Client, bot: &Credentials, cfg: &ResolvedConnector) {
+    for (app_name, roles) in &cfg.apps {
+        match issue_one_app(client, bot, app_name, roles).await {
             Ok((cert, key)) => {
-                let dir = format!("{}/{app_name}", cli.dest_dir);
+                let dir = format!("{}/{app_name}", cfg.dest_dir);
                 if let Err(e) = write_app_creds(&dir, &cert, &key) {
                     tracing::error!(app = %app_name, "write app creds failed: {e}");
                 } else {
@@ -195,46 +221,16 @@ async fn issue_one_app(
     Ok((field(&app, "cert_pem")?, field(&app, "key_pem")?))
 }
 
-/// Parse an `app=host:port` forward spec.
-fn parse_forward(spec: &str) -> Result<(String, String)> {
-    match spec.split_once('=') {
-        Some((app, addr)) => {
-            let (app, addr) = (app.trim(), addr.trim());
-            if app.is_empty() || addr.is_empty() {
-                return Err(Error::bad_parameter(format!(
-                    "forward '{spec}' must be 'app=host:port'"
-                )));
-            }
-            // The app name is interpolated into a filesystem path (<dest>/<app>/tls-cert.pem) when
-            // loading credentials, so constrain it to a safe set (no '/', '..', etc.) — the same
-            // allowlist the RBAC crate applies to role names.
-            if !app.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                return Err(Error::bad_parameter(format!(
-                    "forward app '{app}' has invalid characters (allowed: A-Z a-z 0-9 - _)"
-                )));
-            }
-            Ok((app.to_string(), addr.to_string()))
-        }
-        None => Err(Error::bad_parameter(format!(
-            "forward '{spec}' must be 'app=host:port'"
-        ))),
-    }
-}
-
-/// Spawn a local-forward listener per `--forward` spec. A bad entry is logged and skipped so the
-/// remaining forwards still come up.
-fn spawn_forwards(cli: &Cli, shutdown: CancellationToken) {
-    for spec in &cli.forwards {
-        let (app, listen_addr) = match parse_forward(spec) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!("invalid --forward '{spec}': {e}");
-                continue;
-            }
-        };
-        let dest_dir = cli.dest_dir.clone();
-        let proxy_addr = cli.proxy_addr.clone();
-        let proxy_sni = cli.proxy_sni.clone();
+/// Spawn a local-forward listener per resolved forward. Forwards were parsed and validated during
+/// config resolution (`config::parse_forward` / `valid_app_name`), so each `(app, listen_addr)` is
+/// already safe here.
+fn spawn_forwards(cfg: &ResolvedConnector, shutdown: CancellationToken) {
+    for (app, listen_addr) in &cfg.forwards {
+        let app = app.clone();
+        let listen_addr = listen_addr.clone();
+        let dest_dir = cfg.dest_dir.clone();
+        let proxy_addr = cfg.proxy_addr.clone();
+        let proxy_sni = cfg.proxy_sni.clone();
         let sd = shutdown.clone();
         tokio::spawn(async move {
             if let Err(e) =
@@ -343,9 +339,9 @@ async fn bootstrap(proxy_addr: &str) -> Result<Client> {
     Ok(client)
 }
 
-async fn join(client: &Client, cli: &Cli) -> Result<Credentials> {
+async fn join(client: &Client, token: &str, bot_name: &str) -> Result<Credentials> {
     let body = serde_json::to_vec(&serde_json::json!({
-        "token": cli.token, "bot_name": cli.bot_name,
+        "token": token, "bot_name": bot_name,
     }))
     .map_err(|e| Error::internal(format!("join body: {e}")))?;
     let resp = client
@@ -404,25 +400,4 @@ fn field(v: &serde_json::Value, key: &str) -> Result<String> {
 fn hex_sha256(s: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
     hex::encode(digest.as_ref())
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_forward_valid_and_invalid() {
-        assert_eq!(
-            parse_forward("echo=0.0.0.0:9100").unwrap(),
-            ("echo".to_string(), "0.0.0.0:9100".to_string())
-        );
-        assert_eq!(parse_forward(" db = host:5432 ").unwrap().0, "db");
-        assert!(parse_forward("no-equals").is_err());
-        assert!(parse_forward("=host:9100").is_err());
-        assert!(parse_forward("app=").is_err());
-        // App names that could escape the credential directory are rejected.
-        assert!(parse_forward("../etc=host:9100").is_err());
-        assert!(parse_forward("a/b=host:9100").is_err());
-    }
 }

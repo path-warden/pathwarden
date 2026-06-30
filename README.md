@@ -194,16 +194,15 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `federation …` — trusted-cluster (root/leaf) operations (`token`, `ls`, `rm`, `join`, `trusted`, `untrust`).
 
 ### `relay` (app reverse-tunnel agent)
-- `--proxy-addr` (default `127.0.0.1:443`), `--proxy-sni` (default `localhost`; **must match the proxy cert hostname**).
-- `--token` (or `PATHWARD_JOIN_TOKEN`, required), `--node-name` (default `relay-1`).
-- `--app-name <name>` (required), `--app-uri <uri>` (required, e.g. `tcp://127.0.0.1:5432` or `http://127.0.0.1:8080`).
+- `--config <file.yaml>` — the source of truth for non-secret settings (`proxy_addr`, `proxy_sni`, `node_name`, `apps: [{name, uri, tcp_ports?}]`). See [`examples/config/relay.yaml`](examples/config/relay.yaml).
+- `--token` (or `PATHWARD_JOIN_TOKEN`, required) — the secret, never in the config file.
+- CLI overrides (take precedence over the file): `--proxy-addr`, `--proxy-sni`, `--node-name`, and `--app-name` + `--app-uri` (a single app).
 
 ### `connector` (machine-identity agent)
-- `--proxy-addr` (default `127.0.0.1:443`), `--token` (or `PATHWARD_JOIN_TOKEN`, required), `--bot-name <name>` (required).
-- `--dest-dir` (default `/var/run/pathwarden`) — where credentials are written.
-- `--app <name:role1,role2>` — repeatable; issues per-app impersonated→app certs into `<dest-dir>/<app>/`.
-- `--forward <app=host:port>` — repeatable; binds a local plain-TCP listener and bridges each connection through the cluster as a proxy-app client for `app` (the front service stays transport-agnostic). `--proxy-sni <host>` (default `localhost`) must match the proxy cert hostname.
-- `--renew-secs` (default `1800`), `--once` (join + write once, then exit).
+- `--config <file.yaml>` — the source of truth (`proxy_addr`, `proxy_sni`, `bot_name`, `destination_dir`, `renew_secs`, `apps: [{name, roles}]`, `forwards: [{app, port}]`). See [`examples/config/connector.yaml`](examples/config/connector.yaml).
+- `--token` (or `PATHWARD_JOIN_TOKEN`, required) — the secret, never in the config file.
+- CLI overrides: `--proxy-addr`, `--proxy-sni`, `--bot-name`, `--dest-dir`, `--renew-secs`, repeatable `--app <name:role1,role2>` and `--forward <app=host:port>` (any given replace the file's lists), and `--once` (join + write once, then exit).
+- A `--forward` binds a local plain-TCP listener and bridges each connection through the cluster as a proxy-app client for `app`, so a service in front of the connector stays transport-agnostic.
 
 ### `pathward-mock` (integration-test traffic service)
 - `respond --bind <host:port>… [--health <addr>] [--config <file.yaml>]` — echo every byte received (stands in for a service behind a relay).
@@ -244,6 +243,7 @@ crates/      deep library modules (errs, config, identity, mux, audit, backend[-
 services/    thin service wiring (auth, proxy, app, ssh, kube, supervisor, debug)
 bins/        executables (pathward-server, pathward, pathwardctl, relay, connector,
              pathward-mock)
+examples/    reference config files (examples/config/*.yaml) for each service
 specs/       the requirements / design / tasks spec for the Rust port
 test/        e2e.sh — full end-to-end test against the real binaries
 deploy/      container images + Helm chart + kind integration scripts (incl. the

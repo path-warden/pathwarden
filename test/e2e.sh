@@ -60,8 +60,16 @@ join=$( { printf '%b' "$req"; sleep 2; } \
 check "$join" "1" "join through single-port proxy issues a cert"
 
 echo "== relay joins and registers =="
-./target/debug/relay --proxy-addr "localhost:${PROXY##*:}" --proxy-sni localhost \
-    --token "$TOKEN" --node-name relay-e2e --app-name echo --app-uri tcp://127.0.0.1:39999 \
+# The relay reads non-secret settings from a YAML config file; the join token stays on --token.
+cat >"$WORK/relay.yaml" <<EOF
+proxy_addr: "localhost:${PROXY##*:}"
+proxy_sni: "localhost"
+node_name: "relay-e2e"
+apps:
+  - name: echo
+    uri: "tcp://127.0.0.1:39999"
+EOF
+./target/debug/relay --config "$WORK/relay.yaml" --token "$TOKEN" \
     >"$WORK/relay.log" 2>&1 &
 pids+=($!)
 sleep 4

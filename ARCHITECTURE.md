@@ -127,8 +127,8 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 | `pathward-server` | Control plane: wires backend→CA→AuthState→Ingress→RelayPool and runs Auth+Proxy+Debug under the supervisor. | [→](bins/pathward-server/DESIGN.md) |
 | `pathwardctl` | Admin CLI (lock, ca rotate, audit, pathway, federation, role) via an admin Bearer cert. | [→](bins/pathwardctl/DESIGN.md) |
 | `pathward` | End-user CLI (login/whoami/app/ssh/kube), stores creds in `~/.pathward/keys/<cluster>/`. | [→](bins/pathward/DESIGN.md) |
-| `relay` | Reverse-tunnel app agent: join, inventory heartbeat, run the tunnel + bridge. | [→](bins/relay/DESIGN.md) |
-| `connector` | Machine/workload identity agent: join/renew, per-app impersonate→app certs, optional local-forward (plain-TCP listener bridged through the cluster). | [→](bins/connector/DESIGN.md) |
+| `relay` | Reverse-tunnel app agent: join, inventory heartbeat, run the tunnel + bridge. Reads a YAML `--config` (token via env). | [→](bins/relay/DESIGN.md) |
+| `connector` | Machine/workload identity agent: join/renew, per-app impersonate→app certs, optional local-forward (plain-TCP listener bridged through the cluster). Reads a YAML `--config` (token via env). | [→](bins/connector/DESIGN.md) |
 | `pathward-mock` | Transport-agnostic plain-TCP mock (echo responder / sustained initiator) for integration-testing the full service→connector→cluster→relay→service path. | [→](bins/pathward-mock/DESIGN.md) |
 
 ---

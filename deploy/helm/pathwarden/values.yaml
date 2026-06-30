@@ -25,11 +25,18 @@ cluster:
 # ⚠  LOCAL TESTING ONLY: these defaults are well-known development credentials. NEVER deploy this
 #    chart unchanged to a shared or internet-reachable cluster — override joinToken and
 #    webAdminPassword. (NOTES.txt prints a warning while the default join token is in use.)
+# Each value is written to a single Secret (templates/secret.yaml) on install and PRESERVED on
+# upgrade: if a value is left empty here and the Secret already exists, its current value is reused
+# (so `helm upgrade` never rotates a secret); on a first install an empty value is generated (the
+# encryption key) or falls back to the dev default.
 secrets:
+  # Leave empty to reuse an existing Secret's join token, else falls back to "dev-token".
   joinToken: "dev-token"
-  # Empty => server uses an ephemeral encryption key (logs a warning). A stable value is REQUIRED to
-  # run with server.dev=false (a durable, federation-capable deployment).
+  # Empty => the chart generates a stable random CA encryption key, stores it in the Secret, and
+  # preserves it across upgrades (so sealed cluster state stays decryptable). Set explicitly to pin
+  # a known key. A stable key is REQUIRED to run with server.dev=false (durable / federation-capable).
   encryptionKey: ""
+  # Leave empty to reuse an existing Secret's password, else falls back to "admin-dev-password".
   webAdminPassword: "admin-dev-password"
 
 server:
