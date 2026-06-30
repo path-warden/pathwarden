@@ -1,0 +1,24 @@
+{{- if .Values.mock.initiator.enabled }}
+# Mock initiator configuration file (mounted, passed via `--config initiate`). Each values target is
+# a "name=host:port" string; it is split into the structured {name, addr} the mock config expects.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-mock-initiator-config
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mock-initiator
+data:
+  mock-initiator.yaml: |
+    targets:{{ if not .Values.mock.initiator.targets }} []{{ end }}
+    {{- range .Values.mock.initiator.targets }}
+    {{- $kv := splitn "=" 2 . }}
+      - name: {{ $kv._0 | quote }}
+        addr: {{ $kv._1 | quote }}
+    {{- end }}
+    interval_ms: {{ .Values.mock.initiator.intervalMs }}
+    payload: {{ .Values.mock.initiator.payload | quote }}
+    {{- if .Values.mock.initiator.healthPort }}
+    health_addr: {{ printf "0.0.0.0:%v" .Values.mock.initiator.healthPort | quote }}
+    {{- end }}
+{{- end }}

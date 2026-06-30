@@ -16,7 +16,9 @@ pw-app = { path = "../../services/app" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

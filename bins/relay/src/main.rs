@@ -8,7 +8,7 @@
 
 use clap::Parser;
 use pw_app::relay::run_relay;
-use pw_app::AppSpec;
+use pw_app::{AppSpec, TcpPort};
 use pw_authclient::Client;
 use pw_errs::{Error, Result};
 use std::collections::BTreeMap;
@@ -17,27 +17,33 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod config;
+use config::{load_relay_config, resolve_relay, RelayConfig, RelayOverrides};
+
 #[derive(Parser)]
 #[command(name = "relay", about = "pathwarden reverse-tunnel relay")]
 struct Cli {
-    /// Proxy address (host:port) — the single connection point.
-    #[arg(long, default_value = "127.0.0.1:443")]
-    proxy_addr: String,
-    /// SNI / hostname to present to the proxy (must match its server cert).
-    #[arg(long, default_value = "localhost")]
-    proxy_sni: String,
-    /// Join token.
+    /// Path to a YAML config file (the source of truth; CLI flags below override individual fields).
+    #[arg(long)]
+    config: Option<String>,
+    /// Proxy address (host:port) — the single connection point. Overrides config `proxy_addr`.
+    #[arg(long)]
+    proxy_addr: Option<String>,
+    /// SNI / hostname to present to the proxy (must match its server cert). Overrides `proxy_sni`.
+    #[arg(long)]
+    proxy_sni: Option<String>,
+    /// Join token (secret — never read from the config file).
     #[arg(long, env = "PATHWARD_JOIN_TOKEN")]
     token: String,
-    /// Node name to register as.
-    #[arg(long, default_value = "relay-1")]
-    node_name: String,
-    /// Application name to serve.
+    /// Node name to register as. Overrides config `node_name`.
     #[arg(long)]
-    app_name: String,
-    /// Upstream URI, e.g. tcp://127.0.0.1:8080.
+    node_name: Option<String>,
+    /// Single application name to serve (with --app-uri, replaces config `apps`).
     #[arg(long)]
-    app_uri: String,
+    app_name: Option<String>,
+    /// Upstream URI for --app-name, e.g. tcp://127.0.0.1:8080.
+    #[arg(long)]
+    app_uri: Option<String>,
 }
 
 #[tokio::main]
@@ -60,8 +66,24 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
 
+    // Resolve effective settings: CLI flags override the config file, which overrides defaults.
+    let file = match &cli.config {
+        Some(p) => load_relay_config(p)?,
+        None => RelayConfig::default(),
+    };
+    let cfg = resolve_relay(
+        file,
+        RelayOverrides {
+            proxy_addr: cli.proxy_addr,
+            proxy_sni: cli.proxy_sni,
+            node_name: cli.node_name,
+            app_name: cli.app_name,
+            app_uri: cli.app_uri,
+        },
+    )?;
+
     // Bootstrap: fetch the cluster CA, then join to obtain the relay certificate.
-    let client = Arc::new(Client::new(&cli.proxy_addr, None, None)?);
+    let client = Arc::new(Client::new(&cfg.proxy_addr, None, None)?);
     let ca_resp = client
         .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
         .await?
@@ -75,7 +97,7 @@ async fn run() -> Result<()> {
 
     let join_body = serde_json::to_vec(&serde_json::json!({
         "token": cli.token,
-        "node_name": cli.node_name,
+        "node_name": cfg.node_name,
     }))
     .map_err(|e| Error::internal(format!("join body: {e}")))?;
     let join_resp = client
@@ -93,31 +115,35 @@ async fn run() -> Result<()> {
     let key_pem = string_field(&join, "key_pem")?;
     let ca_cert_pem = string_field(&join, "ca_cert_pem")?;
 
-    tracing::info!(node = %cli.node_name, app = %cli.app_name, "relay joined; opening tunnel");
+    tracing::info!(node = %cfg.node_name, apps = cfg.apps.len(), "relay joined; opening tunnel");
 
     let mut apps = BTreeMap::new();
-    apps.insert(
-        cli.app_name.clone(),
-        AppSpec {
-            uri: cli.app_uri.clone(),
-            tcp_ports: Vec::new(),
-        },
-    );
+    for a in &cfg.apps {
+        apps.insert(
+            a.name.clone(),
+            AppSpec {
+                uri: a.uri.clone(),
+                // A relay config lists single ports; each maps to a single-port TcpPort.
+                tcp_ports: a
+                    .tcp_ports
+                    .iter()
+                    .map(|p| TcpPort { port: *p, end_port: 0 })
+                    .collect(),
+            },
+        );
+    }
 
     let shutdown = CancellationToken::new();
     spawn_signal_handler(shutdown.clone());
 
-    // Register the app in inventory and heartbeat at half the TTL.
-    spawn_heartbeat(
-        client.clone(),
-        cli.app_name.clone(),
-        cli.app_uri.clone(),
-        shutdown.clone(),
-    );
+    // Register every app in inventory and heartbeat at half the TTL.
+    let heartbeat_apps: Vec<(String, String)> =
+        cfg.apps.iter().map(|a| (a.name.clone(), a.uri.clone())).collect();
+    spawn_heartbeat(client.clone(), heartbeat_apps, shutdown.clone());
 
     run_relay(
-        cli.proxy_addr,
-        cli.proxy_sni,
+        cfg.proxy_addr,
+        cfg.proxy_sni,
         cert_pem,
         key_pem,
         vec![ca_cert_pem],
@@ -150,27 +176,33 @@ fn spawn_signal_handler(shutdown: CancellationToken) {
 
 const INVENTORY_TTL_SECS: u64 = 600;
 
-/// Register the app in inventory and re-register at half the TTL until shutdown.
-fn spawn_heartbeat(client: Arc<Client>, app_name: String, app_uri: String, shutdown: CancellationToken) {
+/// Register every app in inventory and re-register all of them at half the TTL until shutdown.
+fn spawn_heartbeat(
+    client: Arc<Client>,
+    apps: Vec<(String, String)>,
+    shutdown: CancellationToken,
+) {
     tokio::spawn(async move {
-        let path = format!("/auth/v1/resources/app/default/{app_name}");
-        let body = serde_json::to_vec(&serde_json::json!({
-            "addr": app_uri,
-            "ttl_secs": INVENTORY_TTL_SECS,
-        }))
-        .unwrap_or_default();
         loop {
-            match client
-                .do_with_headers(
-                    http::Method::PUT,
-                    &path,
-                    &body,
-                    &[("content-type", "application/json")],
-                )
-                .await
-            {
-                Ok(_) => tracing::debug!(app = %app_name, "inventory heartbeat"),
-                Err(e) => tracing::warn!("inventory heartbeat failed: {e}"),
+            for (app_name, app_uri) in &apps {
+                let path = format!("/auth/v1/resources/app/default/{app_name}");
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "addr": app_uri,
+                    "ttl_secs": INVENTORY_TTL_SECS,
+                }))
+                .unwrap_or_default();
+                match client
+                    .do_with_headers(
+                        http::Method::PUT,
+                        &path,
+                        &body,
+                        &[("content-type", "application/json")],
+                    )
+                    .await
+                {
+                    Ok(_) => tracing::debug!(app = %app_name, "inventory heartbeat"),
+                    Err(e) => tracing::warn!(app = %app_name, "inventory heartbeat failed: {e}"),
+                }
             }
             tokio::select! {
                 _ = shutdown.cancelled() => return,

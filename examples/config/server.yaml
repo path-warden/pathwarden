@@ -1,0 +1,44 @@
+# Example pathward-server (control plane) configuration — a pw_config::Root document.
+#
+# Run with:  pathward-server --config server.yaml
+#
+# Secrets are NEVER stored here. The CA encryption key and join token come from the environment:
+#   PATHWARD_ENCRYPTION_KEY, PATHWARD_JOIN_TOKEN, PATHWARD_WEB_ADMIN_PASSWORD
+#
+# Note: the loader also applies PATHWARD_<SECTION>_<KEY> environment overrides on top of this file.
+# Some operational toggles (join roles, RBAC enforcement, Pathways readiness, bootstrap-admin,
+# federation) are read directly from PATHWARD_* env at runtime and are not represented below; the
+# bundled Helm chart configures the server entirely through those environment variables.
+
+version: v1
+cluster_name: pathwarden
+
+auth:
+  listen_addr: "0.0.0.0:3025"
+
+proxy:
+  listen_addr: "0.0.0.0:443"
+  # Host part is the CA-issued proxy certificate identity; relays/connectors dial and SNI to it.
+  public_addr: "pathwarden.example.com:443"
+  # The proxy dials the in-process auth service; the server derives the real dial address from
+  # auth.listen_addr at runtime, so a loopback placeholder is fine here.
+  auth_addr: "127.0.0.1:3025"
+  # Serve the admin web console on the proxy ingress.
+  admin_ui_enabled: true
+
+debug:
+  listen_addr: "127.0.0.1:3434"
+
+# Optional Pathways orchestrator.
+# pathways:
+#   enabled: true
+#   default_backend: mock
+
+# Optional OIDC SSO connectors.
+# sso:
+#   connectors:
+#     - name: okta
+#       issuer: "https://example.okta.com"
+#       client_id: "..."
+#       client_secret: "..."   # prefer injecting via env override in production
+#       redirect_uri: "https://pathwarden.example.com/web/sso/oidc/okta/callback"

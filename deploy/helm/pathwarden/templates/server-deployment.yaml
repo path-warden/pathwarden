@@ -14,6 +14,9 @@ spec:
     metadata:
       labels:
         {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "server") | nindent 8 }}
+      annotations:
+        # Roll the pods when the mounted config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/server-configmap.yaml") . | sha256sum }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -32,26 +35,19 @@ spec:
         - name: pathward-server
           image: "{{ .Values.image.prefix }}/pathward-server:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Core networking/identity (cluster name + listen addresses + proxy public address) comes
+          # from the mounted config file. Secrets and operational toggles remain env below — the
+          # server reads those directly from the environment, and the config loader ignores PATHWARD_*
+          # variables that are not Root sections, so they do not conflict with --config.
+          args:
+            - "--config"
+            - "/etc/pathwarden/server.yaml"
           ports:
             - name: proxy
               containerPort: {{ .Values.server.proxyPort }}
             - name: debug
               containerPort: 3434
           env:
-            - name: PATHWARD_CLUSTER_NAME
-              value: {{ .Values.cluster.name | quote }}
-            # Bind all listeners on 0.0.0.0 so the proxy is reachable by other pods and the debug
-            # health endpoint is reachable by the kubelet probe (it defaults to loopback otherwise).
-            - name: PATHWARD_PROXY_LISTEN_ADDR
-              value: {{ printf "0.0.0.0:%v" .Values.server.proxyPort | quote }}
-            - name: PATHWARD_AUTH_LISTEN_ADDR
-              value: "0.0.0.0:3025"
-            - name: PATHWARD_DEBUG_LISTEN_ADDR
-              value: "0.0.0.0:3434"
-            # Public address — its host is the CA-issued proxy cert identity and must match the host
-            # relay/connector dial and the relay SNI (all derived from pathwarden.proxyHost).
-            - name: PATHWARD_PROXY_PUBLIC_ADDR
-              value: {{ include "pathwarden.proxyHostPort" . | quote }}
             - name: PATHWARD_JOIN_ROLES
               value: {{ .Values.cluster.joinRoles | quote }}
             {{- if .Values.cluster.impersonateRoles }}
@@ -142,10 +138,12 @@ spec:
             capabilities:
               drop:
                 - ALL
-          {{- if or (not .Values.server.dev) .Values.roleSetup.enabled }}
-          # The root filesystem is read-only; the durable SQLite store and the bootstrap admin cert
-          # each need a writable mount.
+          # The config file is always mounted read-only. The root filesystem is read-only, so the
+          # durable SQLite store and the bootstrap admin cert each need their own writable mount.
           volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
             {{- if not .Values.server.dev }}
             - name: data
               mountPath: {{ .Values.server.dataDir | quote }}
@@ -154,11 +152,12 @@ spec:
             - name: admin-creds
               mountPath: /admin
             {{- end }}
-          {{- end }}
           resources:
             {{- toYaml .Values.server.resources | nindent 12 }}
-      {{- if or (not .Values.server.dev) .Values.roleSetup.enabled }}
       volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden.fullname" . }}-server-config
         {{- if not .Values.server.dev }}
         # emptyDir is sufficient for integration testing (persists for the pod's lifetime). Use a
         # PersistentVolumeClaim for state that must survive pod rescheduling.
@@ -170,4 +169,3 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "pathwarden.fullname" . }}-admin-creds
         {{- end }}
-      {{- end }}

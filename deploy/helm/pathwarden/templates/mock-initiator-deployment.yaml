@@ -18,6 +18,9 @@ spec:
     metadata:
       labels:
         {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "mock-initiator") | nindent 8 }}
+      annotations:
+        # Roll the pods when the mounted config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/mock-initiator-configmap.yaml") . | sha256sum }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -31,23 +34,17 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "initiate"
-            {{- range .Values.mock.initiator.targets }}
-            - "--target"
-            - {{ . | quote }}
-            {{- end }}
-            - "--interval-ms"
-            - {{ .Values.mock.initiator.intervalMs | quote }}
-            - "--payload"
-            - {{ .Values.mock.initiator.payload | quote }}
-            {{- if .Values.mock.initiator.healthPort }}
-            - "--health"
-            - {{ printf "0.0.0.0:%v" .Values.mock.initiator.healthPort | quote }}
-            {{- end }}
+            - "--config"
+            - "/etc/pathwarden/mock-initiator.yaml"
           {{- if .Values.mock.initiator.healthPort }}
           ports:
             - name: health
               containerPort: {{ .Values.mock.initiator.healthPort }}
           {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -56,4 +53,8 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.mock.initiator.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden.fullname" . }}-mock-initiator-config
 {{- end }}

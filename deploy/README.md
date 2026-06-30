@@ -76,14 +76,25 @@ default and exist for the integration harness (`scripts/mock-e2e.sh`).
 
 ## Configuration
 
-Everything is configured through Helm values (`helm/pathwarden/values.yaml`). The most useful knobs:
+Every daemon reads its settings from a **YAML config file**: the chart renders a ConfigMap per
+component (`server`, `relay`, `connector`, `mock-responder`, `mock-initiator`) from the Helm values,
+mounts it read-only at `/etc/pathwarden`, and passes `--config /etc/pathwarden/<svc>.yaml`. A
+`checksum/config` pod annotation rolls the workload when its config changes. **Secrets never go in a
+ConfigMap** — the join token (and, for the server, the encryption key and web-admin password) stay in
+the Kubernetes Secret and are injected via env (`PATHWARD_*`). For `pathward-server` the config file
+carries the core networking/identity (`pw_config::Root`); secrets and operational toggles remain env,
+which the config loader ignores when they are not `Root` fields, so they coexist with `--config`. See
+[`examples/config/`](../examples/config/) for reference files for every service.
+
+Everything is parameterized through Helm values (`helm/pathwarden/values.yaml`). The most useful
+knobs:
 
 | Value | Default | Purpose |
 |---|---|---|
 | `image.prefix` / `image.tag` | `pathwarden` / `dev` | image references (must match what was built/loaded) |
-| `secrets.joinToken` | `dev-token` | shared join token (server validates; relay/connector use) |
-| `secrets.encryptionKey` | `""` | empty → ephemeral key (warning); set to stabilize encryption |
-| `secrets.webAdminPassword` | `admin-dev-password` | local web-admin login password |
+| `secrets.joinToken` | `dev-token` | shared join token (server validates; relay/connector use); empty → reuse existing Secret's value |
+| `secrets.encryptionKey` | `""` | empty → a stable random CA key is **generated** into the Secret on first install and **preserved on upgrade**; set explicitly to pin a key |
+| `secrets.webAdminPassword` | `admin-dev-password` | local web-admin login password; empty → reuse existing Secret's value |
 | `cluster.joinRoles` | `node,app,proxy,bot,pathway-user` | roles granted to joiners |
 | `cluster.impersonateRoles` | `""` | roles a bot on the dev token may impersonate (`PATHWARD_JOIN_IMPERSONATE_ROLES`); set e.g. `app` so a connector can mint app certs / forward |
 | `server.proxyPort` | `8443` | non-privileged proxy port (nonroot cannot bind <1024) |

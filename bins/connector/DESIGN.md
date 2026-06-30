@@ -16,19 +16,33 @@ connector's local port and reaches the relay-hosted resource with no TLS awarene
 of its own (the connector owns the authenticated tunnel).
 
 ## CLI / Configuration
-Built with `clap` (derive). `Cli`:
+The connector's non-secret settings come from a **YAML config file** (`--config <path>`, the source
+of truth); CLI flags override individual fields, and built-in defaults fill the rest (precedence:
+**flag > file > default**). The join token is a secret and is **never** read from the file — it
+always comes from `--token` / `PATHWARD_JOIN_TOKEN` (a Kubernetes Secret, not the mounted ConfigMap).
 
-| Flag / Env | Default | Meaning |
-| --- | --- | --- |
-| `--proxy-addr <host:port>` | `127.0.0.1:443` | Proxy address (single connection point) |
-| `--token <t>` (env `PATHWARD_JOIN_TOKEN`) | (required) | Join token |
-| `--bot-name <n>` | (required) | Bot identity to join as |
-| `--dest-dir <path>` | `/var/run/pathwarden` | Directory to write credentials into |
-| `--app <name:role1,role2>` | (none; repeatable) | App to serve; each gets an impersonated + app cert. May be repeated |
-| `--renew-secs <n>` | `1800` | Renewal interval in seconds |
-| `--forward <app=host:port>` | (none; repeatable) | Bind a local plain-TCP listener and bridge each connection through the cluster as a proxy-app client for `app`. May be repeated |
-| `--proxy-sni <host>` | `localhost` | SNI presented to the proxy on the forward path (must match its server cert) |
-| `--once` | `false` | Run a single join+save (and one app issuance) then exit (testing) |
+Config file schema (`config.rs`, `ConnectorConfig`, `#[serde(deny_unknown_fields)]`):
+
+```yaml
+proxy_addr:      "pathwarden.example.com:443"   # default 127.0.0.1:443
+proxy_sni:       "pathwarden.example.com"       # default localhost (forward-path SNI)
+bot_name:        "bot-1"                         # required
+destination_dir: "/var/run/pathwarden"          # default /var/run/pathwarden
+renew_secs:      1800                            # default 1800
+apps:                                            # impersonate roles → issue an app cert per entry
+  - name: grafana
+    roles: [app]
+forwards:                                        # bind 0.0.0.0:<port>, bridge through the cluster
+  - app: grafana
+    port: 9100
+```
+
+`Cli` (clap derive): `--config <path>`, `--token` (env `PATHWARD_JOIN_TOKEN`, required), `--once`
+(single join+save then exit, for testing), and optional overrides `--proxy-addr` / `--proxy-sni` /
+`--bot-name` / `--dest-dir` / `--renew-secs`, plus repeatable `--app name:role1,role2` and
+`--forward app=host:port` (any given **replace** the file's `apps` / `forwards` respectively). App
+and forward names are validated `[A-Za-z0-9_-]` (path-traversal defense — they index credential
+directories). See [`examples/config/connector.yaml`](../../examples/config/connector.yaml).
 
 `RUST_LOG` controls the tracing filter (default `info`).
 
@@ -36,6 +50,12 @@ Built with `clap` (derive). `Cli`:
 `main()` initializes tracing and runs `run().await`, mapping to an `ExitCode`.
 
 `run()`:
+0. **Resolve config.** `load_connector_config(--config)` (or an empty
+   `ConnectorConfig`), then `resolve_connector(file, overrides)` applies CLI
+   overrides + defaults into a `ResolvedConnector { proxy_addr, proxy_sni, bot_name,
+   dest_dir, renew_secs, apps: [(name, roles)], forwards: [(app, listen_addr)] }`.
+   `bot_name` is required; app/forward names are validated `[A-Za-z0-9_-]` here, so
+   downstream code can trust they cannot escape `dest_dir`.
 1. **Bootstrap.** `bootstrap(proxy_addr)` builds a `pw_authclient::Client`,
    fetches `GET /auth/v1/ca/certs`, and pins the first CA PEM via `set_ca`.
 2. **Credential store + startup decision.** `CredentialStore::new(dest_dir)`.
@@ -47,17 +67,17 @@ Built with `clap` (derive). `Cli`:
    - `StartupAction::Renew(existing)` → `renew(client, existing)`, falling back to
      the existing creds if renewal fails.
 3. **Save** the resulting `Credentials` to the dest dir.
-4. **Per-app issuance.** `issue_app_credentials` (see below) for every `--app`.
+4. **Per-app issuance.** `issue_app_credentials` (see below) for every resolved app.
 5. **Once mode.** If `--once`, return now.
 6. **Forward listeners.** `spawn_forwards` brings up one local-forward listener per
-   `--forward` (after the SIGINT handler installs the `CancellationToken`).
-7. **Renewal loop.** Loop: sleep `--renew-secs` (or exit on cancel), `renew`, save,
+   resolved forward (after the SIGINT handler installs the `CancellationToken`).
+7. **Renewal loop.** Loop: sleep `renew_secs` (or exit on cancel), `renew`, save,
    and re-issue per-app certs. Save/renew failures are logged, not fatal.
 
-**Forward mode** (`spawn_forwards` → `run_forward_listener`): for each
-`--forward app=host:port`, `parse_forward` splits on `=` and validates `app`
-against `[A-Za-z0-9_-]` (it is interpolated into the credential path, so this is
-a path-traversal defense — `../etc` / `a/b` are rejected). `run_forward_listener`
+**Forward mode** (`spawn_forwards` → `run_forward_listener`): the forwards were
+already parsed and validated during config resolution (`config::parse_forward` /
+`valid_app_name` — the app name is interpolated into the credential path, so
+`../etc` / `a/b` are rejected as a path-traversal defense). `run_forward_listener`
 binds the local address and, per accepted connection, spawns a task that:
 1. `read_app_creds(dest_dir, app)` reads the cluster CA (`<dest>/tls-ca-cert.pem`)
    and the app's `<dest>/<app>/tls-cert.pem` + `tls-key.pem` **per connection**, so
@@ -76,8 +96,8 @@ up; a per-connection failure is logged and the connection dropped.
 current cert and `POST /auth/v1/issue/tls` with `{"renew": true}`, returning new
 cert/key while carrying forward the existing `ca_cert_pem` and `token_hash`.
 
-**Per-app issuance** (`issue_app_credentials` → `issue_one_app`): for each
-`--app` spec, splits `name:roles` on `:` and `roles` on `,`. Then a two-step
+**Per-app issuance** (`issue_app_credentials` → `issue_one_app`): for each resolved
+`(name, roles)` app (parsed/validated during config resolution), a two-step
 flow:
 1. **Impersonate** — `POST /auth/v1/issue/tls/impersonate` with `{"roles": […]}`
    using the bot cert as bearer, yielding an impersonated cert.
@@ -121,18 +141,21 @@ required JSON string; `hex_sha256` hashes the token to a hex digest via `ring`.
 Internal: `pw-errs`, `pw-authclient` (`Client`), `pw-connector`
 (`CredentialStore`, `Credentials`, `StartupAction`, and the `forward` module —
 `proxy_app_client_config`/`bridge`), `pw-ca` (`pem_to_der`).
-External: `clap` (derive + env), `tokio`, `tokio-util` (CancellationToken),
-`serde_json`, `http`, `ring` (SHA-256), `hex`, `base64`, `tracing`,
-`tracing-subscriber`.
+External: `clap` (derive + env), `serde` + `serde_yaml` (config file), `tokio`,
+`tokio-util` (CancellationToken), `serde_json`, `http`, `ring` (SHA-256), `hex`,
+`base64`, `tracing`, `tracing-subscriber`.
 
 ## Testing
-The credential-store logic (Join vs. Renew, save/load, expiry) is covered by
-`pw-connector`'s unit tests, and the proxy-app client config / ALPN by
-`pw-connector::forward`'s tests. The binary's own `parse_forward` is unit-tested
-(valid specs, missing `=`, empty parts, and path-traversal rejection for `../etc`
-and `a/b`). The binary is otherwise smoke-tested via the e2e harness using `--once`
-for a deterministic single join+save+app-issuance pass; forward mode is exercised
-live by `deploy/scripts/mock-e2e.sh` (a mock initiator drives traffic through a
-connector forward to a relay-hosted mock responder). The auth API paths (`/join`,
+`config.rs` unit tests cover the schema (parse, unknown-field rejection),
+`resolve_connector` (defaults, file-forward `0.0.0.0:<port>` synthesis,
+flag-overrides-file, `bot_name` required, invalid-app-name rejection), and the
+`parse_forward` / `parse_app_spec` validators (including the path-traversal
+rejection of `../etc` and `a/b`). The credential-store logic (Join vs. Renew,
+save/load, expiry) is covered by `pw-connector`'s unit tests, and the proxy-app
+client config / ALPN by `pw-connector::forward`'s tests. The binary is otherwise
+smoke-tested via the e2e harness using `--once` for a deterministic single
+join+save+app-issuance pass; forward mode is exercised live by
+`deploy/scripts/mock-e2e.sh` (a mock initiator drives traffic through a connector
+forward to a relay-hosted mock responder). The auth API paths (`/join`,
 `/issue/tls`, `/issue/tls/impersonate`, `/issue/tls/app`) are validated by the Auth
 Service tests.
