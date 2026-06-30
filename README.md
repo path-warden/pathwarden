@@ -191,10 +191,15 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `audit [--kind <k>] [--limit <n>]` — read the audit log (default limit 50).
 - `role create <name> --allow <resource[,resource]:action[,action]>…` / `role ls` / `role rm <name>` — manage editable RBAC roles (the same roles the admin console edits).
 - `pathway list` / `pathway delete <id>` — administer Pathways across all owners.
-- `federation …` — trusted-cluster (root/leaf) operations (`token`, `ls`, `rm`, `join`, `trusted`, `untrust`).
+- `federation …` — trusted-cluster (root/leaf) operations (`token`, `ls`, `rm`, `join`, `trusted`, `untrust`). `token` prints the join token plus the leaf-join coordinates (cluster name, root + tunnel address).
+- `relay create --node-name <n> --role <r,…> --app <name=uri> [--ttl-secs <n>]` / `relay ls` — provision a relay: stores it in the cluster, mints a single-use, expiring join token, and prints the generated relay YAML + token (the same operation the admin console's **Add Relay** performs).
+
+### Admin web console (`/web`)
+- The control plane serves a SvelteKit admin console on the proxy ingress (`https://<proxy>/web/`). Its **Resources** area shows a summary (counts of Relays, Connectors, Pathways, Remote clusters) and a page per type, with guided creation flows: **Add Relay** (mints a single-use join token + generates the relay YAML, shown once), **Add Pathway**, and a **Remote clusters** flow that assembles a full leaf-join config (Helm values + `pathwardctl federation join`).
+- Every console action the CLI also exposes runs the **same internal code** (`crates/adminops`), so the two interfaces never drift in behavior, validation, or audit. Secrets are returned once and never written into any generated YAML/ConfigMap.
 
 ### `relay` (app reverse-tunnel agent)
-- `--config <file.yaml>` — the source of truth for non-secret settings (`proxy_addr`, `proxy_sni`, `node_name`, `apps: [{name, uri, tcp_ports?}]`). See [`examples/config/relay.yaml`](examples/config/relay.yaml).
+- `--config <file.yaml>` — the source of truth for non-secret settings (`proxy_addr`, `proxy_sni`, `node_name`, `apps: [{name, uri, tcp_ports?}]`). See [`examples/config/relay.yaml`](examples/config/relay.yaml). The config and a join token can also be generated for you by `pathwardctl relay create` or the admin console's Add Relay.
 - `--token` (or `PATHWARD_JOIN_TOKEN`, required) — the secret, never in the config file.
 - CLI overrides (take precedence over the file): `--proxy-addr`, `--proxy-sni`, `--node-name`, and `--app-name` + `--app-uri` (a single app).
 
@@ -203,6 +208,7 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `--token` (or `PATHWARD_JOIN_TOKEN`, required) — the secret, never in the config file.
 - CLI overrides: `--proxy-addr`, `--proxy-sni`, `--bot-name`, `--dest-dir`, `--renew-secs`, repeatable `--app <name:role1,role2>` and `--forward <app=host:port>` (any given replace the file's lists), and `--once` (join + write once, then exit).
 - A `--forward` binds a local plain-TCP listener and bridges each connection through the cluster as a proxy-app client for `app`, so a service in front of the connector stays transport-agnostic.
+- On each `renew_secs` interval the connector **re-joins** (refreshing its server-side record so the admin console shows accurate online/last-seen state), falling back to a plain credential renewal if a re-join momentarily fails — forwarding is never interrupted while the bot holds valid roles.
 
 ### `pathward-mock` (integration-test traffic service)
 - `respond --bind <host:port>… [--health <addr>] [--config <file.yaml>]` — echo every byte received (stands in for a service behind a relay).
@@ -238,9 +244,10 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) §6 for the full trust model.
 
 ```
 crates/      deep library modules (errs, config, identity, mux, audit, backend[-*],
-             ca, authclient, connector, rbac, join, locks, inventory, session,
-             websession, webauthn, sso, scim, tunnel)
-services/    thin service wiring (auth, proxy, app, ssh, kube, supervisor, debug)
+             ca, authclient, connector, rbac, join, adminops, locks, inventory,
+             session, websession, webauthn, sso, scim, tunnel)
+services/    thin service wiring (auth, proxy, app, ssh, kube, supervisor, debug,
+             webadmin — the admin console API + embedded SvelteKit SPA)
 bins/        executables (pathward-server, pathward, pathwardctl, relay, connector,
              pathward-mock)
 examples/    reference config files (examples/config/*.yaml) for each service

@@ -82,6 +82,10 @@ pub struct AuthState {
     /// Whether the CA is durable. Federation requires it; trust establishment is refused when false
     /// (Requirement 2.8, 14.3).
     pub persistent_ca: bool,
+    /// The proxy's public address (`host:port`) and SNI, baked into generated relay YAML
+    /// (specs/resources-console; Requirement 4). Mirrors the values the orchestrator injects.
+    pub proxy_public_addr: String,
+    pub proxy_sni: String,
 }
 
 /// Build the auth API router.
@@ -133,6 +137,9 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/locks/:target", delete(handlers::delete_lock))
         .route("/auth/v1/roles", post(handlers::create_role).get(handlers::list_roles))
         .route("/auth/v1/roles/:name", delete(handlers::delete_role))
+        // Relay provisioning (the CLI door; shares adminops::relays with the web console).
+        .route("/auth/v1/relays", post(handlers::provision_relay))
+        .route("/auth/v1/relays/defs", get(handlers::list_relay_defs))
         .route("/auth/v1/ca/rotate", post(handlers::rotate_ca))
         .route("/auth/v1/audit", get(handlers::search_audit))
         .route(
@@ -300,6 +307,8 @@ mod tests {
             trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
             persistent_ca,
+            proxy_public_addr: "proxy:443".into(),
+            proxy_sni: "proxy".into(),
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -412,6 +421,8 @@ mod tests {
             trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
             persistent_ca: true,
+            proxy_public_addr: "proxy:443".into(),
+            proxy_sni: "proxy".into(),
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks,
@@ -571,6 +582,8 @@ mod tests {
             trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
             persistent_ca: true,
+            proxy_public_addr: "proxy:443".into(),
+            proxy_sni: "proxy".into(),
             validator: Arc::new(TokenValidator::new(vec![], backend.clone())),
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -1497,6 +1510,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let resp: FederationTokenResp = serde_json::from_slice(&body).unwrap();
         assert!(!resp.token.is_empty());
+        // Enriched leaf-join coordinates accompany the token (Requirement 5.3).
+        assert_eq!(resp.cluster_name, "test");
+        assert_eq!(resp.root_addr, "proxy:443");
+        assert_eq!(resp.tunnel_addr, "proxy:443");
     }
 
     #[tokio::test]
@@ -1636,6 +1653,60 @@ mod tests {
             .uri("/auth/v1/federation/remote_clusters")
             .header("authorization", &user)
             .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn provision_relay_cli_door_mints_token_and_yaml() {
+        use pw_join::Validator;
+        let (state, ca) = build();
+        let admin = bearer(&ca, "admin", vec!["admin".into()], false, None).await;
+        let body = serde_json::json!({
+            "node_name": "relay-1",
+            "roles": ["node", "app", "proxy"],
+            "apps": [{ "name": "echo", "uri": "tcp://127.0.0.1:9000" }],
+            "ttl_secs": 3600
+        });
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/relays")
+            .header("authorization", &admin)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let (status, bytes) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = v["token"].as_str().unwrap();
+        let yaml = v["yaml"].as_str().unwrap();
+        assert!(!token.is_empty());
+        assert!(yaml.contains("relay-1"));
+        assert!(yaml.contains("tcp://127.0.0.1:9000"));
+        assert!(!yaml.contains(token), "token must never appear in the YAML");
+
+        // The minted token is accepted at join (dynamic validator over the same backend).
+        let validator =
+            pw_join::TokenValidator::new(Vec::new(), state.backend.clone()).with_dynamic(true);
+        let granted = validator
+            .validate(pw_join::JoinCtx {
+                token: token.to_string(),
+                node_name: Some("relay-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(granted.roles, vec!["node", "app", "proxy"]);
+
+        // Non-admin is rejected.
+        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/relays")
+            .header("authorization", &user)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let (status, _) = send(&state, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);

@@ -236,10 +236,36 @@ pub struct FederationTokenReq {
     pub ttl_secs: u64,
 }
 
-/// The minted token, returned exactly once.
+/// The minted token, returned exactly once, with the non-secret leaf-join coordinates so either
+/// front door (CLI/web) can assemble a complete leaf config (specs/resources-console; Requirement 5).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FederationTokenResp {
     pub token: String,
+    /// This root cluster's name → the leaf's `federation.name` target.
+    pub cluster_name: String,
+    /// Root proxy/auth address (host:port) for the leaf handshake + CA fetch.
+    pub root_addr: String,
+    /// Root tunnel address the leaf dials (usually the proxy address).
+    pub tunnel_addr: String,
+}
+
+/// Admin request to provision a relay (the CLI door for `adminops::relays::provision_relay`).
+#[derive(Debug, Deserialize)]
+pub struct RelayProvisionReq {
+    pub node_name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub apps: Vec<pw_adminops::relays::AppEntryDto>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+/// The provisioned relay's one-time join token and generated YAML (token never in the YAML). Same
+/// shape as the web console's response so the two doors are identical (Requirement 9).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RelayProvisionResp {
+    pub token: String,
+    pub yaml: String,
 }
 
 /// Leaf-admin request to establish trust with a root (the leaf side of the handshake).

@@ -9,9 +9,26 @@
 	import DataTable from '$lib/components/data-table.svelte';
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
+	import * as Dialog from '$lib/components/ui/dialog/index.js';
 
 	let rows = $state<Pathway[]>([]);
 	let error = $state('');
+
+	// create dialog
+	let createOpen = $state(false);
+	let cBackend = $state('');
+	let cImage = $state('');
+	let cVcpus = $state(1);
+	let cMem = $state(512);
+	let cNetwork = $state('in_memory');
+	let cUnrestricted = $state(false);
+	let cTtl = $state(3600);
+	let cRoles = $state('');
+	let cErr = $state('');
+
+	const networkOptions = ['in_memory', 'tap', 'vsock', 'user_mode'];
 
 	async function load() {
 		try {
@@ -23,6 +40,44 @@
 		}
 	}
 	onMount(load);
+
+	function openCreate() {
+		cBackend = '';
+		cImage = '';
+		cVcpus = 1;
+		cMem = 512;
+		cNetwork = 'in_memory';
+		cUnrestricted = false;
+		cTtl = 3600;
+		cRoles = '';
+		cErr = '';
+		createOpen = true;
+	}
+
+	async function create() {
+		const roles = cRoles
+			.split(',')
+			.map((r) => r.trim())
+			.filter(Boolean);
+		try {
+			await api.post('/pathways', {
+				backend: cBackend.trim(),
+				image: cImage.trim() || undefined,
+				vcpus: cVcpus,
+				mem_mib: cMem,
+				network: cNetwork,
+				unrestricted_egress: cUnrestricted,
+				ttl_secs: cTtl,
+				roles
+			});
+			toast.success('Pathway created');
+			createOpen = false;
+			await load();
+		} catch (e) {
+			if (e instanceof AuthError) return handleAuthError(e);
+			cErr = (e as Error).message;
+		}
+	}
 
 	async function terminate(p: Pathway) {
 		if (!confirm(`Terminate pathway ${p.id}?`)) return;
@@ -39,10 +94,27 @@
 	const columns: ColumnDef<Pathway>[] = [
 		{ accessorKey: 'id', header: 'ID' },
 		{ accessorKey: 'owner', header: 'Owner' },
-		{ id: 'backend', header: 'Backend', accessorFn: (p) => p.backend + (p.host_id ? ` @ ${p.host_id}` : '') },
-		{ accessorKey: 'status', header: 'Status', cell: ({ row }) => renderSnippet(statusCell, row.original.status) },
-		{ accessorKey: 'expires_at_unix', header: 'Expires', cell: ({ row }) => tsfmt(row.original.expires_at_unix) },
-		{ id: 'actions', header: '', enableSorting: false, cell: ({ row }) => renderSnippet(actionsCell, row.original) }
+		{
+			id: 'backend',
+			header: 'Backend',
+			accessorFn: (p) => p.backend + (p.host_id ? ` @ ${p.host_id}` : '')
+		},
+		{
+			accessorKey: 'status',
+			header: 'Status',
+			cell: ({ row }) => renderSnippet(statusCell, row.original.status)
+		},
+		{
+			accessorKey: 'expires_at_unix',
+			header: 'Expires',
+			cell: ({ row }) => tsfmt(row.original.expires_at_unix)
+		},
+		{
+			id: 'actions',
+			header: '',
+			enableSorting: false,
+			cell: ({ row }) => renderSnippet(actionsCell, row.original)
+		}
 	];
 </script>
 
@@ -54,6 +126,64 @@
 	<Button variant="destructive" size="sm" onclick={() => terminate(p)}>Terminate</Button>
 {/snippet}
 
-<h1 class="mb-4 text-2xl font-semibold">Pathways</h1>
+<div class="mb-4 flex items-center justify-between">
+	<h1 class="text-2xl font-semibold">Pathways</h1>
+	<Button onclick={openCreate}>+ Add Pathway</Button>
+</div>
 {#if error}<p class="mb-4 text-sm text-destructive">Error: {error}</p>{/if}
 <DataTable data={rows} {columns} emptyMessage="No pathways." />
+
+<Dialog.Root bind:open={createOpen}>
+	<Dialog.Content class="max-w-lg">
+		<Dialog.Header><Dialog.Title>Add pathway</Dialog.Title></Dialog.Header>
+		<div class="space-y-3">
+			{#if cErr}<p class="text-sm text-destructive">{cErr}</p>{/if}
+			<div class="space-y-1.5">
+				<Label for="pb">Backend (blank = cluster default)</Label>
+				<Input id="pb" bind:value={cBackend} placeholder="mock" />
+			</div>
+			<div class="space-y-1.5">
+				<Label for="pi">Image (OCI ref; blank = scratch)</Label>
+				<Input id="pi" bind:value={cImage} />
+			</div>
+			<div class="flex gap-2">
+				<div class="flex-1 space-y-1.5">
+					<Label for="pv">vCPUs</Label>
+					<Input id="pv" type="number" bind:value={cVcpus} />
+				</div>
+				<div class="flex-1 space-y-1.5">
+					<Label for="pm">Memory (MiB)</Label>
+					<Input id="pm" type="number" bind:value={cMem} />
+				</div>
+			</div>
+			<div class="space-y-1.5">
+				<Label for="pn">Network</Label>
+				<select
+					id="pn"
+					bind:value={cNetwork}
+					class="border-input bg-background flex h-9 w-full rounded-md border px-3 py-1 text-sm"
+				>
+					{#each networkOptions as n (n)}
+						<option value={n}>{n}</option>
+					{/each}
+				</select>
+			</div>
+			<label class="flex items-center gap-2 text-sm">
+				<input type="checkbox" bind:checked={cUnrestricted} />
+				Unrestricted egress
+			</label>
+			<div class="space-y-1.5">
+				<Label for="pt">TTL (seconds)</Label>
+				<Input id="pt" type="number" bind:value={cTtl} />
+			</div>
+			<div class="space-y-1.5">
+				<Label for="pr">Roles (comma-separated)</Label>
+				<Input id="pr" bind:value={cRoles} />
+			</div>
+		</div>
+		<Dialog.Footer>
+			<Button variant="outline" onclick={() => (createOpen = false)}>Cancel</Button>
+			<Button onclick={create}>Create</Button>
+		</Dialog.Footer>
+	</Dialog.Content>
+</Dialog.Root>

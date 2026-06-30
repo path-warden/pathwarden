@@ -361,3 +361,22 @@ without leaking the secret, `login_redirect` builds the authorization URL, and `
 single-use and rejects unknown/replayed state. `src/assets.rs` tests assert `index.html` is embedded,
 the SPA serves at `/web/admin`, an unknown client route falls back to `index.html`, and a JS asset is
 served with the right content type.
+
+## Resources console & unified command cores (specs/resources-console)
+
+The console groups infrastructure under a single **Resources** sidebar item: a summary page
+(`GET /admin/v1/resources/summary` — counts of relays, connector agents, pathways, remote clusters)
+plus four children — Relays, Connectors (connector *agents* / bots, `GET /admin/v1/connector_agents`),
+Pathways, and Remote/Trusted clusters. The summary's relay count and the Relays page both reflect
+**direct-cluster relays only** (`ClusterNode` kind); pathway tunnels are represented on the Pathways
+page (status) and leaf tunnels on the Remote clusters page (tunnel online state), so the counts agree.
+Creation flows: **Add Relay** (`POST /admin/v1/relays`) mints a
+single-use, expiring node-join token and returns a generated relay YAML (token shown once, never in
+the YAML); **Add Pathway** (`POST /admin/v1/pathways`) shapes a friendly form into the orchestrator's
+`CreateReq`; the **Remote clusters** mint flow returns the enriched `{token, cluster_name, root_addr,
+tunnel_addr}` so the UI assembles a full leaf-join config (Helm values + `pathwardctl federation join`).
+
+Every operation that is also exposed by the CLI (roles, locks, audit, federation, relay provisioning)
+delegates to `pw-adminops` so the two doors share one implementation; the handlers here keep only
+authn/CSRF and DTO projection (e.g. the relay/remote-cluster `online` flag and `RoleDto`). Secrets are
+never placed in a ConfigMap or in any generated YAML.

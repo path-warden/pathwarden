@@ -11,9 +11,10 @@ use axum::{Extension, Json};
 use pw_audit::{events, AuditEvent};
 use pw_config::ConfigPatch;
 use pw_errs::Error;
-use pw_locks::Lock;
+use pw_identity::CertIdentity;
 use pw_metrics::{HostUtil, MetricsSnapshot};
-use pw_pathways::ComputeStatus;
+use pw_pathways::{ComputeStatus, EgressPolicy, ImageSource, NetworkMode, PathwaySpec};
+use pw_pathways_svc::CreateReq;
 use pw_rbac::Role;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -196,10 +197,14 @@ pub struct RelayDto {
 }
 
 pub async fn relays(State(state): State<Arc<AdminState>>) -> Json<Vec<RelayDto>> {
+    // Only direct-cluster relays are shown here. Pathway tunnels are represented on the Pathways
+    // page (pathway status) and leaf-cluster tunnels on the Remote clusters page (tunnel online
+    // state), so this list and the Resources summary count agree (Requirement 1.7).
     let out = state
         .relays
         .list()
         .into_iter()
+        .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
         .map(|r| RelayDto {
             id: r.id,
             kind: match r.kind {
@@ -217,6 +222,148 @@ pub async fn hosts(
     State(state): State<Arc<AdminState>>,
 ) -> Json<Vec<pw_pathways_remote::HostInfo>> {
     Json(state.hosts.list().await)
+}
+
+// --- relay provisioning + Resources summary / connector agents --------------------------------
+
+#[derive(Deserialize)]
+pub struct CreateRelayReq {
+    pub node_name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub apps: Vec<pw_adminops::relays::AppEntryDto>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Serialize)]
+pub struct CreateRelayResp {
+    /// One-time join token — shown once, never persisted in plaintext, never in the YAML.
+    pub token: String,
+    /// Generated relay config YAML (carries no token).
+    pub yaml: String,
+}
+
+/// `POST /admin/v1/relays` — provision a relay (Requirement 4): delegates entirely to the shared
+/// `adminops::relays::provision_relay` core (the same logic the CLI door calls), then audits.
+pub async fn create_relay(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<CreateRelayReq>,
+) -> AdminResult<Json<CreateRelayResp>> {
+    let proxy = pw_adminops::relays::ProxyParams {
+        proxy_addr: state.proxy_public_addr.clone(),
+        proxy_sni: state.proxy_sni.clone(),
+    };
+    // The shared core audits (relay.created + relay.token_minted) with the `actor` field, identical
+    // to the CLI door.
+    let out = pw_adminops::relays::provision_relay(
+        &state.backend,
+        &state.audit,
+        &caller.identity.username,
+        pw_adminops::relays::ProvisionRelayReq {
+            node_name: req.node_name,
+            roles: req.roles,
+            apps: req.apps,
+            ttl_secs: req.ttl_secs,
+        },
+        &proxy,
+    )
+    .await?;
+    Ok(Json(CreateRelayResp {
+        token: out.token,
+        yaml: out.yaml,
+    }))
+}
+
+/// `GET /admin/v1/relays/defs` — the stored relay definitions (created-but-maybe-not-connected).
+pub async fn list_relay_defs(
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<pw_adminops::relays::RelayDef>>> {
+    Ok(Json(pw_adminops::relays::list_relay_defs(&state.backend).await?))
+}
+
+#[derive(Serialize)]
+pub struct ResourceSummary {
+    pub relays: usize,
+    pub connectors: usize,
+    pub pathways: usize,
+    pub remote_clusters: usize,
+}
+
+/// `GET /admin/v1/resources/summary` — counts for the Resources landing page (Requirement 1.2). Each
+/// count reflects live cluster state: cluster-node relays + connector-agent records + orchestrator
+/// pathways + remote (leaf) clusters.
+pub async fn resources_summary(
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<ResourceSummary>> {
+    let relays = state
+        .relays
+        .list()
+        .into_iter()
+        .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
+        .count();
+    let connectors = state
+        .backend
+        .get_range("/bots/", "/bots0", 0)
+        .await?
+        .len();
+    let pathways = match &state.pathways {
+        Some(orch) => orch.list_all().await?.len(),
+        None => 0,
+    };
+    let remote_clusters = trust_store(&state).list_remote().await?.len();
+    Ok(Json(ResourceSummary {
+        relays,
+        connectors,
+        pathways,
+        remote_clusters,
+    }))
+}
+
+#[derive(Serialize)]
+pub struct ConnectorAgentDto {
+    pub name: String,
+    pub impersonate_roles: Vec<String>,
+    pub last_join_unix: u64,
+    /// Best-effort liveness: connectors do not register a named tunnel, so this is derived from
+    /// last-join freshness, not an authoritative signal (see DESIGN). `last_join_unix` is the truth.
+    pub online: bool,
+}
+
+/// Deserialize-only mirror of the auth service's `BotRecord` (avoids a crate dependency on pw-auth).
+#[derive(Deserialize)]
+struct BotRecordView {
+    name: String,
+    #[serde(default)]
+    permitted_roles: Vec<String>,
+    last_join_time: SystemTime,
+}
+
+/// Window within which a connector agent's last join is treated as "online". Connectors re-join on
+/// each renewal interval (default 1800s), so a running agent refreshes `last_join_time` well inside
+/// this window; an agent silent for longer is shown offline.
+const CONNECTOR_ONLINE_WINDOW_SECS: u64 = 3600;
+
+/// `GET /admin/v1/connector_agents` — connector agents (bots) known to the cluster (Requirement 3).
+pub async fn connector_agents(
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<ConnectorAgentDto>>> {
+    let items = state.backend.get_range("/bots/", "/bots0", 0).await?;
+    let now = unix(SystemTime::now());
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let rec: BotRecordView = serde_json::from_slice(&it.value)
+            .map_err(|e| AdminError(Error::internal(format!("decode bot {}: {e}", it.key))))?;
+        let last = unix(rec.last_join_time);
+        out.push(ConnectorAgentDto {
+            name: rec.name,
+            impersonate_roles: rec.permitted_roles,
+            last_join_unix: last,
+            online: now.saturating_sub(last) < CONNECTOR_ONLINE_WINDOW_SECS,
+        });
+    }
+    Ok(Json(out))
 }
 
 // --- trusted clusters (federation) -----------------------------------------------------------
@@ -241,7 +388,14 @@ pub struct TrustedClusterDto {
 
 #[derive(Serialize)]
 pub struct FederationTokenDto {
+    /// One-time join token.
     pub token: String,
+    /// This root cluster's name → the leaf's `federation.name` target.
+    pub cluster_name: String,
+    /// Root proxy/auth address (host:port) for the leaf handshake + CA fetch.
+    pub root_addr: String,
+    /// Root tunnel address the leaf dials for its reverse tunnel (usually the proxy address).
+    pub tunnel_addr: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -249,8 +403,6 @@ pub struct MintTokenReq {
     #[serde(default)]
     pub ttl_secs: u64,
 }
-
-const DEFAULT_FED_TOKEN_TTL_SECS: u64 = 3600;
 
 fn trust_store(state: &AdminState) -> pw_federation::TrustStore {
     pw_federation::TrustStore::new(state.backend.clone())
@@ -261,7 +413,7 @@ fn trust_store(state: &AdminState) -> pw_federation::TrustStore {
 pub async fn federation_remote_clusters(
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<Vec<RemoteClusterDto>>> {
-    let remotes = trust_store(&state).list_remote().await?;
+    let remotes = pw_adminops::federation::list_remote(&trust_store(&state)).await?;
     let out = remotes
         .into_iter()
         .map(|rc| RemoteClusterDto {
@@ -279,7 +431,7 @@ pub async fn federation_remote_clusters(
 pub async fn federation_trusted_clusters(
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<Vec<TrustedClusterDto>>> {
-    let trusted = trust_store(&state).list_trusted().await?;
+    let trusted = pw_adminops::federation::list_trusted(&trust_store(&state)).await?;
     let out = trusted
         .into_iter()
         .map(|tc| TrustedClusterDto {
@@ -300,29 +452,24 @@ pub async fn federation_mint_token(
     Extension(caller): Extension<Caller>,
     body: Option<Json<MintTokenReq>>,
 ) -> AdminResult<Json<FederationTokenDto>> {
-    if !state.persistent_ca {
-        return Err(AdminError(Error::bad_parameter(
-            "trusted clusters require a persistent CA (start without --dev and with a stable \
-             PATHWARD_ENCRYPTION_KEY)",
-        )));
-    }
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let ttl = if req.ttl_secs == 0 {
-        DEFAULT_FED_TOKEN_TTL_SECS
-    } else {
-        req.ttl_secs
-    };
-    let token = random_token()?;
-    pw_federation::FederationTokens::new(state.backend.clone())
-        .mint(&token, Some(SystemTime::now() + std::time::Duration::from_secs(ttl)))
-        .await?;
-    audit(
-        &state,
-        AuditEvent::new(events::FEDERATION_TOKEN_CREATED),
+    // Shared core (persistent-CA gate, TTL default, mint, audit) — identical to the CLI door.
+    let fed = Arc::new(pw_federation::FederationTokens::new(state.backend.clone()));
+    let token = pw_adminops::federation::mint_token(
+        &fed,
+        &state.audit,
         &caller.identity.username,
+        state.persistent_ca,
+        req.ttl_secs,
     )
-    .await;
-    Ok(Json(FederationTokenDto { token }))
+    .await?;
+    // Interface-specific projection: enrich with this root's non-secret leaf-join coordinates.
+    Ok(Json(FederationTokenDto {
+        token,
+        cluster_name: state.cluster.clone(),
+        root_addr: state.proxy_public_addr.clone(),
+        tunnel_addr: state.proxy_public_addr.clone(),
+    }))
 }
 
 /// `DELETE /admin/v1/federation/remote_clusters/:name` — revoke a leaf (Requirement 7.2).
@@ -332,13 +479,13 @@ pub async fn federation_delete_remote(
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
     validate_scim_name(&name)?;
-    trust_store(&state).delete_remote(&name).await?;
-    audit(
-        &state,
-        AuditEvent::new(events::FEDERATION_REMOTE_DELETED).with("leaf", &name),
+    pw_adminops::federation::delete_remote(
+        &trust_store(&state),
+        &state.audit,
         &caller.identity.username,
+        &name,
     )
-    .await;
+    .await?;
     Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
 }
 
@@ -349,24 +496,14 @@ pub async fn federation_delete_trusted(
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
     validate_scim_name(&name)?;
-    trust_store(&state).delete_trusted(&name).await?;
-    audit(
-        &state,
-        AuditEvent::new(events::FEDERATION_TRUSTED_DELETED).with("root", &name),
+    pw_adminops::federation::delete_trusted(
+        &trust_store(&state),
+        &state.audit,
         &caller.identity.username,
+        &name,
     )
-    .await;
+    .await?;
     Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
-}
-
-/// Generate a random 256-bit token as hex.
-fn random_token() -> Result<String, AdminError> {
-    use ring::rand::{SecureRandom, SystemRandom};
-    let mut buf = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut buf)
-        .map_err(|_| AdminError(Error::internal("rng failure")))?;
-    Ok(hex::encode(buf))
 }
 
 // --- pathways --------------------------------------------------------------------------------
@@ -422,6 +559,132 @@ pub async fn get_pathway(
     Ok(Json(pathway_dto(p)))
 }
 
+const DEFAULT_PATHWAY_TTL_SECS: u64 = 3600;
+const DEFAULT_PATHWAY_VCPUS: u32 = 1;
+const DEFAULT_PATHWAY_MEM_MIB: u32 = 512;
+
+/// A console-friendly pathway create request: minimal fields, with backend defaults filled in by
+/// [`build_create_req`]. The CLI door (`POST /auth/v1/pathways`) takes a full `CreateReq`; this
+/// adapter shapes a friendlier form into the same `CreateReq` the orchestrator consumes.
+#[derive(Deserialize)]
+pub struct CreatePathwayReq {
+    /// Empty → the orchestrator's configured default backend.
+    #[serde(default)]
+    pub backend: String,
+    /// OCI image reference; empty → `scratch`.
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub vcpus: u32,
+    #[serde(default)]
+    pub mem_mib: u32,
+    #[serde(default)]
+    pub disk_mib: u32,
+    /// `in_memory` | `tap` | `vsock` | `user_mode`; empty → `in_memory`.
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub egress_allowed: Vec<String>,
+    #[serde(default)]
+    pub unrestricted_egress: bool,
+    #[serde(default)]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Roles to delegate into the pathway (must be within the caller's delegatable set).
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+fn parse_network(s: &str) -> AdminResult<NetworkMode> {
+    match s {
+        "in_memory" => Ok(NetworkMode::InMemory),
+        "tap" => Ok(NetworkMode::Tap),
+        "vsock" => Ok(NetworkMode::Vsock),
+        "user_mode" => Ok(NetworkMode::UserMode),
+        other => Err(AdminError(Error::bad_parameter(format!(
+            "unknown network mode '{other}'"
+        )))),
+    }
+}
+
+/// Shape a [`CreatePathwayReq`] into the orchestrator's [`CreateReq`], applying defaults.
+fn build_create_req(req: CreatePathwayReq) -> AdminResult<CreateReq> {
+    let network = match req.network.as_deref() {
+        None | Some("") => NetworkMode::InMemory,
+        Some(s) => parse_network(s)?,
+    };
+    let image = ImageSource::Oci(match req.image {
+        Some(i) if !i.is_empty() => i,
+        _ => "scratch".to_string(),
+    });
+    let egress = if req.unrestricted_egress {
+        EgressPolicy::unrestricted()
+    } else {
+        EgressPolicy::restricted(req.egress_allowed)
+    };
+    let spec = PathwaySpec {
+        backend: req.backend,
+        image,
+        vcpus: if req.vcpus == 0 {
+            DEFAULT_PATHWAY_VCPUS
+        } else {
+            req.vcpus
+        },
+        mem_mib: if req.mem_mib == 0 {
+            DEFAULT_PATHWAY_MEM_MIB
+        } else {
+            req.mem_mib
+        },
+        disk_mib: req.disk_mib,
+        network,
+        egress,
+        labels: req.labels,
+        ttl_secs: if req.ttl_secs == 0 {
+            DEFAULT_PATHWAY_TTL_SECS
+        } else {
+            req.ttl_secs
+        },
+        identity: None,
+    };
+    Ok(CreateReq {
+        spec,
+        roles: req.roles,
+    })
+}
+
+/// `POST /admin/v1/pathways` — create a pathway (Requirement 6). Synthesizes a `CertIdentity` from the
+/// admin caller and delegates to the orchestrator's `create` (the same operation the CLI door uses).
+pub async fn create_pathway(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<CreatePathwayReq>,
+) -> AdminResult<Json<PathwayDto>> {
+    let orch = state
+        .pathways
+        .as_ref()
+        .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+    let create_req = build_create_req(req)?;
+    let owner = CertIdentity {
+        identity: caller.identity.clone(),
+        cluster: state.cluster.clone(),
+        renewable: false,
+        bot_name: None,
+        pinned_ip: None,
+        route_to_app: None,
+        route_to_cluster: None,
+        not_after: SystemTime::now() + std::time::Duration::from_secs(3600),
+    };
+    let pathway = orch.create(&owner, create_req).await?;
+    audit(
+        &state,
+        AuditEvent::new("pathway.created").with("pathway", &pathway.id),
+        &caller.identity.username,
+    )
+    .await;
+    Ok(Json(pathway_dto(pathway)))
+}
+
 pub async fn terminate_pathway(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
@@ -474,7 +737,7 @@ fn role_dto(sr: pw_rbac::StoredRole) -> RoleDto {
 }
 
 pub async fn list_roles(State(state): State<Arc<AdminState>>) -> AdminResult<Json<Vec<RoleDto>>> {
-    let roles = state.roles.list().await?;
+    let roles = pw_adminops::roles::list(&state.roles).await?;
     Ok(Json(roles.into_iter().map(role_dto).collect()))
 }
 
@@ -493,21 +756,8 @@ pub async fn create_role(
     Extension(caller): Extension<Caller>,
     Json(role): Json<Role>,
 ) -> AdminResult<Json<Value>> {
-    // Reject a duplicate name up front (409); the store also rejects shadowing immutable roles.
-    if state.roles.get(&role.name).await?.is_some() {
-        return Err(AdminError(Error::already_exists(format!(
-            "role '{}' already exists",
-            role.name
-        ))));
-    }
     let name = role.name.clone();
-    state.roles.put(role).await?;
-    audit(
-        &state,
-        AuditEvent::new("role.created").with("role", &name),
-        &caller.identity.username,
-    )
-    .await;
+    pw_adminops::roles::create(&state.roles, &state.audit, &caller.identity.username, role).await?;
     Ok(Json(serde_json::json!({ "status": "created", "name": name })))
 }
 
@@ -543,13 +793,7 @@ pub async fn delete_role(
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state.roles.delete(&name).await?;
-    audit(
-        &state,
-        AuditEvent::new("role.deleted").with("role", &name),
-        &caller.identity.username,
-    )
-    .await;
+    pw_adminops::roles::delete(&state.roles, &state.audit, &caller.identity.username, &name).await?;
     Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
 }
 
@@ -905,8 +1149,9 @@ pub async fn audit_search(
     State(state): State<Arc<AdminState>>,
     Query(q): Query<AuditQuery>,
 ) -> AdminResult<Json<Vec<AuditEvent>>> {
-    let limit = q.limit.unwrap_or(100);
-    Ok(Json(state.audit.search(q.kind, limit).await?))
+    Ok(Json(
+        pw_adminops::audit_ops::search(&state.audit, q.kind, q.limit).await?,
+    ))
 }
 
 // --- locks -----------------------------------------------------------------------------------
@@ -919,7 +1164,7 @@ pub struct LockDto {
 }
 
 pub async fn list_locks(State(state): State<Arc<AdminState>>) -> AdminResult<Json<Vec<LockDto>>> {
-    let locks = state.locks.list().await?;
+    let locks = pw_adminops::locks::list(&state.locks).await?;
     Ok(Json(
         locks
             .into_iter()
@@ -937,6 +1182,10 @@ pub struct LockReq {
     pub target: String,
     #[serde(default)]
     pub reason: String,
+    /// Lock lifetime in seconds; `0`/absent means no expiry. Converged with the CLI door, which has
+    /// always supported a TTL (Requirement 9.5).
+    #[serde(default)]
+    pub ttl_secs: u64,
 }
 
 pub async fn create_lock(
@@ -944,23 +1193,15 @@ pub async fn create_lock(
     Extension(caller): Extension<Caller>,
     Json(req): Json<LockReq>,
 ) -> AdminResult<Json<Value>> {
-    if req.target.trim().is_empty() {
-        return Err(AdminError(Error::bad_parameter("lock target is required")));
-    }
-    state
-        .locks
-        .create(Lock {
-            target: req.target.clone(),
-            reason: req.reason.clone(),
-            expires_at: None,
-        })
-        .await?;
-    audit(
-        &state,
-        AuditEvent::new(events::LOCK_CREATED).with("target", &req.target),
+    pw_adminops::locks::create(
+        &state.locks,
+        &state.audit,
         &caller.identity.username,
+        &req.target,
+        &req.reason,
+        req.ttl_secs,
     )
-    .await;
+    .await?;
     Ok(Json(serde_json::json!({ "status": "locked", "target": req.target })))
 }
 
@@ -969,12 +1210,80 @@ pub async fn delete_lock(
     Extension(caller): Extension<Caller>,
     Path(target): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state.locks.delete(&target).await?;
-    audit(
-        &state,
-        AuditEvent::new(events::LOCK_DELETED).with("target", &target),
-        &caller.identity.username,
-    )
-    .await;
+    pw_adminops::locks::delete(&state.locks, &state.audit, &caller.identity.username, &target)
+        .await?;
     Ok(Json(serde_json::json!({ "status": "unlocked", "target": target })))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pathway_req_tests {
+    use super::*;
+
+    fn minimal() -> CreatePathwayReq {
+        CreatePathwayReq {
+            backend: String::new(),
+            image: None,
+            vcpus: 0,
+            mem_mib: 0,
+            disk_mib: 0,
+            network: None,
+            egress_allowed: Vec::new(),
+            unrestricted_egress: false,
+            ttl_secs: 0,
+            labels: Default::default(),
+            roles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_create_req_applies_defaults() {
+        let req = build_create_req(minimal()).unwrap();
+        assert_eq!(req.spec.backend, ""); // left empty → orchestrator fills its default
+        assert_eq!(req.spec.network, NetworkMode::InMemory);
+        assert_eq!(req.spec.vcpus, DEFAULT_PATHWAY_VCPUS);
+        assert_eq!(req.spec.mem_mib, DEFAULT_PATHWAY_MEM_MIB);
+        assert_eq!(req.spec.ttl_secs, DEFAULT_PATHWAY_TTL_SECS);
+        assert_eq!(req.spec.image, ImageSource::Oci("scratch".into()));
+        // Default egress is restricted with no allow-list.
+        assert!(matches!(
+            req.spec.egress.mode,
+            pw_pathways::EgressMode::Restricted
+        ));
+    }
+
+    #[test]
+    fn build_create_req_honors_explicit_values() {
+        let mut r = minimal();
+        r.backend = "mock".into();
+        r.image = Some("alpine".into());
+        r.vcpus = 2;
+        r.mem_mib = 1024;
+        r.network = Some("tap".into());
+        r.unrestricted_egress = true;
+        r.ttl_secs = 600;
+        r.roles = vec!["pathway-user".into()];
+        let req = build_create_req(r).unwrap();
+        assert_eq!(req.spec.backend, "mock");
+        assert_eq!(req.spec.image, ImageSource::Oci("alpine".into()));
+        assert_eq!(req.spec.vcpus, 2);
+        assert_eq!(req.spec.mem_mib, 1024);
+        assert_eq!(req.spec.network, NetworkMode::Tap);
+        assert!(matches!(
+            req.spec.egress.mode,
+            pw_pathways::EgressMode::Unrestricted
+        ));
+        assert_eq!(req.spec.ttl_secs, 600);
+        assert_eq!(req.roles, vec!["pathway-user"]);
+    }
+
+    #[test]
+    fn build_create_req_rejects_unknown_network() {
+        let mut r = minimal();
+        r.network = Some("quantum".into());
+        assert!(matches!(
+            build_create_req(r),
+            Err(AdminError(Error::BadParameter(_)))
+        ));
+    }
 }

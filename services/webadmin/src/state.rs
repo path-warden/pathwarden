@@ -51,4 +51,8 @@ pub struct AdminState {
     /// Whether the CA is durable; trusted-cluster token minting is refused when false
     /// (specs/trusted-clusters; Requirement 14.3).
     pub persistent_ca: bool,
+    /// The proxy's public address (`host:port`) and SNI, baked into generated relay YAML and the
+    /// federation leaf-join config (specs/resources-console; Requirement 4, 5).
+    pub proxy_public_addr: String,
+    pub proxy_sni: String,
 }

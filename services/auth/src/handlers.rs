@@ -728,25 +728,18 @@ pub async fn create_lock(
     headers: HeaderMap,
     Json(req): Json<LockReq>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
-    let expires_at = if req.ttl_secs == 0 {
-        None
-    } else {
-        Some(SystemTime::now() + Duration::from_secs(req.ttl_secs))
-    };
-    let lock = pw_locks::Lock {
-        target: req.target.clone(),
-        reason: req.reason,
-        expires_at,
-    };
-    state.locks.create(lock).await?;
+    let admin = require_admin(&state, &headers).await?;
     // NOTE: when the websession Manager is wired into AuthState, also revoke_all(req.target) here so
     // active browser sessions die synchronously (Requirement 5.6).
-    emit(
-        &state,
-        AuditEvent::new(events::LOCK_CREATED).with("target", &req.target),
+    pw_adminops::locks::create(
+        &state.locks,
+        &state.audit,
+        &admin.identity.username,
+        &req.target,
+        &req.reason,
+        req.ttl_secs,
     )
-    .await;
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -755,13 +748,8 @@ pub async fn delete_lock(
     headers: HeaderMap,
     Path(target): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
-    state.locks.delete(&target).await?;
-    emit(
-        &state,
-        AuditEvent::new(events::LOCK_DELETED).with("target", &target),
-    )
-    .await;
+    let admin = require_admin(&state, &headers).await?;
+    pw_adminops::locks::delete(&state.locks, &state.audit, &admin.identity.username, &target).await?;
     Ok(StatusCode::OK)
 }
 
@@ -773,21 +761,7 @@ pub async fn create_role(
     Json(role): Json<pw_rbac::Role>,
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
-    if state.roles.get(&role.name).await?.is_some() {
-        return Err(ApiError(Error::already_exists(format!(
-            "role '{}' already exists",
-            role.name
-        ))));
-    }
-    let name = role.name.clone();
-    state.roles.put(role).await?;
-    emit(
-        &state,
-        AuditEvent::new("role.created")
-            .with("role", &name)
-            .with("admin", &admin.identity.username),
-    )
-    .await;
+    pw_adminops::roles::create(&state.roles, &state.audit, &admin.identity.username, role).await?;
     Ok(StatusCode::CREATED)
 }
 
@@ -797,7 +771,7 @@ pub async fn list_roles(
     headers: HeaderMap,
 ) -> Result<Json<Vec<pw_rbac::Role>>, ApiError> {
     require_admin(&state, &headers).await?;
-    let roles = state.roles.list().await?;
+    let roles = pw_adminops::roles::list(&state.roles).await?;
     Ok(Json(roles.into_iter().map(|sr| sr.role).collect()))
 }
 
@@ -809,15 +783,53 @@ pub async fn delete_role(
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
-    state.roles.delete(&name).await?;
-    emit(
-        &state,
-        AuditEvent::new("role.deleted")
-            .with("role", &name)
-            .with("admin", &admin.identity.username),
-    )
-    .await;
+    pw_adminops::roles::delete(&state.roles, &state.audit, &admin.identity.username, &name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /auth/v1/relays` — provision a relay (the CLI door). Identical logic to the web console's
+/// `POST /admin/v1/relays`: both delegate to the shared `adminops::relays::provision_relay` core
+/// (Requirement 4, 9). Admin only.
+pub async fn provision_relay(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<RelayProvisionReq>,
+) -> ApiResult<RelayProvisionResp> {
+    let admin = require_admin(&state, &headers).await?;
+    let proxy = pw_adminops::relays::ProxyParams {
+        proxy_addr: state.proxy_public_addr.clone(),
+        proxy_sni: state.proxy_sni.clone(),
+    };
+    // Shared core audits (relay.created + relay.token_minted) with the `actor` field, identical to
+    // the web console door.
+    let out = pw_adminops::relays::provision_relay(
+        &state.backend,
+        &state.audit,
+        &admin.identity.username,
+        pw_adminops::relays::ProvisionRelayReq {
+            node_name: req.node_name,
+            roles: req.roles,
+            apps: req.apps,
+            ttl_secs: req.ttl_secs,
+        },
+        &proxy,
+    )
+    .await?;
+    Ok(Json(RelayProvisionResp {
+        token: out.token,
+        yaml: out.yaml,
+    }))
+}
+
+/// `GET /auth/v1/relays/defs` — list stored relay definitions (admin only).
+pub async fn list_relay_defs(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<pw_adminops::relays::RelayDef>> {
+    require_admin(&state, &headers).await?;
+    Ok(Json(
+        pw_adminops::relays::list_relay_defs(&state.backend).await?,
+    ))
 }
 
 pub async fn rotate_ca(
@@ -851,54 +863,36 @@ pub async fn search_audit(
     axum::extract::Query(query): axum::extract::Query<AuditQuery>,
 ) -> ApiResult<Vec<pw_audit::AuditEvent>> {
     require_admin(&state, &headers).await?;
-    let events = state
-        .audit
-        .search(query.kind, query.limit.unwrap_or(100))
-        .await?;
+    let events = pw_adminops::audit_ops::search(&state.audit, query.kind, query.limit).await?;
     Ok(Json(events))
 }
 
 // --- trusted clusters (federation) -----------------------------------------------------------
 
-const DEFAULT_FED_TOKEN_TTL_SECS: u64 = 3600;
-
-/// Generate a random 256-bit token secret as hex.
-fn random_token() -> Result<String, ApiError> {
-    use ring::rand::{SecureRandom, SystemRandom};
-    let mut buf = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut buf)
-        .map_err(|_| ApiError(Error::internal("rng failure")))?;
-    Ok(hex::encode(buf))
-}
-
 /// `POST /auth/v1/federation/tokens` — admin mints a single-use trusted-cluster join token,
 /// returned exactly once (Requirement 1.1). Refused when the CA is not persistent (Requirement 14.3).
+/// Shares the `adminops::federation::mint_token` core with the web console.
 pub async fn federation_mint_token(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,
     body: Option<Json<FederationTokenReq>>,
 ) -> ApiResult<FederationTokenResp> {
-    require_admin(&state, &headers).await?;
-    if !state.persistent_ca {
-        return Err(ApiError(Error::bad_parameter(
-            "trusted clusters require a persistent CA: start without --dev and with a stable \
-             PATHWARD_ENCRYPTION_KEY",
-        )));
-    }
+    let admin = require_admin(&state, &headers).await?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let ttl = if req.ttl_secs == 0 {
-        DEFAULT_FED_TOKEN_TTL_SECS
-    } else {
-        req.ttl_secs
-    };
-    let token = random_token()?;
-    state
-        .fed_tokens
-        .mint(&token, Some(SystemTime::now() + Duration::from_secs(ttl)))
-        .await?;
-    emit(&state, AuditEvent::new(events::FEDERATION_TOKEN_CREATED)).await;
-    Ok(Json(FederationTokenResp { token }))
+    let token = pw_adminops::federation::mint_token(
+        &state.fed_tokens,
+        &state.audit,
+        &admin.identity.username,
+        state.persistent_ca,
+        req.ttl_secs,
+    )
+    .await?;
+    Ok(Json(FederationTokenResp {
+        token,
+        cluster_name: state.cluster.clone(),
+        root_addr: state.proxy_public_addr.clone(),
+        tunnel_addr: state.proxy_public_addr.clone(),
+    }))
 }
 
 /// `POST /auth/v1/federation/join` — a leaf joins this root. The token is taken from the
@@ -1010,7 +1004,7 @@ pub async fn issue_tls_cluster(
     let ttl = req_ttl(req.ttl_secs, state.caps.app_cert);
     let route_to_app = match req.app.as_ref() {
         Some(app) => {
-            let session_id = random_token()?;
+            let session_id = pw_adminops::random_token()?;
             Some(RouteToApp {
                 name: app.clone(),
                 session_id: session_id[..16.min(session_id.len())].to_string(),
@@ -1175,13 +1169,9 @@ pub async fn delete_trusted_cluster(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
-    state.trust.delete_trusted(&name).await?;
-    emit(
-        &state,
-        AuditEvent::new(events::FEDERATION_TRUSTED_DELETED).with("root", &name),
-    )
-    .await;
+    let admin = require_admin(&state, &headers).await?;
+    pw_adminops::federation::delete_trusted(&state.trust, &state.audit, &admin.identity.username, &name)
+        .await?;
     Ok(StatusCode::OK)
 }
 
@@ -1191,13 +1181,9 @@ pub async fn delete_remote_cluster(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
-    state.trust.delete_remote(&name).await?;
-    emit(
-        &state,
-        AuditEvent::new(events::FEDERATION_REMOTE_DELETED).with("leaf", &name),
-    )
-    .await;
+    let admin = require_admin(&state, &headers).await?;
+    pw_adminops::federation::delete_remote(&state.trust, &state.audit, &admin.identity.username, &name)
+        .await?;
     Ok(StatusCode::OK)
 }
 

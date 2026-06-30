@@ -72,6 +72,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 | `pw-identity` | Canonical `Identity`↔X.509 encoding; custom OIDs under `1.3.9999.1.*`; `extract_client_cert` reads identity from the cert only, never the body. | [→](crates/identity/DESIGN.md) |
 | `pw-mux` | ALPN constants + `Route` + `route_for` (fail-closed, zero-dependency) — the single-port demux key. | [→](crates/mux/DESIGN.md) |
 | `pw-audit` | Bounded ring-buffer audit `Log` (`emit`/`search`) with an observable `audit.buffer_overflow` marker on drop. | [→](crates/audit/DESIGN.md) |
+| `pw-adminops` | Shared admin command cores for operations exposed by both the CLI and the web console (relay provisioning, roles, locks, audit, federation) — one implementation, two thin front doors; emits its own audit so the interfaces can't drift. | [→](crates/adminops/DESIGN.md) |
 
 ### Storage
 | Crate | Role | Design |
@@ -92,7 +93,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 | Crate | Role | Design |
 |---|---|---|
 | `pw-rbac` | Deny-by-default, deny-precedence role engine; trait-interpolated label selectors (`{{internal.X}}`/`{{external.X}}`). | [→](crates/rbac/DESIGN.md) |
-| `pw-join` | Join-token validation (bcrypt over *all* tokens, no early break) + atomic single-use via backend `create` + per-IP fixed-window rate limiter. | [→](crates/join/DESIGN.md) |
+| `pw-join` | Join-token validation (bcrypt over *all* static tokens, no early break) + an optional backend-keyed dynamic node-token store (`sha256(secret)`, single-use, TTL, name-bound — admin-minted per relay) + atomic single-use + per-IP fixed-window rate limiter. | [→](crates/join/DESIGN.md) |
 | `pw-locks` | Immediate revocation; `check` is **fail-closed** (active lock→403, backend error→503, only NotFound/expired allows). | [→](crates/locks/DESIGN.md) |
 | `pw-inventory` | Resource registry with TTL presence; re-register = heartbeat; dead relays age out via TTL sweep. | [→](crates/inventory/DESIGN.md) |
 | `pw-session` | Pluggable session recording (`Recorder`: no-op + buffer). | [→](crates/session/DESIGN.md) |
@@ -204,6 +205,13 @@ early break), enforces expiry + name allowlists + **single-use** via an atomic b
 `/join_tokens/used/<hex>`, and the rate limiter caps failures per source IP. On success the CA issues
 the actor's first cert (and, for bots, writes the server-authoritative `/bots/<name>` record).
 
+The validator also runs with the **dynamic node-token** path enabled: a token not in the static list
+is looked up by `sha256(secret)` in `/node_join_tokens/` — admin-minted, per-relay, single-use, TTL'd
+tokens created via the admin console (Add Relay) or `pathwardctl relay create` (both call the shared
+`pw-adminops::relays::provision_relay` core, which also persists a `/relay_defs/<name>` record and
+renders the relay YAML, token excluded). Connectors **re-join** on each renewal interval, refreshing
+`/bots/<name>` so the console's connector-agent online/last-seen state stays current.
+
 ### 5.5 Hardened machine identity (bot → impersonate → app)
 Connectors get a **bot** cert (roles = `["bot"]` only). To act as a workload they:
 1. `POST /issue/tls/impersonate {roles}` — requires a renewable bot cert; the requested roles must be
@@ -265,8 +273,10 @@ All durable state flows through the `Backend` trait. Notable keys:
 | Key prefix | Owner | Contents |
 |---|---|---|
 | `/roles/<name>` | pw-rbac | editable RBAC roles (admin console / `pathwardctl role`); built-ins are immutable |
-| `/bots/<name>` | auth | server-authoritative bot record (allowed roles) |
-| `/join_tokens/used/<hex>` | pw-join | single-use marker for a consumed join token |
+| `/bots/<name>` | auth | server-authoritative bot record (allowed roles + last join time) |
+| `/join_tokens/used/<hex>` | pw-join | single-use marker for a consumed static join token |
+| `/node_join_tokens/<hash>` | pw-join | admin-minted dynamic node-join token (single-use, TTL, role/name-bound) |
+| `/relay_defs/<name>` | pw-adminops | console/CLI-created relay definition (node name, roles, apps) |
 | `/locks/<target>` | pw-locks | active access lock (TTL-mirrored) |
 | `/resources/<kind>/default/<name>` | pw-inventory | registered relays/apps (TTL presence) |
 | `/web_sessions/<id>` | pw-websession | browser session record (TTL = JWT exp) |

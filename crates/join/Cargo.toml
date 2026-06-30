@@ -13,6 +13,8 @@ bcrypt = { workspace = true }
 ring = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

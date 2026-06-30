@@ -14,6 +14,7 @@ pw-rbac = { path = "../../crates/rbac" }
 pw-federation = { path = "../../crates/federation" }
 pw-authclient = { path = "../../crates/authclient" }
 pw-join = { path = "../../crates/join" }
+pw-adminops = { path = "../../crates/adminops" }
 pw-locks = { path = "../../crates/locks" }
 pw-inventory = { path = "../../crates/inventory" }
 pw-audit = { path = "../../crates/audit" }

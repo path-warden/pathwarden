@@ -91,3 +91,20 @@ single-use token is rejected on reuse; single-use survives a simulated validator
 backend; impersonate roles and `bot_name` are returned. `ratelimit.rs` tests: allows up to `max`
 failures then blocks; success resets the counter; `max == 0` disables limiting; the window rolls over
 after it elapses (real sleep).
+
+## Dynamic node-join tokens (specs/resources-console)
+
+Alongside the static `AllowedToken` list, `NodeTokenStore` (`node_tokens.rs`) holds admin-minted,
+per-relay tokens in the backend, keyed by `sha256(secret)` under `/node_join_tokens/` (the plaintext
+is never stored). A record carries `roles`, `impersonate_roles`, `allowed_node_names`,
+`allowed_bot_names`, `kind`, and `expires_at_unix`. `consume` checks expiry and the name allowlists
+**before** the atomic single-use delete, so a join with a wrong node/bot name is rejected without
+burning the token; a fresh store over the same backend still rejects a consumed token (restart-safe).
+
+`TokenValidator::with_dynamic(true)` makes `validate` fall through to the dynamic store when no static
+token matches — the static path (constant-time bcrypt over the configured list) is unchanged, so
+existing joins behave identically. These tokens are minted by `pw-adminops::relays::provision_relay`
+via the web console (`POST /admin/v1/relays`) or the CLI (`pathwardctl relay create`). Tests cover
+mint→consume, single-use reuse rejection, expiry, the name-allowlist-doesn't-burn case, restart
+persistence, plaintext-never-stored, and the validator's dynamic path (incl. `dynamic=false` leaving
+behavior unchanged).

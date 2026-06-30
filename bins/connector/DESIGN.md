@@ -159,3 +159,13 @@ join+save+app-issuance pass; forward mode is exercised live by
 forward to a relay-hosted mock responder). The auth API paths (`/join`,
 `/issue/tls`, `/issue/tls/impersonate`, `/issue/tls/app`) are validated by the Auth
 Service tests.
+
+## Re-join on renewal (specs/resources-console)
+
+The renewal loop **re-joins** the cluster each interval (calling `/auth/v1/join` with the configured
+token) rather than only renewing the certificate. Re-joining refreshes the server-side bot record's
+`last_join_time`, so the admin console's Connectors (agents) page can show an accurate online/last-seen
+state. If a re-join momentarily fails, the loop **falls back to a plain credential renewal**, and the
+forward listeners reload credentials per connection — so forwarding is never interrupted for a bot that
+still holds valid roles/permissions. Re-join cadence is `renew_secs` (default 1800s), comfortably
+inside the console's 1h online window.

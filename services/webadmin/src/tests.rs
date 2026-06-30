@@ -12,12 +12,16 @@ use axum::body::Body;
 use http::{Request, StatusCode};
 use pw_audit::{BufferLog, Log};
 use pw_backend::{Item, MemoryBackend};
-use pw_config::{ConfigHandle, Root};
-use pw_identity::Traits;
+use pw_config::{ConfigHandle, PathwayLimitsConfig, PathwaysConfig, Root};
+use pw_identity::{CertIdentity, Traits};
 use pw_locks::BackendLockStore;
 use pw_metrics::Metrics;
+use pw_pathways::{BackendRegistry, DelegatedCreds, Delegator, MockBackend};
 use pw_pathways_remote::HostRegistry;
-use pw_rbac::{BackendRoleStore, Checker, RoleStore};
+use pw_pathways_svc::{ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy, PathwayStore};
+use pw_rbac::{
+	Action, BackendRoleStore, Checker, LabelSelector, ResourceKind, Role, RoleChecker, RoleStore, Rule
+};
 use pw_tunnel::RelayPool;
 use pw_websession::{Session, SessionManager, ValidateResult};
 use std::sync::Arc;
@@ -137,17 +141,105 @@ pathways:
 "#;
 
 async fn state() -> (Arc<AdminState>, Arc<StubSessions>) {
-    state_inner(None, true).await
+    state_inner(None, true, None).await
 }
 
 /// State for an ephemeral-CA (dev) cluster, where federation mutations must be refused.
 async fn state_ephemeral_ca() -> (Arc<AdminState>, Arc<StubSessions>) {
-    state_inner(None, false).await
+    state_inner(None, false, None).await
+}
+
+/// A no-op delegator so the mock-backed orchestrator can provision without a real CA.
+struct StubDelegator;
+#[async_trait]
+impl Delegator for StubDelegator {
+    async fn delegate(
+        &self,
+        _owner: &CertIdentity,
+        _roles: Vec<String>,
+        _pathway_id: &str,
+        _ttl: Duration,
+    ) -> pw_errs::Result<DelegatedCreds> {
+        Ok(DelegatedCreds {
+            cert_pem: "cert".into(),
+            key_pem: "key".into(),
+            ca_pem: "ca".into(),
+        })
+    }
+}
+
+/// An RBAC role (named `admin`, matching the test admin session) that may create pathways it owns.
+fn admin_pathway_role() -> Role {
+    let mut owner = std::collections::BTreeMap::new();
+    owner.insert("owner".to_string(), "{{internal.username}}".to_string());
+    Role {
+        name: "admin".into(),
+        allow: vec![Rule {
+            resources: vec![ResourceKind::Pathway],
+            actions: vec![Action::Create, Action::Read, Action::Delete, Action::List],
+            labels: LabelSelector(owner),
+        }],
+        deny: Vec::new(),
+    }
+}
+
+fn pathways_cfg() -> PathwaysConfig {
+    let mut role_limits = std::collections::BTreeMap::new();
+    role_limits.insert(
+        "admin".to_string(),
+        PathwayLimitsConfig {
+            backends: vec!["mock".into()],
+            max_vcpus: 8,
+            max_mem_mib: 8192,
+            max_disk_mib: 0,
+            max_per_owner: 10,
+            egress_modes: vec!["unrestricted".into(), "restricted".into()],
+            delegatable_roles: vec![],
+        },
+    );
+    PathwaysConfig {
+        enabled: true,
+        default_backend: Some("mock".into()),
+        max_total: Some(10),
+        role_limits,
+        ..Default::default()
+    }
+}
+
+/// Build a mock-backed orchestrator so the create-pathway handler can be exercised end-to-end.
+fn build_orch(backend: Arc<MemoryBackend>) -> Arc<Orchestrator> {
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(MockBackend::new("mock")));
+    let locks = Arc::new(BackendLockStore::new(backend.clone()));
+    let rbac: Arc<dyn Checker> = Arc::new(RoleChecker::new(vec![admin_pathway_role()]));
+    Arc::new(Orchestrator::new(OrchestratorDeps {
+        backends: registry,
+        store: PathwayStore::new(backend.clone()),
+        rbac,
+        locks,
+        audit: Arc::new(BufferLog::new(256)),
+        delegator: Arc::new(StubDelegator),
+        readiness: Arc::new(ImmediateReadiness),
+        policy: PathwayPolicy::from_config(&pathways_cfg()).unwrap(),
+        proxy_addr: "pathwarden-server:8443".into(),
+        proxy_sni: "pathwarden-server".into(),
+        readiness_timeout: Duration::from_millis(200),
+        default_backend: Some("mock".into()),
+        config: None,
+    }))
+}
+
+/// State whose pathways orchestrator is live (mock backend), for create-pathway tests.
+async fn state_with_pathways() -> (Arc<AdminState>, Arc<StubSessions>) {
+    let backend = MemoryBackend::new();
+    let orch = build_orch(backend.clone());
+    state_inner(None, true, Some(orch)).await
 }
 
 async fn state_inner(
     health: Option<Arc<dyn crate::HealthSource>>,
     persistent_ca: bool,
+    pathways: Option<Arc<Orchestrator>>,
 ) -> (Arc<AdminState>, Arc<StubSessions>) {
     let backend = MemoryBackend::new();
     let roles = BackendRoleStore::new(backend.clone(), Vec::new()).await.unwrap();
@@ -162,7 +254,7 @@ async fn state_inner(
         roles: roles.clone() as Arc<dyn RoleStore>,
         relays: Arc::new(RelayPool::new()),
         hosts: Arc::new(HostRegistry::new()),
-        pathways: None,
+        pathways,
         connectors: Arc::new(vec![ConnectorInfo {
             name: "default".into(),
             issuer: "https://idp.example.com".into(),
@@ -181,6 +273,8 @@ async fn state_inner(
         health,
         cluster: "test-cluster".into(),
         persistent_ca,
+        proxy_public_addr: "pathwarden-server:8443".into(),
+        proxy_sni: "pathwarden-server".into(),
     });
     (st, sessions)
 }
@@ -332,7 +426,7 @@ async fn overview_reflects_degraded_and_unknown_health() {
         proxy_healthy: None,
         details: vec!["auth backend: unavailable".into()],
     };
-    let (st, _) = state_inner(Some(Arc::new(StubHealth(report))), true).await;
+    let (st, _) = state_inner(Some(Arc::new(StubHealth(report))), true, None).await;
     let (status, body) = call(st, "GET", "/admin/v1/overview", Some("admin-tok"), false, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["auth_healthy"], false);
@@ -1018,6 +1112,10 @@ async fn federation_mint_token_returns_token_once() {
         body["token"].as_str().map(|t| !t.is_empty()).unwrap_or(false),
         "mint must return a non-empty token"
     );
+    // Enriched leaf-join coordinates accompany the token (Requirement 5.3).
+    assert_eq!(body["cluster_name"], "test-cluster");
+    assert_eq!(body["root_addr"], "pathwarden-server:8443");
+    assert_eq!(body["tunnel_addr"], "pathwarden-server:8443");
 }
 
 #[tokio::test]
@@ -1050,4 +1148,231 @@ async fn federation_mint_token_needs_csrf() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// --- relay provisioning / Resources summary / connector agents (specs/resources-console) -------
+
+#[derive(serde::Serialize)]
+struct SeedBot {
+    name: String,
+    permitted_roles: Vec<String>,
+    last_join_time: SystemTime,
+}
+
+async fn seed_bot(st: &Arc<AdminState>, name: &str, roles: &[&str], last_join: SystemTime) {
+    let bot = SeedBot {
+        name: name.into(),
+        permitted_roles: roles.iter().map(|s| s.to_string()).collect(),
+        last_join_time: last_join,
+    };
+    st.backend
+        .put(Item::new(
+            format!("/bots/{name}"),
+            serde_json::to_vec(&bot).unwrap(),
+        ))
+        .await
+        .unwrap();
+}
+
+fn relay_body(node: &str) -> serde_json::Value {
+    serde_json::json!({
+        "node_name": node,
+        "roles": ["node", "app", "proxy"],
+        "apps": [{ "name": "echo", "uri": "tcp://127.0.0.1:9000" }],
+        "ttl_secs": 3600
+    })
+}
+
+#[tokio::test]
+async fn create_relay_returns_token_and_yaml_without_secret() {
+    let (st, _) = state().await;
+    let (status, body) = call(
+        st.clone(),
+        "POST",
+        "/admin/v1/relays",
+        Some("admin-tok"),
+        true,
+        Some(relay_body("relay-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = body["token"].as_str().unwrap();
+    let yaml = body["yaml"].as_str().unwrap();
+    assert!(!token.is_empty());
+    assert!(yaml.contains("relay-1"));
+    assert!(yaml.contains("tcp://127.0.0.1:9000"));
+    assert!(yaml.contains("pathwarden-server:8443"));
+    // The token must never appear in the generated YAML.
+    assert!(!yaml.contains(token));
+
+    // The relay definition was persisted and is listable.
+    let (status, defs) = call(
+        st,
+        "GET",
+        "/admin/v1/relays/defs",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(defs.as_array().map(|a| a.len()), Some(1));
+    assert_eq!(defs[0]["node_name"], "relay-1");
+}
+
+#[tokio::test]
+async fn create_relay_duplicate_name_conflicts() {
+    let (st, _) = state().await;
+    let (s1, _) = call(
+        st.clone(),
+        "POST",
+        "/admin/v1/relays",
+        Some("admin-tok"),
+        true,
+        Some(relay_body("relay-1")),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let (s2, _) = call(
+        st,
+        "POST",
+        "/admin/v1/relays",
+        Some("admin-tok"),
+        true,
+        Some(relay_body("relay-1")),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn create_relay_rejects_out_of_range_ttl() {
+    let (st, _) = state().await;
+    let mut body = relay_body("relay-1");
+    body["ttl_secs"] = serde_json::json!(10); // below MIN_TTL_SECS
+    let (status, _) = call(
+        st,
+        "POST",
+        "/admin/v1/relays",
+        Some("admin-tok"),
+        true,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn create_relay_needs_csrf() {
+    let (st, _) = state().await;
+    let (status, _) = call(
+        st,
+        "POST",
+        "/admin/v1/relays",
+        Some("admin-tok"),
+        false,
+        Some(relay_body("relay-1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn create_pathway_disabled_returns_404() {
+    // The default test state has pathways disabled (None), so create must 404 (not 500).
+    let (st, _) = state().await;
+    let (status, _) = call(
+        st,
+        "POST",
+        "/admin/v1/pathways",
+        Some("admin-tok"),
+        true,
+        Some(serde_json::json!({ "backend": "mock", "roles": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn create_pathway_succeeds_and_returns_dto() {
+    // With a live mock-backed orchestrator, the handler synthesizes a CertIdentity from the admin
+    // caller, creates the pathway, and returns its DTO (owner = the admin session user).
+    let (st, _) = state_with_pathways().await;
+    let (status, body) = call(
+        st,
+        "POST",
+        "/admin/v1/pathways",
+        Some("admin-tok"),
+        true,
+        Some(serde_json::json!({ "backend": "mock", "network": "in_memory", "roles": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["backend"], "mock");
+    assert_eq!(body["owner"], "root");
+    assert_eq!(body["status"], "ready");
+}
+
+#[tokio::test]
+async fn resources_summary_reports_counts() {
+    let (st, _) = state().await;
+    seed_bot(&st, "bot-1", &["app"], SystemTime::now()).await;
+    let (status, body) = call(
+        st,
+        "GET",
+        "/admin/v1/resources/summary",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["connectors"], 1);
+    assert_eq!(body["relays"], 0);
+    assert_eq!(body["pathways"], 0);
+    assert_eq!(body["remote_clusters"], 0);
+}
+
+#[tokio::test]
+async fn connector_agents_lists_bots_and_empty_is_ok() {
+    let (st, _) = state().await;
+    // Empty → [].
+    let (status, body) = call(
+        st.clone(),
+        "GET",
+        "/admin/v1/connector_agents",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().map(|a| a.len()), Some(0));
+
+    // Seed two bots: a fresh one (online) and a stale one (offline).
+    seed_bot(&st, "bot-fresh", &["app", "proxy"], SystemTime::now()).await;
+    seed_bot(
+        &st,
+        "bot-stale",
+        &["app"],
+        SystemTime::now() - Duration::from_secs(7200),
+    )
+    .await;
+    let (status, body) = call(
+        st,
+        "GET",
+        "/admin/v1/connector_agents",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    let fresh = arr.iter().find(|a| a["name"] == "bot-fresh").unwrap();
+    assert_eq!(fresh["impersonate_roles"], serde_json::json!(["app", "proxy"]));
+    assert_eq!(fresh["online"], true);
+    let stale = arr.iter().find(|a| a["name"] == "bot-stale").unwrap();
+    assert_eq!(stale["online"], false);
 }
