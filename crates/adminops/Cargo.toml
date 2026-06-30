@@ -1,0 +1,23 @@
+[package]
+name = "pw-adminops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-backend = { path = "../backend" }
+pw-join = { path = "../join" }
+pw-rbac = { path = "../rbac" }
+pw-locks = { path = "../locks" }
+pw-audit = { path = "../audit" }
+pw-federation = { path = "../federation" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

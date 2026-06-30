@@ -107,3 +107,12 @@ empty-app rejection, at-least-one-app requirement). Smoke-tested live via
 $WORK/relay.yaml --token $TOKEN`, then asserts the server log shows `relay tunnel
 registered` (the relay joined and registered in the proxy `RelayPool`). The tunnel
 transport and app bridging are covered by `pw-app` tests.
+
+## Console/CLI-generated relays (specs/resources-console)
+
+A relay's `--config` YAML and its join token can now be generated for an operator from the admin
+console (Add Relay) or `pathwardctl relay create`, which mint a single-use, expiring node-join token
+and render a `RelayConfig`-shaped YAML (the token is delivered separately via `--token` /
+`PATHWARD_JOIN_TOKEN`, never embedded in the YAML). The relay binary is unchanged — it consumes that
+YAML and token exactly as before; the dynamic token is accepted at join because the server runs its
+`TokenValidator` with the dynamic node-token store enabled.

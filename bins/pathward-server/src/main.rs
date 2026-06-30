@@ -469,7 +469,9 @@ async fn run() -> Result<()> {
     }
     let allowed = AllowedToken::from_plaintext(&token, roles, BCRYPT_COST)?
         .with_impersonate(impersonate_roles);
-    let validator = Arc::new(TokenValidator::new(vec![allowed], backend.clone()));
+    // Enable the dynamic node-token path so admin-minted, per-relay join tokens (specs/resources-
+    // console; Requirement 4) are accepted at join in addition to the static configured token.
+    let validator = Arc::new(TokenValidator::new(vec![allowed], backend.clone()).with_dynamic(true));
 
     let (jwt_priv, jwt_pubs) = ca.jwt_signing_material()?;
     let jwt_pub_vecs: Vec<Vec<u8>> = jwt_pubs.iter().map(|p| p.as_bytes().to_vec()).collect();
@@ -523,6 +525,11 @@ async fn run() -> Result<()> {
         tracing::info!("Pathways orchestrator enabled");
     }
 
+    // Proxy public coordinates baked into generated relay YAML / federation leaf config. Same shape
+    // as the orchestrator's injected proxy_addr and the config's proxy.public_addr.
+    let proxy_public_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
+    let proxy_sni = settings.proxy_hostname.clone();
+
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
         validator,
@@ -546,6 +553,8 @@ async fn run() -> Result<()> {
         trust: trust.clone(),
         fed_tokens: fed_tokens.clone(),
         persistent_ca,
+        proxy_public_addr: proxy_public_addr.clone(),
+        proxy_sni: proxy_sni.clone(),
     });
 
     // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
@@ -634,6 +643,8 @@ async fn run() -> Result<()> {
             }),
             cluster: settings.cluster.clone(),
             persistent_ca,
+            proxy_public_addr: proxy_public_addr.clone(),
+            proxy_sni: proxy_sni.clone(),
         });
         // The debug `/metrics` endpoint serves the same snapshot the console does.
         debug_state.set_metrics(Arc::new(pw_webadmin::AdminMetricsSource {

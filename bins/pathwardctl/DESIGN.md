@@ -116,3 +116,12 @@ is additionally exercised live by `deploy/scripts/mock-e2e.sh`, which runs the C
 from an in-cluster Job to create the access role for the second (CLI-configured)
 resource set. Correctness of the underlying lock/CA/audit/role operations is
 covered by the Auth Service and `pw-ca` tests.
+
+## relay subcommand (specs/resources-console)
+
+`pathwardctl relay create --node-name <n> --role <r,...> --app <name=uri> [--ttl-secs N]` provisions a
+relay via `POST /auth/v1/relays` and prints the generated YAML + one-time join token; `relay ls` lists
+stored relay definitions. This is the CLI half of the unified relay-provisioning core (`pw-adminops`);
+the web console drives the same core via `POST /admin/v1/relays`. `parse_app` (`name=uri`) has unit
+tests mirroring `parse_role_map`/`parse_allow_rules`. The existing `federation token` command now
+prints the enriched response (token + root coordinates) with no invocation change.

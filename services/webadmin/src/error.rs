@@ -7,6 +7,7 @@ use pw_errs::Error;
 
 /// Wraps [`pw_errs::Error`] so handlers can return `Result<Json<T>, AdminError>` and have it
 /// rendered as the canonical status (400/401/403/404/409/503/500) with a `{ "error": msg }` body.
+#[derive(Debug)]
 pub struct AdminError(pub Error);
 
 impl From<Error> for AdminError {

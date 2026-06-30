@@ -45,9 +45,18 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/session", get(handlers::session))
         .route("/admin/v1/logout", post(handlers::logout))
         .route("/admin/v1/overview", get(handlers::overview))
-        .route("/admin/v1/relays", get(handlers::relays))
+        .route("/admin/v1/resources/summary", get(handlers::resources_summary))
+        .route(
+            "/admin/v1/relays",
+            get(handlers::relays).post(handlers::create_relay),
+        )
+        .route("/admin/v1/relays/defs", get(handlers::list_relay_defs))
+        .route("/admin/v1/connector_agents", get(handlers::connector_agents))
         .route("/admin/v1/hosts", get(handlers::hosts))
-        .route("/admin/v1/pathways", get(handlers::list_pathways))
+        .route(
+            "/admin/v1/pathways",
+            get(handlers::list_pathways).post(handlers::create_pathway),
+        )
         .route("/admin/v1/pathways/:id", get(handlers::get_pathway))
         .route("/admin/v1/pathways/:id", delete(handlers::terminate_pathway))
         .route("/admin/v1/connectors", get(handlers::connectors))

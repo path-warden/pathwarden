@@ -122,4 +122,49 @@ export interface TrustedCluster {
 
 export interface FederationToken {
 	token: string;
+	/** This root cluster's name → the leaf's `federation.name` target. */
+	cluster_name: string;
+	/** Root proxy/auth address (host:port). */
+	root_addr: string;
+	/** Root tunnel address the leaf dials. */
+	tunnel_addr: string;
+}
+
+// --- resources console (specs/resources-console) ---------------------------------------------
+
+/** Counts for the Resources landing page. */
+export interface ResourceSummary {
+	relays: number;
+	connectors: number;
+	pathways: number;
+	remote_clusters: number;
+}
+
+/** A connector agent (bot) known to the cluster. */
+export interface ConnectorAgent {
+	name: string;
+	impersonate_roles: string[];
+	last_join_unix: number;
+	online: boolean;
+}
+
+/** One app a relay advertises (matches the relay config schema). */
+export interface RelayAppEntry {
+	name: string;
+	uri: string;
+	tcp_ports?: number[];
+}
+
+/** A stored relay definition (created-but-maybe-not-connected). */
+export interface RelayDef {
+	node_name: string;
+	roles: string[];
+	apps: RelayAppEntry[];
+	created_at_unix: number;
+}
+
+/** Result of provisioning a relay: one-time token + generated YAML (token excluded from the YAML). */
+export interface CreateRelayResp {
+	token: string;
+	yaml: string;
 }

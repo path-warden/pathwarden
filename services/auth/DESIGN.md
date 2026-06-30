@@ -319,3 +319,21 @@ create → get → list → delete round-trip including the non-owner generic-de
 non-renewable, no `bot_name`, `route_to_app = pathway/<id>`), `delegated_rejects_non_orchestrator_caller`
 (an `admin` is privileged for locks/CA but **not** for delegation), `delegated_refuses_privileged_roles`
 (`admin` must not be delegatable), and `delegated_refuses_locked_owner`.
+
+## Relay provisioning & unified command cores (specs/resources-console)
+
+`POST /auth/v1/relays` (`provision_relay`, cert-admin) is the CLI door for relay creation
+(`pathwardctl relay create`): it delegates to the shared `pw-adminops::relays::provision_relay` core —
+the same implementation the web console's `POST /admin/v1/relays` calls — which mints a single-use,
+TTL'd node-join token (`pw-join::NodeTokenStore`), persists a relay definition, and renders the relay
+YAML (token excluded). `GET /auth/v1/relays/defs` lists definitions.
+
+More broadly, every operation exposed by both this service and the webadmin console now shares one
+implementation in `pw-adminops` rather than duplicating handler logic: roles (`create`/`list`/`delete`),
+locks (`create` with TTL/`delete`), audit `search`, and federation (`mint_token`, list/delete remote &
+trusted). These handlers are thin adapters doing only cert-auth + (where needed) DTO projection; the
+core validates, mutates, and emits the audit event (with a uniform `actor` field) so the CLI and web
+interfaces can't drift. The federation token response is enriched with the non-secret leaf-join
+coordinates (`cluster_name`/`root_addr`/`tunnel_addr`) so either door can assemble a complete leaf
+config. `AuthState` carries the proxy public address + SNI for the generated relay YAML. The single
+`random_token` generator lives in `pw-adminops` (previously copy-pasted here).

@@ -8,8 +8,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod node_tokens;
 mod ratelimit;
 
+pub use node_tokens::{NodeTokenRecord, NodeTokenStore};
 pub use ratelimit::RateLimiter;
 
 use async_trait::async_trait;
@@ -23,7 +25,8 @@ const USED_PREFIX: &str = "/join_tokens/used/";
 /// What a join token is allowed to bootstrap. A `trusted_cluster` token may only be used to
 /// establish a leaf↔root trust relationship; every node/bot/relay join requires a `Node` token, so
 /// the two flows cannot consume each other's tokens (Requirement 1.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TokenKind {
     #[default]
     Node,
@@ -113,14 +116,29 @@ pub trait Validator: Send + Sync {
 }
 
 /// A [`Validator`] over a fixed token list, persisting single-use consumption in a backend.
+///
+/// When `dynamic` is enabled, a token that matches none of the static entries is then looked up in
+/// the backend-backed [`NodeTokenStore`] (admin-minted, per-relay tokens). The static path is
+/// unchanged and always tried first, so existing joins behave identically.
 pub struct TokenValidator {
     tokens: Vec<AllowedToken>,
     backend: Arc<dyn Backend>,
+    dynamic: bool,
 }
 
 impl TokenValidator {
     pub fn new(tokens: Vec<AllowedToken>, backend: Arc<dyn Backend>) -> Self {
-        TokenValidator { tokens, backend }
+        TokenValidator {
+            tokens,
+            backend,
+            dynamic: false,
+        }
+    }
+
+    /// Enable consulting the dynamic [`NodeTokenStore`] for tokens not in the static list.
+    pub fn with_dynamic(mut self, on: bool) -> Self {
+        self.dynamic = on;
+        self
     }
 }
 
@@ -139,7 +157,31 @@ impl Validator for TokenValidator {
                 matched = Some(t);
             }
         }
-        let token = matched.ok_or_else(|| Error::access_denied("invalid join token"))?;
+        let token = match matched {
+            Some(t) => t,
+            None => {
+                // No static token matched. If dynamic tokens are enabled, try the backend-backed
+                // store (admin-minted per-relay tokens). It enforces expiry, name allowlists, and
+                // single-use consumption itself.
+                if self.dynamic {
+                    let rec = node_tokens::NodeTokenStore::new(self.backend.clone())
+                        .consume(
+                            &ctx.token,
+                            ctx.node_name.as_deref(),
+                            ctx.bot_name.as_deref(),
+                            SystemTime::now(),
+                        )
+                        .await?;
+                    return Ok(Granted {
+                        roles: rec.roles,
+                        impersonate_roles: rec.impersonate_roles,
+                        bot_name: ctx.bot_name,
+                        kind: rec.kind,
+                    });
+                }
+                return Err(Error::access_denied("invalid join token"));
+            }
+        };
 
         if let Some(exp) = token.expires_at {
             if SystemTime::now() >= exp {
@@ -356,5 +398,91 @@ mod tests {
             .unwrap();
         assert_eq!(g.impersonate_roles, vec!["viewer"]);
         assert_eq!(g.bot_name.as_deref(), Some("bot-1"));
+    }
+
+    fn node_rec(roles: &[&str]) -> NodeTokenRecord {
+        NodeTokenRecord {
+            roles: roles.iter().map(|s| s.to_string()).collect(),
+            impersonate_roles: Vec::new(),
+            allowed_node_names: Vec::new(),
+            allowed_bot_names: Vec::new(),
+            kind: TokenKind::Node,
+            expires_at_unix: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_token_validates_and_grants_roles() {
+        let backend = MemoryBackend::new();
+        // No static tokens; the token lives only in the dynamic store.
+        NodeTokenStore::new(backend.clone())
+            .mint("dyn-secret", node_rec(&["node", "app", "proxy"]))
+            .await
+            .unwrap();
+        let v = TokenValidator::new(Vec::new(), backend).with_dynamic(true);
+        let g = v
+            .validate(JoinCtx {
+                token: "dyn-secret".into(),
+                node_name: Some("relay-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(g.roles, vec!["node", "app", "proxy"]);
+        assert_eq!(g.kind, TokenKind::Node);
+    }
+
+    #[tokio::test]
+    async fn dynamic_token_node_name_allowlist_enforced() {
+        let backend = MemoryBackend::new();
+        let mut r = node_rec(&["node"]);
+        r.allowed_node_names = vec!["relay-1".into()];
+        NodeTokenStore::new(backend.clone())
+            .mint("bound", r)
+            .await
+            .unwrap();
+        let v = TokenValidator::new(Vec::new(), backend).with_dynamic(true);
+        let err = v
+            .validate(JoinCtx {
+                token: "bound".into(),
+                node_name: Some("relay-2".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "access denied: node_name_not_allowed");
+    }
+
+    #[tokio::test]
+    async fn dynamic_disabled_does_not_consult_store() {
+        let backend = MemoryBackend::new();
+        NodeTokenStore::new(backend.clone())
+            .mint("dyn-secret", node_rec(&["node"]))
+            .await
+            .unwrap();
+        // dynamic defaults to false → the dynamic token must NOT validate.
+        let v = TokenValidator::new(Vec::new(), backend);
+        let err = v
+            .validate(JoinCtx {
+                token: "dyn-secret".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "access denied: invalid join token");
+    }
+
+    #[tokio::test]
+    async fn static_token_still_wins_when_dynamic_enabled() {
+        let backend = MemoryBackend::new();
+        let v = TokenValidator::new(vec![tok("static-secret")], backend).with_dynamic(true);
+        let g = v
+            .validate(JoinCtx {
+                token: "static-secret".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(g.roles, vec!["node"]);
     }
 }

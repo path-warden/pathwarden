@@ -23,17 +23,29 @@
 	// clusters manage the leaves connected to them.
 	let isLeaf = $state(false);
 
-	// Federation entry sits directly below the dashboard, and is role-specific: leaves see only
-	// "Trusted clusters" (the roots they trust); roots/default clusters see only "Remote clusters".
-	const nav = $derived([
+	type NavLeaf = { href: string; label: string };
+	type NavGroup = { label: string; href: string; children: NavLeaf[] };
+	type NavItem = NavLeaf | NavGroup;
+
+	// The infrastructure resources are grouped under "Resources" (a summary page + four children).
+	// The 4th child is role-specific: a leaf cluster manages the roots it trusts ("Trusted clusters");
+	// a root/default cluster manages the leaves connected to it ("Remote clusters").
+	const nav = $derived<NavItem[]>([
 		{ href: '', label: 'Dashboard' },
-		isLeaf
-			? { href: '/trusted-clusters', label: 'Trusted clusters' }
-			: { href: '/remote-clusters', label: 'Remote clusters' },
-		{ href: '/relays', label: 'Relays' },
+		{
+			label: 'Resources',
+			href: '/resources',
+			children: [
+				{ href: '/relays', label: 'Relays' },
+				{ href: '/connector-agents', label: 'Connectors' },
+				{ href: '/pathways', label: 'Pathways' },
+				isLeaf
+					? { href: '/trusted-clusters', label: 'Trusted clusters' }
+					: { href: '/remote-clusters', label: 'Remote clusters' }
+			]
+		},
 		{ href: '/hosts', label: 'Host agents' },
-		{ href: '/pathways', label: 'Pathways' },
-		{ href: '/connectors', label: 'Connectors' },
+		{ href: '/connectors', label: 'SSO connectors' },
 		{ href: '/roles', label: 'Roles' },
 		{ href: '/webusers', label: 'Web users' },
 		{ href: '/users', label: 'Users / groups' },
@@ -71,18 +83,31 @@
 	}
 </script>
 
+{#snippet navLink(href: string, label: string)}
+	<a
+		href={`${base}/admin${href}`}
+		class="block rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-muted {isActive(
+			href
+		)
+			? 'bg-muted text-foreground'
+			: 'text-muted-foreground'}"
+	>
+		{label}
+	</a>
+{/snippet}
+
 {#snippet navLinks()}
-	{#each nav as item (item.href)}
-		<a
-			href={`${base}/admin${item.href}`}
-			class="block rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-muted {isActive(
-				item.href
-			)
-				? 'bg-muted text-foreground'
-				: 'text-muted-foreground'}"
-		>
-			{item.label}
-		</a>
+	{#each nav as item (item.label)}
+		{#if 'children' in item}
+			{@render navLink(item.href, item.label)}
+			<div class="ml-3 space-y-1 border-l pl-2">
+				{#each item.children as child (child.href)}
+					{@render navLink(child.href, child.label)}
+				{/each}
+			</div>
+		{:else}
+			{@render navLink(item.href, item.label)}
+		{/if}
 	{/each}
 {/snippet}
 

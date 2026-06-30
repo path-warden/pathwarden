@@ -1,8 +1,10 @@
 //! `connector` — the pathwarden machine/workload identity agent (Requirement 7).
 //!
 //! Joins (or loads existing credentials), writes short-lived credentials to a destination directory,
-//! and renews them on an interval. Composes the tested credential store ([`pw_connector`]) with the
-//! auth API over the proxy's `pathward-auth` path.
+//! and refreshes them on an interval by **re-joining** (so the cluster's bot record / last-seen state
+//! stays current), falling back to a plain credential renewal if a re-join momentarily fails. Composes
+//! the tested credential store ([`pw_connector`]) with the auth API over the proxy's `pathward-auth`
+//! path.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -141,18 +143,33 @@ async fn run() -> Result<()> {
             _ = shutdown.cancelled() => return Ok(()),
             _ = tokio::time::sleep(interval) => {}
         }
-        match renew(&client, &creds).await {
-            Ok(new) => {
-                creds = new;
-                if let Err(e) = store.save(&creds) {
-                    tracing::error!("save after renew failed: {e}");
-                } else {
-                    tracing::info!("credentials renewed");
+        // Re-join on each interval so the cluster's bot record (and thus its last-seen / online
+        // state) stays current; the re-join also returns a fresh certificate. If a re-join
+        // momentarily fails, fall back to a plain certificate renewal so forwarding keeps working as
+        // long as the bot still holds valid roles/permissions (the forward listeners reload creds
+        // per connection, so a refreshed credential is picked up without restarting them).
+        let refreshed = match join(&client, &cli.token, &cfg.bot_name).await {
+            Ok(new) => Some(("re-joined", new)),
+            Err(e) => {
+                tracing::warn!("re-join failed ({e}); falling back to credential renewal");
+                match renew(&client, &creds).await {
+                    Ok(new) => Some(("renewed", new)),
+                    Err(e2) => {
+                        tracing::warn!("renewal failed: {e2}");
+                        None
+                    }
                 }
-                // Re-issue per-app certs after the bot cert renews (ordering matters).
-                issue_app_credentials(&client, &creds, &cfg).await;
             }
-            Err(e) => tracing::warn!("renewal failed: {e}"),
+        };
+        if let Some((how, new)) = refreshed {
+            creds = new;
+            if let Err(e) = store.save(&creds) {
+                tracing::error!("save after {how} failed: {e}");
+            } else {
+                tracing::info!("credentials {how}");
+            }
+            // Re-issue per-app certs after the bot cert refreshes (ordering matters).
+            issue_app_credentials(&client, &creds, &cfg).await;
         }
     }
 }

@@ -9,6 +9,7 @@ rust-version.workspace = true
 pw-errs = { path = "../../crates/errs" }
 pw-identity = { path = "../../crates/identity" }
 pw-rbac = { path = "../../crates/rbac" }
+pw-adminops = { path = "../../crates/adminops" }
 pw-tunnel = { path = "../../crates/tunnel" }
 pw-pathways = { path = "../../crates/pathways" }
 pw-pathways-remote = { path = "../../crates/pathways-remote" }

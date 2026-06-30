@@ -9,12 +9,31 @@
 	import DataTable from '$lib/components/data-table.svelte';
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
 	import * as Dialog from '$lib/components/ui/dialog/index.js';
 
 	let rows = $state<RemoteCluster[]>([]);
 	let error = $state('');
-	let tokenOpen = $state(false);
-	let mintedToken = $state('');
+
+	// create-config form
+	let createOpen = $state(false);
+	let fLeafName = $state('');
+	let fRoleMap = $state('');
+	let fTtl = $state(3600);
+
+	// result dialog
+	let resultOpen = $state(false);
+	let token = $state('');
+	let helmSnippet = $state('');
+	let cliSnippet = $state('');
+
+	const ttlOptions = [
+		{ secs: 3600, label: '1 hour' },
+		{ secs: 43200, label: '12 hours' },
+		{ secs: 86400, label: '24 hours' },
+		{ secs: 604800, label: '7 days' }
+	];
 
 	async function load() {
 		try {
@@ -27,11 +46,36 @@
 	}
 	onMount(load);
 
-	async function mint() {
+	function openCreate() {
+		fLeafName = '';
+		fRoleMap = '';
+		fTtl = 3600;
+		createOpen = true;
+	}
+
+	async function create() {
 		try {
-			const t = await api.post<FederationToken>('/federation/tokens', {});
-			mintedToken = t.token;
-			tokenOpen = true;
+			const t = await api.post<FederationToken>('/federation/tokens', { ttl_secs: fTtl });
+			token = t.token;
+			const roleMapLine = fRoleMap.trim() ? `  roleMap: "${fRoleMap.trim()}"\n` : '';
+			helmSnippet =
+				`federation:\n` +
+				`  name: "${t.cluster_name}"\n` +
+				`  rootAddr: "${t.root_addr}"\n` +
+				`  tunnelAddr: "${t.tunnel_addr}"\n` +
+				roleMapLine +
+				`# token is a SECRET — provide via secrets.federationToken, do not commit:\n` +
+				`#   token: "${t.token}"`;
+			const mapArg = fRoleMap.trim() ? ` \\\n  --map ${fRoleMap.trim()}` : '';
+			cliSnippet =
+				`pathwardctl federation join \\\n` +
+				`  --name ${t.cluster_name} \\\n` +
+				`  --root-addr ${t.root_addr} \\\n` +
+				`  --tunnel-addr ${t.tunnel_addr} \\\n` +
+				`  --token ${t.token}` +
+				mapArg;
+			createOpen = false;
+			resultOpen = true;
 		} catch (e) {
 			if (e instanceof AuthError) return handleAuthError(e);
 			toast.error((e as Error).message);
@@ -50,12 +94,12 @@
 		}
 	}
 
-	async function copyToken() {
+	async function copyText(text: string, what: string) {
 		try {
-			await navigator.clipboard.writeText(mintedToken);
-			toast.success('Token copied to clipboard');
+			await navigator.clipboard.writeText(text);
+			toast.success(`${what} copied to clipboard`);
 		} catch {
-			/* clipboard may be unavailable; the token is visible to copy manually */
+			/* clipboard may be unavailable; the value is visible to copy manually */
 		}
 	}
 
@@ -97,24 +141,84 @@
 
 <div class="mb-4 flex items-center justify-between">
 	<h1 class="text-2xl font-semibold">Remote clusters</h1>
-	<Button onclick={mint}>+ Mint join token</Button>
+	<Button onclick={openCreate}>+ Add leaf cluster</Button>
 </div>
 {#if error}<p class="mb-4 text-sm text-destructive">Error: {error}</p>{/if}
 <DataTable data={rows} {columns} emptyMessage="No leaf clusters connected." />
 
-<Dialog.Root bind:open={tokenOpen}>
+<!-- Create leaf-join config -->
+<Dialog.Root bind:open={createOpen}>
 	<Dialog.Content class="max-w-lg">
 		<Dialog.Header>
-			<Dialog.Title>Trusted-cluster join token</Dialog.Title>
+			<Dialog.Title>Add leaf cluster</Dialog.Title>
 			<Dialog.Description>
-				Copy this token now — it is shown only once. A leaf admin runs
-				<code>pathwardctl federation join</code> with it to establish trust.
+				Mints a single-use join token and assembles the configuration the leaf operator applies on
+				the leaf cluster.
 			</Dialog.Description>
 		</Dialog.Header>
-		<pre class="overflow-x-auto rounded bg-muted p-3 font-mono text-xs">{mintedToken}</pre>
+		<div class="space-y-3">
+			<div class="space-y-1.5">
+				<Label for="ln">Leaf cluster name (for your reference)</Label>
+				<Input id="ln" bind:value={fLeafName} placeholder="leaf-east" />
+			</div>
+			<div class="space-y-1.5">
+				<Label for="lm">Role map (optional, e.g. <code>remote=local1,local2</code>)</Label>
+				<Input id="lm" bind:value={fRoleMap} />
+			</div>
+			<div class="space-y-1.5">
+				<Label for="lt">Token validity</Label>
+				<select
+					id="lt"
+					bind:value={fTtl}
+					class="border-input bg-background flex h-9 w-full rounded-md border px-3 py-1 text-sm"
+				>
+					{#each ttlOptions as o (o.secs)}
+						<option value={o.secs}>{o.label}</option>
+					{/each}
+				</select>
+			</div>
+		</div>
 		<Dialog.Footer>
-			<Button variant="outline" onclick={copyToken}>Copy</Button>
-			<Button onclick={() => (tokenOpen = false)}>Done</Button>
+			<Button variant="outline" onclick={() => (createOpen = false)}>Cancel</Button>
+			<Button onclick={create}>Generate</Button>
+		</Dialog.Footer>
+	</Dialog.Content>
+</Dialog.Root>
+
+<!-- Result: token + assembled leaf config -->
+<Dialog.Root bind:open={resultOpen}>
+	<Dialog.Content class="max-w-2xl">
+		<Dialog.Header>
+			<Dialog.Title>Leaf join configuration</Dialog.Title>
+			<Dialog.Description>
+				Copy this now — the token is shown only once. Apply one of the following on the leaf cluster.
+			</Dialog.Description>
+		</Dialog.Header>
+		<div class="space-y-3">
+			<div>
+				<Label>Join token (secret)</Label>
+				<pre class="mt-1 overflow-x-auto rounded bg-muted p-3 font-mono text-xs">{token}</pre>
+				<Button class="mt-1" variant="outline" size="sm" onclick={() => copyText(token, 'Token')}>
+					Copy token
+				</Button>
+			</div>
+			<div>
+				<Label>Helm values (leaf)</Label>
+				<pre class="mt-1 max-h-48 overflow-auto rounded bg-muted p-3 font-mono text-xs">{helmSnippet}</pre>
+				<Button class="mt-1" variant="outline" size="sm" onclick={() => copyText(helmSnippet, 'Helm values')}>
+					Copy Helm values
+				</Button>
+			</div>
+			<div>
+				<Label>pathwardctl (run on the leaf)</Label>
+				<pre class="mt-1 max-h-48 overflow-auto rounded bg-muted p-3 font-mono text-xs">{cliSnippet}</pre>
+				<Button class="mt-1" variant="outline" size="sm" onclick={() => copyText(cliSnippet, 'Command')}>
+					Copy command
+				</Button>
+			</div>
+		</div>
+		<Dialog.Footer>
+			<Button onclick={() => (resultOpen = false)}>Done</Button>
 		</Dialog.Footer>
 	</Dialog.Content>
 </Dialog.Root>

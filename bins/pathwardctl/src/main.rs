@@ -61,6 +61,56 @@ enum Command {
         #[command(subcommand)]
         action: RoleAction,
     },
+    /// Provision relays (mint a join token + generate config YAML).
+    Relay {
+        #[command(subcommand)]
+        action: RelayAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RelayAction {
+    /// Provision a relay: stores it in the cluster, mints a single-use join token, and prints the
+    /// generated YAML + token (the token is shown once). Uses the same core as the web console.
+    Create {
+        /// Relay node name.
+        #[arg(long)]
+        node_name: String,
+        /// Roles to grant the relay; repeatable and/or comma-separated (e.g. `--role node,app`).
+        #[arg(long = "role")]
+        roles: Vec<String>,
+        /// Advertised app as `name=uri` (e.g. `--app echo=tcp://127.0.0.1:9000`), repeatable.
+        #[arg(long = "app")]
+        apps: Vec<String>,
+        /// Join-token validity in seconds (default 1h; range 300..=604800).
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+    },
+    /// List stored relay definitions.
+    Ls,
+}
+
+/// Parse `--app name=uri` entries into the relay-provisioning `apps` JSON array.
+fn parse_app(apps: &[String]) -> Result<serde_json::Value> {
+    let mut out = Vec::new();
+    for a in apps {
+        let (name, uri) = a.split_once('=').ok_or_else(|| {
+            Error::bad_parameter(format!("invalid --app '{a}' (want name=uri)"))
+        })?;
+        let (name, uri) = (name.trim(), uri.trim());
+        if name.is_empty() || uri.is_empty() {
+            return Err(Error::bad_parameter(format!(
+                "invalid --app '{a}' (need a non-empty name and uri)"
+            )));
+        }
+        out.push(serde_json::json!({ "name": name, "uri": uri, "tcp_ports": [] }));
+    }
+    if out.is_empty() {
+        return Err(Error::bad_parameter(
+            "relay create needs at least one --app name=uri",
+        ));
+    }
+    Ok(serde_json::Value::Array(out))
 }
 
 #[derive(Subcommand)]
@@ -380,6 +430,46 @@ async fn run() -> Result<String> {
                 Ok(format!("deleted role {name}"))
             }
         },
+        Command::Relay { action } => match action {
+            RelayAction::Create {
+                node_name,
+                roles,
+                apps,
+                ttl_secs,
+            } => {
+                // Flatten repeatable + comma-separated roles.
+                let roles: Vec<String> = roles
+                    .iter()
+                    .flat_map(|r| r.split(','))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let apps = parse_app(&apps)?;
+                let body = serde_json::json!({
+                    "node_name": node_name,
+                    "roles": roles,
+                    "apps": apps,
+                    "ttl_secs": ttl_secs,
+                });
+                let resp = send(
+                    client
+                        .post(format!("{base}/relays"))
+                        .header("authorization", &bearer)
+                        .json(&body),
+                )
+                .await?;
+                Ok(resp)
+            }
+            RelayAction::Ls => {
+                let body = send(
+                    client
+                        .get(format!("{base}/relays/defs"))
+                        .header("authorization", &bearer),
+                )
+                .await?;
+                Ok(body)
+            }
+        },
     }
 }
 
@@ -445,5 +535,29 @@ mod tests {
         assert!(parse_allow_rules(&[":read".to_string()]).is_err());
         // A second colon would otherwise pass a bogus action through to the server.
         assert!(parse_allow_rules(&["app:read:extra".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parse_app_builds_expected_json() {
+        let v = parse_app(&["echo=tcp://127.0.0.1:9000".to_string()]).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!([{ "name": "echo", "uri": "tcp://127.0.0.1:9000", "tcp_ports": [] }])
+        );
+        // Multiple apps.
+        let v = parse_app(&[
+            "echo=tcp://h:1".to_string(),
+            "web=http://h:8080".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(v.as_array().map(|a| a.len()), Some(2));
+    }
+
+    #[test]
+    fn parse_app_rejects_bad_specs() {
+        assert!(parse_app(&[]).is_err());
+        assert!(parse_app(&["no-equals".to_string()]).is_err());
+        assert!(parse_app(&["=uri".to_string()]).is_err());
+        assert!(parse_app(&["name=".to_string()]).is_err());
     }
 }

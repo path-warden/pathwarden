@@ -266,3 +266,12 @@ Smoke-tested live via `test/e2e.sh`, which boots the server with
 admin lock/audit/CA-rotate through the running services. The composed crates
 (`pw-auth`, `pw-proxy`, `pw-ca`, etc.) carry their own unit/integration tests;
 this binary is the wiring layer verified end-to-end.
+
+## Dynamic node-join tokens (specs/resources-console)
+
+The join `TokenValidator` is constructed with `.with_dynamic(true)`, so in addition to the static
+configured `PATHWARD_JOIN_TOKEN` it also accepts admin-minted, per-relay tokens from the backend-keyed
+`NodeTokenStore` (`pw-join`): single-use, TTL'd, role- and node-name-bound, looked up by `sha256(secret)`.
+These are minted by the relay-provisioning core (`pw-adminops::relays`) via either the web console or
+`pathwardctl relay create`. `AdminState`/`AuthState` also carry the proxy public address + SNI so the
+generated relay YAML and federation leaf-config use the real coordinates.
