@@ -2,9 +2,11 @@
 //! (design.md §3.10; Requirements 2, 3, 5, 6, 8, 10, 13).
 //!
 //! Exposed as an [`axum::Router`] over shared [`AuthState`] so handlers are unit-testable via
-//! `oneshot` without binding a port. The auth service speaks plain HTTP — the proxy terminates TLS
-//! and forwards `pathward-auth` connections here. Identity for issuance endpoints comes from the
-//! client certificate in `Authorization: Bearer <base64(DER)>`, never the request body.
+//! `oneshot` without binding a port. The auth service speaks plain HTTP — the proxy terminates TLS,
+//! CA-verifies the client certificate, and forwards `pathward-auth` connections here with the
+//! verified identity injected in the `X-Pathward-Verified-Cert` header (and the real source IP in
+//! `X-Pathward-Client-IP`). Identity comes only from that proxy-vouched header, never a request body
+//! or a client-supplied bearer token (Requirement 1.1-1.5, 2.1-2.4).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -57,6 +59,10 @@ pub struct AuthState {
     pub audit: Arc<dyn Log>,
     pub web_sessions: Arc<dyn pw_websession::SessionManager>,
     pub webauthn: Arc<dyn pw_webauthn::Manager>,
+    /// SCIM provisioning bearer token. `None` disables SCIM (deny-all, fail-closed). A SCIM IdP
+    /// presents `Authorization: Bearer <token>` (it has no cluster certificate); the token is verified
+    /// constant-time (Requirement 3.1-3.2).
+    pub scim_token: Option<String>,
     /// Group name → roles granted by membership (SCIM group-to-role binding).
     pub group_role_bindings: std::collections::BTreeMap<String, Vec<String>>,
     pub cluster: String,
@@ -314,6 +320,7 @@ mod tests {
             locks: Arc::new(BackendLockStore::new(backend.clone())),
             registry: Arc::new(BackendRegistry::new(backend.clone())),
             webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
+            scim_token: Some("scim-test-token".into()),
             backend,
             audit: Arc::new(pw_audit::BufferLog::new(256)),
             web_sessions,
@@ -428,6 +435,7 @@ mod tests {
             locks,
             registry: Arc::new(BackendRegistry::new(backend.clone())),
             webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
+            scim_token: Some("scim-test-token".into()),
             backend,
             audit,
             web_sessions,
@@ -443,7 +451,9 @@ mod tests {
         (state, ca)
     }
 
-    async fn bearer(
+    /// Issue a test cert and return its base64(DER) as the proxy would inject it in the trusted
+    /// verified-certificate header (the auth service reads identity only from that header).
+    async fn verified_cert(
         ca: &CertAuthority,
         username: &str,
         roles: Vec<String>,
@@ -466,10 +476,7 @@ mod tests {
             .await
             .unwrap();
         let der = pw_ca::pem_to_der(&pair.cert_pem).unwrap();
-        format!(
-            "Bearer {}",
-            base64::engine::general_purpose::STANDARD.encode(der)
-        )
+        base64::engine::general_purpose::STANDARD.encode(der)
     }
 
     fn post(uri: &str, body: serde_json::Value) -> http::Request<axum::body::Body> {
@@ -479,6 +486,26 @@ mod tests {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap()
+    }
+
+    /// A SCIM request carrying the test provisioning token (Requirement 3.1).
+    fn scim_req(
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> http::Request<axum::body::Body> {
+        let mut b = http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", "Bearer scim-test-token");
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                axum::body::Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => axum::body::Body::empty(),
+        };
+        b.body(body).unwrap()
     }
 
     async fn send(
@@ -497,8 +524,8 @@ mod tests {
     #[tokio::test]
     async fn role_endpoints_admin_gated_and_roundtrip() {
         let (state, ca) = build();
-        let admin = bearer(&ca, "admin", vec!["admin".into()], false, None).await;
-        let viewer = bearer(&ca, "joe", vec!["viewer".into()], false, None).await;
+        let admin = verified_cert(&ca, "admin", vec!["admin".into()], false, None).await;
+        let viewer = verified_cert(&ca, "joe", vec!["viewer".into()], false, None).await;
         let role_json = serde_json::json!({
             "name": "echo-access",
             "allow": [{ "resources": ["app"], "actions": ["read"] }],
@@ -507,7 +534,7 @@ mod tests {
             http::Request::builder()
                 .method("POST")
                 .uri("/auth/v1/roles")
-                .header("authorization", auth)
+                .header("x-pathward-verified-cert", auth)
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_vec(&role_json).unwrap()))
                 .unwrap()
@@ -518,7 +545,7 @@ mod tests {
             http::Request::builder()
                 .method("GET")
                 .uri("/auth/v1/roles")
-                .header("authorization", auth)
+                .header("x-pathward-verified-cert", auth)
                 .body(axum::body::Body::empty())
                 .unwrap()
         };
@@ -526,7 +553,7 @@ mod tests {
             http::Request::builder()
                 .method("DELETE")
                 .uri(format!("/auth/v1/roles/{name}"))
-                .header("authorization", auth)
+                .header("x-pathward-verified-cert", auth)
                 .body(axum::body::Body::empty())
                 .unwrap()
         };
@@ -589,6 +616,7 @@ mod tests {
             locks: Arc::new(BackendLockStore::new(backend.clone())),
             registry: Arc::new(BackendRegistry::new(backend.clone())),
             webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
+            scim_token: Some("scim-test-token".into()),
             backend,
             audit: Arc::new(pw_audit::BufferLog::new(256)),
             web_sessions,
@@ -608,14 +636,14 @@ mod tests {
     async fn app_access_reflects_store_role_edits_live() {
         use pw_rbac::{Action, LabelSelector, ResourceKind, Role, RoleStore, Rule};
         let (state, ca, store) = build_with_app_rbac().await;
-        let auth = bearer(&ca, "alice", vec!["appuser".to_string()], false, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["appuser".to_string()], false, None).await;
         let body = serde_json::json!({ "app_name": "grafana" });
         let req = || {
             http::Request::builder()
                 .method("POST")
                 .uri("/auth/v1/issue/tls/app")
                 .header("content-type", "application/json")
-                .header("authorization", auth.clone())
+                .header("x-pathward-verified-cert", auth.clone())
                 .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
                 .unwrap()
         };
@@ -719,24 +747,24 @@ mod tests {
     async fn renew_requires_renewable_cert() {
         let (state, ca) = build();
         // Renewable cert -> renew succeeds.
-        let auth = bearer(&ca, "bot1", vec!["bot".into()], true, Some("bot1".into())).await;
+        let auth = verified_cert(&ca, "bot1", vec!["bot".into()], true, Some("bot1".into())).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from("{\"renew\":true}"))
             .unwrap();
         let (status, _) = send(&state, req).await;
         assert_eq!(status, StatusCode::OK);
 
         // Non-renewable cert -> renew rejected.
-        let auth2 = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let auth2 = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req2 = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls")
             .header("content-type", "application/json")
-            .header("authorization", &auth2)
+            .header("x-pathward-verified-cert", &auth2)
             .body(axum::body::Body::from("{\"renew\":true}"))
             .unwrap();
         let (status2, _) = send(&state, req2).await;
@@ -747,12 +775,12 @@ mod tests {
     async fn locked_user_is_denied_issuance() {
         let (state, ca) = build();
         state.locks.create(Lock::new("alice", "incident")).await.unwrap();
-        let auth = bearer(&ca, "alice", vec!["viewer".into()], true, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], true, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from("{}"))
             .unwrap();
         let (status, _) = send(&state, req).await;
@@ -762,13 +790,13 @@ mod tests {
     #[tokio::test]
     async fn ttl_is_capped_silently() {
         let (state, ca) = build();
-        let auth = bearer(&ca, "alice", vec!["viewer".into()], true, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], true, None).await;
         // Request 1000h; cap is 12h. Response is 200 (cap is silent), cert respects the cap.
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"ttl_secs": 1000 * 3600})).unwrap(),
             ))
@@ -784,12 +812,12 @@ mod tests {
     #[tokio::test]
     async fn issue_jwt_app_returns_token() {
         let (state, ca) = build();
-        let auth = bearer(&ca, "alice", vec!["app".into()], false, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["app".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/jwt/app")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"app_name": "grafana"})).unwrap(),
             ))
@@ -810,12 +838,12 @@ mod tests {
             post("/auth/v1/join", serde_json::json!({"token": "bottok", "bot_name": "ci-bot"})),
         )
         .await;
-        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let auth = verified_cert(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/impersonate")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"roles": ["viewer"]})).unwrap(),
             ))
@@ -833,12 +861,12 @@ mod tests {
     #[tokio::test]
     async fn impersonate_rejects_non_bot_cert() {
         let (state, ca) = build();
-        let auth = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/impersonate")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"roles": ["viewer"]})).unwrap(),
             ))
@@ -855,12 +883,12 @@ mod tests {
             post("/auth/v1/join", serde_json::json!({"token": "bottok", "bot_name": "ci-bot"})),
         )
         .await;
-        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let auth = verified_cert(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/impersonate")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"roles": ["admin"]})).unwrap(),
             ))
@@ -872,11 +900,11 @@ mod tests {
     #[tokio::test]
     async fn pathways_routes_404_when_disabled() {
         let (state, ca) = build();
-        let auth = bearer(&ca, "alice", vec!["pathway-user".into()], false, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["pathway-user".into()], false, None).await;
         let req = http::Request::builder()
             .method("GET")
             .uri("/auth/v1/pathways")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, req).await;
@@ -886,7 +914,7 @@ mod tests {
     #[tokio::test]
     async fn pathways_create_get_list_delete_roundtrip() {
         let (state, ca) = build_with_pathways();
-        let auth = bearer(&ca, "alice", vec!["pathway-user".into()], false, None).await;
+        let auth = verified_cert(&ca, "alice", vec!["pathway-user".into()], false, None).await;
         let body = serde_json::json!({
             "spec": {
                 "backend": "mock",
@@ -902,7 +930,7 @@ mod tests {
             .method("POST")
             .uri("/auth/v1/pathways")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         let (status, bytes) = send(&state, create).await;
@@ -914,18 +942,18 @@ mod tests {
         let get = http::Request::builder()
             .method("GET")
             .uri(format!("/auth/v1/pathways/{}", created.id))
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, get).await;
         assert_eq!(status, StatusCode::OK);
 
         // Non-owner GET is a generic denial (403), no existence disclosure (Requirement 1.6).
-        let bob = bearer(&ca, "bob", vec!["pathway-user".into()], false, None).await;
+        let bob = verified_cert(&ca, "bob", vec!["pathway-user".into()], false, None).await;
         let get_bob = http::Request::builder()
             .method("GET")
             .uri(format!("/auth/v1/pathways/{}", created.id))
-            .header("authorization", &bob)
+            .header("x-pathward-verified-cert", &bob)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, get_bob).await;
@@ -935,7 +963,7 @@ mod tests {
         let del = http::Request::builder()
             .method("DELETE")
             .uri(format!("/auth/v1/pathways/{}", created.id))
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, del).await;
@@ -945,7 +973,7 @@ mod tests {
     #[tokio::test]
     async fn delegated_issues_owner_scoped_nonrenewable_cert() {
         let (state, ca) = build();
-        let orch = bearer(
+        let orch = verified_cert(
             &ca,
             "orchestrator",
             vec!["pathways-orchestrator".into()],
@@ -957,7 +985,7 @@ mod tests {
             .method("POST")
             .uri("/auth/v1/issue/tls/delegated")
             .header("content-type", "application/json")
-            .header("authorization", &orch)
+            .header("x-pathward-verified-cert", &orch)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "owner": "alice",
@@ -987,12 +1015,12 @@ mod tests {
     async fn delegated_rejects_non_orchestrator_caller() {
         let (state, ca) = build();
         // An admin is privileged for locks/CA but NOT for delegation.
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/delegated")
             .header("content-type", "application/json")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "owner": "alice", "roles": ["viewer"], "pathway_id": "pw-1"
@@ -1007,7 +1035,7 @@ mod tests {
     #[tokio::test]
     async fn delegated_refuses_privileged_roles() {
         let (state, ca) = build();
-        let orch = bearer(
+        let orch = verified_cert(
             &ca,
             "orchestrator",
             vec!["pathways-orchestrator".into()],
@@ -1019,7 +1047,7 @@ mod tests {
             .method("POST")
             .uri("/auth/v1/issue/tls/delegated")
             .header("content-type", "application/json")
-            .header("authorization", &orch)
+            .header("x-pathward-verified-cert", &orch)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "owner": "alice", "roles": ["admin"], "pathway_id": "pw-1"
@@ -1043,7 +1071,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let orch = bearer(
+        let orch = verified_cert(
             &ca,
             "orchestrator",
             vec!["pathways-orchestrator".into()],
@@ -1055,7 +1083,7 @@ mod tests {
             .method("POST")
             .uri("/auth/v1/issue/tls/delegated")
             .header("content-type", "application/json")
-            .header("authorization", &orch)
+            .header("x-pathward-verified-cert", &orch)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "owner": "alice", "roles": ["viewer"], "pathway_id": "pw-1"
@@ -1071,12 +1099,12 @@ mod tests {
     async fn issue_app_requires_impersonated_cert_and_embeds_route() {
         let (state, ca) = build();
         // Impersonated cert: non-bot, non-renewable.
-        let auth = bearer(&ca, "ci-bot", vec!["viewer".into()], false, None).await;
+        let auth = verified_cert(&ca, "ci-bot", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/app")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"app_name": "grafana"})).unwrap(),
             ))
@@ -1094,12 +1122,12 @@ mod tests {
     async fn issue_app_rejects_bot_cert() {
         let (state, ca) = build();
         // A renewable bot cert must NOT be usable for app access directly.
-        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let auth = verified_cert(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/app")
             .header("content-type", "application/json")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"app_name": "grafana"})).unwrap(),
             ))
@@ -1111,13 +1139,13 @@ mod tests {
     #[tokio::test]
     async fn webauthn_store_challenge_and_query() {
         let (state, ca) = build();
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         // Admin stores a credential for alice.
         let store = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/webauthn/credentials")
             .header("content-type", "application/json")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "username": "alice",
@@ -1128,9 +1156,10 @@ mod tests {
             .unwrap();
         assert_eq!(send(&state, store).await.0, StatusCode::OK);
 
-        // has_credentials -> true.
+        // has_credentials -> true (admin-authorized; never an unauthenticated oracle, Req 3.4).
         let has = http::Request::builder()
             .uri("/auth/v1/webauthn/has_credentials/alice")
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, body) = send(&state, has).await;
@@ -1140,6 +1169,7 @@ mod tests {
         // credential_ids returns id+name (no public key).
         let ids = http::Request::builder()
             .uri("/auth/v1/webauthn/credential_ids/alice")
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (_, body) = send(&state, ids).await;
@@ -1147,23 +1177,28 @@ mod tests {
         assert_eq!(ids.len(), 1);
         assert_eq!(ids[0].name, "yubikey");
 
-        // A challenge can be issued.
-        let chal = post(
-            "/auth/v1/webauthn/challenges",
-            serde_json::json!({"username": "alice"}),
-        );
+        // A challenge can be issued (admin-authorized).
+        let chal = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/webauthn/challenges")
+            .header("content-type", "application/json")
+            .header("x-pathward-verified-cert", &admin)
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"username": "alice"})).unwrap(),
+            ))
+            .unwrap();
         let (status, body) = send(&state, chal).await;
         assert_eq!(status, StatusCode::OK);
         let challenge: pw_webauthn::Challenge = serde_json::from_slice(&body).unwrap();
         assert_eq!(challenge.challenge.len(), 32);
 
         // Storing a credential requires admin.
-        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let store2 = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/webauthn/credentials")
             .header("content-type", "application/json")
-            .header("authorization", &user)
+            .header("x-pathward-verified-cert", &user)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "username": "bob",
@@ -1181,9 +1216,10 @@ mod tests {
         // Put alice in the "engineering" group (bound to role "dev").
         send(
             &state,
-            post(
+            scim_req(
+                "POST",
                 "/scim/v2/Groups",
-                serde_json::json!({"name": "engineering", "members": ["alice"]}),
+                Some(serde_json::json!({"name": "engineering", "members": ["alice"]})),
             ),
         )
         .await;
@@ -1207,15 +1243,13 @@ mod tests {
     #[tokio::test]
     async fn scim_user_crud() {
         let (state, _ca) = build();
-        let create = post(
+        let create = scim_req(
+            "POST",
             "/scim/v2/Users",
-            serde_json::json!({"userName": "alice", "displayName": "Alice"}),
+            Some(serde_json::json!({"userName": "alice", "displayName": "Alice"})),
         );
         assert_eq!(send(&state, create).await.0, StatusCode::OK);
-        let list = http::Request::builder()
-            .uri("/scim/v2/Users")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let list = scim_req("GET", "/scim/v2/Users", None);
         let (status, body) = send(&state, list).await;
         assert_eq!(status, StatusCode::OK);
         let users: Vec<pw_scim::ScimUser> = serde_json::from_slice(&body).unwrap();
@@ -1228,35 +1262,66 @@ mod tests {
     async fn scim_group_crud() {
         let (state, _ca) = build();
         // Create.
-        let create = post(
+        let create = scim_req(
+            "POST",
             "/scim/v2/Groups",
-            serde_json::json!({"name": "engineering", "members": ["alice"]}),
+            Some(serde_json::json!({"name": "engineering", "members": ["alice"]})),
         );
         assert_eq!(send(&state, create).await.0, StatusCode::OK);
         // List shows it.
-        let list = http::Request::builder()
-            .uri("/scim/v2/Groups")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let list = scim_req("GET", "/scim/v2/Groups", None);
         let (status, body) = send(&state, list).await;
         assert_eq!(status, StatusCode::OK);
         let groups: Vec<pw_scim::UserGroup> = serde_json::from_slice(&body).unwrap();
         assert_eq!(groups.len(), 1);
         assert!(groups[0].contains("alice"));
         // Delete.
-        let del = http::Request::builder()
-            .method("DELETE")
-            .uri("/scim/v2/Groups/engineering")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let del = scim_req("DELETE", "/scim/v2/Groups/engineering", None);
         assert_eq!(send(&state, del).await.0, StatusCode::OK);
-        let list2 = http::Request::builder()
-            .uri("/scim/v2/Groups")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let list2 = scim_req("GET", "/scim/v2/Groups", None);
         let (_, body) = send(&state, list2).await;
         let groups: Vec<pw_scim::UserGroup> = serde_json::from_slice(&body).unwrap();
         assert!(groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scim_and_webauthn_require_authorization() {
+        // Guardrail (Requirement 9.1): the SCIM and WebAuthn endpoints must not be reachable
+        // unauthenticated — closing the role-escalation and 2FA-enumeration holes.
+        let (state, ca) = build();
+
+        // SCIM with no provisioning token -> 401 (deny-all).
+        let no_tok = post("/scim/v2/Users", serde_json::json!({"userName": "x"}));
+        assert_eq!(send(&state, no_tok).await.0, StatusCode::UNAUTHORIZED);
+        // SCIM with a wrong token -> 401.
+        let wrong = http::Request::builder()
+            .method("POST")
+            .uri("/scim/v2/Users")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer nope")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"userName": "x"})).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, wrong).await.0, StatusCode::UNAUTHORIZED);
+        // SCIM with the correct token -> 200.
+        let ok = scim_req("POST", "/scim/v2/Users", Some(serde_json::json!({"userName": "x"})));
+        assert_eq!(send(&state, ok).await.0, StatusCode::OK);
+
+        // WebAuthn enumeration with no identity -> 401 (no unauthenticated oracle).
+        let anon = http::Request::builder()
+            .uri("/auth/v1/webauthn/has_credentials/alice")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, anon).await.0, StatusCode::UNAUTHORIZED);
+        // WebAuthn enumeration by a non-admin identity -> 403.
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let by_user = http::Request::builder()
+            .uri("/auth/v1/webauthn/has_credentials/alice")
+            .header("x-pathward-verified-cert", &user)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(send(&state, by_user).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1346,13 +1411,13 @@ mod tests {
     #[tokio::test]
     async fn admin_can_create_and_delete_lock() {
         let (state, ca) = build();
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         // Create a lock for alice.
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/locks")
             .header("content-type", "application/json")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"target": "alice", "reason": "incident"}))
                     .unwrap(),
@@ -1368,7 +1433,7 @@ mod tests {
         let del = http::Request::builder()
             .method("DELETE")
             .uri("/auth/v1/locks/alice")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         assert_eq!(send(&state, del).await.0, StatusCode::OK);
@@ -1378,12 +1443,12 @@ mod tests {
     #[tokio::test]
     async fn non_admin_cannot_create_lock() {
         let (state, ca) = build();
-        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/locks")
             .header("content-type", "application/json")
-            .header("authorization", &user)
+            .header("x-pathward-verified-cert", &user)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"target": "bob"})).unwrap(),
             ))
@@ -1394,12 +1459,12 @@ mod tests {
     #[tokio::test]
     async fn admin_can_rotate_ca() {
         let (state, ca) = build();
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/ca/rotate")
             .header("content-type", "application/json")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"ca_type": "tls"})).unwrap(),
             ))
@@ -1418,10 +1483,10 @@ mod tests {
             post("/auth/v1/join", serde_json::json!({"token": "nodetok", "node_name": "n1"})),
         )
         .await;
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         let req = http::Request::builder()
             .uri("/auth/v1/audit?kind=cert.issued")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, body) = send(&state, req).await;
@@ -1444,10 +1509,10 @@ mod tests {
         .await;
 
         // Correct bot cert reads its own record.
-        let auth = bearer(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
+        let auth = verified_cert(&ca, "ci-bot", vec!["bot".into()], true, Some("ci-bot".into())).await;
         let req = http::Request::builder()
             .uri("/auth/v1/bots/ci-bot")
-            .header("authorization", &auth)
+            .header("x-pathward-verified-cert", &auth)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, body) = send(&state, req).await;
@@ -1456,10 +1521,10 @@ mod tests {
         assert_eq!(resp.permitted_roles, vec!["viewer"]);
 
         // A bot cert for a different name cannot read it.
-        let other = bearer(&ca, "evil", vec!["bot".into()], true, Some("evil".into())).await;
+        let other = verified_cert(&ca, "evil", vec!["bot".into()], true, Some("evil".into())).await;
         let req2 = http::Request::builder()
             .uri("/auth/v1/bots/ci-bot")
-            .header("authorization", &other)
+            .header("x-pathward-verified-cert", &other)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status2, _) = send(&state, req2).await;
@@ -1488,22 +1553,22 @@ mod tests {
     async fn federation_mint_token_requires_admin() {
         let (state, ca) = build();
         // Non-admin is forbidden.
-        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/federation/tokens")
-            .header("authorization", &user)
+            .header("x-pathward-verified-cert", &user)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         // Admin gets a token back.
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/federation/tokens")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, body) = send(&state, req).await;
@@ -1532,12 +1597,12 @@ mod tests {
     #[tokio::test]
     async fn federation_mint_then_join_happy_path_single_use() {
         let (state, ca) = build();
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         // Mint a token.
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/federation/tokens")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, body) = send(&state, req).await;
@@ -1563,11 +1628,11 @@ mod tests {
     async fn federation_refused_when_ca_not_persistent() {
         // An ephemeral (dev) cluster must refuse to mint tokens or accept joins (Requirement 14.3).
         let (state, ca) = build_state(false);
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/federation/tokens")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, req).await;
@@ -1585,7 +1650,7 @@ mod tests {
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/federation/trusted")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
@@ -1597,11 +1662,11 @@ mod tests {
     async fn issue_tls_cluster_denied_without_gate_role() {
         // The default test checker grants nothing, so the root cluster gate denies routing.
         let (state, ca) = build();
-        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls/cluster")
-            .header("authorization", &user)
+            .header("x-pathward-verified-cert", &user)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(
                 serde_json::to_vec(&serde_json::json!({"cluster": "leaf-east"})).unwrap(),
@@ -1625,10 +1690,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let admin = bearer(&ca, "root", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
         let req = http::Request::builder()
             .uri("/auth/v1/federation/remote_clusters")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, body) = send(&state, req).await;
@@ -1640,7 +1705,7 @@ mod tests {
         let req = http::Request::builder()
             .method("DELETE")
             .uri("/auth/v1/federation/remote_clusters/leaf1")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, req).await;
@@ -1648,10 +1713,10 @@ mod tests {
         assert!(state.trust.list_remote().await.unwrap().is_empty());
 
         // Non-admin cannot list.
-        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .uri("/auth/v1/federation/remote_clusters")
-            .header("authorization", &user)
+            .header("x-pathward-verified-cert", &user)
             .body(axum::body::Body::empty())
             .unwrap();
         let (status, _) = send(&state, req).await;
@@ -1662,7 +1727,7 @@ mod tests {
     async fn provision_relay_cli_door_mints_token_and_yaml() {
         use pw_join::Validator;
         let (state, ca) = build();
-        let admin = bearer(&ca, "admin", vec!["admin".into()], false, None).await;
+        let admin = verified_cert(&ca, "admin", vec!["admin".into()], false, None).await;
         let body = serde_json::json!({
             "node_name": "relay-1",
             "roles": ["node", "app", "proxy"],
@@ -1672,7 +1737,7 @@ mod tests {
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/relays")
-            .header("authorization", &admin)
+            .header("x-pathward-verified-cert", &admin)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
@@ -1700,11 +1765,11 @@ mod tests {
         assert_eq!(granted.roles, vec!["node", "app", "proxy"]);
 
         // Non-admin is rejected.
-        let user = bearer(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let user = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/relays")
-            .header("authorization", &user)
+            .header("x-pathward-verified-cert", &user)
             .header("content-type", "application/json")
             .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();

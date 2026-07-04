@@ -379,11 +379,27 @@ async fn run() -> Result<()> {
     // durable SQLite store (Requirement 14.5). Recognized via `--dev` or `PATHWARD_DEV=true`.
     let dev = env_or("PATHWARD_DEV", "false") == "true"
         || std::env::args().any(|a| a == "--dev");
+    // Postgres is selected by providing its URL; it is the only multi-instance-capable backend.
+    let pg_url = std::env::var("PATHWARD_PG_URL").ok().filter(|s| !s.is_empty());
     let kind = if dev {
         BackendKind::Memory
+    } else if pg_url.is_some() {
+        BackendKind::Postgres
     } else {
         BackendKind::Sqlite
     };
+
+    // Instance-count contract (Requirement 7.6-7.7): only Postgres provides the cross-instance
+    // coordination (LISTEN/NOTIFY watch fan-out, sequence-unique CAS, leader-elected sweep). Refuse a
+    // horizontally-scaled deployment on a single-node backend rather than silently violating it.
+    if env_or("PATHWARD_MULTI_INSTANCE", "false") == "true"
+        && !matches!(kind, BackendKind::Postgres)
+    {
+        return Err(Error::bad_parameter(
+            "PATHWARD_MULTI_INSTANCE requires the Postgres backend (set PATHWARD_PG_URL); \
+             SQLite and in-memory are single-node only",
+        ));
+    }
 
     // Select the backend. SQLite lives under the configured `data_dir` (created if missing).
     let backend: Arc<dyn Backend> = match kind {
@@ -401,9 +417,16 @@ async fn run() -> Result<()> {
             tracing::info!(%path, "opening durable SQLite store");
             pw_backend_sqlite::SqliteBackend::open(&path).await?
         }
-        BackendKind::Postgres | BackendKind::Dynamo => {
+        BackendKind::Postgres => {
+            let url = pg_url.clone().ok_or_else(|| {
+                Error::bad_parameter("PATHWARD_PG_URL required for the Postgres backend")
+            })?;
+            tracing::info!("connecting to Postgres store (cross-instance coordination active)");
+            pw_backend_pg::PgBackend::connect(&url).await?
+        }
+        BackendKind::Dynamo => {
             return Err(Error::bad_parameter(
-                "Postgres/Dynamo backends are not yet selectable from this binary; use SQLite (default)",
+                "the DynamoDB backend is workspace-excluded; use Postgres (PATHWARD_PG_URL) or SQLite",
             ));
         }
     };
@@ -489,14 +512,14 @@ async fn run() -> Result<()> {
     // Shared dependencies between the auth handlers, the proxy dispatch, and the Pathways
     // orchestrator (so locks, audit, the relay pool, and the host registry are one instance each).
     let locks = Arc::new(BackendLockStore::new(backend.clone()));
-    // Cumulative metrics counters increment as a side effect of audit emission via `MetricsLog`,
-    // instrumenting cert-issued / auth-failure / pathway-created with no handler changes
-    // (specs/admin-web-ui Task 7). The wrapper delegates `search` to the inner buffer, so the admin
-    // console reads the same events.
-    let audit_buffer = Arc::new(pw_audit::BufferLog::new(4096));
+    // Durable, append-only audit log: every event is persisted to the backend and survives restarts
+    // (Requirement 6.1-6.3). `MetricsLog` wraps it so cumulative counters (cert-issued / auth-failure
+    // / pathway-created) increment as a side effect of emission with no handler changes, and `search`
+    // delegates to the durable store so the admin console reads persisted history.
+    let audit_store = Arc::new(pw_audit::BackendLog::new(backend.clone()));
     let metrics = Arc::new(pw_metrics::Metrics::new());
     let audit: Arc<dyn pw_audit::Log> =
-        Arc::new(pw_audit::MetricsLog::new(audit_buffer, metrics.clone()));
+        Arc::new(pw_audit::MetricsLog::new(audit_store, metrics.clone()));
     let pool = Arc::new(pw_tunnel::RelayPool::new());
     let hosts = Arc::new(HostRegistry::new());
 
@@ -540,6 +563,10 @@ async fn run() -> Result<()> {
         audit: audit.clone(),
         web_sessions: web_sessions.clone(),
         webauthn,
+        // SCIM provisioning token from the environment; absent → SCIM disabled (deny-all, Req 3.1).
+        scim_token: std::env::var("PATHWARD_SCIM_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
         group_role_bindings: Default::default(),
         cluster: settings.cluster.clone(),
         caps: TtlCaps::default(),
@@ -687,6 +714,13 @@ async fn run() -> Result<()> {
         listen: settings.proxy_listen.clone(),
         auth_addr: dial_addr(&settings.auth_listen),
         web,
+        enforcement: pw_proxy::Enforcement {
+            resolver: Some(Arc::new(RelayDefResolver {
+                backend: backend.clone(),
+            })),
+            locks: Some(locks.clone()),
+            audit: Some(audit.clone()),
+        },
     }));
     if let Some(orch) = &pathways {
         supervisor.register(Box::new(PathwaysSvc::new(orch.clone())));
@@ -709,6 +743,14 @@ async fn run() -> Result<()> {
         pool.clone(),
         shutdown.clone(),
     );
+
+    // Keep the proxy's client-cert verifiers current across CA rotation (Requirement 1.6): a cert
+    // signed by a newly-active CA key must still verify, with no restart. The combined server shares
+    // the CA, so poll its active TLS CA set and rebuild the ingress verifiers on change.
+    {
+        let ca_dyn: Arc<dyn pw_ca::Issuer> = ca.clone();
+        spawn_ca_rotation_watcher(ingress.clone(), ca_dyn, ca_pems.clone(), shutdown.clone());
+    }
 
     // When this server is a leaf (has enabled trusted clusters), maintain outbound reverse tunnels
     // to each root and serve cross-cluster channels into the local relay pool. Only enabled with a
@@ -812,6 +854,38 @@ fn leaf_tunnels_to_evict(
         })
         .cloned()
         .collect()
+}
+
+/// Watch for CA rotation and rebuild the proxy's client-cert verifiers so a certificate signed by any
+/// currently-active CA key still verifies with no restart (Requirement 1.6). The combined server
+/// shares the CA, so this polls its active TLS CA set and reloads the ingress on change (rotation is
+/// rare; the poll is cheap relative to a backend watch and needs no extra keyspace).
+fn spawn_ca_rotation_watcher(
+    ingress: Arc<Ingress>,
+    ca: Arc<dyn pw_ca::Issuer>,
+    initial: Vec<String>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        let mut current = initial;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            }
+            match ca.ca_certs(pw_ca::CaType::Tls).await {
+                Ok(pems) if pems != current => match ingress.reload_ca_root_pems(&pems) {
+                    Ok(()) => {
+                        tracing::info!("ca rotation: proxy client-cert verifiers reloaded");
+                        current = pems;
+                    }
+                    Err(e) => tracing::warn!("ca rotation: reloading proxy verifiers failed: {e}"),
+                },
+                Ok(_) => {}
+                Err(e) => tracing::warn!("ca rotation: fetching active CA set failed: {e}"),
+            }
+        }
+    });
 }
 
 /// Watch the remote-cluster keyspace and reconcile on any change, so trust add/enable/disable/delete
@@ -924,6 +998,53 @@ struct ProxySvc {
     /// The unified browser web app (login/portal always; admin console merged when enabled), served
     /// on the public ingress (specs/admin-console-completion). `None` serves a 503 for `/web`.
     web: Option<axum::Router>,
+    /// Control-plane enforcement (per-app RBAC + locks + audit) applied at the proxy bridge, plus the
+    /// relay-target resolver used at tunnel registration (Requirements 8, 14, 4).
+    enforcement: pw_proxy::Enforcement,
+}
+
+/// Resolves a relay's routing targets (its served app names + cluster hostnames) from the persisted
+/// `/relay_defs` record, keyed by the relay's certificate CN (`<cluster>/<node>` or just `<node>`).
+/// Any lookup/decode failure yields no targets, so an undefined relay is simply never selected —
+/// fail-closed for access (Requirement 8.1-8.2).
+struct RelayDefResolver {
+    backend: Arc<dyn Backend>,
+}
+
+#[async_trait]
+impl pw_proxy::TargetResolver for RelayDefResolver {
+    async fn targets_for(&self, relay_cn: &str) -> Vec<String> {
+        let node = relay_cn.rsplit('/').next().unwrap_or(relay_cn);
+        let key = format!("{}{}", pw_adminops::relays::RELAY_DEF_PREFIX, node);
+        let Ok(item) = self.backend.get(&key).await else {
+            return Vec::new();
+        };
+        let Ok(def) = serde_json::from_slice::<pw_adminops::relays::RelayDef>(&item.value) else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        for app in &def.apps {
+            targets.push(app.name.clone());
+            if let Some(host) = &app.cluster_hostname {
+                targets.push(host.clone());
+            }
+        }
+        targets
+    }
+
+    async fn required_roles_for(&self, target: &str) -> Option<Vec<String>> {
+        // Scan the relay definitions for the app addressed by name or cluster hostname; `None` (an
+        // unknown app or a backend error) makes the proxy deny (fail closed, Requirement 14.10).
+        let defs = pw_adminops::relays::list_relay_defs(&self.backend).await.ok()?;
+        for def in defs {
+            for app in def.apps {
+                if app.name == target || app.cluster_hostname.as_deref() == Some(target) {
+                    return Some(app.required_roles);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[async_trait]
@@ -939,6 +1060,7 @@ impl Service for ProxySvc {
             self.pool.clone(),
             self.hosts.clone(),
             self.web.clone(),
+            self.enforcement.clone(),
             shutdown,
         )
         .await

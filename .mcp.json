@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "memphis": {
+      "command": "memphis",
+      "args": ["serve", ".", "--mcp"]
+    }
+  }
+}

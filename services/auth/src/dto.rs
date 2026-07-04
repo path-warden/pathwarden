@@ -258,6 +258,8 @@ pub struct RelayProvisionReq {
     pub apps: Vec<pw_adminops::relays::AppEntryDto>,
     #[serde(default)]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub multi_use: bool,
 }
 
 /// The provisioned relay's one-time join token and generated YAML (token never in the YAML). Same

@@ -15,8 +15,8 @@
 mod relay;
 
 pub use relay::{
-    serve_relay, serve_relay_with, CertRoutedHandler, ChannelBridge, ChannelHandler,
-    ChannelVerifier, RelayConfig, RwStream,
+    read_cert_header, serve_relay, serve_relay_with, CertRoutedHandler, ChannelBridge,
+    ChannelHandler, ChannelVerifier, RelayConfig, RwStream,
 };
 
 use dashmap::DashMap;
@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const MAX_CERT_LEN: usize = 4096;
+/// Maximum length of the length-prefixed certificate channel header (shared by the write side here,
+/// the relay read side, and the federation leaf bridge, so the framing has one definition).
+pub const MAX_CERT_LEN: usize = 4096;
 
 /// Generate a fresh Ed25519 SSH host key for a relay's inner SSH server.
 pub fn generate_host_key() -> Result<PrivateKey> {
@@ -101,12 +103,17 @@ pub struct RelayInfo {
     pub id: String,
     pub kind: RelayKind,
     pub connected_at: SystemTime,
+    /// App/resource target names this relay serves, used for target-aware routing (Requirement 8.1).
+    #[serde(default)]
+    pub targets: Vec<String>,
 }
 
-/// An entry in the pool: the live SSH client handle plus when it registered.
+/// An entry in the pool: the live SSH client handle, when it registered, and the app/resource target
+/// names it serves (for target-aware routing).
 struct RelayEntry {
     handle: Arc<russh::client::Handle<ProxyHandler>>,
     connected_at: SystemTime,
+    targets: Vec<String>,
 }
 
 /// Proxy-side pool of active reverse-tunnel SSH connections, keyed by `RelayId` (`cluster/node`).
@@ -120,13 +127,26 @@ impl RelayPool {
         Self::default()
     }
 
-    /// Register a connected relay's SSH client handle, stamping its connect time.
+    /// Register a connected relay's SSH client handle, stamping its connect time. The relay advertises
+    /// no routing targets (used for pathway/leaf tunnels and tests); see [`RelayPool::register_with_targets`].
     pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::client::Handle<ProxyHandler>>) {
+        self.register_with_targets(relay_id, handle, Vec::new());
+    }
+
+    /// Register a connected relay along with the app/resource target names it serves, so the proxy can
+    /// route a user to a relay that actually serves the requested resource (Requirement 8.1).
+    pub fn register_with_targets(
+        &self,
+        relay_id: impl Into<String>,
+        handle: Arc<russh::client::Handle<ProxyHandler>>,
+        targets: Vec<String>,
+    ) {
         self.relays.insert(
             relay_id.into(),
             RelayEntry {
                 handle,
                 connected_at: SystemTime::now(),
+                targets,
             },
         );
     }
@@ -151,6 +171,17 @@ impl RelayPool {
         self.relays.iter().next().map(|e| e.key().clone())
     }
 
+    /// The id of a live relay advertising `target` (an app/resource name), if any — the basis for
+    /// target-aware routing so a user reaches a relay that actually serves the requested resource
+    /// rather than an arbitrary one (Requirement 8.1, 8.3). Only currently-registered relays are
+    /// considered, so a disconnected relay is never selected (Requirement 8.4).
+    pub fn relay_for_target(&self, target: &str) -> Option<String> {
+        self.relays
+            .iter()
+            .find(|e| e.value().targets.iter().any(|t| t == target))
+            .map(|e| e.key().clone())
+    }
+
     /// Snapshot every connected relay for the admin console (Requirement 3.1). Sorted by id for a
     /// stable listing. No handles or secrets are exposed.
     pub fn list(&self) -> Vec<RelayInfo> {
@@ -161,6 +192,7 @@ impl RelayPool {
                 id: e.key().clone(),
                 kind: RelayKind::of(e.key()),
                 connected_at: e.value().connected_at,
+                targets: e.value().targets.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -318,6 +350,37 @@ mod tests {
         let pool = RelayPool::new();
         pool.register("test/relay-1", Arc::new(handle));
         pool
+    }
+
+    /// Build a single connected relay handle (echo upstream) for pool-registration tests.
+    async fn spawn_relay_handle() -> Arc<russh::client::Handle<ProxyHandler>> {
+        let addr = echo_server().await;
+        let cfg = Arc::new(RelayConfig {
+            verifier: Arc::new(StubVerifier),
+            bridge: Arc::new(EchoBridge { addr }),
+        });
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let host_key = generate_host_key().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_relay(relay_io, host_key, cfg).await;
+        });
+        Arc::new(connect_proxy(proxy_io).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn relay_for_target_selects_advertising_relay() {
+        let pool = RelayPool::new();
+        pool.register_with_targets("test/relay-db", spawn_relay_handle().await, vec!["db".into()]);
+        pool.register_with_targets("test/relay-web", spawn_relay_handle().await, vec!["web".into()]);
+
+        // Routing picks the relay that advertises the requested target, not an arbitrary one.
+        assert_eq!(pool.relay_for_target("db").as_deref(), Some("test/relay-db"));
+        assert_eq!(pool.relay_for_target("web").as_deref(), Some("test/relay-web"));
+        // An unknown target selects nothing (Requirement 8.2 will surface a clear error).
+        assert!(pool.relay_for_target("cache").is_none());
+        // A removed/stale relay is never selected (Requirement 8.4).
+        pool.remove("test/relay-db");
+        assert!(pool.relay_for_target("db").is_none());
     }
 
     #[tokio::test]

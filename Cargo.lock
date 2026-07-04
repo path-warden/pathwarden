@@ -1856,10 +1856,12 @@ dependencies = [
  "async-trait",
  "axum",
  "http",
+ "pw-adminops",
  "pw-audit",
  "pw-auth",
  "pw-authclient",
  "pw-backend",
+ "pw-backend-pg",
  "pw-backend-sqlite",
  "pw-ca",
  "pw-config",
@@ -2169,6 +2171,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "parking_lot",
+ "pw-backend",
  "pw-errs",
  "pw-metrics",
  "serde",
@@ -2375,6 +2378,7 @@ dependencies = [
  "base64",
  "http",
  "pw-errs",
+ "rcgen",
  "serde",
  "serde_json",
  "x509-parser",
@@ -2572,9 +2576,17 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "axum",
+ "base64",
+ "bytes",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "pw-audit",
+ "pw-backend",
  "pw-errs",
  "pw-identity",
+ "pw-locks",
  "pw-mux",
  "pw-pathways-remote",
  "pw-tunnel",
@@ -2698,6 +2710,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "pw-upgrade"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "jsonwebtoken",
+ "pw-ca",
+ "pw-errs",
+ "ring",
+ "serde",
 ]
 
 [[package]]

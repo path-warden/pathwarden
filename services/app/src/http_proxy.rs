@@ -1,9 +1,12 @@
 //! HTTP reverse-proxy with JWT injection for `http://` apps (design.md §3.10; Requirement 13.3).
 //!
 //! For HTTP applications the relay does not raw-bridge bytes — it terminates HTTP/1.1, injects a
-//! short-lived app JWT (`Teleport-Jwt-Assertion`) plus `X-Forwarded-*` headers on **every** request,
-//! and forwards to the upstream, streaming the response back. Injecting per request (not once per
+//! short-lived app JWT ([`JWT_HEADER`]) plus `X-Forwarded-*` headers on **every** request, and
+//! forwards to the upstream, streaming the response back. Injecting per request (not once per
 //! connection) ensures keep-alive requests stay authenticated.
+//!
+//! Before injecting, any inbound copy of the headers the relay is responsible for is stripped, so a
+//! client cannot spoof the JWT assertion or the forwarding metadata (Requirement 5.3).
 //!
 //! This is a focused HTTP/1.1 implementation (Content-Length framed bodies, the common app case).
 
@@ -12,7 +15,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const HEADER_END: &[u8] = b"\r\n\r\n";
-const JWT_HEADER: &str = "Teleport-Jwt-Assertion";
+/// The single, pathwarden-branded identity-assertion header name (Requirement 5.2, 5.5).
+pub const JWT_HEADER: &str = "Pathward-Jwt-Assertion";
+
+/// Headers the relay owns and therefore strips from inbound requests before injecting its own, so a
+/// client cannot spoof them (Requirement 5.3).
+const RESERVED_HEADERS: &[&str] = &[
+    JWT_HEADER,
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "X-Forwarded-For",
+];
 
 /// Read one HTTP message (head + Content-Length-framed body) from `r`. Returns `None` on clean EOF
 /// before any bytes (connection closed between requests).
@@ -63,6 +76,37 @@ fn content_length(head: &[u8]) -> usize {
     0
 }
 
+/// Remove any inbound occurrences of the `reserved` header names from `head` (case-insensitive), so a
+/// client cannot spoof headers the relay is responsible for setting (Requirement 5.3). The request
+/// line and the terminating blank line (which have no `:`-delimited name) are preserved.
+fn strip_headers(head: &[u8], reserved: &[&str]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head);
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive("\r\n") {
+        let name = line.split_once(':').map(|(n, _)| n.trim());
+        let is_reserved = name
+            .map(|n| reserved.iter().any(|r| n.eq_ignore_ascii_case(r)))
+            .unwrap_or(false);
+        if !is_reserved {
+            out.push_str(line);
+        }
+    }
+    out.into_bytes()
+}
+
+/// The value of the request's `Host` header, if present.
+fn request_host(head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(head);
+    for line in text.split("\r\n") {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Insert headers (each `Name: Value`) just before the blank line that ends `head`.
 fn inject_headers(head: &[u8], extra: &[(&str, &str)]) -> Vec<u8> {
     // `head` ends with "\r\n\r\n"; drop the final "\r\n" so we can append more headers + blank line.
@@ -84,11 +128,16 @@ where
     let Some((head, body)) = read_message(downstream).await? else {
         return Ok(false);
     };
+    // Strip any client-supplied copies of the headers we own, then inject the trusted values. The
+    // forwarded host reflects the request's own `Host` (falling back to the app's cluster hostname),
+    // never a placeholder such as the app name (Requirement 5.3-5.4).
+    let stripped = strip_headers(&head, RESERVED_HEADERS);
+    let fwd_host = request_host(&head).unwrap_or_else(|| host.to_string());
     let new_head = inject_headers(
-        &head,
+        &stripped,
         &[
             (JWT_HEADER, jwt),
-            ("X-Forwarded-Host", host),
+            ("X-Forwarded-Host", &fwd_host),
             ("X-Forwarded-Proto", "https"),
         ],
     );
@@ -190,11 +239,50 @@ mod tests {
             assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200 OK"));
             let echoed = String::from_utf8_lossy(&body).to_lowercase();
             assert!(
-                echoed.contains("teleport-jwt-assertion: the-jwt-token"),
+                echoed.contains("pathward-jwt-assertion: the-jwt-token"),
                 "JWT must be injected; got: {echoed}"
             );
-            assert!(echoed.contains("x-forwarded-host: app.example.com"));
+            // X-Forwarded-Host reflects the request's own Host header, not the app name.
+            assert!(echoed.contains("x-forwarded-host: app"));
         }
+        drop(client);
+        let _ = proxy.await;
+    }
+
+    #[tokio::test]
+    async fn strips_forged_reserved_headers() {
+        // Guardrail (Requirement 9.1 / 5.3): a client forging the JWT and forwarding headers must not
+        // reach the upstream — the relay strips them and injects its own trusted values.
+        let upstream = header_echo_upstream().await;
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        let up = upstream.clone();
+        let proxy = tokio::spawn(async move {
+            let _ = serve_http(server_side, &up, "real-token", "fallback.example").await;
+        });
+
+        let mut client = client_side;
+        client
+            .write_all(
+                b"GET /x HTTP/1.1\r\nHost: app.internal\r\n\
+                  Pathward-Jwt-Assertion: forged\r\n\
+                  X-Forwarded-Host: evil.example\r\n\
+                  X-Forwarded-For: 6.6.6.6\r\n\
+                  Content-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (_head, body) = read_message(&mut client).await.unwrap().unwrap();
+        let echoed = String::from_utf8_lossy(&body).to_lowercase();
+
+        // Exactly one JWT header, and it is the injected token — not the forged one.
+        assert_eq!(echoed.matches("pathward-jwt-assertion:").count(), 1, "one JWT header: {echoed}");
+        assert!(echoed.contains("pathward-jwt-assertion: real-token"));
+        assert!(!echoed.contains("forged"), "forged JWT must be stripped: {echoed}");
+        // Forwarded host is the request's real Host, and the forged forwarding headers are gone.
+        assert!(echoed.contains("x-forwarded-host: app.internal"));
+        assert!(!echoed.contains("evil.example"), "forged X-Forwarded-Host stripped: {echoed}");
+        assert!(!echoed.contains("6.6.6.6"), "forged X-Forwarded-For stripped: {echoed}");
+
         drop(client);
         let _ = proxy.await;
     }

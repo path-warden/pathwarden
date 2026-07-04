@@ -13,6 +13,7 @@ pub mod auth_proxy;
 pub mod web;
 
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use pw_errs::{Error, Result};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -23,16 +24,26 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::LazyConfigAcceptor;
 
-/// A fully accepted connection: the TLS stream and the negotiated ALPN.
+/// A fully accepted connection: the TLS stream, the negotiated ALPN, and the real peer address.
 pub struct Accepted {
     pub stream: TlsStream<TcpStream>,
     pub alpn: Option<Vec<u8>>,
+    /// The remote peer's socket address, captured before the TLS handshake. Used as the trusted
+    /// source IP the proxy injects for the auth service (Requirement 2.1).
+    pub peer_addr: Option<std::net::SocketAddr>,
+    /// The TLS SNI server name from the ClientHello, used to address an application by its
+    /// cluster-facing hostname (Requirement 16.2).
+    pub sni: Option<String>,
 }
 
 impl Accepted {
     /// The negotiated ALPN, if any.
     pub fn alpn(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+    /// The real peer source IP, if known.
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.peer_addr.map(|a| a.ip())
     }
     /// Whether the peer presented a client certificate.
     pub fn client_cert_present(&self) -> bool {
@@ -87,18 +98,46 @@ fn build_tunnel_cfg(
     Ok(cfg)
 }
 
+/// Build the open `ServerConfig`: the client certificate is optional (browser-compatible) but, when
+/// presented, is verified against `ca_ders` (the active cluster CA set). Rebuilt on CA rotation so a
+/// certificate signed by a newly-active CA key still verifies (Requirement 1.6).
+fn build_open_cfg(
+    provider: &Arc<CryptoProvider>,
+    server_chain: &[CertificateDer<'static>],
+    server_key: &PrivateKeyDer<'static>,
+    ca_ders: &[CertificateDer<'static>],
+) -> Result<ServerConfig> {
+    let open_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots_from_ders(ca_ders)?), provider.clone())
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| Error::internal(format!("open verifier: {e}")))?;
+    let mut cfg = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
+        .with_client_cert_verifier(open_verifier)
+        .with_single_cert(server_chain.to_vec(), server_key.clone_key())
+        .map_err(|e| Error::internal(format!("open server cert: {e}")))?;
+    cfg.alpn_protocols = pw_mux::open_alpns();
+    Ok(cfg)
+}
+
 /// The proxy's port-443 ingress. The tunnel TLS config is swappable so the set of trusted client
 /// CAs can grow/shrink at runtime as trusted-cluster (leaf) host CAs are added/removed, without
 /// rebuilding the listener (specs/trusted-clusters; Requirement 3.2, 7.2).
 pub struct Ingress {
     tunnel_cfg: ArcSwap<ServerConfig>,
-    open_cfg: Arc<ServerConfig>,
-    // Inputs retained so the tunnel config can be rebuilt on a roots reload.
+    open_cfg: ArcSwap<ServerConfig>,
+    // Inputs retained so the TLS configs can be rebuilt on a roots reload.
     server_chain: Vec<CertificateDer<'static>>,
     server_key: PrivateKeyDer<'static>,
     provider: Arc<CryptoProvider>,
-    /// The cluster's own CA, always trusted on the tunnel listener.
-    base_ca_ders: Vec<CertificateDer<'static>>,
+    /// The active cluster CA set, updatable on rotation (Requirement 1.6). Trusted on the open
+    /// listener and as the base of the tunnel listener's roots.
+    base_ca_ders: ArcSwap<Vec<CertificateDer<'static>>>,
+    /// Extra trusted-cluster leaf host CAs added to the tunnel listener (Requirement 7.2), retained so
+    /// a CA rotation can rebuild the tunnel config without dropping them.
+    extra_ca_ders: ArcSwap<Vec<CertificateDer<'static>>>,
 }
 
 impl Ingress {
@@ -118,30 +157,16 @@ impl Ingress {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
 
         let tunnel_cfg = build_tunnel_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
-
-        // Everything else: client cert optional (browser-compatible), verified against the base CA.
-        let open_verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots_from_ders(&base_ca_ders)?),
-            provider.clone(),
-        )
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| Error::internal(format!("open verifier: {e}")))?;
-        let mut open_cfg = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Error::internal(format!("tls versions: {e}")))?
-            .with_client_cert_verifier(open_verifier)
-            .with_single_cert(server_chain.clone(), server_key.clone_key())
-            .map_err(|e| Error::internal(format!("open server cert: {e}")))?;
-        open_cfg.alpn_protocols = pw_mux::open_alpns();
+        let open_cfg = build_open_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
 
         Ok(Ingress {
             tunnel_cfg: ArcSwap::from_pointee(tunnel_cfg),
-            open_cfg: Arc::new(open_cfg),
+            open_cfg: ArcSwap::from_pointee(open_cfg),
             server_chain,
             server_key,
             provider,
-            base_ca_ders,
+            base_ca_ders: ArcSwap::from_pointee(base_ca_ders),
+            extra_ca_ders: ArcSwap::from_pointee(Vec::new()),
         })
     }
 
@@ -168,7 +193,8 @@ impl Ingress {
     /// `extra_ca_ders` (enabled trusted-cluster leaf host CAs). Disabling/removing a leaf and
     /// reloading immediately stops accepting its tunnels (Requirement 7.2).
     pub fn reload_tunnel_roots(&self, extra_ca_ders: Vec<CertificateDer<'static>>) -> Result<()> {
-        let mut all = self.base_ca_ders.clone();
+        self.extra_ca_ders.store(Arc::new(extra_ca_ders.clone()));
+        let mut all = self.base_ca_ders.load().as_ref().clone();
         all.extend(extra_ca_ders);
         let cfg = build_tunnel_cfg(&self.provider, &self.server_chain, &self.server_key, &all)?;
         self.tunnel_cfg.store(Arc::new(cfg));
@@ -180,9 +206,38 @@ impl Ingress {
         self.reload_tunnel_roots(parse_ca_ders(extra_pems)?)
     }
 
+    /// Rebuild **both** TLS configs after a CA rotation so a certificate signed by any currently-active
+    /// cluster CA verifies (Requirement 1.6). `cluster_ca_ders` is the full active set (as returned by
+    /// `ca_certs`, newest-first, honoring the rotation grace period). Leaf host CAs added via
+    /// [`Ingress::reload_tunnel_roots`] are preserved on the tunnel listener. Fails **closed** on an
+    /// empty set — the ingress never serves unverified.
+    pub fn reload_ca_roots(&self, cluster_ca_ders: Vec<CertificateDer<'static>>) -> Result<()> {
+        if cluster_ca_ders.is_empty() {
+            return Err(Error::bad_parameter(
+                "proxy: active cluster CA set is empty; refusing to serve unverified",
+            ));
+        }
+        let open = build_open_cfg(&self.provider, &self.server_chain, &self.server_key, &cluster_ca_ders)?;
+        let mut all = cluster_ca_ders.clone();
+        all.extend(self.extra_ca_ders.load().as_ref().clone());
+        let tunnel = build_tunnel_cfg(&self.provider, &self.server_chain, &self.server_key, &all)?;
+        self.base_ca_ders.store(Arc::new(cluster_ca_ders));
+        self.open_cfg.store(Arc::new(open));
+        self.tunnel_cfg.store(Arc::new(tunnel));
+        Ok(())
+    }
+
+    /// As [`Ingress::reload_ca_roots`], taking PEM strings (e.g. `ca_certs(Tls)`).
+    pub fn reload_ca_root_pems(&self, pems: &[String]) -> Result<()> {
+        self.reload_ca_roots(parse_ca_ders(pems)?)
+    }
+
     /// Accept one TCP connection: peek the ClientHello ALPN, pick the matching TLS policy, and
     /// finish the handshake.
     pub async fn accept(&self, tcp: TcpStream) -> Result<Accepted> {
+        // Capture the real peer address before the TLS layer consumes the socket; this is the
+        // trusted source IP (Requirement 2.1), never a client-supplied header.
+        let peer_addr = tcp.peer_addr().ok();
         let acceptor = LazyConfigAcceptor::new(Acceptor::default(), tcp);
         let start = acceptor
             .await
@@ -192,17 +247,25 @@ impl Ingress {
             .alpn()
             .map(|mut it| it.any(pw_mux::is_tunnel))
             .unwrap_or(false);
+        // Capture the SNI so an application can be addressed by its cluster-facing hostname
+        // (Requirement 16.2), before the ClientHello is consumed by the handshake.
+        let sni = start.client_hello().server_name().map(str::to_string);
         let cfg = if offers_tunnel {
             self.tunnel_cfg.load_full()
         } else {
-            self.open_cfg.clone()
+            self.open_cfg.load_full()
         };
         let stream = start
             .into_stream(cfg)
             .await
             .map_err(|e| Error::unavailable(format!("tls handshake: {e}")))?;
         let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-        Ok(Accepted { stream, alpn })
+        Ok(Accepted {
+            stream,
+            alpn,
+            peer_addr,
+            sni,
+        })
     }
 }
 
@@ -221,6 +284,39 @@ fn parse_ca_ders(ca_pems: &[String]) -> Result<Vec<CertificateDer<'static>>> {
 /// Serve the proxy ingress on `listen_addr`, routing each accepted connection by negotiated ALPN:
 /// `pathward-auth` → auth service, `pathward-tunnel(-tls)` → register the relay in `pool`,
 /// `pathward-proxy-app` → open a channel through the relay and bridge. Other ALPNs are logged.
+/// Resolves the app/resource target names a relay serves, so the proxy can populate the routing pool
+/// at tunnel registration without depending on the backend directly (Requirement 8.1). Implemented in
+/// `pathward-server` over the persisted `/relay_defs` records, keyed by the relay's certificate CN.
+#[async_trait]
+pub trait TargetResolver: Send + Sync {
+    async fn targets_for(&self, relay_cn: &str) -> Vec<String>;
+    /// The role(s) required to access app/resource `target`. `None` means the target's definition
+    /// could not be resolved — the caller must **deny** (fail closed, Requirement 14.10). `Some(vec)`
+    /// with an empty vec means no per-app role restriction beyond cluster membership.
+    async fn required_roles_for(&self, target: &str) -> Option<Vec<String>>;
+}
+
+/// Control-plane enforcement dependencies applied at the proxy bridge (the single mandatory gate,
+/// Requirement 14.7): per-app RBAC via [`TargetResolver`], immediate-revocation locks via
+/// [`pw_locks::LockStore`], and an audit sink. All optional: when a component is absent that control
+/// is not enforced (a deployment opt-in, matching the existing app-RBAC toggle), so unit tests of the
+/// transport can run without a full control plane while production always supplies them.
+#[derive(Clone, Default)]
+pub struct Enforcement {
+    pub resolver: Option<Arc<dyn TargetResolver>>,
+    pub locks: Option<Arc<dyn pw_locks::LockStore>>,
+    pub audit: Option<Arc<dyn pw_audit::Log>>,
+}
+
+impl Enforcement {
+    async fn audit(&self, ev: pw_audit::AuditEvent) {
+        if let Some(a) = &self.audit {
+            let _ = a.emit(ev).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     ingress: Arc<Ingress>,
     listen_addr: &str,
@@ -228,6 +324,7 @@ pub async fn serve(
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     web: Option<axum::Router>,
+    enforcement: Enforcement,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let listener = bind_listener(listen_addr).await?;
@@ -247,9 +344,13 @@ pub async fn serve(
                 let pool = pool.clone();
                 let hosts = hosts.clone();
                 let web = web.clone();
+                let enforcement = enforcement.clone();
                 tokio::spawn(async move {
                     match ingress.accept(tcp).await {
-                        Ok(accepted) => dispatch(accepted, &auth_addr, &pool, hosts.as_ref(), web).await,
+                        Ok(accepted) => {
+                            dispatch(accepted, &auth_addr, &pool, hosts.as_ref(), web, &enforcement)
+                                .await
+                        }
                         Err(e) => tracing::debug!("proxy tls accept: {e}"),
                     }
                 });
@@ -265,22 +366,31 @@ async fn dispatch(
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
     web: Option<axum::Router>,
+    enforcement: &Enforcement,
 ) {
     match accepted.alpn().and_then(pw_mux::route_for) {
         Some(pw_mux::Route::Auth) => {
-            if let Err(e) = auth_proxy::handle_auth_conn(accepted.stream, auth_addr).await {
+            // Capture the CA-verified peer cert and real source IP before moving the stream; the
+            // forwarder injects them as trusted headers and strips any client-supplied copies.
+            let peer_cert = accepted.peer_cert_der();
+            let peer_ip = accepted.peer_ip();
+            if let Err(e) =
+                auth_proxy::handle_auth_conn(accepted.stream, auth_addr, peer_cert, peer_ip).await
+            {
                 tracing::debug!("auth proxy: {e}");
             }
         }
         Some(pw_mux::Route::Tunnel) => {
-            if let Err(e) = register_tunnel(accepted, pool, hosts).await {
+            if let Err(e) = register_tunnel(accepted, pool, hosts, enforcement.resolver.as_ref()).await
+            {
                 tracing::warn!("tunnel registration failed: {e}");
             }
         }
         Some(route @ (pw_mux::Route::ProxyApp | pw_mux::Route::ProxySsh | pw_mux::Route::ProxyKube)) => {
-            // App, SSH, and Kube proxying all bridge through a relay/pathway channel; the relay's
-            // verifier resolves the target from the cert. A pathway-routed cert targets that pathway.
-            if let Err(e) = route_relay(accepted, pool, route).await {
+            // App, SSH, and Kube proxying all bridge through a relay/pathway channel. The proxy is the
+            // single mandatory control-plane gate: it authorizes per-app roles + locks before bridging
+            // (the relay's cert re-verification is defense-in-depth only, Requirement 14.7-14.8).
+            if let Err(e) = route_relay(accepted, pool, route, enforcement).await {
                 tracing::debug!("relay routing failed: {e}");
             }
         }
@@ -303,6 +413,7 @@ async fn register_tunnel(
     accepted: Accepted,
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
+    resolver: Option<&Arc<dyn TargetResolver>>,
 ) -> Result<()> {
     let der = accepted
         .peer_cert_der()
@@ -352,8 +463,14 @@ async fn register_tunnel(
         return Err(Error::access_denied("relay certificate has no CN"));
     }
     let handle = pw_tunnel::connect_proxy(accepted.stream).await?;
-    tracing::info!(relay = %relay_id, "relay tunnel registered");
-    pool.register(relay_id, std::sync::Arc::new(handle));
+    // Populate the relay's routing targets (its served app names + cluster hostnames) so the proxy can
+    // route by target (Requirement 8.1). Resolved from `/relay_defs` by CN via the injected resolver.
+    let targets = match resolver {
+        Some(r) => r.targets_for(&relay_id).await,
+        None => Vec::new(),
+    };
+    tracing::info!(relay = %relay_id, ?targets, "relay tunnel registered");
+    pool.register_with_targets(relay_id, std::sync::Arc::new(handle), targets);
     Ok(())
 }
 
@@ -365,11 +482,13 @@ async fn route_relay(
     mut accepted: Accepted,
     pool: &Arc<pw_tunnel::RelayPool>,
     route: pw_mux::Route,
+    enforcement: &Enforcement,
 ) -> Result<()> {
     let der = accepted
         .peer_cert_der()
         .ok_or_else(|| Error::access_denied("proxy access requires a client certificate"))?;
     let cert = pw_identity::parse_cert_der(&der)?;
+    let username = cert.identity.username.clone();
 
     // Cross-cluster: a cert routed to a leaf is bridged over that leaf's reverse tunnel, writing the
     // user's cert as the channel header so the leaf re-validates it against the root user CA and
@@ -393,6 +512,26 @@ async fn route_relay(
         .map(|r| r.name.clone())
         .filter(|n| n.starts_with("pathway/"));
 
+    // Determine the app/resource target (cert-routed or host/SNI); `None` for pathway agents and bare
+    // SSH/Kube connections whose SNI does not name a known app.
+    let app_target: Option<String> = if pathway_target.is_some() {
+        None
+    } else {
+        let cert_route = cert.route_to_app.as_ref().map(|r| r.name.as_str());
+        resolve_app_target(&enforcement.resolver, cert_route, accepted.sni.as_deref()).await
+    };
+
+    // Control-plane enforcement (the single mandatory gate) for local access — not pathway in-VM
+    // agents. App access, whether cert-routed or host/SNI-addressed, runs the identical pipeline:
+    // authorize the cert's roles against the app's required roles (Requirement 14, 16.4); every local
+    // access is lock-checked (Requirement 4.1). Both fail closed.
+    if pathway_target.is_none() {
+        match &app_target {
+            Some(app) => enforce_access(enforcement, &username, app, &cert.identity.roles).await?,
+            None => enforce_lock(enforcement, &username).await?,
+        }
+    }
+
     let relay_id = match &pathway_target {
         Some(name) => {
             if !pool.contains(name) {
@@ -400,9 +539,17 @@ async fn route_relay(
             }
             name.clone()
         }
-        None => pool
-            .any()
-            .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,
+        // Target-aware routing (Requirement 8.1-8.2, 16.2): select a live relay that advertises the
+        // resolved app target (cert-routed or host/SNI), not an arbitrary one. No target (bare
+        // SSH/Kube) falls back to any live relay. A target no relay serves fails with a clear error.
+        None => match &app_target {
+            Some(app) => pool
+                .relay_for_target(app)
+                .ok_or_else(|| Error::not_found(format!("no relay serves target '{app}'")))?,
+            None => pool
+                .any()
+                .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,
+        },
     };
 
     let channel = if pathway_target.is_some() && route == pw_mux::Route::ProxySsh {
@@ -411,16 +558,297 @@ async fn route_relay(
         pool.open(&relay_id, &der).await?
     };
     let mut chan_stream = channel.into_stream();
-    tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream)
-        .await
-        .map_err(|e| Error::unavailable(format!("proxy bridge: {e}")))?;
+
+    // Live-session enforcement (Requirement 4.2-4.3): bridge until either side closes OR a lock for
+    // this user appears, whichever comes first. Session start/end are audited from the proxy.
+    enforcement
+        .audit(pw_audit::AuditEvent::new(pw_audit::events::SESSION_START).with("user", &username))
+        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    if let Some(locks) = &enforcement.locks {
+        let (locks, principal, c) = (locks.clone(), username.clone(), cancel.clone());
+        tokio::spawn(async move { monitor_lock(locks, principal, c).await });
+    }
+    let result = tokio::select! {
+        _ = cancel.cancelled() => Err(Error::access_denied("session terminated by lock")),
+        r = tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream) => {
+            r.map(|_| ()).map_err(|e| Error::unavailable(format!("proxy bridge: {e}")))
+        }
+    };
+    cancel.cancel();
+    enforcement
+        .audit(pw_audit::AuditEvent::new(pw_audit::events::SESSION_END).with("user", &username))
+        .await;
+    result
+}
+
+/// Resolve the app/resource target for a proxied connection: an explicit (non-pathway) cert route
+/// wins; otherwise a TLS SNI that names a **known** application (host/SNI addressing, Requirement
+/// 16.2). A SNI that names no known app (e.g. the proxy's own hostname on a bare SSH/Kube connection)
+/// is not a target, so bare access is unaffected (Requirement 16.5).
+async fn resolve_app_target(
+    resolver: &Option<Arc<dyn TargetResolver>>,
+    cert_route: Option<&str>,
+    sni: Option<&str>,
+) -> Option<String> {
+    if let Some(app) = cert_route {
+        return Some(app.to_string());
+    }
+    if let (Some(host), Some(r)) = (sni, resolver) {
+        if r.required_roles_for(host).await.is_some() {
+            return Some(host.to_string());
+        }
+    }
+    None
+}
+
+/// RBAC (Requirement 14) then lock (Requirement 4.1) at the control plane before bridging app access.
+/// Fails **closed**: an unresolvable app definition or a role that is not permitted denies access. When
+/// no resolver is configured the per-app RBAC check is skipped (deployment opt-in); the lock check
+/// still runs if a lock store is configured.
+async fn enforce_access(e: &Enforcement, username: &str, app: &str, roles: &[String]) -> Result<()> {
+    if let Some(resolver) = &e.resolver {
+        match resolver.required_roles_for(app).await {
+            None => {
+                e.audit(
+                    pw_audit::AuditEvent::new(pw_audit::events::ACCESS_DENIED)
+                        .with("user", username)
+                        .with("app", app)
+                        .with("reason", "unknown_app_or_catalog_unavailable"),
+                )
+                .await;
+                return Err(Error::not_found(format!("no such application '{app}'")));
+            }
+            Some(required) if !required.is_empty() => {
+                let permitted = roles.iter().any(|r| required.iter().any(|rr| rr == r));
+                if !permitted {
+                    e.audit(
+                        pw_audit::AuditEvent::new(pw_audit::events::ACCESS_DENIED)
+                            .with("user", username)
+                            .with("app", app)
+                            .with("reason", "role_not_permitted"),
+                    )
+                    .await;
+                    return Err(Error::access_denied(format!(
+                        "role not permitted for application '{app}'"
+                    )));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    enforce_lock(e, username).await
+}
+
+/// Immediate-revocation lock check (Requirement 4.1), fail-closed on an active lock or backend error.
+async fn enforce_lock(e: &Enforcement, username: &str) -> Result<()> {
+    if let Some(locks) = &e.locks {
+        if let Err(err) = locks.check(username).await {
+            e.audit(
+                pw_audit::AuditEvent::new(pw_audit::events::ACCESS_DENIED)
+                    .with("user", username)
+                    .with("reason", "locked"),
+            )
+            .await;
+            return Err(err);
+        }
+    }
     Ok(())
+}
+
+/// Watch for a lock on `principal` and cancel the session the instant one appears (Requirement 4.2).
+/// Mirrors the app-relay monitor but runs at the proxy, the one place with the identity + backend.
+async fn monitor_lock(
+    locks: Arc<dyn pw_locks::LockStore>,
+    principal: String,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    if locks.check(&principal).await.is_err() {
+        cancel.cancel();
+        return;
+    }
+    let mut watcher = match locks.watch(&principal).await {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            event = watcher.next() => match event {
+                Some(pw_backend::Event::Put(_)) => {
+                    cancel.cancel();
+                    return;
+                }
+                Some(_) => continue,
+                None => return,
+            }
+        }
+    }
 }
 
 async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| Error::unavailable(format!("proxy bind {addr}: {e}")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod enforcement_tests {
+    use super::*;
+
+    struct StubResolver {
+        required: Option<Vec<String>>,
+    }
+    #[async_trait]
+    impl TargetResolver for StubResolver {
+        async fn targets_for(&self, _cn: &str) -> Vec<String> {
+            Vec::new()
+        }
+        async fn required_roles_for(&self, _target: &str) -> Option<Vec<String>> {
+            self.required.clone()
+        }
+    }
+
+    struct StubLocks {
+        locked: bool,
+    }
+    #[async_trait]
+    impl pw_locks::LockStore for StubLocks {
+        async fn check(&self, _principal: &str) -> Result<()> {
+            if self.locked {
+                Err(Error::access_denied("locked"))
+            } else {
+                Ok(())
+            }
+        }
+        async fn watch(&self, _principal: &str) -> Result<Box<dyn pw_backend::Watcher>> {
+            Err(Error::unavailable("no watch in stub"))
+        }
+        async fn create(&self, _lock: pw_locks::Lock) -> Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _principal: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn list(&self) -> Result<Vec<pw_locks::Lock>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn enf(required: Option<Vec<String>>, locked: bool) -> Enforcement {
+        Enforcement {
+            resolver: Some(Arc::new(StubResolver { required })),
+            locks: Some(Arc::new(StubLocks { locked })),
+            audit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn permitted_role_is_allowed() {
+        let e = enf(Some(vec!["db-admin".into()]), false);
+        assert!(enforce_access(&e, "alice", "db", &["db-admin".to_string()])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn role_lacking_connector_is_denied_at_the_proxy() {
+        // The control plane denies before any relay is contacted — a relay that would accept the
+        // channel is irrelevant (Requirement 14.7-14.8).
+        let e = enf(Some(vec!["db-admin".into()]), false);
+        let err = enforce_access(&e, "alice", "db", &["viewer".to_string()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::AccessDenied(_)));
+    }
+
+    #[tokio::test]
+    async fn unknown_app_is_denied_fail_closed() {
+        // required_roles_for -> None (catalog/def unavailable) must deny (Requirement 14.10).
+        let e = enf(None, false);
+        assert!(enforce_access(&e, "alice", "ghost", &["admin".to_string()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_required_roles_allow_any_member() {
+        let e = enf(Some(Vec::new()), false);
+        assert!(enforce_access(&e, "alice", "open", &["viewer".to_string()])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn active_lock_denies_even_with_a_permitted_role() {
+        let e = enf(Some(Vec::new()), true);
+        assert!(enforce_access(&e, "alice", "open", &["viewer".to_string()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn no_resolver_skips_rbac_but_lock_still_applies() {
+        // Deployment opt-out of RBAC (no resolver): access is allowed, but a configured lock store
+        // still gates.
+        let allowed = Enforcement {
+            resolver: None,
+            locks: Some(Arc::new(StubLocks { locked: false })),
+            audit: None,
+        };
+        assert!(enforce_access(&allowed, "alice", "x", &[]).await.is_ok());
+        let locked = Enforcement {
+            resolver: None,
+            locks: Some(Arc::new(StubLocks { locked: true })),
+            audit: None,
+        };
+        assert!(enforce_access(&locked, "alice", "x", &[]).await.is_err());
+    }
+
+    struct KnownApps {
+        apps: Vec<String>,
+    }
+    #[async_trait]
+    impl TargetResolver for KnownApps {
+        async fn targets_for(&self, _cn: &str) -> Vec<String> {
+            self.apps.clone()
+        }
+        async fn required_roles_for(&self, target: &str) -> Option<Vec<String>> {
+            self.apps.iter().any(|a| a == target).then(Vec::new)
+        }
+    }
+
+    #[tokio::test]
+    async fn cert_route_wins_over_sni() {
+        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps { apps: vec!["web".into()] }));
+        assert_eq!(
+            resolve_app_target(&r, Some("db"), Some("web")).await.as_deref(),
+            Some("db")
+        );
+    }
+
+    #[tokio::test]
+    async fn sni_naming_a_known_app_is_the_target() {
+        let r: Option<Arc<dyn TargetResolver>> =
+            Some(Arc::new(KnownApps { apps: vec!["web.cluster".into()] }));
+        assert_eq!(
+            resolve_app_target(&r, None, Some("web.cluster")).await.as_deref(),
+            Some("web.cluster")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_sni_is_not_a_target() {
+        // e.g. the proxy's own hostname on a bare SSH/Kube connection — bare access is unaffected.
+        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps { apps: vec!["web".into()] }));
+        assert_eq!(resolve_app_target(&r, None, Some("proxy.cluster")).await, None);
+    }
+
+    #[tokio::test]
+    async fn no_resolver_never_derives_a_sni_target() {
+        assert_eq!(resolve_app_target(&None, None, Some("web")).await, None);
+    }
 }
 
 #[cfg(test)]
@@ -689,6 +1117,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_cfg_trusts_client_cert_from_rotated_ca_after_reload() {
+        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+        let pki = make_pki();
+        let (addr, ingress) = spawn_ingress(&pki).await;
+
+        // Simulate CA rotation: a newly-active cluster CA key (CA2) and a client cert signed by it.
+        let ca2_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "rotated CA");
+        ca_params.distinguished_name = dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca2 = ca_params.self_signed(&ca2_key).unwrap();
+        let ca2_der = CertificateDer::from(ca2.der().to_vec());
+
+        let c_key = KeyPair::generate().unwrap();
+        let mut cp = CertificateParams::new(Vec::new()).unwrap();
+        let mut cdn = DistinguishedName::new();
+        cdn.push(DnType::CommonName, "alice");
+        cp.distinguished_name = cdn;
+        let c_cert = cp.signed_by(&c_key, &ca2, &ca2_key).unwrap();
+        let c_chain = vec![CertificateDer::from(c_cert.der().to_vec())];
+        let c_client_key = PrivateKeyDer::try_from(c_key.serialize_der()).unwrap();
+
+        // Open ALPN, presenting the CA2-signed client cert (server cert still trusted via cluster CA1).
+        let mk_cfg = || {
+            client_config(
+                &pki.ca_der,
+                pw_mux::ALPN_AUTH,
+                Some((c_chain.clone(), c_client_key.clone_key())),
+            )
+        };
+
+        // Before rotation reload: CA2 is not a trusted client root on open_cfg -> rejected.
+        assert!(
+            !matches!(handshake_read_byte(addr, mk_cfg()).await, Ok(Some(1))),
+            "client cert from the rotated CA must be rejected before the reload"
+        );
+
+        // Reload the active cluster CA set (old + newly-rotated) -> the new cert verifies.
+        ingress
+            .reload_ca_roots(vec![pki.ca_der.clone(), ca2_der.clone()])
+            .unwrap();
+        assert_eq!(
+            handshake_read_byte(addr, mk_cfg()).await.ok().flatten(),
+            Some(1),
+            "client cert from the rotated CA must be accepted after the active-CA reload"
+        );
+
+        // Fail closed: an empty active-CA set is refused (never serve unverified).
+        assert!(ingress.reload_ca_roots(vec![]).is_err());
+    }
+
+    /// A mock auth upstream that resolves identity from the request using the REAL
+    /// `pw_identity::identity_from_trusted_header`, then replies `200 <username>` or `401`. This lets
+    /// the end-to-end guardrail assert the composed proxy TLS → forwarder → identity path
+    /// (Requirement 9.3): forged headers are stripped and only the proxy-vouched cert yields identity.
+    async fn spawn_identity_echo_auth() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let mut hm = http::HeaderMap::new();
+                    for line in head.lines() {
+                        // Match the header name case-insensitively but preserve the (case-sensitive)
+                        // base64 value verbatim.
+                        if let Some((name, val)) = line.split_once(": ") {
+                            if name.eq_ignore_ascii_case("x-pathward-verified-cert") {
+                                if let Ok(val) = val.trim().parse() {
+                                    hm.insert(pw_identity::HEADER_VERIFIED_CERT, val);
+                                }
+                            }
+                        }
+                    }
+                    let (status, body) = match pw_identity::identity_from_trusted_header(&hm) {
+                        Ok(id) => (200, id.identity.username),
+                        Err(_) => (401, "unauthenticated".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    async fn auth_path_request(
+        proxy_addr: std::net::SocketAddr,
+        cfg: rustls::ClientConfig,
+        forged_header: bool,
+    ) -> (u16, String) {
+        let mut tls = connect(proxy_addr, cfg).await.unwrap();
+        let mut req = String::from("GET /auth/v1/whoami HTTP/1.1\r\nHost: cluster\r\n");
+        if forged_header {
+            // The client forges the trusted header; the forwarder must strip it before injecting.
+            req.push_str("x-pathward-verified-cert: FORGED-CERT\r\n");
+        }
+        req.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut resp))
+            .await
+            .expect("auth path response timed out")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text.rsplit("\r\n\r\n").next().unwrap_or("").to_string();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn auth_path_injects_verified_identity_and_strips_forged_header() {
+        let pki = make_pki();
+        let ingress = Arc::new(
+            Ingress::new(
+                pki.server_chain.clone(),
+                pki.server_key.clone_key(),
+                vec![pki.ca_der.clone()],
+            )
+            .unwrap(),
+        );
+        let auth_addr = spawn_identity_echo_auth().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let sd = shutdown.clone();
+        let ing = ingress.clone();
+        let pool = Arc::new(pw_tunnel::RelayPool::new());
+        tokio::spawn(async move {
+            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, None, Enforcement::default(), sd).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // (a) A CA-signed client cert + a FORGED header: the proxy CA-verifies the presented cert,
+        //     strips the forged header, and injects the verified identity. Auth resolves the cert's CN.
+        let with_cert = || {
+            client_config(
+                &pki.ca_der,
+                pw_mux::ALPN_AUTH,
+                Some((pki.client_chain.clone(), pki.client_key.clone_key())),
+            )
+        };
+        let (status, body) = auth_path_request(proxy_addr, with_cert(), true).await;
+        assert_eq!(status, 200, "verified client must authenticate (body: {body})");
+        assert_eq!(
+            body, "test-cluster/relay-1",
+            "identity must come from the proxy-verified cert, not the forged header"
+        );
+
+        // (b) No client cert + a forged header: the forwarder strips it and injects nothing, so the
+        //     real auth path sees no identity and returns 401 — a self-asserted header grants nothing.
+        let no_cert = || client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None);
+        let (status, _body) = auth_path_request(proxy_addr, no_cert(), true).await;
+        assert_eq!(status, 401, "a forged verified-cert header must not authenticate");
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
     async fn open_alpn_without_client_cert_succeeds() {
         let pki = make_pki();
         let (addr, _ing) = spawn_ingress(&pki).await;
@@ -780,7 +1394,7 @@ mod tests {
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, sd).await;
+                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, Enforcement::default(), sd).await;
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -879,7 +1493,7 @@ mod tests {
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, sd).await;
+                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, Enforcement::default(), sd).await;
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -980,7 +1594,7 @@ mod tests {
         let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
         tokio::spawn(async move {
-            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, None, sd).await;
+            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, None, Enforcement::default(), sd).await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -990,11 +1604,16 @@ mod tests {
         let tcp = TcpStream::connect(proxy_addr).await.unwrap();
         let name = ServerName::try_from("localhost").unwrap();
         let mut tls = connector.connect(name, tcp).await.unwrap();
-        tls.write_all(b"GET /auth/v1/ca/certs HTTP/1.1\r\nHost: x\r\n\r\n")
+        // Real auth clients send `Connection: close`; the HTTP-aware forwarder honors it and closes
+        // after the response so `read_to_end` observes EOF (a keep-alive request would hang).
+        tls.write_all(b"GET /auth/v1/ca/certs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut resp = Vec::new();
-        tls.read_to_end(&mut resp).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut resp))
+            .await
+            .expect("proxy auth-forward response timed out")
+            .unwrap();
         assert!(
             resp.starts_with(b"HTTP/1.1 200 OK"),
             "proxy must forward pathward-auth to the upstream"

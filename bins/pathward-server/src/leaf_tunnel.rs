@@ -31,12 +31,10 @@ use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-const MAX_CERT_LEN: usize = 4096;
 const REISSUE_TTL: Duration = Duration::from_secs(300);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -388,7 +386,7 @@ struct LeafChannelHandler {
 impl ChannelHandler for LeafChannelHandler {
     async fn handle(&self, mut stream: Box<dyn RwStream>) -> Result<()> {
         // 1. Read the root-signed user certificate from the channel header.
-        let der = read_cert_header(&mut stream).await?;
+        let der = pw_tunnel::read_cert_header(&mut stream).await?;
         let cert = parse_cert_der(&der)?;
 
         // 2. Role-map the root roles to local roles and run the leaf's RBAC (Requirement 5.4, 4.5).
@@ -424,11 +422,17 @@ impl ChannelHandler for LeafChannelHandler {
             .await?;
         let local_der = pem_to_der(&reissued.cert_pem)?;
 
-        // 4. Bridge to the leaf's local relay pool using the re-issued cert.
-        let relay_id = self
-            .pool
-            .any()
-            .ok_or_else(|| Error::unavailable("leaf has no local relay tunnels available"))?;
+        // 4. Bridge to the leaf's local relay pool using the re-issued cert, selecting a relay that
+        //    actually serves the routed target (Requirement 8.5); no app route falls back to any relay.
+        let relay_id = match cert.route_to_app.as_ref().map(|r| r.name.clone()) {
+            Some(app) => self.pool.relay_for_target(&app).ok_or_else(|| {
+                Error::not_found(format!("leaf has no relay serving target '{app}'"))
+            })?,
+            None => self
+                .pool
+                .any()
+                .ok_or_else(|| Error::unavailable("leaf has no local relay tunnels available"))?,
+        };
         let local_chan = self.pool.open(&relay_id, &local_der).await?;
         let mut local_stream = local_chan.into_stream();
         tokio::io::copy_bidirectional(&mut *stream, &mut local_stream)
@@ -436,25 +440,6 @@ impl ChannelHandler for LeafChannelHandler {
             .map_err(|e| Error::unavailable(format!("leaf bridge: {e}")))?;
         Ok(())
     }
-}
-
-/// Read a `[u32 big-endian len][len bytes cert]` header (mirrors the relay's framing).
-async fn read_cert_header(stream: &mut Box<dyn RwStream>) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| Error::bad_parameter(format!("tunnel header len: {e}")))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_CERT_LEN {
-        return Err(Error::bad_parameter("tunnel: invalid cert header length"));
-    }
-    let mut cert = vec![0u8; len];
-    stream
-        .read_exact(&mut cert)
-        .await
-        .map_err(|e| Error::bad_parameter(format!("tunnel header cert: {e}")))?;
-    Ok(cert)
 }
 
 /// Build a rustls client config: trust the root host CA(s) for the server cert; present the leaf

@@ -72,6 +72,32 @@ impl Client {
         })
     }
 
+    /// Build a client that authenticates by presenting `cert_pem`/`key_pem` as its TLS client
+    /// certificate (mTLS), verifying the proxy against `ca_pem`. This is the client half of the
+    /// trusted-header model: the proxy CA-verifies the presented certificate and injects the verified
+    /// identity downstream, so callers no longer send an `Authorization: Bearer` credential — proof of
+    /// possession comes from the TLS handshake, not a copyable header (Requirement 1.3-1.4).
+    pub fn with_identity(
+        proxy_addr: impl Into<String>,
+        cert_pem: &str,
+        key_pem: &str,
+        ca_pem: &[u8],
+    ) -> Result<Self> {
+        let mut chain = Vec::new();
+        let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
+        for cert in rustls_pemfile::certs(&mut cert_reader) {
+            chain.push(cert.map_err(|e| Error::bad_parameter(format!("client cert pem: {e}")))?);
+        }
+        if chain.is_empty() {
+            return Err(Error::bad_parameter("client cert pem: no certificates"));
+        }
+        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| Error::bad_parameter(format!("client key pem: {e}")))?
+            .ok_or_else(|| Error::bad_parameter("client key pem: no private key"))?;
+        Client::new(proxy_addr, Some((chain, key)), Some(ca_pem))
+    }
+
     /// Upgrade to full verification against the cluster CA. Called after the bootstrap CA fetch.
     pub fn set_ca(&self, ca_pem: &[u8]) -> Result<()> {
         let config = build_config(Some(ca_pem), &self.client_auth)?;
@@ -298,5 +324,66 @@ mod tests {
         let (_chain, _key, ca_pem) = server_cert();
         let client = Client::new("localhost:443", None, None).unwrap();
         assert!(client.set_ca(ca_pem.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn with_identity_builds_mtls_client_from_pems() {
+        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()]).unwrap();
+        let cert_pem = ck.cert.pem();
+        let key_pem = ck.key_pair.serialize_pem();
+        let (_c, _k, ca_pem) = server_cert();
+        assert!(
+            Client::with_identity("localhost:443", &cert_pem, &key_pem, ca_pem.as_bytes()).is_ok()
+        );
+    }
+
+    #[test]
+    fn with_identity_rejects_empty_cert() {
+        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()]).unwrap();
+        let key_pem = ck.key_pair.serialize_pem();
+        let (_c, _k, ca_pem) = server_cert();
+        assert!(matches!(
+            Client::with_identity("localhost:443", "", &key_pem, ca_pem.as_bytes()),
+            Err(Error::BadParameter(_))
+        ));
+    }
+
+    /// Build a CA and a server cert signed by it, returning `(ca_pem, chain, key)`.
+    fn ca_signed_server(sans: Vec<String>) -> (String, Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut cap = CertificateParams::new(Vec::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "test CA");
+        cap.distinguished_name = dn;
+        cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = cap.self_signed(&ca_key).unwrap();
+        let srv_key = KeyPair::generate().unwrap();
+        let srv = CertificateParams::new(sans).unwrap().signed_by(&srv_key, &ca, &ca_key).unwrap();
+        (
+            ca.pem(),
+            vec![CertificateDer::from(srv.der().to_vec())],
+            PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn set_ca_pins_every_cert_in_a_bundle_for_rotation_grace() {
+        // Rotation grace: two active CAs. The server presents a cert signed by the *second*. A client
+        // that pins the concatenated bundle must still trust it — the regression guard for the
+        // first-cert-only pinning bug the agents had (Requirement 10.2).
+        let (ca_old_pem, _c, _k) = ca_signed_server(vec!["old".to_string()]);
+        let (ca_new_pem, chain, key) = ca_signed_server(vec!["localhost".to_string()]);
+        let addr = start_server(chain, key).await;
+        let client = Client::new(format!("localhost:{}", addr.port()), None, None).unwrap();
+        // Pin BOTH active CAs as a newest-first bundle (as `ca_certs` returns and the agents now join).
+        client
+            .set_ca(format!("{ca_new_pem}\n{ca_old_pem}").as_bytes())
+            .unwrap();
+        let resp = client
+            .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200, "server cert signed by the 2nd active CA must be trusted");
     }
 }

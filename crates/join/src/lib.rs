@@ -408,6 +408,7 @@ mod tests {
             allowed_bot_names: Vec::new(),
             kind: TokenKind::Node,
             expires_at_unix: None,
+            multi_use: false,
         }
     }
 

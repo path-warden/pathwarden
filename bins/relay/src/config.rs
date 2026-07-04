@@ -31,6 +31,11 @@ pub struct AppEntry {
 #[serde(deny_unknown_fields)]
 pub struct RelayConfig {
     pub proxy_addr: Option<String>,
+    /// Additional proxy instance addresses to maintain a reverse tunnel to (connect-to-every-instance,
+    /// Requirement 7.5). When set, the relay dials one tunnel per address; when empty it dials only
+    /// `proxy_addr`.
+    #[serde(default)]
+    pub proxy_addrs: Vec<String>,
     pub proxy_sni: Option<String>,
     pub node_name: Option<String>,
     #[serde(default)]
@@ -50,7 +55,11 @@ pub struct RelayOverrides {
 /// Fully-resolved relay settings after applying CLI overrides over the file and defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRelay {
+    /// The primary proxy address, used for the join + inventory-heartbeat client.
     pub proxy_addr: String,
+    /// Every proxy instance to maintain a reverse tunnel to (Requirement 7.5); always non-empty and
+    /// includes `proxy_addr`.
+    pub proxy_addrs: Vec<String>,
     pub proxy_sni: String,
     pub node_name: String,
     pub apps: Vec<AppEntry>,
@@ -71,6 +80,12 @@ pub fn resolve_relay(file: RelayConfig, ov: RelayOverrides) -> Result<ResolvedRe
         .proxy_addr
         .or(file.proxy_addr)
         .unwrap_or_else(|| DEFAULT_PROXY_ADDR.to_string());
+    // Every proxy instance to tunnel to: a configured static list, else just the primary address.
+    // The primary is always included so the join/heartbeat address also gets a tunnel.
+    let mut proxy_addrs = file.proxy_addrs;
+    if !proxy_addrs.iter().any(|a| a == &proxy_addr) {
+        proxy_addrs.insert(0, proxy_addr.clone());
+    }
     let proxy_sni = ov
         .proxy_sni
         .or(file.proxy_sni)
@@ -101,7 +116,7 @@ pub fn resolve_relay(file: RelayConfig, ov: RelayOverrides) -> Result<ResolvedRe
             ));
         }
     }
-    Ok(ResolvedRelay { proxy_addr, proxy_sni, node_name, apps })
+    Ok(ResolvedRelay { proxy_addr, proxy_addrs, proxy_sni, node_name, apps })
 }
 
 #[cfg(test)]
@@ -158,6 +173,7 @@ apps:
     fn cli_flags_override_file() {
         let file = RelayConfig {
             proxy_addr: Some("file-host:1".into()),
+            proxy_addrs: Vec::new(),
             proxy_sni: Some("file-sni".into()),
             node_name: Some("file-node".into()),
             apps: vec![AppEntry { name: "fileapp".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
@@ -175,6 +191,28 @@ apps:
         assert_eq!(r.node_name, "flag-node");
         // The single --app-name/--app-uri replaces the file's apps.
         assert_eq!(r.apps, vec![AppEntry { name: "flagapp".into(), uri: "tcp://y:2".into(), tcp_ports: vec![] }]);
+    }
+
+    #[test]
+    fn proxy_addrs_defaults_to_the_primary_and_includes_it_when_listed() {
+        // No list → just the primary address.
+        let file = RelayConfig {
+            proxy_addr: Some("a:1".into()),
+            apps: vec![AppEntry { name: "e".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            ..Default::default()
+        };
+        let r = resolve_relay(file, RelayOverrides::default()).unwrap();
+        assert_eq!(r.proxy_addrs, vec!["a:1".to_string()]);
+
+        // A static list that omits the primary still gets it prepended (so join/heartbeat is tunneled).
+        let file = RelayConfig {
+            proxy_addr: Some("a:1".into()),
+            proxy_addrs: vec!["b:2".into(), "c:3".into()],
+            apps: vec![AppEntry { name: "e".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            ..Default::default()
+        };
+        let r = resolve_relay(file, RelayOverrides::default()).unwrap();
+        assert_eq!(r.proxy_addrs, vec!["a:1".to_string(), "b:2".into(), "c:3".into()]);
     }
 
     #[test]

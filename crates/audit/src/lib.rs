@@ -7,10 +7,13 @@
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use pw_errs::Result;
+use pw_backend::{Backend, Item};
+use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Well-known audit event type strings.
 pub mod events {
@@ -45,9 +48,13 @@ pub mod events {
     pub const FEDERATION_TRUSTED_DELETED: &str = "federation.trusted.deleted";
 }
 
-/// A structured audit event: a type, a timestamp, and string-valued fields.
+/// A structured audit event: a unique id (assigned when persisted), a type, a timestamp, and
+/// string-valued fields (Requirement 6.5). `id` is `None` for a freshly-constructed, not-yet-persisted
+/// event and is populated by a durable [`Log`] on write.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "type")]
     pub kind: String,
     pub time: SystemTime,
@@ -58,6 +65,7 @@ pub struct AuditEvent {
 impl AuditEvent {
     pub fn new(kind: impl Into<String>) -> Self {
         AuditEvent {
+            id: None,
             kind: kind.into(),
             time: SystemTime::now(),
             fields: BTreeMap::new(),
@@ -162,11 +170,93 @@ impl Log for MetricsLog {
     }
 }
 
+/// A durable, append-only [`Log`] backed by the cluster [`Backend`] (Requirement 6.1-6.5). Each event
+/// is written once under a time-ordered, collision-free key `/audit/<millis:016x>-<seq:08x>` via
+/// `create` — append-only, since a duplicate key errors rather than overwriting (Requirement 6.2).
+/// Because every event is persisted synchronously, any in-memory buffer is only ever a read cache and
+/// never the system of record, so nothing is silently dropped (Requirement 6.3).
+pub struct BackendLog {
+    backend: Arc<dyn Backend>,
+    seq: AtomicU64,
+}
+
+const AUDIT_PREFIX: &str = "/audit/";
+/// Exclusive upper bound for a full prefix scan (`'/' + 1 == '0'`).
+const AUDIT_END: &str = "/audit0";
+
+impl BackendLog {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        BackendLog {
+            backend,
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    fn millis(t: SystemTime) -> u64 {
+        t.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Time-range search with pagination (Requirement 6.4). Returns events in ascending time order
+    /// whose keys fall within `[from_millis, to_millis]` and sort strictly after the `after` cursor
+    /// (a key returned by a prior page), up to `limit` (0 = no limit).
+    pub async fn search_range(
+        &self,
+        from_millis: u64,
+        to_millis: u64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>> {
+        let start = match after {
+            // `~` (0x7e) sorts after every hex digit, so the cursor key itself is excluded while its
+            // successor is not (get_range is inclusive-start).
+            Some(k) => format!("{k}~"),
+            None => format!("{AUDIT_PREFIX}{from_millis:016x}-"),
+        };
+        // End is exclusive; step to the next millisecond so all of `to_millis` is included.
+        let end = format!("{AUDIT_PREFIX}{:016x}-", to_millis.saturating_add(1));
+        let items = self.backend.get_range(&start, &end, limit).await?;
+        Ok(items
+            .iter()
+            .filter_map(|i| serde_json::from_slice(&i.value).ok())
+            .collect())
+    }
+}
+
+#[async_trait]
+impl Log for BackendLog {
+    async fn emit(&self, mut event: AuditEvent) -> Result<()> {
+        let millis = Self::millis(event.time);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let key = format!("{AUDIT_PREFIX}{millis:016x}-{seq:08x}");
+        event.id = Some(key.clone());
+        let value =
+            serde_json::to_vec(&event).map_err(|e| Error::internal(format!("audit encode: {e}")))?;
+        self.backend.create(Item::new(key, value)).await?;
+        Ok(())
+    }
+
+    async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>> {
+        // Newest-first over the whole durable range (keys sort ascending by time, so reverse).
+        let items = self.backend.get_range(AUDIT_PREFIX, AUDIT_END, 0).await?;
+        let mut events: Vec<AuditEvent> = items
+            .iter()
+            .filter_map(|i| serde_json::from_slice(&i.value).ok())
+            .collect();
+        events.reverse();
+        Ok(events
+            .into_iter()
+            .filter(|e| kind.as_ref().map(|k| &e.kind == k).unwrap_or(true))
+            .take(if limit == 0 { usize::MAX } else { limit })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn metrics_log_counts_by_event_kind_and_delegates() {
@@ -232,5 +322,79 @@ mod buffer_tests {
             "oldest event must be dropped"
         );
         assert!(all.iter().any(|e| e.kind == "c"), "newest retained");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod backend_log_tests {
+    use super::*;
+    use pw_backend::MemoryBackend;
+
+    #[tokio::test]
+    async fn persists_durably_with_id_and_survives_a_fresh_handle() {
+        let backend = MemoryBackend::new();
+        let log = BackendLog::new(backend.clone());
+        log.emit(AuditEvent::new(events::CERT_ISSUED).with("user", "alice"))
+            .await
+            .unwrap();
+        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await.unwrap();
+
+        // A *fresh* BackendLog over the same backend still sees the events — the record is durable,
+        // not process-local (Requirement 6.1).
+        let reader = BackendLog::new(backend.clone());
+        let all = reader.search(None, 0).await.unwrap();
+        assert_eq!(all.len(), 2);
+        // Newest-first; every persisted event carries a unique id (Requirement 6.5).
+        assert_eq!(all[0].kind, events::AUTH_FAILURE);
+        assert!(all[0].id.is_some());
+        assert_ne!(all[0].id, all[1].id);
+        // Kind filter still works.
+        let certs = reader
+            .search(Some(events::CERT_ISSUED.into()), 0)
+            .await
+            .unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].fields.get("user").map(String::as_str), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn append_only_does_not_overwrite_same_millisecond_events() {
+        let backend = MemoryBackend::new();
+        let log = BackendLog::new(backend.clone());
+        for _ in 0..5 {
+            log.emit(AuditEvent::new("x")).await.unwrap();
+        }
+        assert_eq!(log.search(None, 0).await.unwrap().len(), 5, "seq keeps keys distinct");
+    }
+
+    #[tokio::test]
+    async fn search_range_paginates_without_overlap() {
+        let backend = MemoryBackend::new();
+        let log = BackendLog::new(backend.clone());
+        for _ in 0..5 {
+            log.emit(AuditEvent::new("e")).await.unwrap();
+        }
+        let page1 = log.search_range(0, u64::MAX, None, 2).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        let cursor = page1[1].id.clone().unwrap();
+        let page2 = log.search_range(0, u64::MAX, Some(&cursor), 2).await.unwrap();
+        assert_eq!(page2.len(), 2);
+        assert!(
+            page2.iter().all(|e| e.id.as_deref() != Some(cursor.as_str())),
+            "cursor page must not re-include the cursor event"
+        );
+        assert_ne!(page1[0].id, page2[0].id);
+    }
+
+    #[tokio::test]
+    async fn search_range_respects_the_time_window() {
+        let backend = MemoryBackend::new();
+        let log = BackendLog::new(backend.clone());
+        log.emit(AuditEvent::new("in")).await.unwrap();
+        // A window ending at millis 0 (epoch) excludes a now-stamped event.
+        assert!(log.search_range(0, 0, None, 0).await.unwrap().is_empty());
+        // A window covering all time includes it.
+        assert_eq!(log.search_range(0, u64::MAX, None, 0).await.unwrap().len(), 1);
     }
 }

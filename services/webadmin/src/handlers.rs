@@ -234,6 +234,8 @@ pub struct CreateRelayReq {
     pub apps: Vec<pw_adminops::relays::AppEntryDto>,
     #[serde(default)]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub multi_use: bool,
 }
 
 #[derive(Serialize)]
@@ -266,6 +268,7 @@ pub async fn create_relay(
             roles: req.roles,
             apps: req.apps,
             ttl_secs: req.ttl_secs,
+            multi_use: req.multi_use,
         },
         &proxy,
     )
