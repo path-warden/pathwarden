@@ -16,7 +16,7 @@ use russh::Channel;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-const MAX_CERT_LEN: usize = 4096;
+use crate::MAX_CERT_LEN;
 
 /// A bidirectional byte stream (e.g. an SSH channel).
 pub trait RwStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -83,8 +83,9 @@ impl StreamRelayHandler {
     }
 }
 
-/// Read a `[u32 big-endian len][len bytes cert]` header from `stream`.
-async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
+/// Read a `[u32 big-endian len][len bytes cert]` header from `stream`. The single implementation of
+/// the certificate channel framing, shared by the relay and the federation leaf bridge.
+pub async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)

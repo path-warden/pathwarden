@@ -1,10 +1,11 @@
 //! PostgreSQL [`Backend`] adapter (design.md §3.2, §14; Requirement 18.3-4).
 //!
 //! Mirrors the SQLite adapter's semantics with the Postgres dialect (`$N` placeholders, `BYTEA`,
-//! `BIGINT` millisecond expiry, `ON CONFLICT` upsert). Change notifications additionally fire
-//! `pg_notify` so watchers can be made cross-instance; for now an in-process broadcast drives
-//! [`Watcher`] (the production multi-instance path layers `LISTEN`/`NOTIFY` on top). The adapter
-//! passes `pw_backend::backendtest::run_conformance` (gated behind a live database via `PG_TEST_URL`).
+//! `BIGINT` millisecond expiry, `ON CONFLICT` upsert) and adds the cross-instance coordination that
+//! single-node backends cannot provide (Requirement 7): revisions from a shared sequence
+//! (`kv_rev_seq`) for globally-unique CAS, a `LISTEN`/`NOTIFY` consumer that fans watch events across
+//! instances, and a leader-elected (advisory-lock) TTL sweep. The adapter passes
+//! `pw_backend::backendtest::run_conformance` (gated behind a live database via `PG_TEST_URL`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -12,7 +13,6 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use pw_backend::{Backend, Event, Item, Watcher};
 use pw_errs::{Error, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use sqlx::postgres::PgPoolOptions;
@@ -44,12 +44,14 @@ fn map_db(e: sqlx::Error) -> Error {
     Error::unavailable(format!("postgres: {e}"))
 }
 
-/// PostgreSQL-backed key-value store.
+/// PostgreSQL-backed key-value store. Revisions come from a Postgres **sequence** (`kv_rev_seq`), so
+/// they are globally unique and monotonic across every instance sharing the database — two instances
+/// can never mint the same revision, which makes compare-and-swap safe cluster-wide (Requirement 7.3).
 pub struct PgBackend {
     pool: PgPool,
     tx: broadcast::Sender<Event>,
-    rev: AtomicU64,
     sweep: Mutex<Option<JoinHandle<()>>>,
+    listen: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PgBackend {
@@ -67,21 +69,27 @@ impl PgBackend {
         .execute(&pool)
         .await
         .map_err(map_db)?;
+        // Globally-unique, monotonic revisions across instances (Requirement 7.3).
+        sqlx::query("CREATE SEQUENCE IF NOT EXISTS kv_rev_seq")
+            .execute(&pool)
+            .await
+            .map_err(map_db)?;
 
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         let backend = Arc::new(PgBackend {
             pool: pool.clone(),
             tx: tx.clone(),
-            rev: AtomicU64::new(1),
             sweep: Mutex::new(None),
+            listen: Mutex::new(None),
         });
+        // Cross-instance change fan-out: a dedicated LISTEN connection re-injects `NOTIFY` events from
+        // *other* instances into this instance's local broadcast, so watchers see cluster-wide changes
+        // (Requirement 7.1-7.2).
+        let listen = tokio::spawn(listen_loop(url.to_string(), pool.clone(), tx.clone()));
+        *backend.listen.lock() = Some(listen);
         let handle = tokio::spawn(sweep_loop(pool, tx));
         *backend.sweep.lock() = Some(handle);
         Ok(backend)
-    }
-
-    fn next_revision(&self) -> String {
-        self.rev.fetch_add(1, Ordering::Relaxed).to_string()
     }
 
     async fn emit(&self, event: Event) {
@@ -99,36 +107,127 @@ impl PgBackend {
     }
 }
 
+/// Advisory-lock id electing the single TTL sweeper across instances (Requirement 7.4).
+const SWEEP_LOCK_ID: i64 = 0x7077_7377_6565_7000;
+
+/// TTL sweep, coordinated so exactly one instance deletes expired rows and emits their delete events
+/// per tick (Requirement 7.4). Leadership is a Postgres **session advisory lock**: whichever instance
+/// wins `pg_try_advisory_lock` that tick sweeps and then releases it; a non-leader skips. Lazy
+/// expiry-on-read remains the correctness backstop, so a momentarily leaderless tick loses nothing.
 async fn sweep_loop(pool: PgPool, tx: broadcast::Sender<Event>) {
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         ticker.tick().await;
-        let now = now_ms();
-        let rows = sqlx::query("SELECT key FROM kv WHERE expires IS NOT NULL AND expires <= $1")
-            .bind(now)
-            .fetch_all(&pool)
-            .await;
-        let Ok(rows) = rows else { continue };
-        let keys: Vec<String> = rows
-            .iter()
-            .filter_map(|r| r.try_get::<String, _>("key").ok())
-            .collect();
-        if keys.is_empty() {
+        let Ok(mut conn) = pool.acquire().await else {
+            continue;
+        };
+        let is_leader: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(SWEEP_LOCK_ID)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or(false);
+        if !is_leader {
             continue;
         }
-        let _ = sqlx::query("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= $1")
-            .bind(now)
-            .execute(&pool)
+        let now = now_ms();
+        let keys: Vec<String> =
+            match sqlx::query("SELECT key FROM kv WHERE expires IS NOT NULL AND expires <= $1")
+                .bind(now)
+                .fetch_all(&mut *conn)
+                .await
+            {
+                Ok(rows) => rows
+                    .iter()
+                    .filter_map(|r| r.try_get::<String, _>("key").ok())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        if !keys.is_empty() {
+            let _ = sqlx::query("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= $1")
+                .bind(now)
+                .execute(&mut *conn)
+                .await;
+            for key in keys {
+                let _ = tx.send(Event::Delete { key });
+            }
+        }
+        // Release leadership so it can rotate; the session lock also frees if this instance dies.
+        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(SWEEP_LOCK_ID)
+            .execute(&mut *conn)
             .await;
-        for key in keys {
-            let _ = tx.send(Event::Delete { key });
+    }
+}
+
+/// Cross-instance change fan-out (Requirement 7.1-7.2): a dedicated `LISTEN` connection consumes the
+/// `NOTIFY` payloads emitted by every instance's writes and re-injects them into this instance's local
+/// broadcast, so its watchers observe cluster-wide changes. Reconnects with backoff if the connection
+/// drops (Requirement 7.2). Note: this instance also receives `NOTIFY` for its **own** writes (already
+/// delivered locally by `emit`); the duplicate is benign because watchers act idempotently on a
+/// repeated Put/Delete.
+async fn listen_loop(url: String, pool: PgPool, tx: broadcast::Sender<Event>) {
+    loop {
+        let mut listener = match sqlx::postgres::PgListener::connect(&url).await {
+            Ok(l) => l,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        if listener.listen(NOTIFY_CHANNEL).await.is_err() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        loop {
+            let notification = match listener.recv().await {
+                Ok(n) => n,
+                Err(_) => break, // connection dropped → reconnect with a fresh LISTEN
+            };
+            let payload = notification.payload();
+            if let Some(key) = payload.strip_prefix("del:") {
+                let _ = tx.send(Event::Delete { key: key.to_string() });
+            } else if let Some(key) = payload.strip_prefix("put:") {
+                // Reconstruct the Put from the current row; if the key is already gone, treat it as a
+                // delete so watchers converge on the true state.
+                match read_item(&pool, key).await {
+                    Some(item) => {
+                        let _ = tx.send(Event::Put(item));
+                    }
+                    None => {
+                        let _ = tx.send(Event::Delete { key: key.to_string() });
+                    }
+                }
+            }
         }
     }
+}
+
+/// Read the live (unexpired) item for `key`, or `None`.
+async fn read_item(pool: &PgPool, key: &str) -> Option<Item> {
+    let now = now_ms();
+    let row = sqlx::query("SELECT value, revision, expires FROM kv WHERE key = $1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .ok()??;
+    let expires: Option<i64> = row.try_get("expires").ok()?;
+    if matches!(expires, Some(e) if now >= e) {
+        return None;
+    }
+    Some(Item {
+        key: key.to_string(),
+        value: row.try_get("value").ok()?,
+        revision: row.try_get("revision").ok()?,
+        expires: ms_to_expiry(expires),
+    })
 }
 
 impl Drop for PgBackend {
     fn drop(&mut self) {
         if let Some(h) = self.sweep.lock().take() {
+            h.abort();
+        }
+        if let Some(h) = self.listen.lock().take() {
             h.abort();
         }
     }
@@ -144,39 +243,42 @@ impl Backend for PgBackend {
             .execute(&self.pool)
             .await
             .map_err(map_db)?;
-        item.revision = self.next_revision();
-        let res = sqlx::query(
-            "INSERT INTO kv (key, value, revision, expires) VALUES ($1,$2,$3,$4) \
-             ON CONFLICT (key) DO NOTHING",
+        // The revision is assigned from the global sequence in-statement; a conflict returns no row.
+        let row = sqlx::query(
+            "INSERT INTO kv (key, value, revision, expires) \
+             VALUES ($1,$2,nextval('kv_rev_seq')::text,$3) \
+             ON CONFLICT (key) DO NOTHING RETURNING revision",
         )
         .bind(&item.key)
         .bind(&item.value)
-        .bind(&item.revision)
         .bind(expiry_to_ms(item.expires))
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_db)?;
-        if res.rows_affected() == 0 {
+        let Some(row) = row else {
             return Err(Error::already_exists(format!("key exists: {}", item.key)));
-        }
+        };
+        item.revision = row.try_get("revision").map_err(map_db)?;
         self.emit(Event::Put(item.clone())).await;
         Ok(item)
     }
 
     async fn put(&self, mut item: Item) -> Result<Item> {
-        item.revision = self.next_revision();
-        sqlx::query(
-            "INSERT INTO kv (key, value, revision, expires) VALUES ($1,$2,$3,$4) \
+        // `EXCLUDED.revision` is the sequence value computed for the attempted insert, so an update
+        // reuses it (no double-nextval); `RETURNING` gives the final revision either way.
+        let row = sqlx::query(
+            "INSERT INTO kv (key, value, revision, expires) \
+             VALUES ($1,$2,nextval('kv_rev_seq')::text,$3) \
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
-             revision = EXCLUDED.revision, expires = EXCLUDED.expires",
+             revision = EXCLUDED.revision, expires = EXCLUDED.expires RETURNING revision",
         )
         .bind(&item.key)
         .bind(&item.value)
-        .bind(&item.revision)
         .bind(expiry_to_ms(item.expires))
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(map_db)?;
+        item.revision = row.try_get("revision").map_err(map_db)?;
         self.emit(Event::Put(item.clone())).await;
         Ok(item)
     }
@@ -277,26 +379,27 @@ impl Backend for PgBackend {
     async fn compare_and_swap(&self, expected: Item, mut replace: Item) -> Result<Item> {
         let now = now_ms();
         replace.key = expected.key.clone();
-        replace.revision = self.next_revision();
-        let res = sqlx::query(
-            "UPDATE kv SET value = $1, revision = $2, expires = $3 \
-             WHERE key = $4 AND revision = $5 AND (expires IS NULL OR expires > $6)",
+        // The new revision is a fresh global sequence value assigned atomically with the guarded
+        // update; no row returned means the expected revision did not match (someone else won).
+        let row = sqlx::query(
+            "UPDATE kv SET value = $1, revision = nextval('kv_rev_seq')::text, expires = $2 \
+             WHERE key = $3 AND revision = $4 AND (expires IS NULL OR expires > $5) RETURNING revision",
         )
         .bind(&replace.value)
-        .bind(&replace.revision)
         .bind(expiry_to_ms(replace.expires))
         .bind(&expected.key)
         .bind(&expected.revision)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(map_db)?;
-        if res.rows_affected() == 0 {
+        let Some(row) = row else {
             return Err(Error::already_exists(format!(
                 "compare-and-swap revision mismatch: {}",
                 expected.key
             )));
-        }
+        };
+        replace.revision = row.try_get("revision").map_err(map_db)?;
         self.emit(Event::Put(replace.clone())).await;
         Ok(replace)
     }
@@ -310,6 +413,9 @@ impl Backend for PgBackend {
 
     async fn close(&self) -> Result<()> {
         if let Some(h) = self.sweep.lock().take() {
+            h.abort();
+        }
+        if let Some(h) = self.listen.lock().take() {
             h.abort();
         }
         self.pool.close().await;
@@ -337,7 +443,7 @@ impl Watcher for PgWatcher {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -355,5 +461,60 @@ mod tests {
         pw_backend::backendtest::run_conformance(backend.as_ref())
             .await
             .unwrap();
+    }
+
+    /// Two backend handles against one database: revisions are shared and globally unique, so a
+    /// concurrent compare-and-swap from different instances cannot both win (Requirement 7.3).
+    #[tokio::test]
+    async fn two_handles_share_revisions_and_cas_is_exclusive() {
+        let Ok(url) = std::env::var("PG_TEST_URL") else {
+            return;
+        };
+        let a = PgBackend::connect(&url).await.unwrap();
+        let b = PgBackend::connect(&url).await.unwrap();
+        a.delete_range("/twohandle/", "/twohandle0").await.ok();
+
+        let item = a
+            .create(Item::new("/twohandle/k", b"v0".to_vec()))
+            .await
+            .unwrap();
+        // Handle B reads the same revision handle A minted.
+        assert_eq!(b.get("/twohandle/k").await.unwrap().revision, item.revision);
+
+        // Concurrent CAS against the same expected revision from both handles: exactly one succeeds.
+        let mut r1 = item.clone();
+        r1.value = b"a".to_vec();
+        let mut r2 = item.clone();
+        r2.value = b"b".to_vec();
+        let (res_a, res_b) = tokio::join!(
+            a.compare_and_swap(item.clone(), r1),
+            b.compare_and_swap(item.clone(), r2)
+        );
+        assert_ne!(res_a.is_ok(), res_b.is_ok(), "exactly one CAS must win");
+    }
+
+    /// A watcher on one handle observes writes made through another handle, via the LISTEN/NOTIFY
+    /// fan-out — the cross-instance watch guarantee (Requirement 7.1).
+    #[tokio::test]
+    async fn cross_handle_watch_sees_other_instance_writes() {
+        let Ok(url) = std::env::var("PG_TEST_URL") else {
+            return;
+        };
+        let a = PgBackend::connect(&url).await.unwrap();
+        let b = PgBackend::connect(&url).await.unwrap();
+        a.delete_range("/xwatch/", "/xwatch0").await.ok();
+
+        let mut watcher = b.watch("/xwatch/").await.unwrap();
+        // Let the LISTEN task establish its connection.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        a.put(Item::new("/xwatch/k", b"v".to_vec())).await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+            .await
+            .expect("cross-handle watch timed out");
+        assert!(
+            matches!(ev, Some(Event::Put(_))),
+            "watcher on handle B must see handle A's write"
+        );
     }
 }

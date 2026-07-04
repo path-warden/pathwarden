@@ -91,8 +91,10 @@ async fn run() -> Result<()> {
     let ca_json: serde_json::Value = serde_json::from_slice(&ca_resp)
         .map_err(|e| Error::internal(format!("ca certs decode: {e}")))?;
     let ca_pems = string_array(&ca_json, "certs")?;
-    if let Some(first) = ca_pems.first() {
-        client.set_ca(first.as_bytes())?;
+    // Pin ALL currently-active CA certs, not just the first, so the client still trusts a proxy
+    // presenting a cert signed by any active key during a CA-rotation grace period (Requirement 10.2).
+    if !ca_pems.is_empty() {
+        client.set_ca(ca_pems.join("\n").as_bytes())?;
     }
 
     let join_body = serde_json::to_vec(&serde_json::json!({
@@ -141,16 +143,26 @@ async fn run() -> Result<()> {
         cfg.apps.iter().map(|a| (a.name.clone(), a.uri.clone())).collect();
     spawn_heartbeat(client.clone(), heartbeat_apps, shutdown.clone());
 
-    run_relay(
-        cfg.proxy_addr,
-        cfg.proxy_sni,
-        cert_pem,
-        key_pem,
-        vec![ca_cert_pem],
-        apps,
-        shutdown,
-    )
-    .await
+    // Maintain one reverse tunnel per configured proxy instance (connect-to-every-instance,
+    // Requirement 7.5): a user connection landing on any instance can then reach this relay locally.
+    // Each tunnel runs its own reconnect loop; all share the shutdown token.
+    tracing::info!(instances = cfg.proxy_addrs.len(), "opening a tunnel to each proxy instance");
+    let mut handles = Vec::with_capacity(cfg.proxy_addrs.len());
+    for addr in cfg.proxy_addrs {
+        let sni = cfg.proxy_sni.clone();
+        let (cert, key, ca) = (cert_pem.clone(), key_pem.clone(), vec![ca_cert_pem.clone()]);
+        let apps = apps.clone();
+        let sd = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = run_relay(addr.clone(), sni, cert, key, ca, apps, sd).await {
+                tracing::warn!(proxy = %addr, "relay tunnel ended: {e}");
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
 }
 
 fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {

@@ -2,8 +2,10 @@
 //!
 //! This crate owns the mapping between a pathwarden [`Identity`] and its X.509 encoding, so both the
 //! issuing side (`pw-ca`) and the verifying side (services) share one definition. Identity is always
-//! read from the certificate — [`extract_client_cert`] takes only headers, never a request body, so
-//! a caller cannot assert a username or roles it does not hold (Requirement 4.4).
+//! read from a certificate the cluster CA verified — [`identity_from_trusted_header`] decodes the
+//! certificate the proxy vouched for after CA-verifying it at the TLS layer, never a request body or
+//! a client-supplied bearer token, so a caller cannot assert a username or roles it does not hold
+//! (Requirement 1.1-1.5, 4.4).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -29,6 +31,16 @@ pub const OID_ROLES: &str = "1.3.9999.1.6";
 /// the root when a user routes to a leaf; the root proxy bridges the connection over that leaf's
 /// reverse tunnel (specs/trusted-clusters; Requirement 5.1).
 pub const OID_ROUTE_TO_CLUSTER: &str = "1.3.9999.1.7";
+
+/// Header the proxy sets to the base64(DER) of the TLS-verified client certificate. The auth service
+/// treats this header as authoritative ONLY because the proxy CA-verifies the client certificate at
+/// the TLS layer and strips any client-supplied copy before injecting the verified value
+/// (Requirement 1.1-1.4). Identity must never be read from a client-controllable field.
+pub const HEADER_VERIFIED_CERT: &str = "x-pathward-verified-cert";
+/// Header the proxy sets to the real client source IP (Requirement 2.1-2.2). The proxy strips any
+/// inbound copy; the auth service reads only this proxy-set value for rate limiting, IP pinning, and
+/// audit.
+pub const HEADER_CLIENT_IP: &str = "x-pathward-client-ip";
 
 /// Standard subject attribute OIDs we read.
 const OID_CN: &str = "2.5.4.3";
@@ -90,22 +102,26 @@ pub fn cap_ttl(requested: Duration, max: Duration, default: Duration) -> Duratio
     }
 }
 
-/// Extract and decode the client certificate from an `Authorization: Bearer <base64(DER)>` header.
+/// Decode the caller's identity from the proxy-injected trusted certificate header
+/// ([`HEADER_VERIFIED_CERT`] = `base64(DER)`).
 ///
-/// Returns [`Error::Unauthenticated`] when the header is missing or malformed (so a caller with no
-/// credential gets a 401), and [`Error::BadParameter`] when the base64/DER cannot be decoded.
-pub fn extract_client_cert(headers: &HeaderMap) -> Result<CertIdentity> {
+/// SECURITY: this header is authoritative ONLY because the proxy CA-verifies the client certificate
+/// at the TLS layer (proof of possession comes from the TLS handshake) and strips any client-supplied
+/// copy of this header before injecting the verified value. The auth service must be reachable only
+/// through that proxy. A client-supplied `Authorization: Bearer` token is deliberately NOT an identity
+/// source (Requirement 1.1-1.5).
+///
+/// Returns [`Error::Unauthenticated`] when the header is absent (401) and [`Error::BadParameter`] when
+/// the base64/DER cannot be decoded.
+pub fn identity_from_trusted_header(headers: &HeaderMap) -> Result<CertIdentity> {
     let value = headers
-        .get(http::header::AUTHORIZATION)
-        .ok_or_else(|| Error::unauthenticated("missing Authorization header"))?;
+        .get(HEADER_VERIFIED_CERT)
+        .ok_or_else(|| Error::unauthenticated("missing verified-certificate header"))?;
     let text = value
         .to_str()
-        .map_err(|_| Error::unauthenticated("Authorization header is not valid text"))?;
-    let b64 = text
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| Error::unauthenticated("Authorization header is not a Bearer token"))?;
+        .map_err(|_| Error::unauthenticated("verified-certificate header is not valid text"))?;
     let der = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
+        .decode(text.trim())
         .map_err(|e| Error::bad_parameter(format!("certificate base64: {e}")))?;
     parse_cert_der(&der)
 }
@@ -251,32 +267,59 @@ mod tests {
         assert_eq!(cap_ttl(max, max, Duration::from_secs(1)), max);
     }
 
+    fn self_signed_der() -> Vec<u8> {
+        let ck = rcgen::generate_simple_self_signed(vec!["node.example".to_string()]).unwrap();
+        ck.cert.der().as_ref().to_vec()
+    }
+
+    fn trusted_header(der: &[u8]) -> HeaderMap {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_VERIFIED_CERT, b64.parse().unwrap());
+        headers
+    }
+
     #[test]
-    fn missing_authorization_header_is_unauthenticated() {
+    fn trusted_header_missing_is_unauthenticated() {
         let headers = HeaderMap::new();
         assert!(matches!(
-            extract_client_cert(&headers),
+            identity_from_trusted_header(&headers),
             Err(Error::Unauthenticated(_))
         ));
     }
 
     #[test]
-    fn non_bearer_header_is_unauthenticated() {
+    fn trusted_header_bad_base64_is_bad_parameter() {
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, "Basic abc".parse().unwrap());
+        headers.insert(HEADER_VERIFIED_CERT, "!!!not-base64!!!".parse().unwrap());
         assert!(matches!(
-            extract_client_cert(&headers),
-            Err(Error::Unauthenticated(_))
-        ));
-    }
-
-    #[test]
-    fn bad_base64_is_bad_parameter() {
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, "Bearer !!!not-base64!!!".parse().unwrap());
-        assert!(matches!(
-            extract_client_cert(&headers),
+            identity_from_trusted_header(&headers),
             Err(Error::BadParameter(_))
+        ));
+    }
+
+    #[test]
+    fn trusted_header_decodes_same_as_parse_cert_der() {
+        let der = self_signed_der();
+        let from_header = identity_from_trusted_header(&trusted_header(&der)).unwrap();
+        let direct = parse_cert_der(&der).unwrap();
+        assert_eq!(
+            from_header, direct,
+            "trusted-header decode must match the pure DER decoder"
+        );
+    }
+
+    #[test]
+    fn the_authorization_bearer_header_is_not_an_identity_source() {
+        // A caller-supplied Authorization: Bearer header must NOT yield an identity: the only
+        // accepted source is the proxy-injected verified-cert header (Requirement 1.1-1.4).
+        let der = self_signed_der();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {b64}").parse().unwrap());
+        assert!(matches!(
+            identity_from_trusted_header(&headers),
+            Err(Error::Unauthenticated(_))
         ));
     }
 

@@ -82,8 +82,9 @@ async fn run() -> Result<()> {
     let ca_json: serde_json::Value = serde_json::from_slice(&ca_resp)
         .map_err(|e| Error::internal(format!("ca certs decode: {e}")))?;
     let ca_pems = string_array(&ca_json, "certs")?;
-    if let Some(first) = ca_pems.first() {
-        client.set_ca(first.as_bytes())?;
+    // Pin ALL currently-active CA certs (rotation-safe), not just the first (Requirement 10.2).
+    if !ca_pems.is_empty() {
+        client.set_ca(ca_pems.join("\n").as_bytes())?;
     }
 
     let join_body = serde_json::to_vec(&serde_json::json!({

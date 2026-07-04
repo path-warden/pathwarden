@@ -129,6 +129,15 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically write an app's issued cert+key into `dir` (created if missing), both mode 0600 — the
+/// single atomic writer, so a partially-written credential is never observed (Requirement 11.4).
+pub fn write_app_creds(dir: &str, cert: &str, key: &str) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| Error::internal(format!("create {dir}: {e}")))?;
+    write_atomic(&Path::new(dir).join("tls-cert.pem"), cert.as_bytes())?;
+    write_atomic(&Path::new(dir).join("tls-key.pem"), key.as_bytes())?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_mode_0600(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

@@ -33,6 +33,11 @@ pub struct NodeTokenRecord {
     pub kind: TokenKind,
     /// Unix seconds; `None` means no expiry.
     pub expires_at_unix: Option<u64>,
+    /// When true, the token may be consumed repeatedly until it expires (multiple resources may
+    /// register with it). When false (default), it is single-use — the consuming delete is the atomic
+    /// gate (Requirement 13.3-13.4).
+    #[serde(default)]
+    pub multi_use: bool,
 }
 
 fn node_token_key(secret: &str) -> String {
@@ -107,12 +112,15 @@ impl NodeTokenStore {
             }
         }
 
-        // The delete is the atomic single-use gate: a concurrent consumer that loses the race sees
-        // NotFound and is rejected.
-        self.backend
-            .delete(&key)
-            .await
-            .map_err(|_| Error::access_denied("token_already_used"))?;
+        // Multi-use: valid for repeated registrations until expiry — do not consume (Requirement
+        // 13.4). Single-use: the delete is the atomic gate; a concurrent consumer that loses the race
+        // sees NotFound and is rejected.
+        if !record.multi_use {
+            self.backend
+                .delete(&key)
+                .await
+                .map_err(|_| Error::access_denied("token_already_used"))?;
+        }
         Ok(record)
     }
 }
@@ -132,7 +140,30 @@ mod tests {
             allowed_bot_names: Vec::new(),
             kind: TokenKind::Node,
             expires_at_unix: None,
+            multi_use: false,
         }
+    }
+
+    #[tokio::test]
+    async fn multi_use_token_allows_repeated_consume_until_expiry() {
+        let backend = MemoryBackend::new();
+        let store = NodeTokenStore::new(backend);
+        let mut r = rec(&["node"]);
+        r.multi_use = true;
+        store.mint("shared", r).await.unwrap();
+        // Repeated registrations with the same token both succeed (Requirement 13.4).
+        assert!(store.consume("shared", None, None, SystemTime::now()).await.is_ok());
+        assert!(store.consume("shared", None, None, SystemTime::now()).await.is_ok());
+
+        // An expired multi-use token is still denied.
+        let mut r2 = rec(&["node"]);
+        r2.multi_use = true;
+        r2.expires_at_unix = Some(unix_secs(SystemTime::now() - Duration::from_secs(5)));
+        store.mint("expired-multi", r2).await.unwrap();
+        assert!(store
+            .consume("expired-multi", None, None, SystemTime::now())
+            .await
+            .is_err());
     }
 
     #[tokio::test]

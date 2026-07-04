@@ -174,6 +174,18 @@ impl TrustStore {
     /// establish never silently clobbers an existing trust (Requirement 2.6).
     pub async fn create_trusted(&self, tc: TrustedCluster) -> Result<()> {
         validate_cluster_name(&tc.name)?;
+        // Topology (Requirement 12.3-12.4): a root cannot become a leaf, and a leaf attaches to at
+        // most one root.
+        if !self.list_remote().await?.is_empty() {
+            return Err(Error::bad_parameter(
+                "this cluster is a root (it has attached leaves); a root cannot become a leaf of another root",
+            ));
+        }
+        if self.list_trusted().await?.iter().any(|t| t.name != tc.name) {
+            return Err(Error::bad_parameter(
+                "this cluster already trusts a root; a leaf may attach to at most one root",
+            ));
+        }
         let value = serde_json::to_vec(&tc)
             .map_err(|e| Error::internal(format!("federation encode: {e}")))?;
         match self.backend.create(Item::new(trusted_key(&tc.name), value)).await {
@@ -269,6 +281,12 @@ impl TrustStore {
     /// Persist a new remote-cluster record (root accepting a leaf). No-clobber on the leaf name.
     pub async fn create_remote(&self, rc: RemoteCluster) -> Result<()> {
         validate_cluster_name(&rc.name)?;
+        // Topology (Requirement 12.3): a leaf cannot become a root of its own leaves.
+        if !self.list_trusted().await?.is_empty() {
+            return Err(Error::bad_parameter(
+                "this cluster is a leaf (it trusts a root); a leaf cannot accept its own leaves",
+            ));
+        }
         let value = serde_json::to_vec(&rc)
             .map_err(|e| Error::internal(format!("federation encode: {e}")))?;
         match self.backend.create(Item::new(remote_key(&rc.name), value)).await {
@@ -636,9 +654,10 @@ mod tests {
         let got = store.get_trusted("root1").await.unwrap().unwrap();
         assert_eq!(got, sample_trusted("root1"));
         assert!(store.get_trusted("missing").await.unwrap().is_none());
-        store.create_trusted(sample_trusted("root2")).await.unwrap();
+        // A leaf trusts at most one root (Requirement 12.4), so the list holds exactly one; the
+        // second-root rejection is covered by `topology_leaf_attaches_to_at_most_one_root`.
         let listed = store.list_trusted().await.unwrap();
-        assert_eq!(listed.len(), 2);
+        assert_eq!(listed.len(), 1);
     }
 
     #[tokio::test]
@@ -726,6 +745,44 @@ mod tests {
         assert_eq!(store.list_remote().await.unwrap().len(), 1);
         store.delete_remote("leaf1").await.unwrap();
         assert!(store.get_remote("leaf1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn topology_root_cannot_become_a_leaf() {
+        // A cluster that has accepted a leaf (a root) may not trust a root (become a leaf) — Req 12.3.
+        let store = TrustStore::new(MemoryBackend::new());
+        store.create_remote(sample_remote("leaf1")).await.unwrap();
+        assert!(matches!(
+            store.create_trusted(sample_trusted("root1")).await,
+            Err(Error::BadParameter(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn topology_leaf_cannot_become_a_root() {
+        // A cluster that trusts a root (a leaf) may not accept its own leaves — Req 12.3.
+        let store = TrustStore::new(MemoryBackend::new());
+        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        assert!(matches!(
+            store.create_remote(sample_remote("leaf1")).await,
+            Err(Error::BadParameter(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn topology_leaf_attaches_to_at_most_one_root() {
+        let store = TrustStore::new(MemoryBackend::new());
+        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        // A second, different root is rejected (Req 12.4)...
+        assert!(matches!(
+            store.create_trusted(sample_trusted("root2")).await,
+            Err(Error::BadParameter(_))
+        ));
+        // ...but re-establishing the same root is idempotent (existing already-exists behavior).
+        assert!(matches!(
+            store.create_trusted(sample_trusted("root1")).await,
+            Err(Error::AlreadyExists(_))
+        ));
     }
 
     // --- handshake ------------------------------------------------------------------------------

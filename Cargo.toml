@@ -15,6 +15,7 @@ members = [
     "crates/federation",
     "crates/locks",
     "crates/audit",
+    "crates/upgrade",
     "crates/metrics",
     "crates/webuser",
     "crates/inventory",

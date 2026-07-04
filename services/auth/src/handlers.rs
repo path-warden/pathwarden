@@ -10,9 +10,10 @@ use pw_audit::{events, AuditEvent};
 use pw_backend::Item;
 use pw_ca::{CaType, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
 use pw_errs::Error;
-use pw_identity::{cap_ttl, extract_client_cert, CertIdentity, RouteToApp};
+use pw_identity::{cap_ttl, identity_from_trusted_header, CertIdentity, RouteToApp, HEADER_CLIENT_IP};
 use pw_inventory::Resource;
 use pw_join::JoinCtx;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -20,12 +21,60 @@ async fn emit(state: &AuthState, ev: AuditEvent) {
     let _ = state.audit.emit(ev).await;
 }
 
+/// The caller's source IP, read ONLY from the proxy-set trusted header (Requirement 2.2). The proxy
+/// strips any client-supplied copy, so this value cannot be spoofed by the caller.
 fn client_ip(headers: &HeaderMap) -> String {
     headers
-        .get("x-pathward-client-ip")
+        .get(HEADER_CLIENT_IP)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown")
         .to_string()
+}
+
+/// Enforce certificate source-IP pinning against the trusted, proxy-set client IP (Requirement
+/// 2.3-2.4). Fails **closed**: a pinned certificate whose observed source IP is unknown, unparseable,
+/// or different from the pin is denied. A certificate without a pin is unaffected.
+fn enforce_ip_pin(pinned: Option<IpAddr>, observed: &str) -> Result<(), ApiError> {
+    match pinned {
+        None => Ok(()),
+        Some(want) => match observed.parse::<IpAddr>() {
+            Ok(got) if got == want => Ok(()),
+            _ => Err(ApiError(Error::access_denied("source ip not permitted"))),
+        },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod ip_pin_tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn no_pin_allows_any_source() {
+        assert!(enforce_ip_pin(None, "unknown").is_ok());
+        assert!(enforce_ip_pin(None, "203.0.113.9").is_ok());
+    }
+
+    #[test]
+    fn pin_allows_matching_source() {
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "203.0.113.5").is_ok());
+    }
+
+    #[test]
+    fn pin_denies_mismatched_source() {
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "203.0.113.6").is_err());
+    }
+
+    #[test]
+    fn pin_fails_closed_on_unknown_source() {
+        // Trusted client-IP header absent → `client_ip` returns "unknown" → a pinned cert is denied.
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "unknown").is_err());
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "").is_err());
+    }
 }
 
 fn unix_secs(t: SystemTime) -> u64 {
@@ -34,12 +83,15 @@ fn unix_secs(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolve and validate the caller's client certificate. Emits `auth.failure` on rejection.
+/// Resolve and validate the caller's identity from the proxy-injected verified-certificate header.
+/// The proxy CA-verifies the client cert at TLS and strips any client-supplied copy, so this is the
+/// only trusted identity source; a request body or bearer token is never consulted (Requirement
+/// 1.1-1.5). Emits `auth.failure` on rejection.
 async fn authed_identity(
     state: &AuthState,
     headers: &HeaderMap,
 ) -> Result<CertIdentity, ApiError> {
-    match extract_client_cert(headers) {
+    match identity_from_trusted_header(headers) {
         Ok(id) => {
             if id.is_expired(SystemTime::now()) {
                 emit(
@@ -48,6 +100,15 @@ async fn authed_identity(
                 )
                 .await;
                 return Err(ApiError(Error::access_denied("certificate expired")));
+            }
+            // Enforce source-IP pinning against the trusted, proxy-set client IP (fail closed).
+            if let Err(e) = enforce_ip_pin(id.pinned_ip, &client_ip(headers)) {
+                emit(
+                    state,
+                    AuditEvent::new(events::AUTH_FAILURE).with("reason", "ip_pin_mismatch"),
+                )
+                .await;
+                return Err(e);
             }
             Ok(id)
         }
@@ -723,6 +784,48 @@ async fn require_admin(state: &AuthState, headers: &HeaderMap) -> Result<CertIde
     Ok(id)
 }
 
+/// Authorize a SCIM provisioning caller by a shared bearer token, compared **constant-time**. SCIM
+/// IdPs present `Authorization: Bearer <token>` rather than a cluster certificate; the token is a
+/// configured provisioning secret. Fails **closed**: if no token is configured, or the presented one
+/// is absent or does not match, the request is denied (Requirement 3.1-3.2). The proxy does not strip
+/// `Authorization`, so this header reaches the auth service intact.
+/// Constant-time byte-slice equality (unequal lengths return false; only the length may leak). Used
+/// so SCIM token verification does not leak the secret via timing.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn require_scim(state: &AuthState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let configured = state.scim_token.as_deref().filter(|t| !t.is_empty());
+    let presented = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim);
+    let ok = match (configured, presented) {
+        (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
+        _ => false,
+    };
+    if !ok {
+        emit(
+            state,
+            AuditEvent::new(events::AUTH_FAILURE).with("reason", "scim_unauthorized"),
+        )
+        .await;
+        return Err(ApiError(Error::unauthenticated(
+            "scim provisioning token required",
+        )));
+    }
+    Ok(())
+}
+
 pub async fn create_lock(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,
@@ -811,6 +914,7 @@ pub async fn provision_relay(
             roles: req.roles,
             apps: req.apps,
             ttl_secs: req.ttl_secs,
+            multi_use: req.multi_use,
         },
         &proxy,
     )
@@ -1222,29 +1326,38 @@ pub async fn wa_store_credential(
 
 pub async fn wa_credential_ids(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Path(user): Path<String>,
 ) -> ApiResult<Vec<pw_webauthn::CredId>> {
+    // Authorized only — never an unauthenticated oracle for whether a user has a second factor (Req 3.4).
+    require_admin(&state, &headers).await?;
     Ok(Json(state.webauthn.credential_ids(&user).await?))
 }
 
 pub async fn wa_has_credentials(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Path(user): Path<String>,
 ) -> ApiResult<bool> {
+    require_admin(&state, &headers).await?;
     Ok(Json(state.webauthn.has_credentials(&user).await?))
 }
 
 pub async fn wa_new_challenge(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Json(req): Json<ChallengeReq>,
 ) -> ApiResult<pw_webauthn::Challenge> {
+    require_admin(&state, &headers).await?;
     Ok(Json(state.webauthn.new_challenge(&req.username).await?))
 }
 
 pub async fn wa_verify(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Json(req): Json<WaVerifyReq>,
 ) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
     state
         .webauthn
         .verify(&req.username, &req.challenge_id, req.response)
@@ -1297,8 +1410,10 @@ async fn merge_group_roles(state: &AuthState, username: &str, base_roles: Vec<St
 
 pub async fn scim_create_user(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Json(user): Json<pw_scim::ScimUser>,
 ) -> ApiResult<pw_scim::ScimUser> {
+    require_scim(&state, &headers).await?;
     let value = serde_json::to_vec(&user)
         .map_err(|e| ApiError(Error::internal(format!("scim user: {e}"))))?;
     state
@@ -1310,7 +1425,9 @@ pub async fn scim_create_user(
 
 pub async fn scim_list_users(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
 ) -> ApiResult<Vec<pw_scim::ScimUser>> {
+    require_scim(&state, &headers).await?;
     let items = state
         .backend
         .get_range("/scim_users/default/", "/scim_users/default0", 0)
@@ -1326,8 +1443,10 @@ pub async fn scim_list_users(
 
 pub async fn scim_delete_user(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    require_scim(&state, &headers).await?;
     match state.backend.delete(&scim_user_key(&name)).await {
         Ok(()) | Err(Error::NotFound(_)) => Ok(StatusCode::OK),
         Err(e) => Err(ApiError(e)),
@@ -1336,8 +1455,10 @@ pub async fn scim_delete_user(
 
 pub async fn scim_create_group(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Json(group): Json<pw_scim::UserGroup>,
 ) -> ApiResult<pw_scim::UserGroup> {
+    require_scim(&state, &headers).await?;
     let value = serde_json::to_vec(&group)
         .map_err(|e| ApiError(Error::internal(format!("usergroup: {e}"))))?;
     state
@@ -1354,7 +1475,9 @@ pub async fn scim_create_group(
 
 pub async fn scim_list_groups(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
 ) -> ApiResult<Vec<pw_scim::UserGroup>> {
+    require_scim(&state, &headers).await?;
     let items = state
         .backend
         .get_range("/usergroups/default/", "/usergroups/default0", 0)
@@ -1370,8 +1493,10 @@ pub async fn scim_list_groups(
 
 pub async fn scim_get_group(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> ApiResult<pw_scim::UserGroup> {
+    require_scim(&state, &headers).await?;
     let item = state.backend.get(&usergroup_key(&name)).await?;
     let group = serde_json::from_slice(&item.value)
         .map_err(|e| ApiError(Error::internal(format!("usergroup decode: {e}"))))?;
@@ -1380,8 +1505,10 @@ pub async fn scim_get_group(
 
 pub async fn scim_delete_group(
     State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    require_scim(&state, &headers).await?;
     match state.backend.delete(&usergroup_key(&name)).await {
         Ok(()) | Err(Error::NotFound(_)) => {}
         Err(e) => return Err(ApiError(e)),
