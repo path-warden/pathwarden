@@ -246,6 +246,11 @@ pub(crate) fn bot_key(name: &str) -> String {
     format!("/bots/{name}")
 }
 
+/// Backend key for a bot-instance record (the generation counter, one per joined instance).
+pub(crate) fn bot_instance_key(bot: &str, instance: &str) -> String {
+    format!("/bot_instances/{bot}/{instance}")
+}
+
 /// Hex SHA-256 of a token's plaintext (returned to joiners to detect token rotation).
 pub(crate) fn token_hash(token: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
@@ -486,7 +491,7 @@ mod tests {
                 bot_name,
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None,
+                route_to_cluster: None, bot_instance: None, generation: None,
             })
             .await
             .unwrap();
@@ -728,6 +733,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_creates_bot_instance_at_generation_one() {
+        let (state, _ca) = build();
+        let (status, body) = send(
+            &state,
+            post(
+                "/auth/v1/join",
+                serde_json::json!({"token": "bottok", "bot_name": "ci-bot"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: JoinResp = serde_json::from_slice(&body).unwrap();
+        // The join cert carries a bot-instance id and generation 1 (Req 1.2).
+        let id = parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        assert_eq!(id.generation, Some(1));
+        let instance = id.bot_instance.clone().expect("join cert carries a bot instance");
+        // The backing instance record exists at generation 1.
+        let item = state
+            .backend
+            .get(&crate::bot_instance_key("ci-bot", &instance))
+            .await
+            .unwrap();
+        let rec: BotInstance = serde_json::from_slice(&item.value).unwrap();
+        assert_eq!(rec.generation, 1);
+        assert_eq!(rec.bot_name, "ci-bot");
+    }
+
+    /// Join a bot and return its freshly-issued cert as base64(DER), as the proxy injects it.
+    async fn join_bot_cert(state: &Arc<AuthState>) -> String {
+        let (status, body) = send(
+            state,
+            post(
+                "/auth/v1/join",
+                serde_json::json!({"token": "bottok", "bot_name": "ci-bot"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: JoinResp = serde_json::from_slice(&body).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(pw_ca::pem_to_der(&resp.cert_pem).unwrap())
+    }
+
+    /// A renewal request (`issue/tls` with `renew:true`) presenting `cert_b64` as the verified cert.
+    fn renew_req(cert_b64: &str) -> http::Request<axum::body::Body> {
+        http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls")
+            .header("x-pathward-verified-cert", cert_b64)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"renew": true})).unwrap(),
+            ))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn renew_advances_generation() {
+        let (state, _ca) = build();
+        let cert_gen1 = join_bot_cert(&state).await;
+        let (status, body) = send(&state, renew_req(&cert_gen1)).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CertResp = serde_json::from_slice(&body).unwrap();
+        let renewed = parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        assert_eq!(renewed.generation, Some(2), "renewal advances the generation 1 -> 2");
+    }
+
+    #[tokio::test]
+    async fn cloned_cert_renewed_twice_locks_bot_and_audits_theft() {
+        let (state, _ca) = build();
+        let cert_gen1 = join_bot_cert(&state).await;
+        // Legit renewal advances the stored generation to 2.
+        assert_eq!(send(&state, renew_req(&cert_gen1)).await.0, StatusCode::OK);
+        // A clone renews with the same gen-1 cert -> mismatch -> bot locked + denied (Req 1.3, 1.5).
+        assert_eq!(send(&state, renew_req(&cert_gen1)).await.0, StatusCode::FORBIDDEN);
+        // The lock now denies all subsequent access for the bot (top-of-issue locks.check).
+        assert_eq!(send(&state, renew_req(&cert_gen1)).await.0, StatusCode::FORBIDDEN);
+        // The suspected theft was durably audited (Req 1.5).
+        let ev = state
+            .audit
+            .search(Some("credential.theft".into()), 0)
+            .await
+            .unwrap();
+        assert!(!ev.is_empty(), "a CREDENTIAL_THEFT event was recorded");
+    }
+
+    #[tokio::test]
+    async fn concurrent_renews_of_same_generation_only_one_succeeds() {
+        let (state, _ca) = build();
+        let cert_gen1 = join_bot_cert(&state).await;
+        let (s1, c1) = (state.clone(), cert_gen1.clone());
+        let (s2, c2) = (state.clone(), cert_gen1.clone());
+        let (r1, r2) = tokio::join!(
+            async move { send(&s1, renew_req(&c1)).await.0 },
+            async move { send(&s2, renew_req(&c2)).await.0 },
+        );
+        let ok = [r1, r2].iter().filter(|s| **s == StatusCode::OK).count();
+        assert_eq!(ok, 1, "exactly one concurrent renewal of one generation succeeds (CAS)");
+    }
+
+    #[tokio::test]
+    async fn renewable_cert_without_instance_is_denied() {
+        let (state, ca) = build();
+        // A renewable cert with no bot-instance binding (legacy) cannot renew: fail closed (Req 1.6).
+        let cert =
+            verified_cert(&ca, "legacy-bot", vec!["bot".into()], true, Some("legacy-bot".into())).await;
+        let (status, _) = send(&state, renew_req(&cert)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn join_with_bad_token_is_denied() {
         let (state, _ca) = build();
         let (status, _) = send(
@@ -761,8 +876,9 @@ mod tests {
     #[tokio::test]
     async fn renew_requires_renewable_cert() {
         let (state, ca) = build();
-        // Renewable cert -> renew succeeds.
-        let auth = verified_cert(&ca, "bot1", vec!["bot".into()], true, Some("bot1".into())).await;
+        // Renewable, bot-instance-bound cert -> renew succeeds (a renewable cert must be instance-bound
+        // for the generation counter, teleport-parity-hardening Req 1.2).
+        let auth = join_bot_cert(&state).await;
         let req = http::Request::builder()
             .method("POST")
             .uri("/auth/v1/issue/tls")
@@ -805,7 +921,8 @@ mod tests {
     #[tokio::test]
     async fn ttl_is_capped_silently() {
         let (state, ca) = build();
-        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], true, None).await;
+        // Non-renewable cert: TTL capping applies to all issuance and avoids the generation path.
+        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         // Request 1000h; cap is 12h. Response is 200 (cap is silent), cert respects the cap.
         let req = http::Request::builder()
             .method("POST")

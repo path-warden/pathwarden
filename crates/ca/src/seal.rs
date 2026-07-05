@@ -1,9 +1,10 @@
 //! AES-256-GCM sealing of CA private keys at rest (design.md §3.3; Requirement 3.1-2).
 //!
 //! The data-encryption key is derived from `PATHWARD_ENCRYPTION_KEY` via HKDF-SHA256. If the env
-//! var is unset, an ephemeral random key is generated and a warning is the caller's responsibility
-//! (see [`Encryptor::from_env`]) — cluster state sealed under an ephemeral key is unreadable after
-//! restart, which is the documented trade-off.
+//! var is unset, construction **fails closed** ([`Encryptor::from_env_strict`]) unless the caller
+//! passes an explicit insecure/development opt-in, in which case an ephemeral random key is generated
+//! — cluster state sealed under an ephemeral key is unreadable after restart, so the default (no key,
+//! no opt-in) is the safe error (Requirement 4.1-4.5).
 
 use pw_errs::{Error, Result};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
@@ -41,12 +42,24 @@ impl Encryptor {
         })
     }
 
-    /// Build from `PATHWARD_ENCRYPTION_KEY`, or generate an ephemeral key when unset. The caller
-    /// should log a warning when [`Encryptor::ephemeral`] is true.
-    pub fn from_env() -> Result<Self> {
-        match std::env::var("PATHWARD_ENCRYPTION_KEY") {
-            Ok(v) if !v.is_empty() => Self::from_master(v.as_bytes()),
-            _ => {
+    /// Build from `PATHWARD_ENCRYPTION_KEY`. When the variable is unset or empty this **fails closed**
+    /// (Requirement 4.1) unless `allow_ephemeral` is set by the caller's explicit insecure/development
+    /// opt-in, in which case a random ephemeral key is generated (Requirement 4.2). The default path —
+    /// no key, no opt-in — is the safe error. `allow_ephemeral` must come from explicit configuration,
+    /// never inference (Requirement 4.4). The caller logs the prominent ephemeral warning.
+    pub fn from_env_strict(allow_ephemeral: bool) -> Result<Self> {
+        let key = std::env::var("PATHWARD_ENCRYPTION_KEY")
+            .ok()
+            .filter(|v| !v.is_empty());
+        Self::from_key_source(key.as_deref(), allow_ephemeral)
+    }
+
+    /// Core of [`Encryptor::from_env_strict`], separated from environment access so the fail-closed
+    /// policy is unit-testable without mutating process env.
+    fn from_key_source(key: Option<&str>, allow_ephemeral: bool) -> Result<Self> {
+        match key {
+            Some(v) => Self::from_master(v.as_bytes()),
+            None if allow_ephemeral => {
                 let rng = SystemRandom::new();
                 let mut master = [0u8; 32];
                 rng.fill(&mut master)
@@ -55,6 +68,11 @@ impl Encryptor {
                 enc.ephemeral = true;
                 Ok(enc)
             }
+            None => Err(Error::bad_parameter(
+                "PATHWARD_ENCRYPTION_KEY is not set. Set a stable encryption key for production, or \
+                 enable development mode (--dev / PATHWARD_DEV=true) to permit an insecure ephemeral \
+                 key that will not survive a restart",
+            )),
         }
     }
 
@@ -94,7 +112,7 @@ impl Encryptor {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -129,5 +147,34 @@ mod tests {
         let last = blob.len() - 1;
         blob[last] ^= 0xff;
         assert!(enc.open(&blob).is_err());
+    }
+
+    #[test]
+    fn missing_key_without_optin_fails_closed() {
+        // No key + no explicit insecure opt-in -> refuse (Requirement 4.1, 4.4). `let-else` avoids
+        // needing `Encryptor: Debug` on the Ok arm.
+        let Err(Error::BadParameter(msg)) = Encryptor::from_key_source(None, false) else {
+            panic!("expected fail-closed BadParameter for a missing key with no opt-in");
+        };
+        // The message names the missing var and the opt-in that permits insecure operation (Req 4.5).
+        assert!(msg.contains("PATHWARD_ENCRYPTION_KEY"));
+        assert!(msg.contains("dev"));
+    }
+
+    #[test]
+    fn missing_key_with_optin_is_ephemeral() {
+        // Explicit opt-in permits an ephemeral key, flagged so the caller warns (Requirement 4.2).
+        let enc = Encryptor::from_key_source(None, true).unwrap();
+        assert!(enc.ephemeral);
+    }
+
+    #[test]
+    fn present_key_is_deterministic_and_not_ephemeral() {
+        let a = Encryptor::from_key_source(Some("stable-key"), false).unwrap();
+        let b = Encryptor::from_key_source(Some("stable-key"), false).unwrap();
+        assert!(!a.ephemeral);
+        // Same key -> a blob sealed by one opens under the other (deterministic derivation).
+        let blob = a.seal(b"payload").unwrap();
+        assert_eq!(b.open(&blob).unwrap(), b"payload");
     }
 }

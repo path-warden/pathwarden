@@ -1,7 +1,7 @@
 //! Auth API handlers (Requirements 2, 3, 5, 6, 8, 10, 13).
 
 use crate::dto::*;
-use crate::{bot_key, token_hash, AuthState};
+use crate::{bot_instance_key, bot_key, token_hash, AuthState};
 use base64::Engine;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
@@ -14,6 +14,7 @@ use pw_errs::Error;
 use pw_identity::{cap_ttl, identity_from_trusted_header, CertIdentity, RouteToApp, HEADER_CLIENT_IP};
 use pw_inventory::Resource;
 use pw_join::JoinCtx;
+use pw_locks::Lock;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -171,8 +172,11 @@ pub async fn join(
         .or_else(|| req.node_name.clone())
         .unwrap_or_else(|| "instance".to_string());
 
-    // Persist the bot record: the authority for permitted impersonation roles (Requirement 8.1).
-    if let Some(bot_name) = &req.bot_name {
+    // Persist the bot record (authority for permitted impersonation roles, Req 8.1) and establish a
+    // fresh bot-instance at generation 1. The join cert is bound to that instance so every later
+    // renewal can compare-and-swap the generation and detect a cloned credential
+    // (teleport-parity-hardening Req 1.2). A non-bot join has no instance.
+    let bot_instance = if let Some(bot_name) = &req.bot_name {
         let record = BotRecord {
             name: bot_name.clone(),
             permitted_roles: granted.impersonate_roles.clone(),
@@ -187,7 +191,37 @@ pub async fn join(
         if let Err(e) = state.backend.put(Item::new(bot_key(bot_name), value)).await {
             return Err(ApiError(e).into_response());
         }
-    }
+
+        // 256-bit instance id; fail closed if the RNG fails rather than reuse a constant.
+        let instance_id = match pw_adminops::random_token() {
+            Ok(id) => id,
+            Err(e) => return Err(ApiError(e).into_response()),
+        };
+        let instance = BotInstance {
+            bot_name: bot_name.clone(),
+            instance_id: instance_id.clone(),
+            generation: 1,
+            created: SystemTime::now(),
+            last_renewal: SystemTime::now(),
+        };
+        let ivalue = match serde_json::to_vec(&instance) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(ApiError(Error::internal(format!("bot instance: {e}"))).into_response())
+            }
+        };
+        // `create` is insert-if-absent: a fresh instance id must not already exist.
+        if let Err(e) = state
+            .backend
+            .create(Item::new(bot_instance_key(bot_name, &instance_id), ivalue))
+            .await
+        {
+            return Err(ApiError(e).into_response());
+        }
+        Some(instance_id)
+    } else {
+        None
+    };
 
     let pair = match state
         .ca
@@ -202,6 +236,8 @@ pub async fn join(
             pinned_ip: None,
             route_to_app: None,
             route_to_cluster: None,
+            bot_instance: bot_instance.clone(),
+            generation: bot_instance.as_ref().map(|_| 1),
         })
         .await
     {
@@ -265,6 +301,15 @@ pub async fn issue_tls(
     }
     state.locks.check(&id.identity.username).await?;
 
+    // A renewable (bot) certificate advances its generation counter on every re-issue; a stale
+    // generation means the credential was cloned, which locks the bot (teleport-parity-hardening
+    // Req 1.3-1.6). Non-renewable certs carry no generation (Req 1.7).
+    let generation = if id.renewable {
+        Some(advance_generation(&state, &id).await?)
+    } else {
+        None
+    };
+
     let ttl = req_ttl(req.ttl_secs, state.caps.renewal);
     let pair = state
         .ca
@@ -279,6 +324,8 @@ pub async fn issue_tls(
             pinned_ip: id.pinned_ip,
             route_to_app: None,
             route_to_cluster: None,
+            bot_instance: if id.renewable { id.bot_instance.clone() } else { None },
+            generation,
         })
         .await?;
     emit(
@@ -292,6 +339,98 @@ pub async fn issue_tls(
         cert_pem: pair.cert_pem,
         key_pem: pair.key_pem,
     }))
+}
+
+/// Compare-and-swap the bot-instance generation on a renewable-cert renewal, detecting a cloned
+/// credential (teleport-parity-hardening Req 1.3-1.6). Returns the new generation to embed in the
+/// renewed certificate. Fails closed: a missing instance binding or an unreadable record denies.
+async fn advance_generation(state: &AuthState, id: &CertIdentity) -> Result<u64, Error> {
+    let bot = id.identity.username.clone();
+    let instance = id
+        .bot_instance
+        .clone()
+        .ok_or_else(|| Error::access_denied("renewable certificate is missing a bot instance"))?;
+    let key = bot_instance_key(&bot, &instance);
+
+    // Fail closed: an unreadable instance record denies the renewal rather than issuing (Req 1.6).
+    let item = state
+        .backend
+        .get(&key)
+        .await
+        .map_err(|e| Error::access_denied(format!("bot instance unavailable: {e}")))?;
+    let stored: BotInstance = serde_json::from_slice(&item.value)
+        .map_err(|e| Error::internal(format!("bot instance decode: {e}")))?;
+
+    // A generation that does not match the stored value is a credential renewed from a stale/cloned
+    // generation: lock the bot and audit the suspected theft, then deny (Req 1.3, 1.5).
+    if id.generation != Some(stored.generation) {
+        lock_and_audit_theft(state, &bot, &instance, stored.generation, id.generation).await;
+        return Err(Error::access_denied("credential generation mismatch; bot locked"));
+    }
+
+    let next = stored.generation + 1;
+    let updated = BotInstance {
+        generation: next,
+        last_renewal: SystemTime::now(),
+        ..stored
+    };
+    let replace = Item::new(
+        key.clone(),
+        serde_json::to_vec(&updated).map_err(|e| Error::internal(format!("bot instance encode: {e}")))?,
+    );
+
+    // Atomic CAS on the read revision: two concurrent renewals of the same generation cannot both
+    // succeed (Req 1.4).
+    match state.backend.compare_and_swap(item, replace).await {
+        Ok(_) => Ok(next),
+        Err(_) => {
+            // Lost the race. If the current stored generation no longer matches this cert, a second
+            // renewal of the same generation happened — a clone: lock + deny. Otherwise transient.
+            let cur_item = state
+                .backend
+                .get(&key)
+                .await
+                .map_err(|e| Error::unavailable(format!("bot instance unavailable: {e}")))?;
+            let cur: BotInstance = serde_json::from_slice(&cur_item.value)
+                .map_err(|e| Error::internal(format!("bot instance decode: {e}")))?;
+            if id.generation != Some(cur.generation) {
+                lock_and_audit_theft(state, &bot, &instance, cur.generation, id.generation).await;
+                Err(Error::access_denied("credential generation mismatch; bot locked"))
+            } else {
+                Err(Error::unavailable("generation update conflict; retry"))
+            }
+        }
+    }
+}
+
+/// Lock the bot and emit a durable `CREDENTIAL_THEFT` audit event (Req 1.5). Best-effort lock create;
+/// the caller denies regardless, and the persisted lock fails all subsequent access and renewals.
+async fn lock_and_audit_theft(
+    state: &AuthState,
+    bot: &str,
+    instance: &str,
+    expected: u64,
+    observed: Option<u64>,
+) {
+    let _ = state
+        .locks
+        .create(Lock::new(
+            bot,
+            "credential theft suspected: bot certificate generation mismatch",
+        ))
+        .await;
+    emit(
+        state,
+        AuditEvent::new(events::CREDENTIAL_THEFT)
+            .with("bot", bot)
+            .with("instance", instance)
+            .with("expected_generation", expected.to_string())
+            .with(
+                "observed_generation",
+                observed.map(|g| g.to_string()).unwrap_or_else(|| "none".into()),
+            ),
+    )
+    .await;
 }
 
 pub async fn issue_ssh(
@@ -451,7 +590,7 @@ pub async fn issue_tls_impersonate(
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None,
+            route_to_cluster: None, bot_instance: None, generation: None,
         })
         .await?;
     emit(
@@ -518,7 +657,7 @@ pub async fn issue_tls_app(
             bot_name: None,
             pinned_ip: None,
             route_to_app: Some(route),
-            route_to_cluster: None,
+            route_to_cluster: None, bot_instance: None, generation: None,
         })
         .await?;
     emit(
@@ -592,7 +731,7 @@ pub async fn issue_tls_delegated(
             bot_name: None,
             pinned_ip: None,
             route_to_app: Some(route),
-            route_to_cluster: None,
+            route_to_cluster: None, bot_instance: None, generation: None,
         })
         .await?;
     emit(
@@ -1226,6 +1365,8 @@ pub async fn issue_tls_cluster(
             pinned_ip: id.pinned_ip,
             route_to_app,
             route_to_cluster: Some(req.cluster.clone()),
+            bot_instance: None,
+            generation: None,
         })
         .await?;
     emit(

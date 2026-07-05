@@ -431,7 +431,9 @@ async fn run() -> Result<()> {
         }
     };
 
-    let enc = Encryptor::from_env()?;
+    // Fail closed on a missing encryption key unless dev mode explicitly opts into an ephemeral key
+    // (teleport-parity-hardening Req 4.1-4.4); `dev` is the single explicit insecure opt-in.
+    let enc = Encryptor::from_env_strict(dev)?;
     // Enforce the production safety gate and learn whether the CA is durable (Requirement 14).
     let persistent_ca = resolve_storage(dev, enc.ephemeral, kind)?;
     if !persistent_ca {
@@ -457,7 +459,7 @@ async fn run() -> Result<()> {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None,
+                route_to_cluster: None, bot_instance: None, generation: None,
             })
             .await?;
         std::fs::create_dir_all(&dir)
@@ -596,7 +598,7 @@ async fn run() -> Result<()> {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None,
+            route_to_cluster: None, bot_instance: None, generation: None,
         })
         .await?;
     let ca_pems = ca.ca_certs(pw_ca::CaType::Tls).await?;

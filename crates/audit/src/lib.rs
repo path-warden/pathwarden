@@ -28,6 +28,9 @@ pub mod events {
     pub const CA_ROTATION: &str = "ca.rotation";
     pub const LOCK_CREATED: &str = "lock.created";
     pub const LOCK_DELETED: &str = "lock.deleted";
+    /// A renewable/bot certificate was renewed from a stale generation — suspected credential theft
+    /// (teleport-parity-hardening Requirement 1.5). The affected bot is auto-locked.
+    pub const CREDENTIAL_THEFT: &str = "credential.theft";
     pub const TUNNEL_RECONNECT: &str = "tunnel.reconnect";
     pub const BUFFER_OVERFLOW: &str = "audit.buffer_overflow";
     // Pathways lifecycle + access events (specs/pathways; Requirement 13).

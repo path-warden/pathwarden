@@ -142,19 +142,27 @@ async fn run() -> Result<()> {
             _ = shutdown.cancelled() => return Ok(()),
             _ = tokio::time::sleep(interval) => {}
         }
-        // Re-join on each interval so the cluster's bot record (and thus its last-seen / online
-        // state) stays current; the re-join also returns a fresh certificate. If a re-join
-        // momentarily fails, fall back to a plain certificate renewal so forwarding keeps working as
-        // long as the bot still holds valid roles/permissions (the forward listeners reload creds
-        // per connection, so a refreshed credential is picked up without restarting them).
-        let refreshed = match join(&client, &cli.token, &cfg.bot_name).await {
-            Ok(new) => Some(("re-joined", new)),
+        // Renew-first (cert-based) so the bot's generation counter advances on every interval and a
+        // cloned credential renewed elsewhere is detectable (teleport-parity-hardening Req 1.5).
+        // Re-join is the fallback for bootstrap or an unrecoverable renewal error (it also refreshes
+        // the bot's last-seen state). A lock — a generation mismatch or an explicit revocation —
+        // means this credential is compromised: exit fatally rather than loop on stale creds
+        // (matches tbot's fatal-failure posture). The forward listeners reload creds per connection,
+        // so a refreshed credential is picked up without restarting them.
+        let refreshed = match renew(&cfg.proxy_addr, &creds).await {
+            Ok(new) => Some(("renewed", new)),
+            Err(e) if is_bot_locked(&e) => {
+                tracing::error!(
+                    "renewal denied — bot is locked (credential generation mismatch or revoked); exiting"
+                );
+                return Err(e);
+            }
             Err(e) => {
-                tracing::warn!("re-join failed ({e}); falling back to credential renewal");
-                match renew(&cfg.proxy_addr, &creds).await {
-                    Ok(new) => Some(("renewed", new)),
+                tracing::warn!("renew failed ({e}); falling back to re-join");
+                match join(&client, &cli.token, &cfg.bot_name).await {
+                    Ok(new) => Some(("re-joined", new)),
                     Err(e2) => {
-                        tracing::warn!("renewal failed: {e2}");
+                        tracing::warn!("re-join failed: {e2}");
                         None
                     }
                 }
@@ -364,6 +372,13 @@ async fn join(client: &Client, token: &str, bot_name: &str) -> Result<Credential
     })
 }
 
+/// Whether a renewal error means the bot has been locked — a credential-generation mismatch
+/// (suspected theft) or an explicit revocation. Both are `403 AccessDenied` whose body contains
+/// "locked" (teleport-parity-hardening Req 1.5). The connector treats this as fatal.
+fn is_bot_locked(e: &Error) -> bool {
+    matches!(e, Error::AccessDenied(msg) if msg.contains("locked"))
+}
+
 async fn renew(proxy_addr: &str, current: &Credentials) -> Result<Credentials> {
     // Present the current (renewable) certificate via mTLS; the proxy vouches for the verified
     // identity, so no Bearer credential is sent.
@@ -404,4 +419,22 @@ fn field(v: &serde_json::Value, key: &str) -> Result<String> {
 fn hex_sha256(s: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
     hex::encode(digest.as_ref())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_bot_locked_detects_generation_mismatch_and_revocation() {
+        // Generation-mismatch denial (suspected theft) and an explicit lock both terminate the loop.
+        assert!(is_bot_locked(&Error::access_denied(
+            "credential generation mismatch; bot locked"
+        )));
+        assert!(is_bot_locked(&Error::access_denied("locked")));
+        // A non-lock denial (e.g. not renewable) or a transient error must NOT be treated as fatal.
+        assert!(!is_bot_locked(&Error::access_denied("certificate is not renewable")));
+        assert!(!is_bot_locked(&Error::unavailable("connection refused")));
+    }
 }

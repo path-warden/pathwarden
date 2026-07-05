@@ -226,7 +226,7 @@ mod tests {
                     target_port: route_port,
                     cluster: "test".into(),
                 }),
-                route_to_cluster: None,
+                route_to_cluster: None, bot_instance: None, generation: None,
             })
             .await
             .unwrap();

@@ -99,7 +99,7 @@ mod tests {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None,
+                route_to_cluster: None, bot_instance: None, generation: None,
             }))
             .unwrap();
         proxy_app_client_config(&ca_pem, &leaf.cert_pem, &leaf.key_pem).unwrap()

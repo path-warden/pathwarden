@@ -626,4 +626,117 @@ mod tests {
             Err(Error::NotFound(_))
         ));
     }
+
+    /// R5 spike (teleport-parity-hardening Task 8): prove the INVERTED tunnel roles work on russh
+    /// 0.49.2 before migrating call sites — the proxy is the SSH **server**, the relay is the SSH
+    /// **client** authenticated by **plain publickey** (avoiding the known cert-auth-round-trip bug),
+    /// and the server opens a channel *to* the client (`server::Handle::channel_open_session`) which
+    /// the client receives via `server_channel_open_session`, with bytes flowing server→client.
+    #[tokio::test]
+    async fn spike_inverted_roles_server_opens_channel_to_publickey_client() {
+        use russh::keys::key::PrivateKeyWithHashAlg;
+        use russh::keys::{Algorithm, PrivateKey};
+        use russh::server::{Auth, Config as ServerConfig, Handler as ServerHandler};
+        use russh::{client, server, Channel};
+        use tokio::sync::mpsc;
+
+        // Proxy = SSH server: authenticate the relay by publickey (inner auth is no longer `none`).
+        struct ProxyServer;
+        #[async_trait]
+        impl ServerHandler for ProxyServer {
+            type Error = russh::Error;
+            async fn auth_publickey(
+                &mut self,
+                _user: &str,
+                _key: &russh::keys::PublicKey,
+            ) -> std::result::Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+        }
+
+        // Relay = SSH client: receive channels the server opens toward us.
+        struct RelayClient {
+            tx: mpsc::UnboundedSender<Channel<client::Msg>>,
+        }
+        #[async_trait]
+        impl client::Handler for RelayClient {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _pk: &russh::keys::PublicKey,
+            ) -> std::result::Result<bool, Self::Error> {
+                Ok(true)
+            }
+            async fn server_channel_open_session(
+                &mut self,
+                channel: Channel<client::Msg>,
+                _session: &mut client::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                let _ = self.tx.send(channel);
+                Ok(())
+            }
+        }
+
+        let relay_key =
+            Arc::new(PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519).unwrap());
+        let (server_io, client_io) = tokio::io::duplex(65_536);
+        let t = std::time::Duration::from_secs(4);
+        let host_key = generate_host_key().unwrap();
+
+        // The proxy (server) must run CONCURRENTLY with the client connect — run_stream's handshake
+        // needs the peer talking. Spawn it and hand the server Handle back via a oneshot.
+        let (htx, hrx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let server_cfg = Arc::new(ServerConfig {
+                keys: vec![host_key],
+                ..Default::default()
+            });
+            if let Ok(running) = server::run_stream(server_cfg, server_io, ProxyServer).await {
+                let _ = htx.send(running.handle());
+                let _ = running.await;
+            }
+        });
+
+        // Relay (client) connects and authenticates by publickey.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client_cfg = Arc::new(client::Config::default());
+        let mut relay_handle =
+            tokio::time::timeout(t, client::connect_stream(client_cfg, client_io, RelayClient { tx }))
+                .await
+                .expect("connect_stream timed out")
+                .unwrap();
+        let accepted = tokio::time::timeout(
+            t,
+            relay_handle
+                .authenticate_publickey("relay", PrivateKeyWithHashAlg::new(relay_key, None).unwrap()),
+        )
+        .await
+        .expect("auth timed out")
+        .unwrap();
+        assert!(accepted, "relay publickey auth must succeed");
+
+        // Grab the proxy (server) handle, then open a channel toward the relay and send bytes.
+        let proxy_handle = tokio::time::timeout(t, hrx)
+            .await
+            .expect("server handle timed out")
+            .expect("server started");
+        let channel = tokio::time::timeout(t, proxy_handle.channel_open_session())
+            .await
+            .expect("server channel_open_session timed out")
+            .unwrap();
+        channel.data(&b"from-proxy"[..]).await.unwrap();
+
+        // Relay receives the server-opened channel and reads the bytes.
+        let mut received = tokio::time::timeout(t, rx.recv())
+            .await
+            .expect("relay did not receive a server-opened channel")
+            .expect("channel present");
+        let got = tokio::time::timeout(t, read_one(&mut received))
+            .await
+            .expect("bytes must arrive");
+        assert_eq!(got, b"from-proxy", "bytes flow server -> client on the opened channel");
+
+        // Keep the relay handle alive until here so the session isn't dropped mid-test.
+        drop(relay_handle);
+    }
 }
