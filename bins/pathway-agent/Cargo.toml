@@ -15,6 +15,7 @@ pw-ssh = { path = "../../services/ssh" }
 pw-tunnel = { path = "../../crates/tunnel" }
 pw-session = { path = "../../crates/session" }
 pw-mux = { path = "../../crates/mux" }
+pw-tls = { path = "../../crates/tls" }
 clap = { version = "4", features = ["derive", "env"] }
 russh = { workspace = true }
 async-trait = { workspace = true }

@@ -15,6 +15,11 @@
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// Maximum size of an artifact stored **inline** in the backend (Requirement 15.3). Inline artifacts
+/// live base64-encoded in a single KV value, so this bounds backend/value bloat and the request body;
+/// binaries larger than this must use an external `location` instead of inline storage.
+pub const MAX_INLINE_ARTIFACT: usize = 16 * 1024 * 1024;
+
 /// The approved target version for an agent kind (`relay`/`connector`) or a leaf's proxy/auth service.
 /// Persisted by the cluster at `/versions/<kind>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

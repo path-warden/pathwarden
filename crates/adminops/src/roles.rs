@@ -32,6 +32,28 @@ pub async fn create(
     Ok(())
 }
 
+/// Create-or-replace an editable role — an idempotent **atomic** upsert (the store's `put` is a
+/// single backend write, so concurrent re-pushes cannot race the way a get→delete→create dance would).
+/// Audits `role.upserted`. Used by root→leaf federation admin, where re-pushing the same role must
+/// never spuriously fail.
+pub async fn put(
+    roles: &Arc<dyn RoleStore>,
+    audit: &Arc<dyn Log>,
+    actor: &str,
+    role: Role,
+) -> Result<()> {
+    let name = role.name.clone();
+    roles.put(role).await?;
+    let _ = audit
+        .emit(
+            AuditEvent::new("role.upserted")
+                .with("role", &name)
+                .with("actor", actor),
+        )
+        .await;
+    Ok(())
+}
+
 /// List every role.
 pub async fn list(roles: &Arc<dyn RoleStore>) -> Result<Vec<StoredRole>> {
     roles.list().await

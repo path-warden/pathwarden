@@ -146,6 +146,21 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         // Relay provisioning (the CLI door; shares adminops::relays with the web console).
         .route("/auth/v1/relays", post(handlers::provision_relay))
         .route("/auth/v1/relays/defs", get(handlers::list_relay_defs))
+        // Auto-upgrade registry: admin sets versions / registers signed artifacts; any agent reads.
+        .route("/auth/v1/upgrades/versions", post(handlers::upgrade_set_version))
+        .route("/auth/v1/upgrades/versions/:kind", get(handlers::upgrade_get_version))
+        .route(
+            "/auth/v1/upgrades/artifacts",
+            // Raise the body limit above the default 2 MiB so a signed artifact up to
+            // `MAX_INLINE_ARTIFACT` (16 MiB) fits after base64 inflation (~1.33x); the decoded-size
+            // cap is enforced in `adminops::upgrades::register_artifact`.
+            post(handlers::upgrade_register_artifact)
+                .layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route(
+            "/auth/v1/upgrades/artifacts/:kind/:version",
+            get(handlers::upgrade_get_artifact),
+        )
         .route("/auth/v1/ca/rotate", post(handlers::rotate_ca))
         .route("/auth/v1/audit", get(handlers::search_audit))
         .route(
@@ -1775,5 +1790,77 @@ mod tests {
             .unwrap();
         let (status, _) = send(&state, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn upgrade_endpoints_admin_gated_and_roundtrip() {
+        let (state, ca) = build();
+        let admin = verified_cert(&ca, "admin", vec!["admin".into()], false, None).await;
+        let agent = verified_cert(&ca, "relay1", vec!["relay".into()], false, None).await;
+
+        let set_req = |auth: &str| {
+            http::Request::builder()
+                .method("POST")
+                .uri("/auth/v1/upgrades/versions")
+                .header("x-pathward-verified-cert", auth)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&serde_json::json!({"kind":"relay","version":"1.2.0"}))
+                        .unwrap(),
+                ))
+                .unwrap()
+        };
+        // A non-admin (an agent) cannot advertise a target version.
+        let (status, _) = send(&state, set_req(&agent)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "non-admin cannot set version");
+        // Admin can.
+        let (status, _) = send(&state, set_req(&admin)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Any authenticated agent reads its target version.
+        let get_req = http::Request::builder()
+            .method("GET")
+            .uri("/auth/v1/upgrades/versions/relay")
+            .header("x-pathward-verified-cert", &agent)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, get_req).await;
+        assert_eq!(status, StatusCode::OK);
+        let tv: Option<pw_upgrade::TargetVersion> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(tv.unwrap().version, "1.2.0");
+
+        // Admin registers a signed artifact; the agent fetches it and verifies the cluster signature.
+        let artifact = b"relay-v1.2.0-bytes";
+        let art_req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/upgrades/artifacts")
+            .header("x-pathward-verified-cert", &admin)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "kind": "relay",
+                    "version": "1.2.0",
+                    "artifact_b64": base64::engine::general_purpose::STANDARD.encode(artifact),
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, art_req).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let get_art = http::Request::builder()
+            .method("GET")
+            .uri("/auth/v1/upgrades/artifacts/relay/1.2.0")
+            .header("x-pathward-verified-cert", &agent)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, get_art).await;
+        assert_eq!(status, StatusCode::OK);
+        let meta: Option<pw_upgrade::ArtifactMeta> = serde_json::from_slice(&body).unwrap();
+        let meta = meta.unwrap();
+        let bytes = pw_adminops::upgrades::inline_bytes(&meta).unwrap();
+        assert_eq!(bytes, artifact);
+        let (_, pub_pems) = ca.jwt_signing_material().unwrap();
+        assert!(pw_upgrade::verify_artifact(&pub_pems, &bytes, &meta.signature).is_ok());
     }
 }

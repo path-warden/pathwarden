@@ -13,8 +13,8 @@ path = "src/main.rs"
 pw-errs = { path = "../../crates/errs" }
 pw-ca = { path = "../../crates/ca" }
 pw-identity = { path = "../../crates/identity" }
+pw-authclient = { path = "../../crates/authclient" }
 tokio = { workspace = true }
-reqwest = { workspace = true }
+http = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
-base64 = { workspace = true }
 serde_json = { workspace = true }

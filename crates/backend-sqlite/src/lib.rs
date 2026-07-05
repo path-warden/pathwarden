@@ -14,35 +14,20 @@ use pw_errs::{Error, Result};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 const BROADCAST_CAPACITY: usize = 1024;
-const SWEEP_INTERVAL: Duration = Duration::from_millis(200);
-
 // Expiry is stored in milliseconds (not seconds) so sub-second TTLs keep their precision, matching
-// the in-memory adapter's `SystemTime` semantics.
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn expiry_to_unix(expires: Option<SystemTime>) -> Option<i64> {
-    expires.map(|t| {
-        t.duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    })
-}
-
-fn unix_to_expiry(millis: Option<i64>) -> Option<SystemTime> {
-    millis.map(|s| SystemTime::UNIX_EPOCH + Duration::from_millis(s.max(0) as u64))
-}
+// the in-memory adapter's `SystemTime` semantics. The conversions and sweep cadence are shared with
+// the Postgres adapter so the two SQL backends cannot drift (Requirement 11.5); aliased to this
+// adapter's local names to keep the call sites unchanged.
+use pw_backend_sql::{
+    expiry_to_ms as expiry_to_unix, ms_to_expiry as unix_to_expiry, now_ms as now_unix,
+    SWEEP_INTERVAL,
+};
 
 fn map_db(e: sqlx::Error) -> Error {
     Error::unavailable(format!("sqlite: {e}"))

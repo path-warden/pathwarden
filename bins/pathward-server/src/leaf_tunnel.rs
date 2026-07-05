@@ -27,7 +27,7 @@ use pw_identity::{parse_cert_der, Identity};
 use pw_rbac::{Action, Checker, Labels, ResourceKind};
 use pw_tunnel::{generate_host_key, serve_relay_with, ChannelHandler, RelayPool, RwStream};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -256,32 +256,16 @@ struct Dialer {
 
 impl Dialer {
     async fn run(&self, shutdown: CancellationToken) {
-        let mut backoff = BACKOFF_START;
-        loop {
-            if shutdown.is_cancelled() {
-                return;
-            }
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                result = self.dial_and_serve() => {
-                    match result {
-                        Ok(()) => {
-                            tracing::info!(root = %self.tc.name, "federation: leaf tunnel closed; reconnecting");
-                            backoff = BACKOFF_START;
-                        }
-                        Err(e) => {
-                            tracing::warn!(root = %self.tc.name, "federation: leaf tunnel error: {e}");
-                        }
-                    }
-                }
-            }
-            // Wait for the backoff or an early cancel, then retry.
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            backoff = (backoff * 2).min(BACKOFF_MAX);
-        }
+        // The shared reconnect primitive (30s max here vs the 60s default) drives dial+backoff+cancel.
+        pw_tunnel::run_reconnecting(
+            shutdown,
+            pw_tunnel::Backoff {
+                start: BACKOFF_START,
+                max: BACKOFF_MAX,
+            },
+            || self.dial_and_serve(),
+        )
+        .await;
     }
 
     /// Issue a leaf tunnel cert, dial the root, and run the leaf SSH server until the tunnel ends.
@@ -449,41 +433,13 @@ fn build_client_config(
     leaf_cert_pem: &str,
     leaf_key_pem: &str,
 ) -> Result<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for pem in root_host_ca_pems {
-        let mut reader = std::io::BufReader::new(pem.as_bytes());
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert = cert.map_err(|e| Error::bad_parameter(format!("root host ca pem: {e}")))?;
-            roots
-                .add(cert)
-                .map_err(|e| Error::bad_parameter(format!("root host ca add: {e}")))?;
-        }
-    }
-    if roots.is_empty() {
-        return Err(Error::bad_parameter(
-            "trusted cluster has no root host CA; cannot verify the root proxy",
-        ));
-    }
-
-    let mut chain_reader = std::io::BufReader::new(leaf_cert_pem.as_bytes());
-    let mut chain = Vec::new();
-    for cert in rustls_pemfile::certs(&mut chain_reader) {
-        chain.push(cert.map_err(|e| Error::bad_parameter(format!("leaf cert pem: {e}")))?);
-    }
-    let mut key_reader = std::io::BufReader::new(leaf_key_pem.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| Error::bad_parameter(format!("leaf key pem: {e}")))?
-        .ok_or_else(|| Error::bad_parameter("leaf key pem: no private key"))?;
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| Error::internal(format!("leaf client auth: {e}")))?;
-    config.alpn_protocols = vec![pw_mux::ALPN_TUNNEL_TLS.to_vec()];
-    Ok(config)
+    // The shared client-config builder rejects an empty trust store fail-closed — which here means a
+    // trusted cluster with no root host CA cannot verify the root proxy.
+    pw_tls::client_config(
+        root_host_ca_pems,
+        Some((leaf_cert_pem, leaf_key_pem)),
+        &[pw_mux::ALPN_TUNNEL_TLS],
+    )
 }
 
 /// Split a `host:port` (or bare host) into its host and optional port.

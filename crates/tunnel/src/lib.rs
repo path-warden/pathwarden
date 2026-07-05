@@ -30,6 +30,55 @@ use std::time::SystemTime;
 /// the relay read side, and the federation leaf bridge, so the framing has one definition).
 pub const MAX_CERT_LEN: usize = 4096;
 
+/// Exponential-backoff bounds for [`run_reconnecting`].
+#[derive(Clone, Copy, Debug)]
+pub struct Backoff {
+    pub start: std::time::Duration,
+    pub max: std::time::Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Backoff {
+            start: std::time::Duration::from_secs(1),
+            max: std::time::Duration::from_secs(60),
+        }
+    }
+}
+
+/// Run `dial` in a reconnect loop until `shutdown` fires (Requirement 11.2). Each iteration awaits one
+/// `dial()` attempt against the shutdown signal, so shutdown is immediate even mid-dial; a clean
+/// return resets the backoff, an error logs and backs off (doubling up to `backoff.max`). The wait
+/// between attempts is also cancellable. This is the single reconnect primitive the relay, app, and
+/// pathways tunnel loops share, replacing the per-binary copies.
+pub async fn run_reconnecting<F, Fut>(shutdown: tokio_util::sync::CancellationToken, backoff: Backoff, mut dial: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut wait = backoff.start;
+    loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            r = dial() => match r {
+                Ok(()) => {
+                    tracing::info!("tunnel closed; reconnecting");
+                    wait = backoff.start;
+                }
+                Err(e) => tracing::warn!("tunnel error: {e}; backing off {:?}", wait),
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(backoff.max);
+    }
+}
+
 /// Generate a fresh Ed25519 SSH host key for a relay's inner SSH server.
 pub fn generate_host_key() -> Result<PrivateKey> {
     PrivateKey::random(&mut rand_core::OsRng, Algorithm::Ed25519)
@@ -266,6 +315,46 @@ mod tests {
     use pw_identity::RouteToApp;
     use russh::ChannelMsg;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn run_reconnecting_retries_on_error_and_stops_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let backoff = Backoff {
+            start: std::time::Duration::from_millis(1),
+            max: std::time::Duration::from_millis(2),
+        };
+        let handle = {
+            let (sd, c) = (shutdown.clone(), count.clone());
+            tokio::spawn(async move {
+                run_reconnecting(sd, backoff, move || {
+                    let c = c.clone();
+                    async move {
+                        // Fail twice (retries), then a clean return (resets backoff); keep looping.
+                        let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n >= 3 {
+                            Ok(())
+                        } else {
+                            Err(Error::unavailable("boom"))
+                        }
+                    }
+                })
+                .await;
+            })
+        };
+        // Let several attempts happen, then shut down; the loop must return.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("run_reconnecting must return promptly after shutdown")
+            .unwrap();
+        assert!(
+            count.load(Ordering::SeqCst) >= 3,
+            "dialed through the error retries and the clean reconnect"
+        );
+    }
     use tokio::net::{TcpListener, TcpStream};
 
     /// Verifier that accepts only the DER `b"approved"`.

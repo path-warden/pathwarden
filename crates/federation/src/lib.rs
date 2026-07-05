@@ -12,6 +12,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod admin;
+
 use pw_backend::{Backend, Item};
 use pw_errs::{Error, Result};
 use serde::de::DeserializeOwned;

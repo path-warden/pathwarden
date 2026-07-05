@@ -10,6 +10,7 @@ pw-errs = { path = "../errs" }
 pw-identity = { path = "../identity" }
 pw-ca = { path = "../ca" }
 pw-mux = { path = "../mux" }
+pw-tls = { path = "../tls" }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }

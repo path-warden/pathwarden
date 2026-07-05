@@ -1,13 +1,16 @@
 //! `pathwardctl` — admin CLI for pathwarden (Requirement 22.1-2).
 //!
-//! Talks to the Auth Service (plain HTTP; on a trusted network or via the proxy's `pathward-auth`
-//! tunnel in production) using an admin certificate read from a PEM file, presented as
-//! `Authorization: Bearer <base64(DER)>`. Supports lock management, CA rotation, and audit search.
+//! Reaches the cluster through the proxy's single-port ingress over **mTLS**, presenting an admin
+//! certificate + key as the TLS client credential (Requirement 1.3, 10.4). The proxy CA-verifies the
+//! cert and injects the verified identity, so no bearer token is sent. The cluster CA is TOFU-fetched
+//! and all active certs are pinned. Supports lock/CA/audit/pathway/federation/role/relay admin.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use base64::Engine;
 use clap::{Parser, Subcommand};
+use http::Method;
+use pw_authclient::Client;
 use pw_errs::{Error, Result};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,12 +18,19 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(name = "pathwardctl", about = "pathwarden admin CLI")]
 struct Cli {
-    /// Auth service address (host:port).
-    #[arg(long, default_value = "127.0.0.1:3025")]
-    auth_addr: String,
+    /// Proxy address (host:port) — the mTLS ingress the admin CLI reaches the cluster through.
+    #[arg(long, default_value = "127.0.0.1:443", env = "PATHWARDCTL_PROXY_ADDR")]
+    proxy_addr: String,
     /// Path to the admin certificate PEM.
     #[arg(long, env = "PATHWARDCTL_CERT")]
     cert: PathBuf,
+    /// Path to the admin private key PEM (presented with the cert for mTLS).
+    #[arg(long, env = "PATHWARDCTL_KEY")]
+    key: PathBuf,
+    /// Optional pinned cluster CA PEM. When set, the admin CLI trusts exactly this CA and skips the
+    /// trust-on-first-use CA fetch — recommended for admin use to remove the first-contact MITM window.
+    #[arg(long, env = "PATHWARDCTL_CA")]
+    ca: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -65,6 +75,45 @@ enum Command {
     Relay {
         #[command(subcommand)]
         action: RelayAction,
+    },
+    /// Manage agent/service auto-upgrades (advertise versions, register signed artifacts).
+    Upgrade {
+        #[command(subcommand)]
+        action: UpgradeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpgradeAction {
+    /// Advertise the approved target version for an agent kind (e.g. relay, connector).
+    SetVersion {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        version: String,
+    },
+    /// Register a cluster-signed upgrade artifact from a file.
+    Register {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        version: String,
+        /// Path to the artifact binary.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Print the advertised target version for a kind.
+    GetVersion {
+        #[arg(long)]
+        kind: String,
+    },
+    /// Agent decision check: given the current version, report whether an upgrade is available and
+    /// verify the artifact's cluster signature (exercises the full agent decide+verify path).
+    Check {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        current: String,
     },
 }
 
@@ -258,103 +307,70 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<String> {
     let cli = Cli::parse();
-    let bearer = read_bearer(&cli.cert)?;
-    let base = format!("http://{}/auth/v1", cli.auth_addr);
-    let client = reqwest::Client::new();
+    let client = admin_client(&cli).await?;
 
     match cli.command {
         Command::Lock { action } => match action {
             LockAction::Create { user, reason } => {
-                let body = serde_json::json!({"target": user, "reason": reason});
-                send(
-                    client
-                        .post(format!("{base}/locks"))
-                        .header("authorization", &bearer)
-                        .json(&body),
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/locks",
+                    Some(serde_json::json!({"target": user, "reason": reason})),
                 )
                 .await?;
                 Ok(format!("locked {user}"))
             }
             LockAction::Delete { user } => {
-                send(
-                    client
-                        .delete(format!("{base}/locks/{user}"))
-                        .header("authorization", &bearer),
-                )
-                .await?;
+                call(&client, Method::DELETE, &format!("/auth/v1/locks/{user}"), None).await?;
                 Ok(format!("unlocked {user}"))
             }
         },
         Command::Ca { action } => match action {
             CaAction::Rotate { ca_type } => {
-                let body = serde_json::json!({"ca_type": ca_type});
-                send(
-                    client
-                        .post(format!("{base}/ca/rotate"))
-                        .header("authorization", &bearer)
-                        .json(&body),
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/ca/rotate",
+                    Some(serde_json::json!({"ca_type": ca_type})),
                 )
                 .await?;
                 Ok(format!("rotated {ca_type} CA"))
             }
         },
         Command::Audit { kind, limit } => {
-            let mut req = client
-                .get(format!("{base}/audit"))
-                .header("authorization", &bearer)
-                .query(&[("limit", limit.to_string())]);
+            let mut path = format!("/auth/v1/audit?limit={limit}");
             if let Some(k) = kind {
-                req = req.query(&[("kind", k)]);
+                path.push_str(&format!("&kind={k}"));
             }
-            let body = send(req).await?;
-            Ok(body)
+            call(&client, Method::GET, &path, None).await
         }
         Command::Pathway { action } => match action {
-            PathwayAction::List => {
-                let body = send(
-                    client
-                        .get(format!("{base}/pathways"))
-                        .header("authorization", &bearer),
-                )
-                .await?;
-                Ok(body)
-            }
+            PathwayAction::List => call(&client, Method::GET, "/auth/v1/pathways", None).await,
             PathwayAction::Delete { id } => {
-                send(
-                    client
-                        .delete(format!("{base}/pathways/{id}"))
-                        .header("authorization", &bearer),
-                )
-                .await?;
+                call(&client, Method::DELETE, &format!("/auth/v1/pathways/{id}"), None).await?;
                 Ok(format!("deleted pathway {id}"))
             }
         },
         Command::Federation { action } => match action {
             FederationAction::Token { ttl_secs } => {
-                let body = serde_json::json!({ "ttl_secs": ttl_secs });
-                let resp = send(
-                    client
-                        .post(format!("{base}/federation/tokens"))
-                        .header("authorization", &bearer)
-                        .json(&body),
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/federation/tokens",
+                    Some(serde_json::json!({ "ttl_secs": ttl_secs })),
                 )
-                .await?;
-                Ok(resp)
+                .await
             }
             FederationAction::Ls => {
-                let body = send(
-                    client
-                        .get(format!("{base}/federation/remote_clusters"))
-                        .header("authorization", &bearer),
-                )
-                .await?;
-                Ok(body)
+                call(&client, Method::GET, "/auth/v1/federation/remote_clusters", None).await
             }
             FederationAction::Rm { name } => {
-                send(
-                    client
-                        .delete(format!("{base}/federation/remote_clusters/{name}"))
-                        .header("authorization", &bearer),
+                call(
+                    &client,
+                    Method::DELETE,
+                    &format!("/auth/v1/federation/remote_clusters/{name}"),
+                    None,
                 )
                 .await?;
                 Ok(format!("revoked remote cluster {name}"))
@@ -367,36 +383,30 @@ async fn run() -> Result<String> {
                 maps,
             } => {
                 let role_map = parse_role_map(&maps)?;
-                let body = serde_json::json!({
-                    "name": name,
-                    "root_proxy_addr": root_addr,
-                    "tunnel_addr": tunnel_addr,
-                    "token": token,
-                    "role_map": role_map,
-                });
-                send(
-                    client
-                        .post(format!("{base}/federation/trusted"))
-                        .header("authorization", &bearer)
-                        .json(&body),
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/federation/trusted",
+                    Some(serde_json::json!({
+                        "name": name,
+                        "root_proxy_addr": root_addr,
+                        "tunnel_addr": tunnel_addr,
+                        "token": token,
+                        "role_map": role_map,
+                    })),
                 )
                 .await?;
                 Ok(format!("established trust with root {name}"))
             }
             FederationAction::Trusted => {
-                let body = send(
-                    client
-                        .get(format!("{base}/federation/trusted"))
-                        .header("authorization", &bearer),
-                )
-                .await?;
-                Ok(body)
+                call(&client, Method::GET, "/auth/v1/federation/trusted", None).await
             }
             FederationAction::Untrust { name } => {
-                send(
-                    client
-                        .delete(format!("{base}/federation/trusted/{name}"))
-                        .header("authorization", &bearer),
+                call(
+                    &client,
+                    Method::DELETE,
+                    &format!("/auth/v1/federation/trusted/{name}"),
+                    None,
                 )
                 .await?;
                 Ok(format!("removed trust in root {name}"))
@@ -405,28 +415,18 @@ async fn run() -> Result<String> {
         Command::Role { action } => match action {
             RoleAction::Create { name, allow } => {
                 let rules = parse_allow_rules(&allow)?;
-                let body = serde_json::json!({ "name": name, "allow": rules });
-                send(
-                    client
-                        .post(format!("{base}/roles"))
-                        .header("authorization", &bearer)
-                        .json(&body),
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/roles",
+                    Some(serde_json::json!({ "name": name, "allow": rules })),
                 )
                 .await?;
                 Ok(format!("created role {name}"))
             }
-            RoleAction::Ls => {
-                let body = send(
-                    client.get(format!("{base}/roles")).header("authorization", &bearer),
-                )
-                .await?;
-                Ok(body)
-            }
+            RoleAction::Ls => call(&client, Method::GET, "/auth/v1/roles", None).await,
             RoleAction::Rm { name } => {
-                send(
-                    client.delete(format!("{base}/roles/{name}")).header("authorization", &bearer),
-                )
-                .await?;
+                call(&client, Method::DELETE, &format!("/auth/v1/roles/{name}"), None).await?;
                 Ok(format!("deleted role {name}"))
             }
         },
@@ -437,7 +437,6 @@ async fn run() -> Result<String> {
                 apps,
                 ttl_secs,
             } => {
-                // Flatten repeatable + comma-separated roles.
                 let roles: Vec<String> = roles
                     .iter()
                     .flat_map(|r| r.split(','))
@@ -445,68 +444,251 @@ async fn run() -> Result<String> {
                     .filter(|s| !s.is_empty())
                     .collect();
                 let apps = parse_app(&apps)?;
-                let body = serde_json::json!({
-                    "node_name": node_name,
-                    "roles": roles,
-                    "apps": apps,
-                    "ttl_secs": ttl_secs,
-                });
-                let resp = send(
-                    client
-                        .post(format!("{base}/relays"))
-                        .header("authorization", &bearer)
-                        .json(&body),
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/relays",
+                    Some(serde_json::json!({
+                        "node_name": node_name,
+                        "roles": roles,
+                        "apps": apps,
+                        "ttl_secs": ttl_secs,
+                    })),
+                )
+                .await
+            }
+            RelayAction::Ls => call(&client, Method::GET, "/auth/v1/relays/defs", None).await,
+        },
+        Command::Upgrade { action } => match action {
+            UpgradeAction::SetVersion { kind, version } => {
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/upgrades/versions",
+                    Some(serde_json::json!({ "kind": kind, "version": version })),
                 )
                 .await?;
-                Ok(resp)
+                Ok(format!("target version for {kind} set to {version}"))
             }
-            RelayAction::Ls => {
-                let body = send(
-                    client
-                        .get(format!("{base}/relays/defs"))
-                        .header("authorization", &bearer),
+            UpgradeAction::Register {
+                kind,
+                version,
+                file,
+            } => {
+                let bytes = std::fs::read(&file)
+                    .map_err(|e| Error::not_found(format!("read {}: {e}", file.display())))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                call(
+                    &client,
+                    Method::POST,
+                    "/auth/v1/upgrades/artifacts",
+                    Some(serde_json::json!({ "kind": kind, "version": version, "artifact_b64": b64 })),
                 )
                 .await?;
-                Ok(body)
+                Ok(format!(
+                    "registered signed artifact {kind}@{version} ({} bytes)",
+                    bytes.len()
+                ))
             }
+            UpgradeAction::GetVersion { kind } => {
+                call(&client, Method::GET, &format!("/auth/v1/upgrades/versions/{kind}"), None).await
+            }
+            UpgradeAction::Check { kind, current } => upgrade_check(&client, &kind, &current).await,
         },
     }
 }
 
-/// Read a PEM certificate and format it as an `Authorization: Bearer <base64(DER)>` value.
-fn read_bearer(cert_path: &PathBuf) -> Result<String> {
-    let pem = std::fs::read_to_string(cert_path)
-        .map_err(|e| Error::not_found(format!("read cert {}: {e}", cert_path.display())))?;
-    let der = pw_ca::pem_to_der(&pem)?;
+/// Exercise the agent decide-and-verify path: fetch the target version, decide via
+/// `pw_upgrade::should_upgrade`, then fetch the artifact + CA JWT public keys and verify the cluster
+/// signature (fail-closed). Prints a human-readable result.
+async fn upgrade_check(client: &Client, kind: &str, current: &str) -> Result<String> {
+    let tv_body = call(client, Method::GET, &format!("/auth/v1/upgrades/versions/{kind}"), None).await?;
+    let version = match interpret_target(&tv_body, current)? {
+        TargetDecision::None => return Ok(format!("no target version advertised for {kind}")),
+        TargetDecision::UpToDate(v) => return Ok(format!("up to date ({current} == {v})")),
+        TargetDecision::Upgrade(v) => v,
+    };
+    let meta_body = call(
+        client,
+        Method::GET,
+        &format!("/auth/v1/upgrades/artifacts/{kind}/{version}"),
+        None,
+    )
+    .await?;
+    let meta: Option<pw_upgrade::ArtifactMeta> = serde_json::from_str(&meta_body)
+        .map_err(|e| Error::internal(format!("decode artifact meta: {e}")))?;
+    let Some(meta) = meta else {
+        return Err(Error::not_found(format!(
+            "target {version} advertised but no artifact registered"
+        )));
+    };
+    let bytes = decode_inline_artifact(&meta)?;
+    let jwt_pems = fetch_jwt_certs(client).await?;
+    // Fail-closed: an unverifiable signature aborts with an error, never "upgrade available".
+    pw_upgrade::verify_artifact(&jwt_pems, &bytes, &meta.signature)?;
     Ok(format!(
-        "Bearer {}",
-        base64::engine::general_purpose::STANDARD.encode(der)
+        "upgrade available: {current} -> {version} (signature VERIFIED, {} bytes)",
+        bytes.len()
     ))
 }
 
-/// Send a request, returning the body on 2xx or a status-specific error otherwise.
-async fn send(req: reqwest::RequestBuilder) -> Result<String> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| Error::unavailable(format!("request failed: {e}")))?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if status.is_success() {
-        Ok(body)
-    } else if status.as_u16() == 403 {
-        Err(Error::access_denied(body))
-    } else if status.as_u16() == 401 {
-        Err(Error::unauthenticated(body))
+/// The upgrade decision derived purely from a fetched target-version response (unit-testable, no I/O).
+enum TargetDecision {
+    /// No target version is advertised for this kind.
+    None,
+    /// Already at the target version (`current == target`).
+    UpToDate(String),
+    /// Should upgrade to the given target version.
+    Upgrade(String),
+}
+
+/// Interpret a fetched `/upgrades/versions/<kind>` body (a JSON `TargetVersion` or `null`) against the
+/// agent's `current` version, without any network I/O.
+fn interpret_target(tv_json: &str, current: &str) -> Result<TargetDecision> {
+    let tv: Option<pw_upgrade::TargetVersion> = serde_json::from_str(tv_json)
+        .map_err(|e| Error::internal(format!("decode target version: {e}")))?;
+    let Some(tv) = tv else {
+        return Ok(TargetDecision::None);
+    };
+    if pw_upgrade::should_upgrade(true, current, &tv.version) {
+        Ok(TargetDecision::Upgrade(tv.version))
     } else {
-        Err(Error::internal(format!("status {status}: {body}")))
+        Ok(TargetDecision::UpToDate(tv.version))
     }
+}
+
+/// Decode an inline artifact's bytes from its metadata `location` (`inline:<base64>`); an external
+/// reference is not retrievable here.
+fn decode_inline_artifact(meta: &pw_upgrade::ArtifactMeta) -> Result<Vec<u8>> {
+    meta.location
+        .strip_prefix("inline:")
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .ok_or_else(|| Error::internal("artifact is not inline; external retrieval not supported here"))
+}
+
+/// Fetch the cluster's active CA JWT public keys (for verifying artifact signatures).
+async fn fetch_jwt_certs(client: &Client) -> Result<Vec<String>> {
+    let out = client
+        .do_with_headers(Method::GET, "/auth/v1/ca/certs", &[], &[("x-ca-type", "jwt")])
+        .await?
+        .into_result()?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&out).map_err(|e| Error::internal(format!("decode jwt certs: {e}")))?;
+    Ok(v
+        .get("certs")
+        .and_then(|c| c.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default())
+}
+
+/// Build an admin API client that presents the admin certificate via mTLS through the proxy. When
+/// `--ca` is given the CA is pinned to exactly that file; otherwise it is trust-on-first-use fetched
+/// (like the agents), pinning all active CA certs.
+async fn admin_client(cli: &Cli) -> Result<Client> {
+    let cert = std::fs::read_to_string(&cli.cert)
+        .map_err(|e| Error::not_found(format!("read admin cert {}: {e}", cli.cert.display())))?;
+    let key = std::fs::read_to_string(&cli.key)
+        .map_err(|e| Error::not_found(format!("read admin key {}: {e}", cli.key.display())))?;
+    let ca_pem = match &cli.ca {
+        // Pinned CA: trust exactly this file, no TOFU fetch.
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| Error::not_found(format!("read ca {}: {e}", path.display())))?,
+        // Trust-on-first-use: fetch the cluster CA over an unauthenticated bootstrap connection.
+        None => {
+            let boot = Client::new(&cli.proxy_addr, None, None)?;
+            let ca_resp = boot
+                .do_req(Method::GET, "/auth/v1/ca/certs", &[])
+                .await?
+                .into_result()?;
+            let ca_json: serde_json::Value = serde_json::from_slice(&ca_resp)
+                .map_err(|e| Error::internal(format!("ca certs decode: {e}")))?;
+            ca_json
+                .get("certs")
+                .and_then(|c| c.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default()
+        }
+    };
+    if ca_pem.trim().is_empty() {
+        return Err(Error::unavailable("no cluster CA certificates available"));
+    }
+    Client::with_identity(&cli.proxy_addr, &cert, &key, ca_pem.as_bytes())
+}
+
+/// Call an admin endpoint over mTLS, returning the response body on 2xx or a status-mapped error.
+async fn call(
+    client: &Client,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<String> {
+    let bytes = match &body {
+        Some(v) => {
+            serde_json::to_vec(v).map_err(|e| Error::internal(format!("encode body: {e}")))?
+        }
+        None => Vec::new(),
+    };
+    let headers: &[(&str, &str)] = if body.is_some() {
+        &[("content-type", "application/json")]
+    } else {
+        &[]
+    };
+    let out = client
+        .do_with_headers(method, path, &bytes, headers)
+        .await?
+        .into_result()?;
+    Ok(String::from_utf8_lossy(&out).to_string())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpret_target_covers_none_uptodate_and_upgrade() {
+        // A `null` body → no target advertised.
+        assert!(matches!(
+            interpret_target("null", "1.0.0").unwrap(),
+            TargetDecision::None
+        ));
+        // Same version → up to date.
+        let same = r#"{"kind":"relay","version":"1.0.0"}"#;
+        assert!(matches!(
+            interpret_target(same, "1.0.0").unwrap(),
+            TargetDecision::UpToDate(v) if v == "1.0.0"
+        ));
+        // Different version → upgrade.
+        let diff = r#"{"kind":"relay","version":"1.1.0"}"#;
+        assert!(matches!(
+            interpret_target(diff, "1.0.0").unwrap(),
+            TargetDecision::Upgrade(v) if v == "1.1.0"
+        ));
+        // Unknown current version never upgrades (treated as up to date), matching `should_upgrade`.
+        assert!(matches!(
+            interpret_target(diff, "").unwrap(),
+            TargetDecision::UpToDate(_)
+        ));
+    }
+
+    #[test]
+    fn decode_inline_artifact_roundtrips_and_rejects_external() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello");
+        let inline = pw_upgrade::ArtifactMeta {
+            kind: "relay".into(),
+            version: "1.0.0".into(),
+            signature: "sig".into(),
+            size: 5,
+            location: format!("inline:{b64}"),
+        };
+        assert_eq!(decode_inline_artifact(&inline).unwrap(), b"hello");
+        // An external reference is not retrievable by this command → error, not a silent empty.
+        let external = pw_upgrade::ArtifactMeta {
+            location: "url:https://example.com/relay".into(),
+            ..inline
+        };
+        assert!(decode_inline_artifact(&external).is_err());
+    }
 
     #[test]
     fn parse_allow_rules_builds_expected_json() {

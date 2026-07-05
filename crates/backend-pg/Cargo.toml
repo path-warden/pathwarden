@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pw-backend-sql = { path = "../backend-sql" }
 pw-errs = { path = "../errs" }
 pw-backend = { path = "../backend" }
 async-trait = { workspace = true }
