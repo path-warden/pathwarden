@@ -10,6 +10,7 @@ pw-errs = { path = "../errs" }
 pw-mux = { path = "../mux" }
 pw-identity = { path = "../identity" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 async-trait = { workspace = true }
 russh = { workspace = true }
 russh-keys = { workspace = true }

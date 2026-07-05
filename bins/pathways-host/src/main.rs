@@ -12,11 +12,10 @@ use pw_authclient::Client;
 use pw_errs::{Error, Result};
 use pw_pathways::{MockBackend, VmBackend};
 use pw_pathways_remote::HostAgentServer;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -134,25 +133,13 @@ async fn serve_loop(
     backend: Arc<dyn VmBackend>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let mut backoff = Duration::from_secs(1);
-    let max_backoff = Duration::from_secs(60);
-    loop {
-        if shutdown.is_cancelled() {
-            return Ok(());
-        }
-        match dial_and_serve(proxy_addr, proxy_sni, cert_pem, key_pem, ca_pems, backend.clone()).await {
-            Ok(()) => {
-                tracing::info!("host tunnel closed; reconnecting");
-                backoff = Duration::from_secs(1);
-            }
-            Err(e) => tracing::warn!("host tunnel error: {e}; backing off {backoff:?}"),
-        }
-        tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(max_backoff);
-    }
+    // The shared reconnect primitive drives dial+backoff+shutdown (the `&str`s are borrowed for this
+    // call; only the backend `Arc` is cloned per attempt).
+    pw_tunnel::run_reconnecting(shutdown, pw_tunnel::Backoff::default(), || {
+        dial_and_serve(proxy_addr, proxy_sni, cert_pem, key_pem, ca_pems, backend.clone())
+    })
+    .await;
+    Ok(())
 }
 
 async fn dial_and_serve(
@@ -180,41 +167,8 @@ async fn dial_and_serve(
 
 /// Build the mTLS client config that authenticates the host agent to the proxy's tunnel listener.
 fn tunnel_client_config(cert_pem: &str, key_pem: &str, ca_pems: &[String]) -> Result<ClientConfig> {
-    let mut chain = Vec::new();
-    let mut reader = std::io::BufReader::new(cert_pem.as_bytes());
-    for cert in rustls_pemfile::certs(&mut reader) {
-        chain.push(cert.map_err(|e| Error::bad_parameter(format!("host cert pem: {e}")))?);
-    }
-    if chain.is_empty() {
-        return Err(Error::bad_parameter("host cert pem: no certificates"));
-    }
-    let chain: Vec<CertificateDer<'static>> = chain;
-
-    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| Error::bad_parameter(format!("host key pem: {e}")))?
-        .ok_or_else(|| Error::bad_parameter("host key pem: no private key"))?;
-
-    let mut roots = RootCertStore::empty();
-    for pem in ca_pems {
-        let mut r = std::io::BufReader::new(pem.as_bytes());
-        for cert in rustls_pemfile::certs(&mut r) {
-            let cert = cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
-            roots
-                .add(cert)
-                .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
-        }
-    }
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| Error::internal(format!("client auth cert: {e}")))?;
-    config.alpn_protocols = vec![pw_mux::ALPN_TUNNEL_TLS.to_vec()];
-    Ok(config)
+    // The shared client-config builder (fail-closed on empty roots / missing key).
+    pw_tls::client_config(ca_pems, Some((cert_pem, key_pem)), &[pw_mux::ALPN_TUNNEL_TLS])
 }
 
 fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {

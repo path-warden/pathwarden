@@ -112,6 +112,9 @@ pub trait Issuer: Send + Sync {
     async fn ca_certs(&self, t: CaType) -> Result<Vec<String>>;
     /// Begin a rotation: a new key is added while the old remains active.
     async fn rotate(&self, t: CaType) -> Result<()>;
+    /// The JWT signing material: the newest private key PEM and all active public key PEMs. Used to
+    /// sign/verify upgrade artifacts (Requirement 15.4) via `dyn Issuer` without the concrete type.
+    fn jwt_keys(&self) -> Result<(String, Vec<String>)>;
 }
 
 // --- concrete in-backend-less CA used by the auth service -------------------------------------
@@ -542,6 +545,10 @@ impl Issuer for CertAuthority {
             }
         }
         Ok(())
+    }
+
+    fn jwt_keys(&self) -> Result<(String, Vec<String>)> {
+        self.jwt_signing_material()
     }
 }
 

@@ -13,9 +13,12 @@
 
 pub mod audit_ops;
 pub mod federation;
+pub mod leaf_admin;
 pub mod locks;
 pub mod relays;
 pub mod roles;
+pub mod sso;
+pub mod upgrades;
 
 use pw_errs::{Error, Result};
 

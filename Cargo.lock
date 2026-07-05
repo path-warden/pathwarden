@@ -1839,12 +1839,12 @@ dependencies = [
 name = "pathward"
 version = "0.1.0"
 dependencies = [
- "base64",
  "clap",
+ "http",
+ "pw-authclient",
  "pw-ca",
  "pw-errs",
  "pw-identity",
- "reqwest",
  "serde_json",
  "tokio",
 ]
@@ -1884,6 +1884,7 @@ dependencies = [
  "pw-proxy",
  "pw-rbac",
  "pw-supervisor",
+ "pw-tls",
  "pw-tunnel",
  "pw-webadmin",
  "pw-webauthn",
@@ -1905,9 +1906,10 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "clap",
- "pw-ca",
+ "http",
+ "pw-authclient",
  "pw-errs",
- "reqwest",
+ "pw-upgrade",
  "serde_json",
  "tokio",
 ]
@@ -1922,6 +1924,7 @@ dependencies = [
  "pw-mux",
  "pw-session",
  "pw-ssh",
+ "pw-tls",
  "pw-tunnel",
  "russh",
  "rustls",
@@ -1945,6 +1948,7 @@ dependencies = [
  "pw-pathways",
  "pw-pathways-firecracker",
  "pw-pathways-remote",
+ "pw-tls",
  "pw-tunnel",
  "rustls",
  "rustls-pemfile",
@@ -2127,14 +2131,17 @@ dependencies = [
 name = "pw-adminops"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "hex",
  "pw-audit",
  "pw-backend",
+ "pw-ca",
  "pw-errs",
  "pw-federation",
  "pw-join",
  "pw-locks",
  "pw-rbac",
+ "pw-upgrade",
  "ring",
  "serde",
  "serde_json",
@@ -2153,6 +2160,7 @@ dependencies = [
  "pw-errs",
  "pw-identity",
  "pw-locks",
+ "pw-tls",
  "pw-tunnel",
  "rustls",
  "rustls-pemfile",
@@ -2204,6 +2212,7 @@ dependencies = [
  "pw-pathways-svc",
  "pw-rbac",
  "pw-scim",
+ "pw-upgrade",
  "pw-webauthn",
  "pw-websession",
  "ring",
@@ -2244,10 +2253,15 @@ dependencies = [
  "async-trait",
  "parking_lot",
  "pw-backend",
+ "pw-backend-sql",
  "pw-errs",
  "sqlx",
  "tokio",
 ]
+
+[[package]]
+name = "pw-backend-sql"
+version = "0.1.0"
 
 [[package]]
 name = "pw-backend-sqlite"
@@ -2256,6 +2270,7 @@ dependencies = [
  "async-trait",
  "parking_lot",
  "pw-backend",
+ "pw-backend-sql",
  "pw-errs",
  "sqlx",
  "tokio",
@@ -2305,6 +2320,7 @@ dependencies = [
  "pw-errs",
  "pw-identity",
  "pw-mux",
+ "pw-tls",
  "rustls",
  "rustls-pemfile",
  "tokio",
@@ -2694,6 +2710,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-tls"
+version = "0.1.0"
+dependencies = [
+ "pw-errs",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+]
+
+[[package]]
 name = "pw-tunnel"
 version = "0.1.0"
 dependencies = [
@@ -2709,6 +2735,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

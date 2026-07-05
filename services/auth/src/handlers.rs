@@ -2,6 +2,7 @@
 
 use crate::dto::*;
 use crate::{bot_key, token_hash, AuthState};
+use base64::Engine;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -772,6 +773,100 @@ pub async fn fulfill_login_token(
     let item = Item::new(login_token_key(&id), value).with_expiry(expires_at);
     state.backend.put(item).await?;
     Ok(StatusCode::OK)
+}
+
+// --- auto-upgrade registry (Requirement 15) -------------------------------------------------
+
+#[derive(serde::Deserialize)]
+pub struct SetVersionReq {
+    pub kind: String,
+    pub version: String,
+}
+
+/// Advertise the approved target version for an agent kind (admin only, Requirement 15.3).
+pub async fn upgrade_set_version(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetVersionReq>,
+) -> Result<StatusCode, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    pw_adminops::upgrades::set_target_version(&state.backend, &req.kind, &req.version).await?;
+    let _ = state
+        .audit
+        .emit(
+            pw_audit::AuditEvent::new("upgrade.version_set")
+                .with("actor", &admin.identity.username)
+                .with("kind", &req.kind)
+                .with("version", &req.version),
+        )
+        .await;
+    Ok(StatusCode::OK)
+}
+
+#[derive(serde::Deserialize)]
+pub struct RegisterArtifactReq {
+    pub kind: String,
+    pub version: String,
+    /// The artifact bytes, base64-encoded.
+    pub artifact_b64: String,
+}
+
+/// Register a cluster-signed upgrade artifact (admin only, Requirement 15.4). The bytes are signed
+/// with the CA JWT key before persistence.
+pub async fn upgrade_register_artifact(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterArtifactReq>,
+) -> ApiResult<pw_upgrade::ArtifactMeta> {
+    let admin = require_admin(&state, &headers).await?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.artifact_b64.as_bytes())
+        .map_err(|e| ApiError(Error::bad_parameter(format!("artifact base64: {e}"))))?;
+    let (jwt_priv, _) = state.ca.jwt_keys()?;
+    let meta = pw_adminops::upgrades::register_artifact(
+        &state.backend,
+        &jwt_priv,
+        &req.kind,
+        &req.version,
+        &bytes,
+    )
+    .await?;
+    let _ = state
+        .audit
+        .emit(
+            pw_audit::AuditEvent::new("upgrade.artifact_registered")
+                .with("actor", &admin.identity.username)
+                .with("kind", &req.kind)
+                .with("version", &req.version),
+        )
+        .await;
+    Ok(Json(meta))
+}
+
+/// The advertised target version for a kind — any authenticated identity (an agent) may read its
+/// own target so it can decide whether to upgrade.
+pub async fn upgrade_get_version(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+) -> ApiResult<Option<pw_upgrade::TargetVersion>> {
+    authed_identity(&state, &headers).await?;
+    let tv = pw_adminops::upgrades::get_target_version(&state.backend, &kind).await?;
+    Ok(Json(tv))
+}
+
+/// The signed metadata for a specific artifact. Any authenticated identity (not only agents of that
+/// kind) may fetch it: an upgrade artifact is a cluster-signed, non-secret binary that every agent
+/// must be able to retrieve, and its integrity — not its confidentiality — is what matters, guaranteed
+/// by the signature the agent verifies against the pinned CA JWT key before applying.
+pub async fn upgrade_get_artifact(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path((kind, version)): Path<(String, String)>,
+) -> ApiResult<Option<pw_upgrade::ArtifactMeta>> {
+    authed_identity(&state, &headers).await?;
+    let meta = pw_adminops::upgrades::get_artifact(&state.backend, &kind, &version).await?;
+    Ok(Json(meta))
 }
 
 // --- admin operations (locks, CA rotation, audit search) ------------------------------------

@@ -16,6 +16,8 @@ members = [
     "crates/locks",
     "crates/audit",
     "crates/upgrade",
+    "crates/tls",
+    "crates/backend-sql",
     "crates/metrics",
     "crates/webuser",
     "crates/inventory",

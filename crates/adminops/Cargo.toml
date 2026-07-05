@@ -13,11 +13,14 @@ pw-rbac = { path = "../rbac" }
 pw-locks = { path = "../locks" }
 pw-audit = { path = "../audit" }
 pw-federation = { path = "../federation" }
+pw-upgrade = { path = "../upgrade" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 ring = { workspace = true }
 hex = { workspace = true }
+base64 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+pw-ca = { path = "../ca" }

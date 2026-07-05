@@ -37,6 +37,7 @@ pw-rbac = { path = "../../crates/rbac" }
 pw-federation = { path = "../../crates/federation" }
 pw-identity = { path = "../../crates/identity" }
 pw-mux = { path = "../../crates/mux" }
+pw-tls = { path = "../../crates/tls" }
 pw-authclient = { path = "../../crates/authclient" }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }

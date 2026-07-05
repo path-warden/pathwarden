@@ -7,8 +7,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
-use base64::Engine;
 use clap::{Parser, Subcommand};
+use http::Method;
+use pw_authclient::Client;
 use pw_errs::{Error, Result};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,9 +17,9 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(name = "pathward", about = "pathwarden end-user CLI")]
 struct Cli {
-    /// Auth service address (host:port).
-    #[arg(long, default_value = "127.0.0.1:3025")]
-    auth_addr: String,
+    /// Proxy address (host:port) — the mTLS ingress the CLI reaches the cluster through.
+    #[arg(long, default_value = "127.0.0.1:443", env = "PATHWARD_PROXY_ADDR")]
+    proxy_addr: String,
     /// Cluster name (selects the key directory).
     #[arg(long, default_value = "pathwarden")]
     cluster: String,
@@ -118,9 +119,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<String> {
     let cli = Cli::parse();
-    let base = format!("http://{}/auth/v1", cli.auth_addr);
     let keys_dir = keys_dir(&cli.cluster)?;
-    let client = reqwest::Client::new();
 
     match cli.command {
         Command::Login {
@@ -128,24 +127,19 @@ async fn run() -> Result<String> {
             node_name,
             browser,
         } => {
+            // Login has no client cert yet: use a bootstrap (TOFU) client. The join response carries
+            // the CA the subsequent commands pin.
+            let client = boot_client(&cli.proxy_addr)?;
             if browser {
-                return browser_login(&client, &base, &keys_dir).await;
+                return browser_login(&client, &keys_dir).await;
             }
-            let resp = client
-                .post(format!("{base}/join"))
-                .json(&serde_json::json!({"token": token, "node_name": node_name}))
-                .send()
-                .await
-                .map_err(|e| Error::unavailable(format!("join request: {e}")))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(Error::access_denied(format!("login failed ({status}): {body}")));
-            }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::internal(format!("decode join: {e}")))?;
+            let body = authed_json(
+                &client,
+                Method::POST,
+                "/auth/v1/join",
+                Some(serde_json::json!({"token": token, "node_name": node_name})),
+            )
+            .await?;
             let cert = field(&body, "cert_pem")?;
             let key = field(&body, "key_pem")?;
             let ca = field(&body, "ca_cert_pem")?;
@@ -168,49 +162,28 @@ async fn run() -> Result<String> {
             ))
         }
         Command::App { name } => {
-            let bearer = bearer(&keys_dir)?;
-            let resp = client
-                .post(format!("{base}/issue/jwt/app"))
-                .header("authorization", &bearer)
-                .json(&serde_json::json!({"app_name": name}))
-                .send()
-                .await
-                .map_err(|e| Error::unavailable(format!("app jwt request: {e}")))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(Error::access_denied(format!("app jwt failed ({status}): {body}")));
-            }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::internal(format!("decode jwt: {e}")))?;
-            let token = field(&body, "token")?;
-            Ok(format!("app token for {name}:\n{token}"))
+            let client = user_client(&cli.proxy_addr, &keys_dir)?;
+            let body = authed_json(
+                &client,
+                Method::POST,
+                "/auth/v1/issue/jwt/app",
+                Some(serde_json::json!({"app_name": name})),
+            )
+            .await?;
+            Ok(format!("app token for {name}:\n{}", field(&body, "token")?))
         }
         Command::Ssh { target } => {
             let (login, node) = target
                 .split_once('@')
                 .ok_or_else(|| Error::bad_parameter("target must be user@node"))?;
-            let bearer = bearer(&keys_dir)?;
-            let resp = client
-                .post(format!("{base}/issue/ssh"))
-                .header("authorization", &bearer)
-                .json(&serde_json::json!({"principals": [login]}))
-                .send()
-                .await
-                .map_err(|e| Error::unavailable(format!("ssh cert request: {e}")))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                return Err(Error::access_denied(format!(
-                    "ssh cert failed ({status}): {}",
-                    resp.text().await.unwrap_or_default()
-                )));
-            }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::internal(format!("decode ssh: {e}")))?;
+            let client = user_client(&cli.proxy_addr, &keys_dir)?;
+            let body = authed_json(
+                &client,
+                Method::POST,
+                "/auth/v1/issue/ssh",
+                Some(serde_json::json!({"principals": [login]})),
+            )
+            .await?;
             let cert = field(&body, "cert")?;
             let key = field(&body, "key")?;
             let cert_path = keys_dir.join("ssh-cert");
@@ -226,60 +199,28 @@ async fn run() -> Result<String> {
             ))
         }
         Command::Kube => {
-            let bearer = bearer(&keys_dir)?;
-            let resp = client
-                .post(format!("{base}/issue/tls"))
-                .header("authorization", &bearer)
-                .json(&serde_json::json!({}))
-                .send()
-                .await
-                .map_err(|e| Error::unavailable(format!("kube cert request: {e}")))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                return Err(Error::access_denied(format!(
-                    "kube cert failed ({status}): {}",
-                    resp.text().await.unwrap_or_default()
-                )));
-            }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::internal(format!("decode kube: {e}")))?;
-            let cert = field(&body, "cert_pem")?;
-            let key = field(&body, "key_pem")?;
-            write_file(&keys_dir.join("kube-cert.pem"), &cert, 0o644)?;
-            write_file(&keys_dir.join("kube-key.pem"), &key, 0o600)?;
+            let client = user_client(&cli.proxy_addr, &keys_dir)?;
+            let body = authed_json(
+                &client,
+                Method::POST,
+                "/auth/v1/issue/tls",
+                Some(serde_json::json!({})),
+            )
+            .await?;
+            write_file(&keys_dir.join("kube-cert.pem"), &field(&body, "cert_pem")?, 0o644)?;
+            write_file(&keys_dir.join("kube-key.pem"), &field(&body, "key_pem")?, 0o600)?;
             Ok(format!(
                 "kube client certificate written to {}",
                 keys_dir.display()
             ))
         }
         Command::Cluster { cluster, app } => {
-            let bearer = bearer(&keys_dir)?;
+            let client = user_client(&cli.proxy_addr, &keys_dir)?;
             let mut body = serde_json::json!({ "cluster": cluster });
             if let Some(a) = &app {
                 body["app"] = serde_json::json!(a);
             }
-            let resp = client
-                .post(format!("{base}/issue/tls/cluster"))
-                .header("authorization", &bearer)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| Error::unavailable(format!("cluster cert request: {e}")))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                // 403 means the root denies routing to this cluster (unknown or not permitted).
-                // "Offline" is reported at connection time by the proxy, not here.
-                return Err(Error::access_denied(format!(
-                    "cross-cluster cert failed ({status}): {text}"
-                )));
-            }
-            let b: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| Error::internal(format!("decode cluster cert: {e}")))?;
+            let b = authed_json(&client, Method::POST, "/auth/v1/issue/tls/cluster", Some(body)).await?;
             let cert = field(&b, "cert_pem")?;
             let key = field(&b, "key_pem")?;
             write_file(&keys_dir.join(format!("cluster-{cluster}-cert.pem")), &cert, 0o644)?;
@@ -289,17 +230,14 @@ async fn run() -> Result<String> {
                 keys_dir.display()
             ))
         }
-        Command::Pathway { action } => pathway_command(&client, &base, &keys_dir, action).await,
+        Command::Pathway { action } => {
+            let client = user_client(&cli.proxy_addr, &keys_dir)?;
+            pathway_command(&client, action).await
+        }
     }
 }
 
-async fn pathway_command(
-    client: &reqwest::Client,
-    base: &str,
-    keys_dir: &std::path::Path,
-    action: PathwayAction,
-) -> Result<String> {
-    let bearer = bearer(keys_dir)?;
+async fn pathway_command(client: &Client, action: PathwayAction) -> Result<String> {
     match action {
         PathwayAction::Create {
             backend,
@@ -324,7 +262,7 @@ async fn pathway_command(
                 },
                 "roles": []
             });
-            let pw = pathway_request(client, reqwest::Method::POST, &format!("{base}/pathways"), &bearer, Some(body)).await?;
+            let pw = authed_json(client, Method::POST, "/auth/v1/pathways", Some(body)).await?;
             Ok(format!(
                 "pathway {} is {} on backend {}",
                 field(&pw, "id")?,
@@ -333,7 +271,7 @@ async fn pathway_command(
             ))
         }
         PathwayAction::List => {
-            let list = pathway_request(client, reqwest::Method::GET, &format!("{base}/pathways"), &bearer, None).await?;
+            let list = authed_json(client, Method::GET, "/auth/v1/pathways", None).await?;
             let arr = list.as_array().cloned().unwrap_or_default();
             if arr.is_empty() {
                 return Ok("no pathways".to_string());
@@ -350,11 +288,11 @@ async fn pathway_command(
             Ok(out.trim_end().to_string())
         }
         PathwayAction::Get { id } => {
-            let pw = pathway_request(client, reqwest::Method::GET, &format!("{base}/pathways/{id}"), &bearer, None).await?;
+            let pw = authed_json(client, Method::GET, &format!("/auth/v1/pathways/{id}"), None).await?;
             Ok(serde_json::to_string_pretty(&pw).unwrap_or_else(|_| pw.to_string()))
         }
         PathwayAction::Delete { id } => {
-            let _ = pathway_request(client, reqwest::Method::DELETE, &format!("{base}/pathways/{id}"), &bearer, None).await?;
+            authed_json(client, Method::DELETE, &format!("/auth/v1/pathways/{id}"), None).await?;
             Ok(format!("deleted pathway {id}"))
         }
         PathwayAction::Ssh { id } => Ok(format!(
@@ -365,77 +303,82 @@ async fn pathway_command(
     }
 }
 
-/// Send an authenticated Pathways API request, returning the JSON body (or `null` for empty 2xx).
-async fn pathway_request(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    bearer: &str,
+/// Bootstrap (TOFU) client with no client cert, for the token-based login/join flow.
+fn boot_client(proxy_addr: &str) -> Result<Client> {
+    Client::new(proxy_addr, None, None)
+}
+
+/// mTLS client presenting the stored user certificate for authenticated commands.
+fn user_client(proxy_addr: &str, keys_dir: &std::path::Path) -> Result<Client> {
+    let read = |name: &str| {
+        std::fs::read_to_string(keys_dir.join(name))
+            .map_err(|e| Error::not_found(format!("read {name} (run `login` first): {e}")))
+    };
+    let cert = read("tls-cert.pem")?;
+    let key = read("tls-key.pem")?;
+    let ca = read("tls-ca-cert.pem")?;
+    Client::with_identity(proxy_addr, &cert, &key, ca.as_bytes())
+}
+
+/// Perform a request over the client, returning the JSON body (or `Null` for an empty 2xx) and
+/// mapping non-2xx statuses to errors.
+async fn authed_json(
+    client: &Client,
+    method: Method,
+    path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let mut req = client.request(method, url).header("authorization", bearer);
-    if let Some(b) = body {
-        req = req.json(&b);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| Error::unavailable(format!("pathway request: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Error::access_denied(format!("pathway request failed ({status}): {text}")));
-    }
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| Error::internal(format!("read pathway response: {e}")))?;
-    if text.trim().is_empty() {
+    let bytes = match &body {
+        Some(v) => {
+            serde_json::to_vec(v).map_err(|e| Error::internal(format!("encode body: {e}")))?
+        }
+        None => Vec::new(),
+    };
+    let headers: &[(&str, &str)] = if body.is_some() {
+        &[("content-type", "application/json")]
+    } else {
+        &[]
+    };
+    let out = client
+        .do_with_headers(method, path, &bytes, headers)
+        .await?
+        .into_result()?;
+    if out.is_empty() {
         return Ok(serde_json::Value::Null);
     }
-    serde_json::from_str(&text).map_err(|e| Error::internal(format!("decode pathway response: {e}")))
+    serde_json::from_slice(&out).map_err(|e| Error::internal(format!("decode response: {e}")))
 }
 
 /// Browser login: create a login token, point the user at the web login page, then poll until the
 /// proxy fulfills it with a certificate (Requirement 17).
-async fn browser_login(
-    client: &reqwest::Client,
-    base: &str,
-    keys_dir: &std::path::Path,
-) -> Result<String> {
-    let created: serde_json::Value = client
-        .post(format!("{base}/login_tokens"))
-        .send()
-        .await
-        .map_err(|e| Error::unavailable(format!("create login token: {e}")))?
-        .json()
-        .await
-        .map_err(|e| Error::internal(format!("decode login token: {e}")))?;
+async fn browser_login(client: &Client, keys_dir: &std::path::Path) -> Result<String> {
+    let created = authed_json(client, Method::POST, "/auth/v1/login_tokens", None).await?;
     let token_id = field(&created, "token_id")?;
     println!("Open this URL in your browser to sign in:\n  https://<proxy>/web/login?login_token={token_id}");
 
     // Poll every 2s for up to 5 minutes.
     for _ in 0..150 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let resp = client
-            .get(format!("{base}/login_tokens/{token_id}"))
-            .send()
-            .await
-            .map_err(|e| Error::unavailable(format!("poll login token: {e}")))?;
-        if resp.status().as_u16() == 404 {
-            return Err(Error::not_found("login token expired"));
-        }
-        let token: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| Error::internal(format!("decode poll: {e}")))?;
-        if token.get("status").and_then(|s| s.as_str()) == Some("fulfilled") {
-            std::fs::create_dir_all(keys_dir)
-                .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
-            write_file(&keys_dir.join("tls-cert.pem"), &field(&token, "cert_pem")?, 0o644)?;
-            write_file(&keys_dir.join("tls-key.pem"), &field(&token, "key_pem")?, 0o600)?;
-            write_file(&keys_dir.join("tls-ca-cert.pem"), &field(&token, "ca_cert_pem")?, 0o644)?;
-            return Ok(format!("logged in; credentials written to {}", keys_dir.display()));
+        match authed_json(
+            client,
+            Method::GET,
+            &format!("/auth/v1/login_tokens/{token_id}"),
+            None,
+        )
+        .await
+        {
+            Ok(token) => {
+                if token.get("status").and_then(|s| s.as_str()) == Some("fulfilled") {
+                    std::fs::create_dir_all(keys_dir)
+                        .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
+                    write_file(&keys_dir.join("tls-cert.pem"), &field(&token, "cert_pem")?, 0o644)?;
+                    write_file(&keys_dir.join("tls-key.pem"), &field(&token, "key_pem")?, 0o600)?;
+                    write_file(&keys_dir.join("tls-ca-cert.pem"), &field(&token, "ca_cert_pem")?, 0o644)?;
+                    return Ok(format!("logged in; credentials written to {}", keys_dir.display()));
+                }
+            }
+            Err(Error::NotFound(_)) => return Err(Error::not_found("login token expired")),
+            Err(e) => return Err(e),
         }
     }
     Err(Error::unavailable("browser login timed out"))
@@ -460,15 +403,6 @@ fn read_cert(keys_dir: &std::path::Path) -> Result<String> {
     let path = keys_dir.join("tls-cert.pem");
     std::fs::read_to_string(&path)
         .map_err(|e| Error::not_found(format!("read {} (run `login` first): {e}", path.display())))
-}
-
-fn bearer(keys_dir: &std::path::Path) -> Result<String> {
-    let pem = read_cert(keys_dir)?;
-    let der = pw_ca::pem_to_der(&pem)?;
-    Ok(format!(
-        "Bearer {}",
-        base64::engine::general_purpose::STANDARD.encode(der)
-    ))
 }
 
 fn write_file(path: &std::path::Path, content: &str, _mode: u32) -> Result<()> {

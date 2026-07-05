@@ -14,32 +14,19 @@ use parking_lot::Mutex;
 use pw_backend::{Backend, Event, Item, Watcher};
 use pw_errs::{Error, Result};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 const BROADCAST_CAPACITY: usize = 1024;
-const SWEEP_INTERVAL: Duration = Duration::from_millis(200);
 const NOTIFY_CHANNEL: &str = "pw_backend";
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-fn expiry_to_ms(e: Option<SystemTime>) -> Option<i64> {
-    e.map(|t| {
-        t.duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    })
-}
-fn ms_to_expiry(ms: Option<i64>) -> Option<SystemTime> {
-    ms.map(|s| SystemTime::UNIX_EPOCH + Duration::from_millis(s.max(0) as u64))
-}
+// The millisecond-expiry conversions and sweep cadence are shared with the SQLite adapter so the two
+// SQL backends cannot drift (Requirement 11.5).
+use pw_backend_sql::{expiry_to_ms, ms_to_expiry, now_ms, SWEEP_INTERVAL};
+
 fn map_db(e: sqlx::Error) -> Error {
     Error::unavailable(format!("postgres: {e}"))
 }
