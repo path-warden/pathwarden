@@ -17,20 +17,43 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
-/// Custom X.509 extension OIDs. These encode pathwarden identity facts that have no standard slot.
-pub const OID_TRAITS: &str = "1.3.9999.1.1";
-pub const OID_PINNED_IP: &str = "1.3.9999.1.2";
-pub const OID_BOT_NAME: &str = "1.3.9999.1.3";
-pub const OID_RENEWABLE: &str = "1.3.9999.1.4";
-pub const OID_ROUTE_TO_APP: &str = "1.3.9999.1.5";
+/// Custom X.509 extension OIDs, on pathwarden's IANA Private-Enterprise arc `1.3.6.1.4.1.61434.1.x`.
+/// These encode pathwarden identity facts that have no standard slot.
+///
+/// NOTE: `61434` is a placeholder PEN. It MUST be replaced by a Private Enterprise Number pathwarden
+/// actually owns before any certificate crosses systems (tracked follow-up). Every OID here derives
+/// from this one arc so the encoder (`pw-ca`) and this decoder can never drift.
+pub const OID_TRAITS: &str = "1.3.6.1.4.1.61434.1.1";
+pub const OID_PINNED_IP: &str = "1.3.6.1.4.1.61434.1.2";
+pub const OID_BOT_NAME: &str = "1.3.6.1.4.1.61434.1.3";
+pub const OID_RENEWABLE: &str = "1.3.6.1.4.1.61434.1.4";
+pub const OID_ROUTE_TO_APP: &str = "1.3.6.1.4.1.61434.1.5";
 /// Authoritative role list (JSON array). Roles live here rather than in repeated `Subject.O`
 /// attributes because not every X.509 builder preserves duplicate RDNs of the same type; `O` is
 /// still populated best-effort for human readability and used as a fallback when this is absent.
-pub const OID_ROLES: &str = "1.3.9999.1.6";
+pub const OID_ROLES: &str = "1.3.6.1.4.1.61434.1.6";
 /// Target leaf cluster for a cross-cluster (trusted-clusters) request (UTF-8 cluster name). Set by
 /// the root when a user routes to a leaf; the root proxy bridges the connection over that leaf's
 /// reverse tunnel (specs/trusted-clusters; Requirement 5.1).
-pub const OID_ROUTE_TO_CLUSTER: &str = "1.3.9999.1.7";
+pub const OID_ROUTE_TO_CLUSTER: &str = "1.3.6.1.4.1.61434.1.7";
+/// Durable bot-instance id, established at join, that a renewable bot cert is bound to
+/// (teleport-parity-hardening Requirement 1.1-1.2). UTF-8.
+pub const OID_BOT_INSTANCE: &str = "1.3.6.1.4.1.61434.1.8";
+/// Monotonic generation counter for a renewable bot cert; compare-and-swapped on every renewal so a
+/// cloned credential is detected (teleport-parity-hardening Requirement 1.1). ASCII decimal.
+pub const OID_GENERATION: &str = "1.3.6.1.4.1.61434.1.9";
+
+/// Predecessor arc (collides with Teleport's `1.3.9999.x` meanings). Accepted on **decode only**
+/// during a grace window >= the maximum certificate TTL, so certificates issued before the migration
+/// keep parsing until they naturally expire (Requirement 3.4). The encoder never emits these. Delete
+/// this block once the window has elapsed — a single documented change (Requirement 3.5).
+const OLD_OID_TRAITS: &str = "1.3.9999.1.1";
+const OLD_OID_PINNED_IP: &str = "1.3.9999.1.2";
+const OLD_OID_BOT_NAME: &str = "1.3.9999.1.3";
+const OLD_OID_RENEWABLE: &str = "1.3.9999.1.4";
+const OLD_OID_ROUTE_TO_APP: &str = "1.3.9999.1.5";
+const OLD_OID_ROLES: &str = "1.3.9999.1.6";
+const OLD_OID_ROUTE_TO_CLUSTER: &str = "1.3.9999.1.7";
 
 /// Header the proxy sets to the base64(DER) of the TLS-verified client certificate. The auth service
 /// treats this header as authoritative ONLY because the proxy CA-verifies the client certificate at
@@ -81,6 +104,10 @@ pub struct CertIdentity {
     pub route_to_app: Option<RouteToApp>,
     /// Target leaf cluster for a cross-cluster request (Requirement 5.1); `None` for local requests.
     pub route_to_cluster: Option<String>,
+    /// Bot-instance id (`OID_BOT_INSTANCE`) and monotonic generation (`OID_GENERATION`) carried by a
+    /// renewable bot cert; both `None` for non-renewable certs (teleport-parity-hardening Req 1.1, 1.7).
+    pub bot_instance: Option<String>,
+    pub generation: Option<u64>,
     pub not_after: SystemTime,
 }
 
@@ -156,31 +183,43 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
     let mut pinned_ip = None;
     let mut route_to_app = None;
     let mut route_to_cluster = None;
+    let mut bot_instance = None;
+    let mut generation = None;
     for ext in cert.extensions() {
+        // Dual-read: accept the current arc and its predecessor during the grace window (Req 3.4).
         match ext.oid.to_id_string().as_str() {
-            OID_TRAITS => {
+            OID_TRAITS | OLD_OID_TRAITS => {
                 traits = serde_json::from_slice(ext.value).unwrap_or_default();
             }
-            OID_ROLES => {
+            OID_ROLES | OLD_OID_ROLES => {
                 // Authoritative role list overrides any best-effort `O` attributes.
                 if let Ok(parsed) = serde_json::from_slice::<Vec<String>>(ext.value) {
                     roles = parsed;
                 }
             }
-            OID_RENEWABLE => renewable = true,
-            OID_BOT_NAME => {
+            OID_RENEWABLE | OLD_OID_RENEWABLE => renewable = true,
+            OID_BOT_NAME | OLD_OID_BOT_NAME => {
                 bot_name = std::str::from_utf8(ext.value).ok().map(str::to_string);
             }
-            OID_PINNED_IP => {
+            OID_PINNED_IP | OLD_OID_PINNED_IP => {
                 pinned_ip = std::str::from_utf8(ext.value)
                     .ok()
                     .and_then(|s| s.parse::<IpAddr>().ok());
             }
-            OID_ROUTE_TO_APP => {
+            OID_ROUTE_TO_APP | OLD_OID_ROUTE_TO_APP => {
                 route_to_app = serde_json::from_slice(ext.value).ok();
             }
-            OID_ROUTE_TO_CLUSTER => {
+            OID_ROUTE_TO_CLUSTER | OLD_OID_ROUTE_TO_CLUSTER => {
                 route_to_cluster = std::str::from_utf8(ext.value).ok().map(str::to_string);
+            }
+            // New (no predecessor arc): bot-instance id and generation counter (Req 1.1).
+            OID_BOT_INSTANCE => {
+                bot_instance = std::str::from_utf8(ext.value).ok().map(str::to_string);
+            }
+            OID_GENERATION => {
+                generation = std::str::from_utf8(ext.value)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok());
             }
             _ => {}
         }
@@ -200,6 +239,8 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
         pinned_ip,
         route_to_app,
         route_to_cluster,
+        bot_instance,
+        generation,
         not_after,
     })
 }
@@ -331,5 +372,88 @@ mod tests {
             .unwrap()
             .as_secs();
         assert_eq!(secs, 1_700_000_000);
+    }
+
+    fn oid_vec(s: &str) -> Vec<u64> {
+        s.split('.').filter_map(|p| p.parse().ok()).collect()
+    }
+
+    /// Build a self-signed cert (CN=bot-1, cluster=clusterA) carrying the given custom extensions.
+    fn cert_with_exts(exts: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "bot-1");
+        dn.push(DnType::CustomDnType(vec![2, 5, 4, 9]), "clusterA");
+        params.distinguished_name = dn;
+        for (oid, content) in exts {
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(&oid_vec(oid), content.clone()));
+        }
+        params.self_signed(&key).unwrap().der().as_ref().to_vec()
+    }
+
+    #[test]
+    fn new_arc_roundtrips_all_extensions() {
+        let mut traits = Traits::new();
+        traits.insert("team".into(), vec!["eng".into()]);
+        let route = RouteToApp {
+            name: "web".into(),
+            session_id: "s1".into(),
+            target_port: 8080,
+            cluster: "clusterA".into(),
+        };
+        let der = cert_with_exts(&[
+            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()]).unwrap()),
+            (OID_TRAITS, serde_json::to_vec(&traits).unwrap()),
+            (OID_RENEWABLE, vec![1u8]),
+            (OID_BOT_NAME, b"mybot".to_vec()),
+            (OID_PINNED_IP, b"10.0.0.1".to_vec()),
+            (OID_ROUTE_TO_APP, serde_json::to_vec(&route).unwrap()),
+            (OID_ROUTE_TO_CLUSTER, b"leaf-east".to_vec()),
+        ]);
+        let id = parse_cert_der(&der).unwrap();
+        assert_eq!(id.identity.roles, vec!["admin".to_string()]);
+        assert_eq!(id.identity.traits, traits);
+        assert!(id.renewable);
+        assert_eq!(id.bot_name.as_deref(), Some("mybot"));
+        assert_eq!(id.pinned_ip, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(id.route_to_app, Some(route));
+        assert_eq!(id.route_to_cluster.as_deref(), Some("leaf-east"));
+        assert_eq!(id.cluster, "clusterA");
+        assert_eq!(id.identity.username, "bot-1");
+    }
+
+    #[test]
+    fn old_arc_still_decodes_during_grace() {
+        // A certificate issued under the predecessor arc must still parse (Req 3.4).
+        let der = cert_with_exts(&[
+            (OLD_OID_ROLES, serde_json::to_vec(&vec!["ops".to_string()]).unwrap()),
+            (OLD_OID_RENEWABLE, vec![1u8]),
+            (OLD_OID_BOT_NAME, b"legacybot".to_vec()),
+        ]);
+        let id = parse_cert_der(&der).unwrap();
+        assert_eq!(id.identity.roles, vec!["ops".to_string()]);
+        assert!(id.renewable);
+        assert_eq!(id.bot_name.as_deref(), Some("legacybot"));
+    }
+
+    #[test]
+    fn extension_oids_are_on_the_pen_arc_not_teleports() {
+        // Guards against regressing to the colliding arc (Req 3.1).
+        for oid in [
+            OID_TRAITS,
+            OID_PINNED_IP,
+            OID_BOT_NAME,
+            OID_RENEWABLE,
+            OID_ROUTE_TO_APP,
+            OID_ROLES,
+            OID_ROUTE_TO_CLUSTER,
+        ] {
+            assert!(oid.starts_with("1.3.6.1.4.1.61434.1."), "{oid} not on PEN arc");
+            assert!(!oid.starts_with("1.3.9999."), "{oid} still on the colliding arc");
+        }
     }
 }

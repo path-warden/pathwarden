@@ -57,6 +57,10 @@ pub struct TlsCertReq {
     /// Target leaf cluster for a cross-cluster (trusted-clusters) request; encoded as
     /// `OID_ROUTE_TO_CLUSTER` (Requirement 5.1). `None` for ordinary local certs.
     pub route_to_cluster: Option<String>,
+    /// Bot-instance id and monotonic generation for a renewable bot cert; encoded as
+    /// `OID_BOT_INSTANCE`/`OID_GENERATION` only when `Some` (teleport-parity-hardening Req 1.1, 1.7).
+    pub bot_instance: Option<String>,
+    pub generation: Option<u64>,
 }
 
 /// Request for an SSH user certificate.
@@ -444,6 +448,19 @@ impl Issuer for CertAuthority {
                 cluster.as_bytes().to_vec(),
             ));
         }
+        // Bot-instance id + generation counter for renewable bot certs (Req 1.1); absent otherwise (1.7).
+        if let Some(instance) = &req.bot_instance {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_BOT_INSTANCE),
+                instance.as_bytes().to_vec(),
+            ));
+        }
+        if let Some(generation) = req.generation {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_GENERATION),
+                generation.to_string().into_bytes(),
+            ));
+        }
 
         let leaf = params
             .signed_by(&leaf_key, &ca_cert, &ca_key)
@@ -689,6 +706,8 @@ mod tests {
             pinned_ip: Some("10.0.0.5".parse().unwrap()),
             route_to_app: Some(route.clone()),
             route_to_cluster: Some("leaf-east".into()),
+            bot_instance: Some("inst-abc".into()),
+            generation: Some(7),
         };
         let pair = ca.issue_tls(req).await.unwrap();
         let der = pem_to_der(&pair.cert_pem).unwrap();
@@ -703,6 +722,8 @@ mod tests {
         assert_eq!(parsed.pinned_ip, Some("10.0.0.5".parse().unwrap()));
         assert_eq!(parsed.route_to_app, Some(route));
         assert_eq!(parsed.route_to_cluster.as_deref(), Some("leaf-east"));
+        assert_eq!(parsed.bot_instance.as_deref(), Some("inst-abc"));
+        assert_eq!(parsed.generation, Some(7));
     }
 
     #[tokio::test]
@@ -718,12 +739,15 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None,
+            route_to_cluster: None, bot_instance: None, generation: None,
         };
         let pair = ca.issue_tls(req).await.unwrap();
         let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
         assert!(!parsed.renewable);
         assert_eq!(parsed.bot_name, None);
+        // A non-renewable cert embeds neither the instance nor the generation OID (Req 1.7).
+        assert_eq!(parsed.bot_instance, None);
+        assert_eq!(parsed.generation, None);
     }
 
     #[tokio::test]
@@ -775,7 +799,7 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None,
+            route_to_cluster: None, bot_instance: None, generation: None,
         }
     }
 

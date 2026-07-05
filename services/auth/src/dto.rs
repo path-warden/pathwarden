@@ -32,6 +32,22 @@ pub struct BotRecord {
     pub last_join_time: std::time::SystemTime,
 }
 
+/// A persisted bot-instance record: the monotonic generation counter a renewable bot cert is bound
+/// to. Established at join and compare-and-swapped on every renewal, so a cloned credential renewed
+/// from a stale generation is detected and the bot can be locked
+/// (teleport-parity-hardening Requirement 1.2-1.5). `#[serde(default)]` on `created`/`last_renewal`
+/// keeps older stored records readable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotInstance {
+    pub bot_name: String,
+    pub instance_id: String,
+    pub generation: u64,
+    #[serde(default = "std::time::SystemTime::now")]
+    pub created: std::time::SystemTime,
+    #[serde(default = "std::time::SystemTime::now")]
+    pub last_renewal: std::time::SystemTime,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JoinReq {
     pub token: String,

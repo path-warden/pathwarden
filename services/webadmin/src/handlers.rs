@@ -675,7 +675,7 @@ pub async fn create_pathway(
         bot_name: None,
         pinned_ip: None,
         route_to_app: None,
-        route_to_cluster: None,
+        route_to_cluster: None, bot_instance: None, generation: None,
         not_after: SystemTime::now() + std::time::Duration::from_secs(3600),
     };
     let pathway = orch.create(&owner, create_req).await?;

@@ -284,7 +284,7 @@ impl Dialer {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None,
+                route_to_cluster: None, bot_instance: None, generation: None,
             })
             .await?;
 
@@ -401,7 +401,7 @@ impl ChannelHandler for LeafChannelHandler {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: cert.route_to_app.clone(),
-                route_to_cluster: None,
+                route_to_cluster: None, bot_instance: None, generation: None,
             })
             .await?;
         let local_der = pem_to_der(&reissued.cert_pem)?;
