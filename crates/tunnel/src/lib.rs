@@ -1,10 +1,12 @@
 //! Reverse SSH tunnel over TLS (design.md §2.4, §3.7; Requirement 10).
 //!
 //! The relay opens one outbound mTLS connection to the proxy; inside that TLS byte stream both peers
-//! run an SSH transport (`russh`). The relay is the SSH **server** ([`serve_relay`]), the proxy is
-//! the SSH **client** ([`connect_proxy`]), so the proxy opens channels toward the relay to deliver
-//! user/connector requests. SSH channels are the stream-multiplexing primitive. Inner SSH auth is
-//! `none` — the outer TLS mTLS handshake is the trust boundary (see design.md §2.4).
+//! run an SSH transport (`russh`). To match Teleport the relay is the SSH **client**
+//! ([`serve_relay`]) and the proxy is the SSH **server** ([`serve_proxy_server`]), so the proxy opens
+//! channels toward the relay to deliver user/connector requests. SSH channels are the
+//! stream-multiplexing primitive. The relay authenticates to the proxy by publickey; the outer mTLS
+//! handshake remains the authoritative trust boundary (teleport-parity-hardening Requirement 5,
+//! Option B: mTLS-authoritative).
 //!
 //! The proxy tracks live relay tunnels in a [`RelayPool`] and opens a channel per request, writing
 //! the caller's app-certificate DER as a length-prefixed header; the relay verifies it and bridges
@@ -29,6 +31,12 @@ use std::time::SystemTime;
 /// Maximum length of the length-prefixed certificate channel header (shared by the write side here,
 /// the relay read side, and the federation leaf bridge, so the framing has one definition).
 pub const MAX_CERT_LEN: usize = 4096;
+
+/// Inner-SSH keepalive cadence on the proxy server: keepalives keep an idle-but-live tunnel up, and
+/// `KEEPALIVE_MAX` consecutive misses close a dead relay so the pool can prune it within a bounded
+/// window (teleport-parity-hardening Requirement 2.3).
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+pub const KEEPALIVE_MAX: usize = 3;
 
 /// Exponential-backoff bounds for [`run_reconnecting`].
 #[derive(Clone, Copy, Debug)]
@@ -85,39 +93,75 @@ pub fn generate_host_key() -> Result<PrivateKey> {
         .map_err(|e| Error::internal(format!("ssh host key: {e}")))
 }
 
-/// Proxy-side SSH client handler. The outer TLS already authenticated the relay, so the inner SSH
-/// host key is accepted unconditionally.
-pub struct ProxyHandler;
+/// Proxy-side inner SSH **server** handler. To match Teleport the proxy is the SSH server and the
+/// relay is the SSH client. The relay authenticates by publickey (inner auth is no longer `none`);
+/// the authoritative identity remains the outer mTLS peer, so the presented key is accepted
+/// (teleport-parity-hardening Requirement 5, Option B: mTLS-authoritative).
+struct ProxyServerHandler {
+    /// Fires once the relay authenticates, so [`serve_proxy_server`] only returns a handle for a
+    /// fully-authenticated session (opening a channel before auth is a protocol error → disconnect).
+    authed: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
 #[async_trait::async_trait]
-impl russh::client::Handler for ProxyHandler {
+impl russh::server::Handler for ProxyServerHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(
+    async fn auth_publickey(
         &mut self,
-        _server_public_key: &PublicKey,
-    ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
+        _user: &str,
+        _public_key: &PublicKey,
+    ) -> std::result::Result<russh::server::Auth, Self::Error> {
+        if let Some(tx) = self.authed.take() {
+            let _ = tx.send(());
+        }
+        Ok(russh::server::Auth::Accept)
     }
 }
 
-/// Establish the proxy's inner SSH client over `stream` and complete `none` authentication.
-pub async fn connect_proxy<R>(stream: R) -> Result<russh::client::Handle<ProxyHandler>>
+/// A proxy-side inner SSH server session over one tunnel connection: the [`russh::server::Handle`]
+/// used to open channels toward the relay, plus a `closed` task that resolves when the session ends
+/// (the signal the pool uses to evict a dead tunnel — teleport-parity-hardening Requirement 2).
+pub struct ProxyServer {
+    pub handle: russh::server::Handle,
+    pub closed: tokio::task::JoinHandle<()>,
+}
+
+/// Establish the proxy's inner SSH **server** over `stream`; the relay connects as the SSH client and
+/// authenticates by publickey. Returns the server handle plus a `closed` join handle that resolves
+/// when the session ends. The proxy generates an ephemeral inner host key per tunnel — the relay
+/// accepts it unconditionally since the outer mTLS is the trust boundary. NOTE: the relay (client)
+/// must be connecting concurrently for `run_stream` to complete the handshake.
+pub async fn serve_proxy_server<R>(stream: R) -> Result<ProxyServer>
 where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let config = Arc::new(russh::client::Config::default());
-    let mut handle = russh::client::connect_stream(config, stream, ProxyHandler)
+    let host_key = generate_host_key()?;
+    let config = russh::server::Config {
+        keys: vec![host_key],
+        // Detect a dead relay within a bounded window so its tunnel is pruned (Requirement 2.3).
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX,
+        ..Default::default()
+    };
+    let (authed_tx, authed_rx) = tokio::sync::oneshot::channel();
+    let handler = ProxyServerHandler {
+        authed: Some(authed_tx),
+    };
+    let running = russh::server::run_stream(Arc::new(config), stream, handler)
         .await
-        .map_err(|e| Error::unavailable(format!("proxy ssh connect: {e}")))?;
-    let accepted = handle
-        .authenticate_none("pathwarden")
+        .map_err(|e| Error::unavailable(format!("proxy ssh server start: {e}")))?;
+    let handle = running.handle();
+    let closed = tokio::spawn(async move {
+        let _ = running.await;
+    });
+    // Return only once the relay has authenticated, so a caller never opens a channel on an
+    // unauthenticated session (russh treats that as a protocol error and disconnects).
+    tokio::time::timeout(std::time::Duration::from_secs(10), authed_rx)
         .await
-        .map_err(|e| Error::unavailable(format!("proxy ssh auth: {e}")))?;
-    if !accepted {
-        return Err(Error::access_denied("inner ssh auth rejected"));
-    }
-    Ok(handle)
+        .map_err(|_| Error::unavailable("relay inner ssh auth timed out"))?
+        .map_err(|_| Error::unavailable("relay inner ssh auth aborted"))?;
+    Ok(ProxyServer { handle, closed })
 }
 
 /// How a registered relay was established. Derived from the relay id: a `pathway/<id>` key is an
@@ -160,7 +204,7 @@ pub struct RelayInfo {
 /// An entry in the pool: the live SSH client handle, when it registered, and the app/resource target
 /// names it serves (for target-aware routing).
 struct RelayEntry {
-    handle: Arc<russh::client::Handle<ProxyHandler>>,
+    handle: Arc<russh::server::Handle>,
     connected_at: SystemTime,
     targets: Vec<String>,
 }
@@ -178,7 +222,7 @@ impl RelayPool {
 
     /// Register a connected relay's SSH client handle, stamping its connect time. The relay advertises
     /// no routing targets (used for pathway/leaf tunnels and tests); see [`RelayPool::register_with_targets`].
-    pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::client::Handle<ProxyHandler>>) {
+    pub fn register(&self, relay_id: impl Into<String>, handle: Arc<russh::server::Handle>) {
         self.register_with_targets(relay_id, handle, Vec::new());
     }
 
@@ -187,7 +231,7 @@ impl RelayPool {
     pub fn register_with_targets(
         &self,
         relay_id: impl Into<String>,
-        handle: Arc<russh::client::Handle<ProxyHandler>>,
+        handle: Arc<russh::server::Handle>,
         targets: Vec<String>,
     ) {
         self.relays.insert(
@@ -260,7 +304,7 @@ impl RelayPool {
         &self,
         relay_id: &str,
         cert_der: &[u8],
-    ) -> Result<russh::Channel<russh::client::Msg>> {
+    ) -> Result<russh::Channel<russh::server::Msg>> {
         if cert_der.is_empty() || cert_der.len() > MAX_CERT_LEN {
             return Err(Error::bad_parameter("tunnel: cert DER size out of range"));
         }
@@ -272,10 +316,14 @@ impl RelayPool {
                 .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
             entry.handle.clone()
         };
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| Error::unavailable(format!("open channel: {e}")))?;
+        let channel = match handle.channel_open_session().await {
+            Ok(c) => c,
+            Err(e) => {
+                // The tunnel is dead; prune it so it is not selected again (Requirement 2.4, 2.6).
+                self.relays.remove(relay_id);
+                return Err(Error::unavailable(format!("open channel: {e}")));
+            }
+        };
         let mut header = Vec::with_capacity(4 + cert_der.len());
         header.extend_from_slice(&(cert_der.len() as u32).to_be_bytes());
         header.extend_from_slice(cert_der);
@@ -292,7 +340,7 @@ impl RelayPool {
     pub async fn open_raw(
         &self,
         relay_id: &str,
-    ) -> Result<russh::Channel<russh::client::Msg>> {
+    ) -> Result<russh::Channel<russh::server::Msg>> {
         let handle = {
             let entry = self
                 .relays
@@ -300,10 +348,14 @@ impl RelayPool {
                 .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
             entry.handle.clone()
         };
-        handle
-            .channel_open_session()
-            .await
-            .map_err(|e| Error::unavailable(format!("open channel: {e}")))
+        match handle.channel_open_session().await {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                // The tunnel is dead; prune it so it is not selected again (Requirement 2.4, 2.6).
+                self.relays.remove(relay_id);
+                Err(Error::unavailable(format!("open channel: {e}")))
+            }
+        }
     }
 }
 
@@ -415,7 +467,10 @@ mod tests {
         addr
     }
 
-    async fn read_one(channel: &mut russh::Channel<russh::client::Msg>) -> Vec<u8> {
+    async fn read_one<M>(channel: &mut russh::Channel<M>) -> Vec<u8>
+    where
+        M: From<(russh::ChannelId, russh::ChannelMsg)> + Send + Sync + 'static,
+    {
         while let Some(msg) = channel.wait().await {
             if let ChannelMsg::Data { data } = msg {
                 return data.to_vec();
@@ -424,36 +479,36 @@ mod tests {
         Vec::new()
     }
 
+    /// Stand up one relay (SSH client) + proxy (SSH server) over a duplex and return the proxy's
+    /// server handle. The relay is spawned so the proxy's `run_stream` can handshake concurrently.
+    async fn connect_relay(handler: Arc<dyn ChannelHandler>) -> Arc<russh::server::Handle> {
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let ssh_key = generate_host_key().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_relay_with(relay_io, ssh_key, handler).await;
+        });
+        let ps = serve_proxy_server(proxy_io).await.unwrap();
+        Arc::new(ps.handle)
+    }
+
+    fn cert_routed(addr: std::net::SocketAddr) -> Arc<dyn ChannelHandler> {
+        Arc::new(CertRoutedHandler::new(
+            Arc::new(StubVerifier),
+            Arc::new(EchoBridge { addr }),
+        ))
+    }
+
     async fn start_relay_and_pool() -> RelayPool {
         let addr = echo_server().await;
-        let cfg = Arc::new(RelayConfig {
-            verifier: Arc::new(StubVerifier),
-            bridge: Arc::new(EchoBridge { addr }),
-        });
-        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
-        let host_key = generate_host_key().unwrap();
-        tokio::spawn(async move {
-            let _ = serve_relay(relay_io, host_key, cfg).await;
-        });
-        let handle = connect_proxy(proxy_io).await.unwrap();
         let pool = RelayPool::new();
-        pool.register("test/relay-1", Arc::new(handle));
+        pool.register("test/relay-1", connect_relay(cert_routed(addr)).await);
         pool
     }
 
     /// Build a single connected relay handle (echo upstream) for pool-registration tests.
-    async fn spawn_relay_handle() -> Arc<russh::client::Handle<ProxyHandler>> {
+    async fn spawn_relay_handle() -> Arc<russh::server::Handle> {
         let addr = echo_server().await;
-        let cfg = Arc::new(RelayConfig {
-            verifier: Arc::new(StubVerifier),
-            bridge: Arc::new(EchoBridge { addr }),
-        });
-        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
-        let host_key = generate_host_key().unwrap();
-        tokio::spawn(async move {
-            let _ = serve_relay(relay_io, host_key, cfg).await;
-        });
-        Arc::new(connect_proxy(proxy_io).await.unwrap())
+        connect_relay(cert_routed(addr)).await
     }
 
     #[tokio::test]
@@ -497,6 +552,53 @@ mod tests {
         let pool = start_relay_and_pool().await;
         let err = pool.open("test/ghost", b"approved").await.unwrap_err();
         assert!(matches!(err, Error::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn open_on_dead_tunnel_evicts_entry() {
+        // Stand up a relay+proxy, then kill the relay so the tunnel dies; open must fail AND prune it.
+        let addr = echo_server().await;
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let ssh_key = generate_host_key().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let _ = serve_relay_with(relay_io, ssh_key, cert_routed(addr)).await;
+        });
+        let ps = serve_proxy_server(proxy_io).await.unwrap();
+        let pool = RelayPool::new();
+        pool.register("test/dead", Arc::new(ps.handle));
+        assert_eq!(pool.len(), 1);
+
+        // Kill the relay; the tunnel dies.
+        relay_task.abort();
+
+        // Within a few retries, open fails and the entry is evicted (Requirement 2.4).
+        let mut evicted = false;
+        for _ in 0..40 {
+            if pool.open("test/dead", b"approved").await.is_err() && !pool.contains("test/dead") {
+                evicted = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(evicted, "a dead tunnel is evicted on a failed open");
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn tunnel_close_signal_fires_on_relay_death() {
+        // `ProxyServer::closed` is the signal the proxy uses to reactively evict (Requirement 2.1).
+        let addr = echo_server().await;
+        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
+        let ssh_key = generate_host_key().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let _ = serve_relay_with(relay_io, ssh_key, cert_routed(addr)).await;
+        });
+        let ps = serve_proxy_server(proxy_io).await.unwrap();
+        relay_task.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(5), ps.closed)
+            .await
+            .expect("close signal must fire when the relay dies")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -546,13 +648,7 @@ mod tests {
     async fn list_drops_removed_relays_and_is_sorted() {
         let pool = start_relay_and_pool().await;
         // Add a pathway-keyed relay so we can assert sorting + kind together.
-        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
-        let host_key = generate_host_key().unwrap();
-        tokio::spawn(async move {
-            let _ = serve_relay_with(relay_io, host_key, Arc::new(RawEcho)).await;
-        });
-        let handle = connect_proxy(proxy_io).await.unwrap();
-        pool.register("pathway/vm-1", Arc::new(handle));
+        pool.register("pathway/vm-1", connect_relay(Arc::new(RawEcho)).await);
 
         let listed = pool.list();
         assert_eq!(listed.len(), 2);
@@ -603,14 +699,8 @@ mod tests {
 
     #[tokio::test]
     async fn serve_relay_with_dispatches_raw_channels() {
-        let (relay_io, proxy_io) = tokio::io::duplex(65_536);
-        let host_key = generate_host_key().unwrap();
-        tokio::spawn(async move {
-            let _ = serve_relay_with(relay_io, host_key, Arc::new(RawEcho)).await;
-        });
-        let handle = connect_proxy(proxy_io).await.unwrap();
         let pool = RelayPool::new();
-        pool.register("test/raw", Arc::new(handle));
+        pool.register("test/raw", connect_relay(Arc::new(RawEcho)).await);
 
         // open_raw writes no header; the handler sees exactly the bytes we send.
         let mut channel = pool.open_raw("test/raw").await.unwrap();
@@ -641,9 +731,9 @@ mod tests {
         use tokio::sync::mpsc;
 
         // Proxy = SSH server: authenticate the relay by publickey (inner auth is no longer `none`).
-        struct ProxyServer;
+        struct SpikeServer;
         #[async_trait]
-        impl ServerHandler for ProxyServer {
+        impl ServerHandler for SpikeServer {
             type Error = russh::Error;
             async fn auth_publickey(
                 &mut self,
@@ -655,11 +745,11 @@ mod tests {
         }
 
         // Relay = SSH client: receive channels the server opens toward us.
-        struct RelayClient {
+        struct SpikeClient {
             tx: mpsc::UnboundedSender<Channel<client::Msg>>,
         }
         #[async_trait]
-        impl client::Handler for RelayClient {
+        impl client::Handler for SpikeClient {
             type Error = russh::Error;
             async fn check_server_key(
                 &mut self,
@@ -691,7 +781,7 @@ mod tests {
                 keys: vec![host_key],
                 ..Default::default()
             });
-            if let Ok(running) = server::run_stream(server_cfg, server_io, ProxyServer).await {
+            if let Ok(running) = server::run_stream(server_cfg, server_io, SpikeServer).await {
                 let _ = htx.send(running.handle());
                 let _ = running.await;
             }
@@ -701,7 +791,7 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client_cfg = Arc::new(client::Config::default());
         let mut relay_handle =
-            tokio::time::timeout(t, client::connect_stream(client_cfg, client_io, RelayClient { tx }))
+            tokio::time::timeout(t, client::connect_stream(client_cfg, client_io, SpikeClient { tx }))
                 .await
                 .expect("connect_stream timed out")
                 .unwrap();

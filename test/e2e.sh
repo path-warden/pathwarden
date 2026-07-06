@@ -10,6 +10,9 @@ if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 
 AUTH=127.0.0.1:38025
 PROXY=127.0.0.1:38443
+# The CLI verifies the proxy's server cert by hostname; the cluster cert's SAN is `localhost`, so the
+# CLI must reach the proxy as `localhost` (not 127.0.0.1) or the TLS handshake fails on a name mismatch.
+PROXYH=localhost:38443
 DEBUG=127.0.0.1:38434
 TOKEN=e2e-token
 WORK="$(mktemp -d)"
@@ -39,6 +42,7 @@ cargo build -q -p pathward-server -p pathward -p pathwardctl -p pw-relay-bin 2>&
 
 echo "== starting server =="
 PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
+    PATHWARD_DEV="true" PATHWARD_ENCRYPTION_KEY="e2e-stable-encryption-key" \
     PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="$TOKEN" \
     PATHWARD_JOIN_ROLES="node,app,proxy,bot,pathway-user" \
@@ -77,16 +81,16 @@ reg=$(grep -c 'relay tunnel registered' "$WORK/server.log")
 check "$reg" "1" "relay registers in the proxy RelayPool"
 
 echo "== end-user login + whoami + app JWT =="
-./target/debug/pathward --auth-addr "$AUTH" login --token "$TOKEN" --node-name laptop >/dev/null 2>&1
-who=$(./target/debug/pathward --auth-addr "$AUTH" whoami 2>/dev/null | grep -c 'user: laptop')
+./target/debug/pathward --proxy-addr "$PROXYH" login --token "$TOKEN" --node-name laptop >/dev/null 2>&1
+who=$(./target/debug/pathward --proxy-addr "$PROXYH" whoami 2>/dev/null | grep -c 'user: laptop')
 check "$who" "1" "pathward whoami shows the logged-in identity"
-jwt=$(./target/debug/pathward --auth-addr "$AUTH" app --name grafana 2>/dev/null | grep -c 'eyJ')
+jwt=$(./target/debug/pathward --proxy-addr "$PROXYH" app --name grafana 2>/dev/null | grep -c 'eyJ')
 check "$jwt" "1" "pathward app issues a JWT"
-ssh=$(./target/debug/pathward --auth-addr "$AUTH" ssh laptop@node-1 2>/dev/null | grep -c 'ssh -i')
+ssh=$(./target/debug/pathward --proxy-addr "$PROXYH" ssh laptop@node-1 2>/dev/null | grep -c 'ssh -i')
 check "$ssh" "1" "pathward ssh issues an SSH certificate"
 
 echo "== pathways: create + list + get + delete (mock backend) =="
-PW="./target/debug/pathward --auth-addr $AUTH"
+PW="./target/debug/pathward --proxy-addr $PROXYH"
 created=$($PW pathway create --backend mock 2>/dev/null)
 check "$(echo "$created" | grep -c 'is ready')" "1" "pathway create returns a Ready pathway"
 pwid=$(echo "$created" | sed -n 's/^pathway \([^ ]*\) is .*/\1/p')
@@ -94,13 +98,13 @@ lst=$($PW pathway list 2>/dev/null | grep -c "$pwid")
 check "$lst" "1" "pathway list shows the created pathway"
 got=$($PW pathway get "$pwid" 2>/dev/null | grep -c '"status": "ready"')
 check "$got" "1" "pathway get reports ready status"
-adm=$(./target/debug/pathwardctl --auth-addr "$AUTH" --cert "$WORK/admin/admin-cert.pem" pathway list 2>/dev/null | grep -c "$pwid")
+adm=$(./target/debug/pathwardctl --proxy-addr "$PROXYH" --cert "$WORK/admin/admin-cert.pem" --key "$WORK/admin/admin-key.pem" pathway list 2>/dev/null | grep -c "$pwid")
 check "$adm" "1" "pathwardctl admin sees the pathway across owners"
 del=$($PW pathway delete "$pwid" 2>/dev/null | grep -c "deleted pathway $pwid")
 check "$del" "1" "pathway delete tears it down"
 
 echo "== admin: lock + audit via pathwardctl =="
-CTL="./target/debug/pathwardctl --auth-addr $AUTH --cert $WORK/admin/admin-cert.pem"
+CTL="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem"
 lock=$($CTL lock create --user alice --reason e2e 2>/dev/null)
 check "$lock" "locked alice" "pathwardctl locks a user"
 aud=$($CTL audit --kind lock.created 2>/dev/null | grep -c 'lock.created')
