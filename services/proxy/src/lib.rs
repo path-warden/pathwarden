@@ -428,7 +428,8 @@ async fn register_tunnel(
         if cn.is_empty() {
             return Err(Error::access_denied("host certificate has no CN"));
         }
-        let handle = std::sync::Arc::new(pw_tunnel::connect_proxy(accepted.stream).await?);
+        let ps = pw_tunnel::serve_proxy_server(accepted.stream).await?;
+        let handle = std::sync::Arc::new(ps.handle);
         pw_pathways_remote::register_host(
             registry,
             cn.clone(),
@@ -447,10 +448,17 @@ async fn register_tunnel(
         if cn.is_empty() {
             return Err(Error::access_denied("leaf certificate has no CN"));
         }
-        let handle = pw_tunnel::connect_proxy(accepted.stream).await?;
+        let ps = pw_tunnel::serve_proxy_server(accepted.stream).await?;
         let relay_id = format!("leaf/{cn}");
         tracing::info!(leaf = %cn, "leaf cluster tunnel registered");
-        pool.register(relay_id, std::sync::Arc::new(handle));
+        pool.register(relay_id.clone(), std::sync::Arc::new(ps.handle));
+        // Reactive eviction (Requirement 2.1): prune the tunnel from the pool when it closes.
+        let (evict_pool, evict_id) = (pool.clone(), relay_id);
+        tokio::spawn(async move {
+            let _ = ps.closed.await;
+            evict_pool.remove(&evict_id);
+            tracing::info!(relay = %evict_id, "leaf tunnel closed; evicted");
+        });
         return Ok(());
     }
 
@@ -462,7 +470,7 @@ async fn register_tunnel(
     if relay_id.is_empty() {
         return Err(Error::access_denied("relay certificate has no CN"));
     }
-    let handle = pw_tunnel::connect_proxy(accepted.stream).await?;
+    let ps = pw_tunnel::serve_proxy_server(accepted.stream).await?;
     // Populate the relay's routing targets (its served app names + cluster hostnames) so the proxy can
     // route by target (Requirement 8.1). Resolved from `/relay_defs` by CN via the injected resolver.
     let targets = match resolver {
@@ -470,7 +478,15 @@ async fn register_tunnel(
         None => Vec::new(),
     };
     tracing::info!(relay = %relay_id, ?targets, "relay tunnel registered");
-    pool.register_with_targets(relay_id, std::sync::Arc::new(handle), targets);
+    pool.register_with_targets(relay_id.clone(), std::sync::Arc::new(ps.handle), targets);
+    // Reactive eviction (Requirement 2.1): prune the tunnel from the pool when it closes, so a
+    // crashed relay is never selected by `relay_for_target`.
+    let (evict_pool, evict_id) = (pool.clone(), relay_id);
+    tokio::spawn(async move {
+        let _ = ps.closed.await;
+        evict_pool.remove(&evict_id);
+        tracing::info!(relay = %evict_id, "relay tunnel closed; evicted");
+    });
     Ok(())
 }
 

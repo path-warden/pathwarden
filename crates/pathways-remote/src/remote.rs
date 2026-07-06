@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
-/// The client-side stream of one host's persistent RPC channel.
-type RpcChannel = russh::ChannelStream<russh::client::Msg>;
+/// The proxy-side stream of one host's persistent RPC channel (server-opened; Requirement 5).
+type RpcChannel = russh::ChannelStream<russh::server::Msg>;
 
 /// A backend that runs Pathways on remote host agents.
 pub struct RemoteBackend {

@@ -6,15 +6,16 @@
 
 use pw_errs::{Error, Result};
 use pw_pathways::Capabilities;
-use russh::client::Handle;
+use russh::server::Handle;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-/// The russh client handle to one host agent's control tunnel.
-pub type HostHandle = Handle<pw_tunnel::ProxyHandler>;
+/// The russh **server** handle to one host agent's control tunnel (the proxy is the SSH server and
+/// opens channels toward the agent; teleport-parity-hardening Requirement 5).
+pub type HostHandle = Handle;
 
 /// A registered host agent.
 pub struct HostEntry {
@@ -213,7 +214,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = pw_tunnel::serve_relay_with(relay_io, host_key, Arc::new(Noop)).await;
         });
-        Arc::new(pw_tunnel::connect_proxy(proxy_io).await.unwrap())
+        Arc::new(pw_tunnel::serve_proxy_server(proxy_io).await.unwrap().handle)
     }
 
     #[tokio::test]
