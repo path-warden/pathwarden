@@ -80,6 +80,17 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/config", put(handlers::put_config))
         .route("/admin/v1/metrics", get(handlers::metrics))
         .route("/admin/v1/audit", get(handlers::audit_search))
+        // Session recordings (specs/session-recording; REQ-024, REQ-027, REQ-028).
+        .route("/admin/v1/recordings", get(handlers::list_recordings))
+        .route("/admin/v1/recordings/:id", get(handlers::get_recording))
+        .route(
+            "/admin/v1/recordings/:id/stream",
+            get(handlers::stream_recording),
+        )
+        .route(
+            "/admin/v1/recordings/:id/export",
+            get(handlers::export_recording),
+        )
         .route("/admin/v1/locks", get(handlers::list_locks))
         .route("/admin/v1/locks", post(handlers::create_lock))
         .route("/admin/v1/locks/:target", delete(handlers::delete_lock))

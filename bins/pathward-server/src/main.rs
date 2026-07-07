@@ -230,6 +230,7 @@ fn env_effective_root(settings: &Settings) -> pw_config::Root {
         }),
         pathways: Some(pw_config::PathwaysConfig::default()),
         sso: None,
+        recording: None,
     })
 }
 
@@ -525,6 +526,44 @@ async fn run() -> Result<()> {
     let pool = Arc::new(pw_tunnel::RelayPool::new());
     let hosts = Arc::new(HostRegistry::new());
 
+    // Session recording (specs/session-recording). Build the recorder + retention from config; when
+    // disabled this is inert and no sweep runs (REQ-037). The recorder is consumed by the SSH access
+    // service once its listener is wired (pathwarden-rust-port task 11.4); it is constructed and its
+    // crash-recovery pass run here so recording is validated and recovered at startup regardless.
+    let recording_cfg = config_root.recording.clone().unwrap_or_default();
+    let retention_period = if recording_cfg.enabled {
+        match pw_recording::recover_interrupted(&backend).await {
+            Ok(n) if n > 0 => {
+                tracing::warn!("recovered {n} interrupted recording(s) from a prior run")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("recording recovery failed: {e}"),
+        }
+        let policy = match recording_cfg.failure_policy {
+            pw_config::FailurePolicy::BestEffort => pw_recording::FailurePolicy::BestEffort,
+            pw_config::FailurePolicy::Strict => pw_recording::FailurePolicy::Strict,
+        };
+        let backend_rec = pw_recording::BackendRecorder::new(
+            backend.clone(),
+            audit.clone(),
+            recording_cfg.max_recording_bytes,
+        );
+        let recorder: Arc<dyn pw_session::Recorder> = Arc::new(pw_recording::PolicyRecorder::new(
+            Arc::new(backend_rec),
+            audit.clone(),
+            policy,
+        ));
+        // Held for the SSH access service (task 11.4); underscore-bound until that listener consumes it.
+        let _session_recorder = recorder;
+        tracing::info!(
+            "session recording enabled (policy {:?})",
+            recording_cfg.failure_policy
+        );
+        recording_cfg.retention_duration()?
+    } else {
+        None
+    };
+
     // One role store backs both the orchestrator's authorization and the admin console, so role
     // edits made through the console take effect on Pathway decisions without a restart
     // (Requirement 8.4). Built-in + the `pathway-user` config role are immutable; the console manages
@@ -665,6 +704,7 @@ async fn run() -> Result<()> {
             metrics: metrics.clone(),
             audit: audit.clone(),
             backend: backend.clone(),
+            recordings: Arc::new(pw_recording::RecordingStore::new(backend.clone())),
             locks: locks.clone(),
             web_users: web_users.clone(),
             health: Arc::new(pw_webadmin::BackendHealth {
@@ -734,6 +774,15 @@ async fn run() -> Result<()> {
 
     let shutdown = CancellationToken::new();
     spawn_signal_handler(shutdown.clone());
+
+    // Retention sweep for recordings, when a retention period is configured (REQ-033/035).
+    if let Some(period) = retention_period {
+        spawn_retention_sweep(backend.clone(), audit.clone(), period, shutdown.clone());
+        tracing::info!(
+            "recording retention sweep enabled ({}s period)",
+            period.as_secs()
+        );
+    }
 
     // Keep the tunnel verifier + relay pool live by watching the `/remote_clusters/` keyspace:
     // enabling/disabling/deleting a leaf reloads the verifier and evicts revoked tunnels with no
@@ -940,6 +989,39 @@ fn dial_addr(listen: &str) -> String {
         }
     }
     listen.to_string()
+}
+
+/// Periodically sweep recordings past their retention period (REQ-033, REQ-036). Cadence is the
+/// retention period capped to [60s, 1h]; on the Postgres backend the sweep's CAS claim keeps
+/// concurrent instances from double-deleting.
+fn spawn_retention_sweep(
+    backend: Arc<dyn Backend>,
+    audit: Arc<dyn pw_audit::Log>,
+    period: Duration,
+    shutdown: CancellationToken,
+) {
+    let interval = period
+        .min(Duration::from_secs(3600))
+        .max(Duration::from_secs(60));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tick.tick() => {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    match pw_recording::run_retention_sweep(&backend, &audit, period, now_ms).await {
+                        Ok(n) if n > 0 => tracing::info!("retention: deleted {n} expired recording(s)"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("retention sweep failed: {e}"),
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn spawn_signal_handler(shutdown: CancellationToken) {

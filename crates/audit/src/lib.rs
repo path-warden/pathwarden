@@ -49,6 +49,22 @@ pub mod events {
     pub const FEDERATION_REMOTE_DELETED: &str = "federation.remote.deleted";
     /// Leaf-side: a leaf removed its trust in a root (trusted-cluster record).
     pub const FEDERATION_TRUSTED_DELETED: &str = "federation.trusted.deleted";
+
+    // Session recording (specs/session-recording; Requirements 3, 6, 8, 9).
+    /// A durable recording was opened.
+    pub const RECORDING_STARTED: &str = "recording.started";
+    /// A recording was finalized normally (carries the close reason).
+    pub const RECORDING_CLOSED: &str = "recording.closed";
+    /// A recording hit the size cap and was truncated (REQ-004).
+    pub const RECORDING_TRUNCATED: &str = "recording.truncated";
+    /// A recording write failed mid-session; the failure policy decided the outcome (REQ-020/021).
+    pub const RECORDING_FAILED: &str = "recording.failed";
+    /// An authorized user viewed a recording's content (REQ-030).
+    pub const RECORDING_VIEWED: &str = "recording.viewed";
+    /// A recording access request was denied by RBAC (REQ-029).
+    pub const RECORDING_ACCESS_DENIED: &str = "recording.access_denied";
+    /// A recording was deleted by the retention sweep (REQ-034).
+    pub const RECORDING_DELETED: &str = "recording.deleted";
 }
 
 /// A structured audit event: a unique id (assigned when persisted), a type, a timestamp, and

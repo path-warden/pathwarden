@@ -1,19 +1,27 @@
-//! SSH access server: russh handler doing certificate auth + command execution (Requirement 11).
+//! SSH access server: russh handler doing certificate auth + command execution (Requirement 11);
+//! optionally recording session transcripts through a [`Recorder`] (specs/session-recording §3.3).
 //!
 //! russh verifies the SSH certificate's signature and key ownership, then calls
 //! [`russh::server::Handler::auth_openssh_certificate`]; we additionally validate the certificate
 //! against the cluster CA and the requested login ([`crate::validate_user_cert`]) — the
 //! security-critical decision, unit-tested in [`crate`]. Authorized sessions run commands via
-//! [`crate::run_command`]. (Interactive PTY/shell/sftp extend this handler.)
+//! [`crate::run_command`] and interactive shells in a PTY.
+//!
+//! When a [`Recorder`] is wired in (via [`SshAccessHandler::with_recording`]), interactive (PTY) and
+//! `exec` sessions are captured: the server's plaintext output is teed to the recorder, terminal
+//! resizes are recorded, and the recording is finalized when the session ends. With the default
+//! [`NoopRecorder`] the behavior is byte-for-byte the same as before recording existed (REQ-013).
 //!
 //! NOTE: the end-to-end russh client↔server cert-auth round-trip test is `#[ignore]`d — in this
 //! russh version the auth-request signature verification rejects before `auth_openssh_certificate`
 //! is reached even for a valid cert with a matching subject key; the CA-trust decision implemented
-//! here is exercised directly by the `validate_user_cert` tests.
+//! here is exercised directly by the `validate_user_cert` tests, and the recording capture logic is
+//! exercised directly by the `record_and_exec`/`tee_output` tests below.
 
 use crate::{run_command, validate_user_cert};
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
+use pw_session::{CloseReason, NoopRecorder, Recorder, SessionKind, SessionMeta};
 use russh::server::{Auth, Config, Handler, Msg, Session};
 use russh::{Channel, ChannelId, CryptoVec};
 use ssh_key::{Certificate, PrivateKey, PublicKey};
@@ -36,6 +44,11 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// A fresh, cluster-unique recording/session id.
+fn new_session_id() -> String {
+    format!("ssh-{}", uuid::Uuid::new_v4())
+}
+
 /// Parse cluster SSH CA public keys from their OpenSSH `authorized_keys` representations.
 pub fn parse_ssh_ca_pubkeys(openssh: &[String]) -> Result<Vec<PublicKey>> {
     let mut keys = Vec::with_capacity(openssh.len());
@@ -48,11 +61,60 @@ pub fn parse_ssh_ca_pubkeys(openssh: &[String]) -> Result<Vec<PublicKey>> {
     Ok(keys)
 }
 
+/// Record and run an `exec` command: open a recording (metadata carries the command line, REQ-011),
+/// run the command, record its output, and finalize. Returns the command's output and exit code, or
+/// `None` if recording refuses to start under a strict failure policy — in which case the caller
+/// rejects the channel before running anything (REQ-022).
+async fn record_and_exec(
+    recorder: &Arc<dyn Recorder>,
+    session_id: &str,
+    login: &str,
+    target: &str,
+    command: &str,
+) -> Option<(Vec<u8>, i32)> {
+    let meta = SessionMeta::new(session_id, SessionKind::SshExec, login, target)
+        .with_command(command);
+    if recorder.start(&meta).await.is_err() {
+        // Strict policy: recording could not start, so no user I/O flows.
+        return None;
+    }
+    let (output, code) = run_command(login, command)
+        .await
+        .unwrap_or((b"exec error\n".to_vec(), 1));
+    if recorder.write(session_id, &output).await.is_err() {
+        // Strict policy: the command already ran, but recording its output failed. Finalize the
+        // partial recording as interrupted and still return the output to the client.
+        let _ = recorder.close_with(session_id, CloseReason::Interrupted).await;
+        return Some((output, code));
+    }
+    let _ = recorder.close_with(session_id, CloseReason::Normal).await;
+    Some((output, code))
+}
+
+/// Tee one PTY output chunk to the recorder. Returns `true` to keep the session running, `false` if
+/// recording failed under a strict policy (the caller then tears the session down, REQ-021).
+async fn tee_output(recorder: &Arc<dyn Recorder>, session_id: &str, chunk: &[u8]) -> bool {
+    match recorder.write(session_id, chunk).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("recording write failed, ending session: {e}");
+            false
+        }
+    }
+}
+
 /// Per-connection SSH access handler.
 pub struct SshAccessHandler {
     ca_pubkeys: Arc<Vec<PublicKey>>,
     login: String,
+    /// The node/target identifier recorded in session metadata.
+    target: String,
+    recorder: Arc<dyn Recorder>,
     shells: HashMap<ChannelId, ShellSession>,
+    /// Requested PTY geometry per channel, captured at `pty_request` for the recording header.
+    pty_geom: HashMap<ChannelId, (u16, u16)>,
+    /// Live recording session id per channel, for resize/finalize correlation.
+    session_ids: HashMap<ChannelId, String>,
 }
 
 impl SshAccessHandler {
@@ -60,13 +122,31 @@ impl SshAccessHandler {
         SshAccessHandler {
             ca_pubkeys,
             login: String::new(),
+            target: "unknown".to_string(),
+            recorder: Arc::new(NoopRecorder),
             shells: HashMap::new(),
+            pty_geom: HashMap::new(),
+            session_ids: HashMap::new(),
         }
     }
 
-    /// Spawn an interactive `/bin/sh` in a PTY bound to `channel`, piping PTY output back to the
-    /// client; the PTY write half is retained so [`Handler::data`] forwards client keystrokes.
-    async fn spawn_shell(&mut self, channel: ChannelId, session: &mut Session) -> Result<()> {
+    /// Enable recording of this connection's sessions through `recorder`, tagging recordings with
+    /// `target` (the node identifier).
+    pub fn with_recording(mut self, recorder: Arc<dyn Recorder>, target: impl Into<String>) -> Self {
+        self.recorder = recorder;
+        self.target = target.into();
+        self
+    }
+
+    /// Spawn an interactive `/bin/sh` in a PTY bound to `channel`, teeing PTY output to `session_id`'s
+    /// recording and to the client; the PTY write half is retained so [`Handler::data`] forwards
+    /// client keystrokes.
+    async fn spawn_shell(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+        session_id: String,
+    ) -> Result<()> {
         let pty = pty_process::Pty::new().map_err(|e| Error::internal(format!("pty: {e}")))?;
         let pts = pty
             .pts()
@@ -83,28 +163,33 @@ impl SshAccessHandler {
             },
         );
 
-        // Pump PTY output to the channel until EOF.
+        // Pump PTY output to the recorder and then the channel until EOF (or a strict recording
+        // failure), finalizing the recording when the pump ends.
         let handle = session.handle();
+        let recorder = self.recorder.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
-            loop {
+            let reason = loop {
                 match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => {
-                        let _ = handle.eof(channel).await;
-                        let _ = handle.close(channel).await;
-                        break;
-                    }
+                    Ok(0) => break CloseReason::Normal,
+                    Err(_) => break CloseReason::Interrupted,
                     Ok(n) => {
+                        if !tee_output(&recorder, &session_id, &buf[..n]).await {
+                            break CloseReason::Interrupted;
+                        }
                         if handle
                             .data(channel, CryptoVec::from(buf[..n].to_vec()))
                             .await
                             .is_err()
                         {
-                            break;
+                            break CloseReason::Normal;
                         }
                     }
                 }
-            }
+            };
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+            let _ = recorder.close_with(&session_id, reason).await;
         });
         Ok(())
     }
@@ -168,43 +253,69 @@ impl Handler for SshAccessHandler {
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
-        let (output, code) = run_command(&self.login, &command)
-            .await
-            .unwrap_or((b"exec error\n".to_vec(), 1));
-        session.channel_success(channel)?;
-        session.data(channel, CryptoVec::from(output))?;
-        let _ = session.exit_status_request(channel, code.max(0) as u32);
-        let _ = session.eof(channel);
-        let _ = session.close(channel);
+        let session_id = new_session_id();
+        match record_and_exec(&self.recorder, &session_id, &self.login, &self.target, &command).await
+        {
+            Some((output, code)) => {
+                session.channel_success(channel)?;
+                session.data(channel, CryptoVec::from(output))?;
+                let _ = session.exit_status_request(channel, code.max(0) as u32);
+                let _ = session.eof(channel);
+                let _ = session.close(channel);
+            }
+            None => {
+                // Strict recording refusal: reject the session before any output flows.
+                session.channel_failure(channel)?;
+                let _ = session.close(channel);
+            }
+        }
         Ok(())
     }
 
-    /// Accept a PTY allocation request (size is applied by the shell's controlling terminal).
+    /// Accept a PTY allocation request, capturing the requested geometry for the recording header.
     async fn pty_request(
         &mut self,
         channel: ChannelId,
         _term: &str,
-        _col_width: u32,
-        _row_height: u32,
+        col_width: u32,
+        row_height: u32,
         _pix_width: u32,
         _pix_height: u32,
         _modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
+        self.pty_geom.insert(
+            channel,
+            (col_width.min(u16::MAX as u32) as u16, row_height.min(u16::MAX as u32) as u16),
+        );
         session.channel_success(channel)?;
         Ok(())
     }
 
-    /// Start an interactive shell in a PTY for `channel`.
+    /// Start an interactive shell in a PTY for `channel`, opening its recording first.
     async fn shell_request(
         &mut self,
         channel: ChannelId,
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        match self.spawn_shell(channel, session).await {
+        let (cols, rows) = self.pty_geom.get(&channel).copied().unwrap_or((80, 24));
+        let session_id = new_session_id();
+        let meta = SessionMeta::new(&session_id, SessionKind::SshPty, &self.login, &self.target)
+            .with_geometry(cols, rows);
+        if self.recorder.start(&meta).await.is_err() {
+            // Strict recording refusal: refuse the shell before any I/O (REQ-022).
+            session.channel_failure(channel)?;
+            let _ = session.close(channel);
+            return Ok(());
+        }
+        self.session_ids.insert(channel, session_id.clone());
+        match self.spawn_shell(channel, session, session_id.clone()).await {
             Ok(()) => session.channel_success(channel)?,
             Err(e) => {
                 tracing::warn!("shell spawn failed: {e}");
+                // The recording was opened but the shell never started; finalize it interrupted.
+                let _ = self.recorder.close_with(&session_id, CloseReason::Interrupted).await;
+                self.session_ids.remove(&channel);
                 session.channel_failure(channel)?;
             }
         }
@@ -226,13 +337,18 @@ impl Handler for SshAccessHandler {
 
     async fn window_change_request(
         &mut self,
-        _channel: ChannelId,
-        _col_width: u32,
-        _row_height: u32,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
         _pix_width: u32,
         _pix_height: u32,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
+        if let Some(session_id) = self.session_ids.get(&channel) {
+            let cols = col_width.min(u16::MAX as u32) as u16;
+            let rows = row_height.min(u16::MAX as u32) as u16;
+            let _ = self.recorder.resize(session_id, cols, rows).await;
+        }
         Ok(())
     }
 
@@ -241,14 +357,45 @@ impl Handler for SshAccessHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        // Drop the shell (and its child) when the channel closes.
+        // Drop the shell (and its child) when the channel closes; the PTY pump finalizes the
+        // recording when it observes EOF. Any late finalize is a no-op on an already-closed recording.
         self.shells.remove(&channel);
+        self.pty_geom.remove(&channel);
+        self.session_ids.remove(&channel);
         Ok(())
     }
 }
 
-/// Serve the SSH access protocol over `stream` until the session ends.
+/// Serve the SSH access protocol over `stream` until the session ends (no recording).
 pub async fn serve_ssh<R>(stream: R, host_key: PrivateKey, ca_pubkeys: Vec<PublicKey>) -> Result<()>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = SshAccessHandler::new(Arc::new(ca_pubkeys));
+    serve_with_handler(stream, host_key, handler).await
+}
+
+/// Serve the SSH access protocol over `stream`, recording sessions through `recorder` (tagged with
+/// `target`).
+pub async fn serve_ssh_recording<R>(
+    stream: R,
+    host_key: PrivateKey,
+    ca_pubkeys: Vec<PublicKey>,
+    recorder: Arc<dyn Recorder>,
+    target: impl Into<String>,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = SshAccessHandler::new(Arc::new(ca_pubkeys)).with_recording(recorder, target);
+    serve_with_handler(stream, host_key, handler).await
+}
+
+async fn serve_with_handler<R>(
+    stream: R,
+    host_key: PrivateKey,
+    handler: SshAccessHandler,
+) -> Result<()>
 where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -256,7 +403,6 @@ where
         keys: vec![host_key],
         ..Default::default()
     };
-    let handler = SshAccessHandler::new(Arc::new(ca_pubkeys));
     let running = russh::server::run_stream(Arc::new(config), stream, handler)
         .await
         .map_err(|e| Error::unavailable(format!("ssh server start: {e}")))?;
@@ -271,6 +417,7 @@ where
 mod tests {
     use super::*;
     use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, SshUserReq};
+    use pw_session::{BufferEvent, BufferRecorder};
     use russh::ChannelMsg;
     use std::time::Duration;
 
@@ -292,6 +439,90 @@ mod tests {
         let pems = ca.ca_certs(CaType::Ssh).await.unwrap();
         let keys = parse_ssh_ca_pubkeys(&pems).unwrap();
         assert_eq!(keys.len(), 1);
+    }
+
+    /// A recorder whose `start` fails on demand (a stand-in for a strict policy's start refusal).
+    struct StartFailRecorder;
+    #[async_trait]
+    impl Recorder for StartFailRecorder {
+        async fn start(&self, _meta: &SessionMeta) -> Result<()> {
+            Err(Error::unavailable("start refused"))
+        }
+        async fn write(&self, _id: &str, _chunk: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        async fn close(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A recorder whose `write` fails (a stand-in for a strict policy's mid-session failure).
+    struct WriteFailRecorder;
+    #[async_trait]
+    impl Recorder for WriteFailRecorder {
+        async fn write(&self, _id: &str, _chunk: &[u8]) -> Result<()> {
+            Err(Error::unavailable("write boom"))
+        }
+        async fn close(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn record_and_exec_captures_command_and_output() {
+        // REQ-011: the command line is recorded (in metadata) and the command's output is captured.
+        let recorder = Arc::new(BufferRecorder::new());
+        let rec: Arc<dyn Recorder> = recorder.clone();
+        let got = record_and_exec(&rec, "s1", "alice", "node-7", "echo hello-rec").await;
+        assert_eq!(got, Some((b"hello-rec\n".to_vec(), 0)));
+        assert_eq!(recorder.recorded("s1"), b"hello-rec\n");
+        let events = recorder.events("s1");
+        let started = events
+            .iter()
+            .find_map(|e| match e {
+                BufferEvent::Started(m) => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(started.kind, SessionKind::SshExec);
+        assert_eq!(started.user, "alice");
+        assert_eq!(started.target, "node-7");
+        assert_eq!(started.command.as_deref(), Some("echo hello-rec"));
+        assert!(matches!(events.last(), Some(BufferEvent::Closed(CloseReason::Normal))));
+    }
+
+    #[tokio::test]
+    async fn record_and_exec_refuses_on_strict_start_failure() {
+        // REQ-022: if recording can't start under strict policy, the exec is refused (returns None)
+        // before the command's output is produced to the client.
+        let rec: Arc<dyn Recorder> = Arc::new(StartFailRecorder);
+        let got = record_and_exec(&rec, "s1", "alice", "node-7", "echo should-not-matter").await;
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn record_and_exec_disabled_recorder_still_runs() {
+        // REQ-013: with the no-op recorder the command runs and returns output normally.
+        let rec: Arc<dyn Recorder> = Arc::new(NoopRecorder);
+        let got = record_and_exec(&rec, "s1", "alice", "node-7", "echo plain").await;
+        assert_eq!(got, Some((b"plain\n".to_vec(), 0)));
+    }
+
+    #[tokio::test]
+    async fn tee_output_records_and_continues() {
+        // REQ-010: PTY output is teed to the recorder; a successful write keeps the session running.
+        let recorder = Arc::new(BufferRecorder::new());
+        let rec: Arc<dyn Recorder> = recorder.clone();
+        assert!(tee_output(&rec, "s1", b"line-1\r\n").await);
+        assert!(tee_output(&rec, "s1", b"line-2\r\n").await);
+        assert_eq!(recorder.recorded("s1"), b"line-1\r\nline-2\r\n");
+    }
+
+    #[tokio::test]
+    async fn tee_output_stops_on_strict_write_failure() {
+        // REQ-021: a write failure (strict policy surfaces Err) tells the pump to end the session.
+        let rec: Arc<dyn Recorder> = Arc::new(WriteFailRecorder);
+        assert!(!tee_output(&rec, "s1", b"x").await);
     }
 
     // See module note: russh cert-auth signature round-trip rejects before our handler in this

@@ -1883,6 +1883,8 @@ dependencies = [
  "pw-pathways-svc",
  "pw-proxy",
  "pw-rbac",
+ "pw-recording",
+ "pw-session",
  "pw-supervisor",
  "pw-tls",
  "pw-tunnel",
@@ -2632,6 +2634,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-recording"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "dashmap",
+ "parking_lot",
+ "pw-audit",
+ "pw-backend",
+ "pw-backend-pg",
+ "pw-backend-sqlite",
+ "pw-errs",
+ "pw-session",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "pw-relay-bin"
 version = "0.1.0"
 dependencies = [
@@ -2664,6 +2687,8 @@ dependencies = [
  "async-trait",
  "parking_lot",
  "pw-errs",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -2676,11 +2701,13 @@ dependencies = [
  "pw-audit",
  "pw-ca",
  "pw-errs",
+ "pw-session",
  "rand_core 0.6.4",
  "russh",
  "ssh-key",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2773,7 +2800,9 @@ dependencies = [
  "pw-pathways-remote",
  "pw-pathways-svc",
  "pw-rbac",
+ "pw-recording",
  "pw-scim",
+ "pw-session",
  "pw-sso",
  "pw-tunnel",
  "pw-websession",

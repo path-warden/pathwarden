@@ -51,6 +51,7 @@
 		{ href: '/users', label: 'Users / groups' },
 		{ href: '/config', label: 'Configuration' },
 		{ href: '/audit', label: 'Audit log' },
+		{ href: '/recordings', label: 'Session recordings' },
 		{ href: '/locks', label: 'Locks' }
 	]);
 

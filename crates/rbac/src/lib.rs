@@ -42,6 +42,11 @@ pub enum ResourceKind {
     /// A trusted (leaf) cluster, used by the root-side gate that decides whether a user may route to
     /// a given leaf before any cross-cluster cert/tunnel work (specs/trusted-clusters; Requirement 8).
     Cluster,
+    /// A durable session recording (specs/session-recording; REQ-031). A distinct, default-deny
+    /// permission: reading transcripts (which may contain secrets) is never implied by access to the
+    /// underlying resource or by the ability to create sessions — an operator must grant it via a
+    /// role rule (`Recording` + `Read`/`List`).
+    Recording,
 }
 
 /// Operations an identity may attempt on a resource.
@@ -729,6 +734,78 @@ mod tests {
         assert_eq!(ca, "\"cert_authority\"");
         let pw = serde_json::to_string(&ResourceKind::Pathway).unwrap();
         assert_eq!(pw, "\"pathway\"");
+        let rec = serde_json::to_string(&ResourceKind::Recording).unwrap();
+        assert_eq!(rec, "\"recording\"");
+    }
+
+    /// Recording read is denied by default when no role grants it (REQ-032).
+    #[test]
+    fn recording_access_denied_by_default() {
+        let c = RoleChecker::new(vec![viewer()]);
+        assert!(matches!(
+            c.check_access(&ident(&["viewer"]), ResourceKind::Recording, Action::List, &Labels::new()),
+            Err(Error::AccessDenied(_))
+        ));
+        assert!(matches!(
+            c.check_access(&ident(&["viewer"]), ResourceKind::Recording, Action::Read, &Labels::new()),
+            Err(Error::AccessDenied(_))
+        ));
+    }
+
+    /// A role granting broad Node/App access does NOT imply Recording access — the permission is
+    /// distinct (REQ-031). `viewer` grants App:Read; an SSH role grants Node:Ssh; neither reads
+    /// recordings.
+    #[test]
+    fn recording_not_implied_by_other_resource_access() {
+        let ssh_role = Role {
+            name: "ssh".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Node, ResourceKind::App],
+                actions: vec![Action::Ssh, Action::Read, Action::List, Action::Exec],
+                labels: LabelSelector::default(),
+            }],
+            deny: Vec::new(),
+        };
+        let c = RoleChecker::new(vec![ssh_role]);
+        let id = ident(&["ssh"]);
+        // Has node/app access...
+        assert!(c
+            .check_access(&id, ResourceKind::App, Action::Read, &Labels::new())
+            .is_ok());
+        // ...but recording read/list is still denied.
+        assert!(c
+            .check_access(&id, ResourceKind::Recording, Action::Read, &Labels::new())
+            .is_err());
+        assert!(c
+            .check_access(&id, ResourceKind::Recording, Action::List, &Labels::new())
+            .is_err());
+    }
+
+    /// An explicit Recording rule grants read/list access (the permission an operator's admin role
+    /// carries).
+    #[test]
+    fn recording_read_granted_by_explicit_rule() {
+        let auditor = Role {
+            name: "auditor".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Recording],
+                actions: vec![Action::Read, Action::List],
+                labels: LabelSelector::default(),
+            }],
+            deny: Vec::new(),
+        };
+        let c = RoleChecker::new(vec![auditor]);
+        let id = ident(&["auditor"]);
+        assert!(c
+            .check_access(&id, ResourceKind::Recording, Action::Read, &Labels::new())
+            .is_ok());
+        assert!(c
+            .check_access(&id, ResourceKind::Recording, Action::List, &Labels::new())
+            .is_ok());
+        // But it does not leak into other resources.
+        assert!(c
+            .check_access(&id, ResourceKind::Node, Action::Ssh, &Labels::new())
+            .is_err());
     }
 
     /// A role granting Pathway create/delete scoped to `owner: {{internal.username}}` lets an owner

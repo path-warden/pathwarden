@@ -168,3 +168,20 @@ export interface CreateRelayResp {
 	token: string;
 	yaml: string;
 }
+
+// A durable session recording's metadata (mirrors pw_recording::index::RecordingIndex).
+export interface RecordingIndex {
+	session_id: string;
+	kind: string; // ssh-pty | ssh-exec | pathway
+	user: string;
+	target: string;
+	command?: string | null;
+	started_ms: number;
+	ended_ms?: number | null;
+	state: string; // active | closed | truncated | interrupted | deleting
+	close_reason?: string | null;
+	size_bytes: number;
+	chunk_count: number;
+	cols: number;
+	rows: number;
+}
