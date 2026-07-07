@@ -28,6 +28,8 @@ pw-auth = { path = "../../services/auth" }
 pw-adminops = { path = "../../crates/adminops" }
 pw-proxy = { path = "../../services/proxy" }
 pw-tunnel = { path = "../../crates/tunnel" }
+pw-ssh = { path = "../../services/ssh" }
+pw-kube = { path = "../../services/kube" }
 pw-pathways = { path = "../../crates/pathways" }
 pw-pathways-svc = { path = "../../services/pathways" }
 pw-pathways-remote = { path = "../../crates/pathways-remote" }

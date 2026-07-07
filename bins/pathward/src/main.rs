@@ -203,15 +203,18 @@ async fn run() -> Result<String> {
             let body = authed_json(
                 &client,
                 Method::POST,
-                "/auth/v1/issue/tls",
+                "/kube/v1/kubeconfig",
                 Some(serde_json::json!({})),
             )
             .await?;
-            write_file(&keys_dir.join("kube-cert.pem"), &field(&body, "cert_pem")?, 0o644)?;
-            write_file(&keys_dir.join("kube-key.pem"), &field(&body, "key_pem")?, 0o600)?;
+            let kubeconfig = field(&body, "kubeconfig")?;
+            let path = keys_dir.join("kubeconfig");
+            std::fs::create_dir_all(&keys_dir)
+                .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
+            write_file(&path, &kubeconfig, 0o600)?;
             Ok(format!(
-                "kube client certificate written to {}",
-                keys_dir.display()
+                "kubeconfig written to {p}\n  use it with:  export KUBECONFIG={p}",
+                p = path.display()
             ))
         }
         Command::Cluster { cluster, app } => {

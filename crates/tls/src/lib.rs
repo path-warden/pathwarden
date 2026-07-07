@@ -7,7 +7,8 @@
 
 use pw_errs::{Error, Result};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::sync::Arc;
 
 fn parse_chain(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
@@ -71,6 +72,57 @@ pub fn client_config(
     Ok(config)
 }
 
+/// Build a rustls **server** config presenting `(cert_pem, key_pem)` and requiring a client
+/// certificate verified against `ca_pems` (mutual TLS), offering `alpn`. Fails **closed**:
+/// - a missing server certificate or key is rejected;
+/// - an empty client-CA set is rejected (a verifier trusting nothing would reject every client).
+///
+/// Used by terminating mTLS listeners (e.g. the kube access service) that derive identity from the
+/// verified client certificate rather than a header (Requirement 12.1).
+pub fn server_config(
+    cert_pem: &str,
+    key_pem: &str,
+    ca_pems: &[String],
+    alpn: &[&[u8]],
+) -> Result<ServerConfig> {
+    let chain = parse_chain(cert_pem)?;
+    if chain.is_empty() {
+        return Err(Error::bad_parameter("server cert pem: no certificates"));
+    }
+    let mut kr = std::io::BufReader::new(key_pem.as_bytes());
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut kr)
+        .map_err(|e| Error::bad_parameter(format!("server key pem: {e}")))?
+        .ok_or_else(|| Error::bad_parameter("server key pem: no private key"))?;
+
+    let mut roots = RootCertStore::empty();
+    for pem in ca_pems {
+        let mut r = std::io::BufReader::new(pem.as_bytes());
+        for cert in rustls_pemfile::certs(&mut r) {
+            roots
+                .add(cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?)
+                .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
+        }
+    }
+    if roots.is_empty() {
+        return Err(Error::bad_parameter(
+            "tls server config: no client-CA roots (mutual TLS would reject every client)",
+        ));
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|e| Error::internal(format!("client verifier: {e}")))?;
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .map_err(|e| Error::internal(format!("server cert: {e}")))?;
+    config.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    Ok(config)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -109,5 +161,26 @@ mod tests {
     fn rejects_client_identity_missing_key() {
         let (ca, cert, _key) = ca_and_leaf();
         assert!(client_config(&[ca], Some((&cert, "")), &[]).is_err());
+    }
+
+    #[test]
+    fn builds_mtls_server_config_with_alpn() {
+        let (ca, cert, key) = ca_and_leaf();
+        let cfg = server_config(&cert, &key, &[ca], &[b"http/1.1"]).unwrap();
+        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn server_config_rejects_empty_client_ca_roots_fail_closed() {
+        let (_ca, cert, key) = ca_and_leaf();
+        // No client-CA roots → mutual TLS would reject every client → refuse to build.
+        assert!(server_config(&cert, &key, &[], &[b"http/1.1"]).is_err());
+        assert!(server_config(&cert, &key, &["not a pem".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn server_config_rejects_missing_server_key() {
+        let (ca, cert, _key) = ca_and_leaf();
+        assert!(server_config(&cert, "", &[ca], &[]).is_err());
     }
 }

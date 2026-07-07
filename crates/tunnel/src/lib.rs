@@ -17,8 +17,8 @@
 mod relay;
 
 pub use relay::{
-    read_cert_header, serve_relay, serve_relay_with, CertRoutedHandler, ChannelBridge,
-    ChannelHandler, ChannelVerifier, RelayConfig, RwStream,
+    read_cert_header, serve_relay, serve_relay_with, serve_relay_with_aux, AuxChannelCb,
+    CertRoutedHandler, ChannelBridge, ChannelHandler, ChannelVerifier, RelayConfig, RwStream,
 };
 
 use dashmap::DashMap;
@@ -101,6 +101,11 @@ struct ProxyServerHandler {
     /// Fires once the relay authenticates, so [`serve_proxy_server`] only returns a handle for a
     /// fully-authenticated session (opening a channel before auth is a protocol error → disconnect).
     authed: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Handler for channels the relay/agent opens *toward* the proxy (the reverse direction). Used for
+    /// the Pathway recording channel (specs/session-recording §3.4): the agent opens one channel and
+    /// streams recording frames the proxy terminates into the durable recorder. `None` rejects any
+    /// client-initiated channel, preserving the prior behavior for tunnels that never open one.
+    incoming: Option<Arc<dyn ChannelHandler>>,
 }
 
 #[async_trait::async_trait]
@@ -117,6 +122,27 @@ impl russh::server::Handler for ProxyServerHandler {
         }
         Ok(russh::server::Auth::Accept)
     }
+
+    /// Accept a channel the relay/agent opens toward the proxy, dispatching it to the configured
+    /// [`ChannelHandler`]. Channels the proxy itself opens toward the relay do not pass through here.
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        _session: &mut russh::server::Session,
+    ) -> std::result::Result<bool, Self::Error> {
+        match self.incoming.clone() {
+            Some(handler) => {
+                tokio::spawn(async move {
+                    let stream = channel.into_stream();
+                    if let Err(e) = handler.handle(Box::new(stream)).await {
+                        tracing::debug!("proxy incoming tunnel channel ended: {e}");
+                    }
+                });
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 }
 
 /// A proxy-side inner SSH server session over one tunnel connection: the [`russh::server::Handle`]
@@ -132,7 +158,10 @@ pub struct ProxyServer {
 /// when the session ends. The proxy generates an ephemeral inner host key per tunnel — the relay
 /// accepts it unconditionally since the outer mTLS is the trust boundary. NOTE: the relay (client)
 /// must be connecting concurrently for `run_stream` to complete the handshake.
-pub async fn serve_proxy_server<R>(stream: R) -> Result<ProxyServer>
+pub async fn serve_proxy_server<R>(
+    stream: R,
+    incoming: Option<Arc<dyn ChannelHandler>>,
+) -> Result<ProxyServer>
 where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -147,6 +176,7 @@ where
     let (authed_tx, authed_rx) = tokio::sync::oneshot::channel();
     let handler = ProxyServerHandler {
         authed: Some(authed_tx),
+        incoming,
     };
     let running = russh::server::run_stream(Arc::new(config), stream, handler)
         .await
@@ -487,7 +517,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_relay_with(relay_io, ssh_key, handler).await;
         });
-        let ps = serve_proxy_server(proxy_io).await.unwrap();
+        let ps = serve_proxy_server(proxy_io, None).await.unwrap();
         Arc::new(ps.handle)
     }
 
@@ -563,7 +593,7 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             let _ = serve_relay_with(relay_io, ssh_key, cert_routed(addr)).await;
         });
-        let ps = serve_proxy_server(proxy_io).await.unwrap();
+        let ps = serve_proxy_server(proxy_io, None).await.unwrap();
         let pool = RelayPool::new();
         pool.register("test/dead", Arc::new(ps.handle));
         assert_eq!(pool.len(), 1);
@@ -593,7 +623,7 @@ mod tests {
         let relay_task = tokio::spawn(async move {
             let _ = serve_relay_with(relay_io, ssh_key, cert_routed(addr)).await;
         });
-        let ps = serve_proxy_server(proxy_io).await.unwrap();
+        let ps = serve_proxy_server(proxy_io, None).await.unwrap();
         relay_task.abort();
         tokio::time::timeout(std::time::Duration::from_secs(5), ps.closed)
             .await

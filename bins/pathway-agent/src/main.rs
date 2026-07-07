@@ -1,5 +1,5 @@
 //! `pathway-agent` — the in-VM access agent baked into a Pathway's guest image
-//! (specs/pathways §3.11; Requirement 7, 15).
+//! (specs/pathways §3.11; Requirement 7, 15; specs/session-recording §3.4).
 //!
 //! On boot it reads its injected config (the delegated cert/key, the cluster CA, the proxy
 //! address/SNI, the pathway id, and the SSH CA used to validate user certs), then dials *out* to the
@@ -7,19 +7,21 @@
 //! the proxy keys its tunnel under that pathway. Each bridged user connection becomes an SSH session
 //! served by [`pw_ssh::server::serve_ssh`], which validates the user's SSH certificate against the
 //! cluster SSH CA. The guest exposes no inbound port.
+//!
+//! When recording is enabled, the agent captures each session **at the SSH handler level** (plaintext
+//! output, not the encrypted transport) via [`pw_ssh::server::serve_ssh_recording`], forwarding the
+//! frames to the proxy over a dedicated recording channel it opens on the same outbound tunnel; the
+//! proxy terminates that channel into the cluster's durable recorder.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
 use clap::Parser;
 use pw_errs::{Error, Result};
-use pw_session::{NoopRecorder, Recorder};
-use pw_ssh::server::{parse_ssh_ca_pubkeys, serve_ssh};
-use pw_tunnel::{serve_relay_with, ChannelHandler, RwStream};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use pw_recording::ForwardingRecorder;
+use pw_session::Recorder;
+use pw_ssh::server::{parse_ssh_ca_pubkeys, serve_ssh, serve_ssh_recording};
+use pw_tunnel::{serve_relay_with_aux, AuxChannelCb, ChannelHandler, RwStream};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use russh::keys::PublicKey;
@@ -50,7 +52,10 @@ struct Cli {
     /// Path to the cluster SSH CA public key(s) in OpenSSH format (newline-separated).
     #[arg(long, env = "PATHWAY_AGENT_SSH_CA")]
     ssh_ca: Option<String>,
-    /// Record interactive session transcripts (Requirement 15).
+    /// This pathway's identifier, recorded as the recording target.
+    #[arg(long, env = "PATHWAY_AGENT_ID", default_value = "pathway")]
+    id: String,
+    /// Record interactive session transcripts, forwarding them to the proxy (Requirement 15).
     #[arg(long, env = "PATHWAY_AGENT_RECORD", default_value_t = false)]
     record: bool,
 }
@@ -86,12 +91,7 @@ async fn run() -> Result<()> {
         None => Vec::new(),
     };
 
-    let mut handler = PathwaySshHandler::new(ssh_ca_pubkeys)?;
-    if cli.record {
-        // A buffered recorder in-VM; production wires a durable sink (Requirement 15.1).
-        handler = handler.with_recorder(Arc::new(pw_session::BufferRecorder::default()));
-    }
-    let handler = Arc::new(handler);
+    let handler = Arc::new(PathwaySshHandler::new(ssh_ca_pubkeys, cli.record, cli.id.clone())?);
     let shutdown = CancellationToken::new();
     spawn_signal_handler(shutdown.clone());
 
@@ -99,33 +99,46 @@ async fn run() -> Result<()> {
 }
 
 /// A per-channel handler that serves the user's SSH session over the bridged stream, optionally
-/// recording the session transcript through a [`Recorder`] (Requirement 15).
+/// recording the session transcript at the SSH-handler level and forwarding frames to the proxy
+/// through a [`ForwardingRecorder`] set once the recording channel is established (Requirement 15).
 struct PathwaySshHandler {
     ca_pubkeys: Vec<PublicKey>,
     /// One stable in-guest SSH host key for the Pathway's lifetime, so the guest's host key does not
     /// change across reconnects (it is cloned per connection).
     host_key: russh::keys::PrivateKey,
-    recorder: Arc<dyn Recorder>,
-    /// Whether to record; `false` passes the stream straight through (Requirement 15.2).
+    /// Whether recording is desired; when set, sessions use `serve_ssh_recording` once a recorder is
+    /// available (Requirement 15.2).
     record: bool,
-    session_seq: AtomicU64,
+    /// This pathway's identifier, tagged onto recordings as the target.
+    target: String,
+    /// The forwarding recorder, installed when the recording channel is opened (per tunnel
+    /// connection). `None` until then; sessions fall back to unrecorded serving.
+    recorder: std::sync::Mutex<Option<Arc<dyn Recorder>>>,
 }
 
 impl PathwaySshHandler {
-    fn new(ca_pubkeys: Vec<PublicKey>) -> Result<Self> {
+    fn new(ca_pubkeys: Vec<PublicKey>, record: bool, target: String) -> Result<Self> {
         Ok(PathwaySshHandler {
             ca_pubkeys,
             host_key: pw_tunnel::generate_host_key()?,
-            recorder: Arc::new(NoopRecorder),
-            record: false,
-            session_seq: AtomicU64::new(0),
+            record,
+            target,
+            recorder: std::sync::Mutex::new(None),
         })
     }
 
-    fn with_recorder(mut self, recorder: Arc<dyn Recorder>) -> Self {
-        self.recorder = recorder;
-        self.record = true;
-        self
+    /// Install the forwarding recorder over the recording channel `sink` (called once per tunnel
+    /// connection when the aux channel opens).
+    fn install_recorder(&self, sink: Box<dyn RwStream>) {
+        let recorder: Arc<dyn Recorder> = Arc::new(ForwardingRecorder::new(sink));
+        if let Ok(mut guard) = self.recorder.lock() {
+            *guard = Some(recorder);
+        }
+    }
+
+    /// The currently-installed recorder, if any.
+    fn current_recorder(&self) -> Option<Arc<dyn Recorder>> {
+        self.recorder.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -135,73 +148,14 @@ impl ChannelHandler for PathwaySshHandler {
         // Reuse the Pathway's stable host key (cloned per connection); the user's SSH certificate is
         // validated against the cluster SSH CA inside serve_ssh.
         let host_key = self.host_key.clone();
-        if self.record {
-            let id = format!(
-                "pathway-session-{}",
-                self.session_seq.fetch_add(1, Ordering::SeqCst)
-            );
-            let recorded = RecordingStream::new(stream, self.recorder.clone(), id);
-            serve_ssh(recorded, host_key, self.ca_pubkeys.clone()).await
-        } else {
-            serve_ssh(stream, host_key, self.ca_pubkeys.clone()).await
-        }
-    }
-}
-
-/// Wraps a stream to tee the server's outbound bytes to a [`Recorder`] as a session transcript. The
-/// recorder runs on a background task fed by a channel, so the (sync) poll path never blocks on the
-/// async recorder (Requirement 15.3). On drop the channel closes and the recording is finalized.
-struct RecordingStream<S> {
-    inner: S,
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-}
-
-impl<S> RecordingStream<S> {
-    fn new(inner: S, recorder: Arc<dyn Recorder>, session_id: String) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        tokio::spawn(async move {
-            while let Some(chunk) = rx.recv().await {
-                let _ = recorder.write(&session_id, &chunk).await;
+        match (self.record, self.current_recorder()) {
+            (true, Some(recorder)) => {
+                serve_ssh_recording(stream, host_key, self.ca_pubkeys.clone(), recorder, self.target.clone())
+                    .await
             }
-            let _ = recorder.close(&session_id).await;
-        });
-        RecordingStream { inner, tx }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for RecordingStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let me = self.get_mut();
-        Pin::new(&mut me.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for RecordingStream<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let me = self.get_mut();
-        match Pin::new(&mut me.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                let _ = me.tx.send(buf[..n].to_vec());
-                Poll::Ready(Ok(n))
-            }
-            other => other,
+            // Recording desired but the channel is not up yet (or not desired): serve unrecorded.
+            _ => serve_ssh(stream, host_key, self.ca_pubkeys.clone()).await,
         }
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let me = self.get_mut();
-        Pin::new(&mut me.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let me = self.get_mut();
-        Pin::new(&mut me.inner).poll_shutdown(cx)
     }
 }
 
@@ -243,7 +197,15 @@ async fn dial_and_serve(
         .await
         .map_err(|e| Error::unavailable(format!("tls connect: {e}")))?;
     let host_key = pw_tunnel::generate_host_key()?;
-    serve_relay_with(tls, host_key, handler).await
+    // When recording, open one channel toward the proxy after auth and install the forwarding
+    // recorder onto the handler so every subsequent bridged session records over it.
+    let on_aux: Option<AuxChannelCb> = if handler.record {
+        let h = handler.clone();
+        Some(Box::new(move |sink: Box<dyn RwStream>| h.install_recorder(sink)))
+    } else {
+        None
+    };
+    serve_relay_with_aux(tls, host_key, handler, on_aux).await
 }
 
 fn tunnel_client_config(cert_pem: &str, key_pem: &str, ca_pems: &[String]) -> Result<ClientConfig> {
@@ -286,7 +248,7 @@ mod tests {
     /// rejection is returned — rather than a hang or transport failure — proves `serve_ssh` ran.
     #[tokio::test]
     async fn handler_serves_ssh_and_rejects_auth_none() {
-        let handler = Arc::new(PathwaySshHandler::new(Vec::new()).unwrap());
+        let handler = Arc::new(PathwaySshHandler::new(Vec::new(), false, "pathway".into()).unwrap());
         let (server_io, client_io) = tokio::io::duplex(1 << 16);
 
         tokio::spawn(async move {
@@ -304,55 +266,12 @@ mod tests {
         assert!(!accepted, "auth none must be rejected by the pathway SSH server");
     }
 
-    /// A recorder that counts the bytes written and whether the session was closed.
-    #[derive(Default)]
-    struct CountingRecorder {
-        bytes: std::sync::atomic::AtomicUsize,
-        closed: std::sync::atomic::AtomicBool,
-    }
-    #[async_trait]
-    impl Recorder for CountingRecorder {
-        async fn write(&self, _id: &str, chunk: &[u8]) -> Result<()> {
-            self.bytes.fetch_add(chunk.len(), Ordering::SeqCst);
-            Ok(())
-        }
-        async fn close(&self, _id: &str) -> Result<()> {
-            self.closed.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    /// With recording enabled, the SSH server's outbound bytes are teed to the recorder, and the
-    /// recording is finalized when the session ends (Requirement 15.1).
+    /// With recording desired but no recorder installed yet, the handler still serves the session
+    /// (falls back to unrecorded), so a not-yet-established recording channel never blocks access.
     #[tokio::test]
-    async fn recording_enabled_captures_session_bytes() {
-        let recorder = Arc::new(CountingRecorder::default());
-        let handler =
-            Arc::new(PathwaySshHandler::new(Vec::new()).unwrap().with_recorder(recorder.clone()));
-        let (server_io, client_io) = tokio::io::duplex(1 << 16);
-        tokio::spawn(async move {
-            let _ = handler.handle(Box::new(server_io)).await;
-        });
-
-        let config = Arc::new(russh::client::Config::default());
-        let mut session = russh::client::connect_stream(config, client_io, TestClient)
-            .await
-            .expect("transport completes");
-        let _ = session.authenticate_none("user").await;
-        // The SSH server wrote its banner + key exchange to the client; let the recorder drain.
-        drop(session);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert!(
-            recorder.bytes.load(Ordering::SeqCst) > 0,
-            "recorder must capture the session's outbound bytes"
-        );
-    }
-
-    /// With recording disabled (the default), access proceeds with no recording and no error
-    /// (Requirement 15.2/15.3).
-    #[tokio::test]
-    async fn recording_disabled_still_serves() {
-        let handler = Arc::new(PathwaySshHandler::new(Vec::new()).unwrap()); // NoopRecorder, record=false
+    async fn record_without_installed_recorder_still_serves() {
+        let handler = Arc::new(PathwaySshHandler::new(Vec::new(), true, "pathway".into()).unwrap());
+        assert!(handler.current_recorder().is_none());
         let (server_io, client_io) = tokio::io::duplex(1 << 16);
         tokio::spawn(async move {
             let _ = handler.handle(Box::new(server_io)).await;
@@ -363,5 +282,15 @@ mod tests {
             .expect("transport completes");
         let accepted = session.authenticate_none("user").await.expect("auth exchange completes");
         assert!(!accepted);
+    }
+
+    /// Installing a recorder over a sink makes it available to sessions.
+    #[tokio::test]
+    async fn install_recorder_makes_it_available() {
+        let handler = PathwaySshHandler::new(Vec::new(), true, "pathway".into()).unwrap();
+        assert!(handler.current_recorder().is_none());
+        let (sink, _peer) = tokio::io::duplex(1 << 16);
+        handler.install_recorder(Box::new(sink));
+        assert!(handler.current_recorder().is_some());
     }
 }

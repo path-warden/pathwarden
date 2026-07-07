@@ -21,6 +21,7 @@
 use crate::{run_command, validate_user_cert};
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
+use pw_locks::LockStore;
 use pw_session::{CloseReason, NoopRecorder, Recorder, SessionKind, SessionMeta};
 use russh::server::{Auth, Config, Handler, Msg, Session};
 use russh::{Channel, ChannelId, CryptoVec};
@@ -29,6 +30,34 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+/// Watch the lock store for `principal`; cancel `cancel` as soon as a lock appears (or the principal
+/// is already locked). Mirrors `services/app::session::monitor_lock` for the SSH access path, so an
+/// operator's `lock create` tears down a live SSH session immediately (Requirement 11.5).
+async fn watch_lock(lock_store: Arc<dyn LockStore>, principal: String, cancel: CancellationToken) {
+    if lock_store.check(&principal).await.is_err() {
+        cancel.cancel();
+        return;
+    }
+    let mut watcher = match lock_store.watch(&principal).await {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            event = watcher.next() => match event {
+                Some(pw_backend::Event::Put(_)) => {
+                    cancel.cancel();
+                    return;
+                }
+                Some(_) => continue,
+                None => return,
+            }
+        }
+    }
+}
 
 /// An interactive shell bound to a channel: the PTY write half (for client input) and the child
 /// process handle (kept alive for the session's lifetime).
@@ -115,6 +144,10 @@ pub struct SshAccessHandler {
     pty_geom: HashMap<ChannelId, (u16, u16)>,
     /// Live recording session id per channel, for resize/finalize correlation.
     session_ids: HashMap<ChannelId, String>,
+    /// When set, a lock on the authenticated principal cancels this token, tearing the connection
+    /// down (Requirement 11.5).
+    lock_store: Option<Arc<dyn LockStore>>,
+    cancel: CancellationToken,
 }
 
 impl SshAccessHandler {
@@ -127,6 +160,8 @@ impl SshAccessHandler {
             shells: HashMap::new(),
             pty_geom: HashMap::new(),
             session_ids: HashMap::new(),
+            lock_store: None,
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -135,6 +170,18 @@ impl SshAccessHandler {
     pub fn with_recording(mut self, recorder: Arc<dyn Recorder>, target: impl Into<String>) -> Self {
         self.recorder = recorder;
         self.target = target.into();
+        self
+    }
+
+    /// Enable live-session lock kill: on successful auth, a watcher on the authenticated principal
+    /// cancels `cancel` (dropping the connection) the moment a lock appears (Requirement 11.5).
+    pub fn with_lock_kill(
+        mut self,
+        lock_store: Option<Arc<dyn LockStore>>,
+        cancel: CancellationToken,
+    ) -> Self {
+        self.lock_store = lock_store;
+        self.cancel = cancel;
         self
     }
 
@@ -232,6 +279,14 @@ impl Handler for SshAccessHandler {
         match validate_user_cert(certificate, &self.ca_pubkeys, user, now_unix()) {
             Ok(()) => {
                 self.login = user.to_string();
+                // Start the live lock watcher for the now-known principal (Requirement 11.5).
+                if let Some(lock_store) = &self.lock_store {
+                    tokio::spawn(watch_lock(
+                        lock_store.clone(),
+                        self.login.clone(),
+                        self.cancel.clone(),
+                    ));
+                }
                 Ok(Auth::Accept)
             }
             Err(_) => Ok(reject()),
@@ -391,6 +446,42 @@ where
     serve_with_handler(stream, host_key, handler).await
 }
 
+/// Serve one SSH access connection with recording **and** live lock kill (Requirement 11.5): sessions
+/// are recorded through `recorder` (tagged `target`), and a lock on the authenticated principal
+/// (watched via `lock_store`) drops the connection immediately. This is the entry the `:3022` access
+/// listener uses per accepted connection.
+pub async fn serve_ssh_session<R>(
+    stream: R,
+    host_key: PrivateKey,
+    ca_pubkeys: Vec<PublicKey>,
+    recorder: Arc<dyn Recorder>,
+    target: impl Into<String>,
+    lock_store: Option<Arc<dyn LockStore>>,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let cancel = CancellationToken::new();
+    let handler = SshAccessHandler::new(Arc::new(ca_pubkeys))
+        .with_recording(recorder, target)
+        .with_lock_kill(lock_store, cancel.clone());
+    let config = Config {
+        keys: vec![host_key],
+        ..Default::default()
+    };
+    let running = russh::server::run_stream(Arc::new(config), stream, handler)
+        .await
+        .map_err(|e| Error::unavailable(format!("ssh server start: {e}")))?;
+    // Run until the session ends or a lock cancels it — dropping `running` closes the connection.
+    tokio::select! {
+        r = running => r.map_err(|e| Error::unavailable(format!("ssh session: {e}")))?,
+        _ = cancel.cancelled() => {
+            tracing::info!("ssh session terminated by lock");
+        }
+    }
+    Ok(())
+}
+
 async fn serve_with_handler<R>(
     stream: R,
     host_key: PrivateKey,
@@ -523,6 +614,55 @@ mod tests {
         // REQ-021: a write failure (strict policy surfaces Err) tells the pump to end the session.
         let rec: Arc<dyn Recorder> = Arc::new(WriteFailRecorder);
         assert!(!tee_output(&rec, "s1", b"x").await);
+    }
+
+    #[tokio::test]
+    async fn watch_lock_cancels_when_a_lock_appears() {
+        // Requirement 11.5: a lock created mid-session cancels the connection's token.
+        let locks: Arc<dyn LockStore> =
+            Arc::new(pw_locks::BackendLockStore::new(pw_backend::MemoryBackend::new()));
+        let cancel = CancellationToken::new();
+        let (ls, c2) = (locks.clone(), cancel.clone());
+        tokio::spawn(async move { watch_lock(ls, "alice".into(), c2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!cancel.is_cancelled(), "no lock yet");
+        locks.create(pw_locks::Lock::new("alice", "incident")).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), cancel.cancelled())
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn watch_lock_cancels_immediately_if_already_locked() {
+        let locks: Arc<dyn LockStore> =
+            Arc::new(pw_locks::BackendLockStore::new(pw_backend::MemoryBackend::new()));
+        locks.create(pw_locks::Lock::new("bob", "x")).await.unwrap();
+        let cancel = CancellationToken::new();
+        watch_lock(locks, "bob".into(), cancel.clone()).await;
+        assert!(cancel.is_cancelled(), "an already-locked principal cancels at once");
+    }
+
+    #[tokio::test]
+    async fn serve_ssh_session_serves_and_rejects_auth_none() {
+        // The `:3022` per-connection entry serves SSH: a client completes the transport handshake and
+        // `auth none` is rejected (only OpenSSH certificates are accepted).
+        let host_key = PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let _ =
+                serve_ssh_session(server_io, host_key, Vec::new(), Arc::new(NoopRecorder), "node-1", None)
+                    .await;
+        });
+        let config = Arc::new(russh::client::Config::default());
+        let mut session = russh::client::connect_stream(config, client_io, ClientHandler)
+            .await
+            .unwrap();
+        let accepted = session
+            .authenticate_none("user")
+            .await
+            .unwrap();
+        assert!(!accepted, "auth none must be rejected by the SSH access server");
     }
 
     // See module note: russh cert-auth signature round-trip rejects before our handler in this

@@ -214,7 +214,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = pw_tunnel::serve_relay_with(relay_io, host_key, Arc::new(Noop)).await;
         });
-        Arc::new(pw_tunnel::serve_proxy_server(proxy_io).await.unwrap().handle)
+        Arc::new(pw_tunnel::serve_proxy_server(proxy_io, None).await.unwrap().handle)
     }
 
     #[tokio::test]

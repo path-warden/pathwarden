@@ -1871,6 +1871,7 @@ dependencies = [
  "pw-identity",
  "pw-inventory",
  "pw-join",
+ "pw-kube",
  "pw-locks",
  "pw-metrics",
  "pw-mux",
@@ -1885,6 +1886,7 @@ dependencies = [
  "pw-rbac",
  "pw-recording",
  "pw-session",
+ "pw-ssh",
  "pw-supervisor",
  "pw-tls",
  "pw-tunnel",
@@ -1924,6 +1926,7 @@ dependencies = [
  "clap",
  "pw-errs",
  "pw-mux",
+ "pw-recording",
  "pw-session",
  "pw-ssh",
  "pw-tls",
@@ -2433,6 +2436,16 @@ dependencies = [
 [[package]]
 name = "pw-kube"
 version = "0.1.0"
+dependencies = [
+ "pw-ca",
+ "pw-errs",
+ "pw-identity",
+ "pw-rbac",
+ "rustls-pemfile",
+ "tokio",
+ "tracing",
+ "x509-parser",
+]
 
 [[package]]
 name = "pw-locks"
@@ -2699,13 +2712,16 @@ dependencies = [
  "async-trait",
  "pty-process",
  "pw-audit",
+ "pw-backend",
  "pw-ca",
  "pw-errs",
+ "pw-locks",
  "pw-session",
  "rand_core 0.6.4",
  "russh",
  "ssh-key",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -2753,9 +2769,13 @@ dependencies = [
  "async-trait",
  "bytes",
  "dashmap",
+ "pw-audit",
+ "pw-backend",
  "pw-errs",
  "pw-identity",
  "pw-mux",
+ "pw-recording",
+ "pw-session",
  "rand_core 0.6.4",
  "russh",
  "russh-keys",

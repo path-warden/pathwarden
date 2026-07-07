@@ -53,7 +53,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = HostAgentServer::serve(agent_io, host_key, backend).await;
         });
-        let handle = Arc::new(pw_tunnel::serve_proxy_server(control_io).await.unwrap().handle);
+        let handle = Arc::new(pw_tunnel::serve_proxy_server(control_io, None).await.unwrap().handle);
 
         let registry = Arc::new(HostRegistry::new());
         register_host(&registry, "host-1", handle, BTreeMap::new(), 0)
@@ -193,7 +193,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = HostAgentServer::serve(agent_io, host_key, backend).await;
         });
-        let handle = Arc::new(pw_tunnel::serve_proxy_server(control_io).await.unwrap().handle);
+        let handle = Arc::new(pw_tunnel::serve_proxy_server(control_io, None).await.unwrap().handle);
         let registry = Arc::new(HostRegistry::new());
         register_host(&registry, "host-1", handle, BTreeMap::new(), 0)
             .await

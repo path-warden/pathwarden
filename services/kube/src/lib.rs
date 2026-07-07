@@ -1,13 +1,26 @@
-//! Kubernetes relay: identity impersonation header construction (design.md §3.10; Requirement 12).
+//! Kubernetes access service (design.md §3.10; Requirement 12).
 //!
-//! After deriving identity from the verified client certificate and passing the RBAC kube check, the
-//! relay forwards the request to the upstream API server with `Impersonate-User` and the union of
-//! `Impersonate-Group` headers mapped from the caller's pathwarden roles. This crate owns that
-//! mapping; the HTTP forwarding composes it.
+//! The service derives the caller's identity from the verified client certificate ([`verify`],
+//! Requirement 12.1), enforces the RBAC kube-access check, and forwards to the upstream API server
+//! ([`forward`]) with `Impersonate-User` and the de-duplicated union of `Impersonate-Group` headers
+//! mapped from the caller's pathwarden roles (Requirement 12.2). This module owns the role→groups
+//! mapping and the [`authorize_kube`] / [`serve_kube`] composition; the submodules own certificate
+//! verification and HTTP forwarding.
+//!
+//! Scaffold status (task 17.1): certificate-based identity, the RBAC kube check, and impersonating
+//! forwarding are implemented and unit-tested here. Wiring the service into the reverse tunnel
+//! (`pathward-proxy-kube` routing), inventory registration of the `kube_cluster` resource, and the
+//! `POST /kube/v1/kubeconfig` endpoint (Requirement 12.3) compose these pieces in the server binary
+//! and are tracked separately.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod forward;
+pub mod verify;
+
+use pw_errs::Result;
 use std::collections::{BTreeMap, BTreeSet};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Compute the de-duplicated union of Kubernetes groups for a caller's roles.
 pub fn impersonation_groups(
@@ -38,7 +51,46 @@ pub fn impersonation_headers(
     headers
 }
 
+/// Authorize a kube request and produce the impersonation headers to inject: enforce the RBAC
+/// kube-access check for `cluster` (Requirement 12.1), then return the `Impersonate-*` headers derived
+/// from the identity's roles (Requirement 12.2). Returns the RBAC error (`AccessDenied`) on denial, so
+/// no headers are produced and the caller does not forward the request.
+pub fn authorize_kube(
+    checker: &dyn pw_rbac::Checker,
+    id: &pw_identity::Identity,
+    cluster: &pw_rbac::KubeCluster,
+    role_kube_groups: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<(String, String)>> {
+    let groups = impersonation_groups(&id.roles, role_kube_groups);
+    checker.check_kube_access(id, cluster, &groups)?;
+    Ok(impersonation_headers(&id.username, &id.roles, role_kube_groups))
+}
+
+/// Serve one kube API connection end-to-end: derive identity from the presented client certificate
+/// (`cert_der`, verified against the cluster CA), enforce the RBAC kube-access check for `cluster`,
+/// and — on success — forward `downstream` to the upstream API server at `upstream_addr`, injecting
+/// the caller's impersonation headers on every request. This is the scaffold's composition entry
+/// (Requirement 12.1-12.2); a denied request returns before any bytes reach the upstream.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_kube<D>(
+    downstream: D,
+    cert_der: &[u8],
+    verifier: &verify::KubeCertVerifier,
+    checker: &dyn pw_rbac::Checker,
+    cluster: &pw_rbac::KubeCluster,
+    role_kube_groups: &BTreeMap<String, Vec<String>>,
+    upstream_addr: &str,
+) -> Result<()>
+where
+    D: AsyncRead + AsyncWrite + Unpin,
+{
+    let id = verifier.verify(cert_der)?;
+    let headers = authorize_kube(checker, &id, cluster, role_kube_groups)?;
+    forward::serve_kube_http(downstream, upstream_addr, &headers).await
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -89,5 +141,56 @@ mod tests {
         let headers = impersonation_headers("bob", &roles(&["x"]), &m);
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].0, "Impersonate-User");
+    }
+
+    use pw_identity::{Identity, Traits};
+    use pw_rbac::{Action, KubeCluster, LabelSelector, ResourceKind, Role, RoleChecker, Rule};
+
+    fn kube_role() -> Role {
+        Role {
+            name: "kube-dev".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::KubeCluster],
+                actions: vec![Action::Read],
+                labels: LabelSelector::default(),
+            }],
+            deny: Vec::new(),
+        }
+    }
+
+    fn ident(username: &str, rs: &[&str]) -> Identity {
+        Identity {
+            username: username.into(),
+            roles: roles(rs),
+            traits: Traits::new(),
+        }
+    }
+
+    fn cluster() -> KubeCluster {
+        KubeCluster {
+            name: "prod".into(),
+            labels: Default::default(),
+        }
+    }
+
+    #[test]
+    fn authorize_allows_and_returns_impersonation_headers() {
+        // Requirement 12.1-12.2: an identity with a kube role passes the RBAC check and gets the
+        // Impersonate-User + mapped Impersonate-Group headers.
+        let checker = RoleChecker::new(vec![kube_role()]);
+        let m = map(&[("kube-dev", &["developers", "viewers"])]);
+        let headers =
+            authorize_kube(&checker, &ident("alice", &["kube-dev"]), &cluster(), &m).unwrap();
+        assert!(headers.contains(&("Impersonate-User".to_string(), "alice".to_string())));
+        assert_eq!(headers.iter().filter(|(k, _)| k == "Impersonate-Group").count(), 2);
+    }
+
+    #[test]
+    fn authorize_denies_without_kube_access() {
+        // Deny-by-default: an identity lacking the kube role is refused, yielding no headers.
+        let checker = RoleChecker::new(vec![kube_role()]);
+        let m = map(&[("kube-dev", &["developers"])]);
+        let res = authorize_kube(&checker, &ident("mallory", &["other"]), &cluster(), &m);
+        assert!(matches!(res, Err(pw_errs::Error::AccessDenied(_))));
     }
 }

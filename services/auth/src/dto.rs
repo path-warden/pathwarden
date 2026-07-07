@@ -94,6 +94,18 @@ pub struct SshResp {
     pub key: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct KubeconfigReq {
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KubeconfigResp {
+    /// A ready-to-use kubeconfig (YAML) embedding a short-lived client certificate.
+    pub kubeconfig: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct IssueJwtReq {
     pub app_name: String,
