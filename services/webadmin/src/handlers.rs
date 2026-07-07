@@ -125,6 +125,7 @@ pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
             pw_tunnel::RelayKind::ClusterNode => "cluster_node".to_string(),
             pw_tunnel::RelayKind::Pathway => "pathway".to_string(),
             pw_tunnel::RelayKind::Leaf => "leaf".to_string(),
+            pw_tunnel::RelayKind::Kube => "kube".to_string(),
         })
         .collect();
     let hosts = state.hosts.list().await;
@@ -212,6 +213,7 @@ pub async fn relays(State(state): State<Arc<AdminState>>) -> Json<Vec<RelayDto>>
                 pw_tunnel::RelayKind::ClusterNode => "cluster_node".into(),
                 pw_tunnel::RelayKind::Pathway => "pathway".into(),
                 pw_tunnel::RelayKind::Leaf => "leaf".into(),
+                pw_tunnel::RelayKind::Kube => "kube".into(),
             },
             connected_at_unix: unix(r.connected_at),
         })

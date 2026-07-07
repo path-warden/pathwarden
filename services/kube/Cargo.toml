@@ -9,7 +9,14 @@ rust-version.workspace = true
 pw-errs = { path = "../../crates/errs" }
 pw-identity = { path = "../../crates/identity" }
 pw-rbac = { path = "../../crates/rbac" }
+pw-audit = { path = "../../crates/audit" }
+pw-tls = { path = "../../crates/tls" }
+pw-tunnel = { path = "../../crates/tunnel" }
+async-trait = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
 tracing = { workspace = true }
 rustls-pemfile = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }

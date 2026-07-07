@@ -65,6 +65,14 @@ pub mod events {
     pub const RECORDING_ACCESS_DENIED: &str = "recording.access_denied";
     /// A recording was deleted by the retention sweep (REQ-034).
     pub const RECORDING_DELETED: &str = "recording.deleted";
+
+    // Kubernetes access (Requirement 12.4).
+    /// A `kubectl exec` (pod exec) request was authorized and forwarded to the API server.
+    pub const KUBE_EXEC: &str = "kube.exec";
+    /// A previously-started `kubectl exec` session finished.
+    pub const KUBE_EXEC_END: &str = "kube.exec.end";
+    /// A `kubectl port-forward` request was authorized and forwarded to the API server.
+    pub const KUBE_PORTFORWARD: &str = "kube.portforward";
 }
 
 /// A structured audit event: a unique id (assigned when persisted), a type, a timestamp, and
