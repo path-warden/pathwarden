@@ -268,6 +268,7 @@ async fn state_inner(
         metrics: Arc::new(Metrics::new()),
         audit: Arc::new(BufferLog::new(256)) as Arc<dyn Log>,
         backend: backend.clone(),
+        recordings: Arc::new(pw_recording::RecordingStore::new(backend.clone())),
         locks: Arc::new(BackendLockStore::new(backend.clone())),
         web_users: Arc::new(pw_webuser::WebUserStore::new(backend, 4)),
         health,
@@ -318,6 +319,165 @@ async fn call(
         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
     };
     (status, json)
+}
+
+/// Like [`call`], but returns the raw status, headers, and body bytes (for non-JSON responses).
+async fn call_raw(
+    st: Arc<AdminState>,
+    method: &str,
+    uri: &str,
+    auth: Option<&str>,
+) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = auth {
+        builder = builder.header("cookie", format!("pathward_session={tok}"));
+    }
+    let req = builder.body(Body::empty()).unwrap();
+    let resp = router(st).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+// --- session recordings (specs/session-recording) --------------------------------------------
+
+/// Seed a recording into the state's backend so the read store observes it.
+async fn seed_recording(st: &Arc<AdminState>, id: &str, output: &[u8]) {
+    use pw_session::Recorder as _;
+    let rec = pw_recording::BackendRecorder::new(st.backend.clone(), st.audit.clone(), 1 << 20);
+    let meta = pw_session::SessionMeta::new(id, pw_session::SessionKind::SshPty, "alice", "node-1")
+        .with_geometry(80, 24);
+    rec.start(&meta).await.unwrap();
+    rec.write(id, output).await.unwrap();
+    rec.close(id).await.unwrap();
+}
+
+fn caller_with_roles(user: &str, roles: &[&str]) -> crate::Caller {
+    crate::Caller {
+        identity: pw_identity::Identity {
+            username: user.into(),
+            roles: roles.iter().map(|s| s.to_string()).collect(),
+            traits: Traits::new(),
+        },
+        session_id: format!("sess-{user}"),
+    }
+}
+
+#[tokio::test]
+async fn admin_lists_and_gets_recordings() {
+    let (st, _) = state().await;
+    seed_recording(&st, "rec-a", b"aaa").await;
+    seed_recording(&st, "rec-b", b"bbb").await;
+
+    let (status, body) = call(st.clone(), "GET", "/admin/v1/recordings", Some("admin-tok"), false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 2);
+
+    let (status, body) = call(st.clone(), "GET", "/admin/v1/recordings/rec-a", Some("admin-tok"), false, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["session_id"], "rec-a");
+    assert_eq!(body["user"], "alice");
+
+    // A kind filter narrows the list.
+    let (status, body) = call(
+        st.clone(),
+        "GET",
+        "/admin/v1/recordings?kind=pathway",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 0, "no pathway recordings seeded");
+}
+
+#[tokio::test]
+async fn get_missing_recording_is_404() {
+    let (st, _) = state().await;
+    let (status, _) = call(st, "GET", "/admin/v1/recordings/ghost", Some("admin-tok"), false, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn non_admin_denied_recordings_by_middleware() {
+    let (st, _) = state().await;
+    seed_recording(&st, "rec-a", b"x").await;
+    let (status, _) = call(st, "GET", "/admin/v1/recordings", Some("user-tok"), false, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn stream_returns_asciicast_and_audits_view() {
+    let (st, _) = state().await;
+    seed_recording(&st, "rec-s", b"hello\r\n").await;
+    let (status, headers, bytes) =
+        call_raw(st.clone(), "GET", "/admin/v1/recordings/rec-s/stream", Some("admin-tok")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("content-type").unwrap(), "application/x-asciicast");
+    let text = String::from_utf8(bytes).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().contains("\"version\":2"), "header first");
+    assert!(text.contains(r#""o","hello\r\n"#), "output event present");
+    // Content access is audited (REQ-030).
+    let viewed = st
+        .audit
+        .search(Some(pw_audit::events::RECORDING_VIEWED.into()), 0)
+        .await
+        .unwrap();
+    assert_eq!(viewed.len(), 1);
+    assert_eq!(viewed[0].fields.get("session_id").map(String::as_str), Some("rec-s"));
+}
+
+#[tokio::test]
+async fn export_sets_content_disposition() {
+    let (st, _) = state().await;
+    seed_recording(&st, "rec-x", b"data").await;
+    let (status, headers, bytes) =
+        call_raw(st.clone(), "GET", "/admin/v1/recordings/rec-x/export", Some("admin-tok")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-disposition").unwrap(),
+        "attachment; filename=\"rec-x.cast\""
+    );
+    assert!(String::from_utf8(bytes).unwrap().contains("\"version\":2"));
+}
+
+#[tokio::test]
+async fn authorize_recording_grant_and_deny() {
+    // REQ-029/031/032 at the API layer: admin is allowed; a role with an explicit Recording rule is
+    // allowed; anything else is denied fail-closed and the denial is audited.
+    let (st, _) = state().await;
+    // Grant Recording read/list to an editable "auditor" role, refreshing the checker live.
+    st.roles
+        .put(Role {
+            name: "auditor".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Recording],
+                actions: vec![Action::Read, Action::List],
+                labels: LabelSelector::default(),
+            }],
+            deny: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let admin = caller_with_roles("root", &["admin"]);
+    let auditor = caller_with_roles("carol", &["auditor"]);
+    let nobody = caller_with_roles("mallory", &["viewer"]);
+
+    assert!(crate::handlers::authorize_recording(&st, &admin, Action::List, "*").await.is_ok());
+    assert!(crate::handlers::authorize_recording(&st, &auditor, Action::Read, "rec-1").await.is_ok());
+    assert!(crate::handlers::authorize_recording(&st, &nobody, Action::Read, "rec-1").await.is_err());
+
+    // The denial (and only the denial) is audited.
+    let denied = st
+        .audit
+        .search(Some(pw_audit::events::RECORDING_ACCESS_DENIED.into()), 0)
+        .await
+        .unwrap();
+    assert_eq!(denied.len(), 1);
 }
 
 // --- middleware (Requirement 1, 16) ----------------------------------------------------------

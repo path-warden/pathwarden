@@ -17,6 +17,7 @@ use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::path::Path;
+use std::time::Duration;
 
 mod handle;
 pub use handle::{
@@ -47,6 +48,105 @@ pub struct Root {
     pub pathways: Option<PathwaysConfig>,
     #[serde(default)]
     pub sso: Option<SsoConfig>,
+    #[serde(default)]
+    pub recording: Option<RecordingConfig>,
+}
+
+/// What happens when a session recording write fails mid-session
+/// (specs/session-recording; REQ-020, REQ-021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FailurePolicy {
+    /// The session continues; the recording is marked interrupted. The default.
+    #[default]
+    BestEffort,
+    /// The affected session is terminated when recording cannot continue.
+    Strict,
+}
+
+fn default_max_recording_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+/// Durable session-recording configuration (specs/session-recording; Requirement 10). Absent → no
+/// recording, identical to prior behavior (REQ-037).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingConfig {
+    /// Master switch. A single flag activates SSH and Pathway recording together (REQ-038).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Behavior on a mid-session recording failure (REQ-020).
+    #[serde(default)]
+    pub failure_policy: FailurePolicy,
+    /// How long to retain recordings, as a humantime-style duration (`90d`, `12h`, `3600s`).
+    /// Absent → keep recordings indefinitely (REQ-035).
+    #[serde(default)]
+    pub retention: Option<String>,
+    /// Cap on a single recording's transcript size before it is truncated (REQ-004).
+    #[serde(default = "default_max_recording_bytes")]
+    pub max_recording_bytes: u64,
+}
+
+impl Default for RecordingConfig {
+    fn default() -> Self {
+        RecordingConfig {
+            enabled: false,
+            failure_policy: FailurePolicy::default(),
+            retention: None,
+            max_recording_bytes: default_max_recording_bytes(),
+        }
+    }
+}
+
+impl RecordingConfig {
+    /// The parsed retention period, or `None` for keep-forever. Errors name the `recording.retention`
+    /// field (REQ-035, REQ-039).
+    pub fn retention_duration(&self) -> Result<Option<Duration>> {
+        match &self.retention {
+            Some(s) => Ok(Some(parse_retention(s)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Validate the section, naming any offending field (REQ-039).
+    pub fn validate(&self) -> Result<()> {
+        // Parse retention so a malformed period fails startup rather than at first sweep.
+        self.retention_duration()?;
+        if self.max_recording_bytes == 0 {
+            return Err(Error::bad_parameter(
+                "recording.max_recording_bytes must be greater than 0",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parse a humantime-style duration with a single unit suffix: `s`, `m`, `h`, `d`, or `w`.
+fn parse_retention(s: &str) -> Result<Duration> {
+    let t = s.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
+        Error::bad_parameter(format!(
+            "recording.retention '{s}': missing time unit (use s/m/h/d/w, e.g. 90d)"
+        ))
+    })?;
+    let (num, unit) = t.split_at(split);
+    let n: u64 = num.parse().map_err(|_| {
+        Error::bad_parameter(format!("recording.retention '{s}': '{num}' is not a valid number"))
+    })?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n.saturating_mul(60),
+        "h" => n.saturating_mul(3600),
+        "d" => n.saturating_mul(86_400),
+        "w" => n.saturating_mul(604_800),
+        other => {
+            return Err(Error::bad_parameter(format!(
+                "recording.retention '{s}': unknown unit '{other}' (use s/m/h/d/w)"
+            )))
+        }
+    };
+    Ok(Duration::from_secs(secs))
 }
 
 /// Optional OIDC SSO federation (specs/admin-console-completion; Requirement 14). Absent → no SSO.
@@ -239,6 +339,9 @@ impl Root {
         if self.cluster_name.trim().is_empty() {
             return Err(Error::bad_parameter("config: cluster_name must not be empty"));
         }
+        if let Some(recording) = &self.recording {
+            recording.validate()?;
+        }
         Ok(())
     }
 
@@ -272,7 +375,7 @@ impl Root {
 /// lets a strict `--config` load succeed even when those variables are present in the environment.
 /// (Keep this in sync with the optional section fields on [`Root`].)
 const OVERRIDABLE_SECTIONS: &[&str] = &[
-    "auth", "proxy", "ssh", "kube", "app", "connector", "debug", "pathways", "sso",
+    "auth", "proxy", "ssh", "kube", "app", "connector", "debug", "pathways", "sso", "recording",
 ];
 
 /// Apply `PATHWARD_<SECTION>_<KEY>` overrides onto a YAML mapping. `SECTION` is the first
@@ -541,6 +644,97 @@ pathways:
         )];
         let err = Root::load_str_with_env(MINIMAL, env).unwrap_err();
         assert!(matches!(err, Error::BadParameter(_)));
+    }
+
+    #[test]
+    fn recording_absent_yields_no_section() {
+        // The absent section means recording is off — behavior identical to today (REQ-037).
+        let root = Root::load_str_with_env(MINIMAL, no_env()).unwrap();
+        assert!(root.recording.is_none());
+    }
+
+    #[test]
+    fn recording_defaults_when_present_but_sparse() {
+        let yaml = "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n";
+        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
+        let rec = root.recording.as_ref().unwrap();
+        assert!(rec.enabled);
+        assert_eq!(rec.failure_policy, FailurePolicy::BestEffort);
+        assert_eq!(rec.retention, None);
+        assert_eq!(rec.retention_duration().unwrap(), None); // keep forever (REQ-035)
+        assert_eq!(rec.max_recording_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn recording_parses_full_section() {
+        let yaml = r#"
+version: v1
+cluster_name: c
+recording:
+  enabled: true
+  failure_policy: strict
+  retention: 90d
+  max_recording_bytes: 1048576
+"#;
+        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
+        let rec = root.recording.as_ref().unwrap();
+        assert!(rec.enabled);
+        assert_eq!(rec.failure_policy, FailurePolicy::Strict);
+        assert_eq!(
+            rec.retention_duration().unwrap(),
+            Some(Duration::from_secs(90 * 86_400))
+        );
+        assert_eq!(rec.max_recording_bytes, 1_048_576);
+    }
+
+    #[test]
+    fn recording_invalid_failure_policy_is_rejected() {
+        // An unknown enum value fails at decode (REQ-023).
+        let yaml =
+            "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n  failure_policy: paranoid\n";
+        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        assert!(matches!(err, Error::BadParameter(_)));
+    }
+
+    #[test]
+    fn recording_invalid_retention_names_the_field() {
+        // Missing unit, bad number, and unknown unit each fail validation naming recording.retention.
+        // The bare number is quoted so YAML keeps it a string and it reaches the retention parser.
+        for bad in ["\"90\"", "xd", "5y"] {
+            let yaml = format!(
+                "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n  retention: {bad}\n"
+            );
+            let err = Root::load_str_with_env(&yaml, no_env()).unwrap_err();
+            assert!(matches!(err, Error::BadParameter(_)));
+            assert!(
+                format!("{err:?}").contains("recording.retention"),
+                "error must name the field, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recording_zero_max_bytes_is_rejected() {
+        let yaml =
+            "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n  max_recording_bytes: 0\n";
+        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        assert!(matches!(err, Error::BadParameter(_)));
+        assert!(format!("{err:?}").contains("recording.max_recording_bytes"));
+    }
+
+    #[test]
+    fn recording_unknown_field_is_rejected() {
+        let yaml = "version: v1\ncluster_name: c\nrecording:\n  bogus: 1\n";
+        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        assert!(matches!(err, Error::BadParameter(_)));
+    }
+
+    #[test]
+    fn recording_env_override_flips_enabled() {
+        let yaml = "version: v1\ncluster_name: c\nrecording:\n  enabled: false\n";
+        let env = vec![("PATHWARD_RECORDING_ENABLED".to_string(), "true".to_string())];
+        let root = Root::load_str_with_env(yaml, env).unwrap();
+        assert!(root.recording.as_ref().unwrap().enabled);
     }
 
     #[test]

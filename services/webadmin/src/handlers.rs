@@ -7,6 +7,7 @@ use crate::error::{AdminError, AdminResult};
 use crate::state::{AdminState, ConnectorInfo};
 use crate::audit;
 use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use pw_audit::{events, AuditEvent};
 use pw_config::ConfigPatch;
@@ -1155,6 +1156,191 @@ pub async fn audit_search(
     Ok(Json(
         pw_adminops::audit_ops::search(&state.audit, q.kind, q.limit).await?,
     ))
+}
+
+// --- session recordings ----------------------------------------------------------------------
+
+/// Authorize a recording action for `caller`. Recording access is a distinct permission
+/// (specs/session-recording; REQ-031): the console `admin` role grants it, as does any role that
+/// carries an explicit `Recording` RBAC rule; everything else is denied fail-closed (REQ-032) and the
+/// denial is audited (REQ-029).
+pub(crate) async fn authorize_recording(
+    state: &AdminState,
+    caller: &Caller,
+    action: pw_rbac::Action,
+    target_desc: &str,
+) -> Result<(), AdminError> {
+    let allowed = caller.is_admin()
+        || state
+            .checker
+            .check_access(
+                &caller.identity,
+                pw_rbac::ResourceKind::Recording,
+                action,
+                &pw_rbac::Labels::new(),
+            )
+            .is_ok();
+    if allowed {
+        return Ok(());
+    }
+    audit(
+        state,
+        AuditEvent::new(events::RECORDING_ACCESS_DENIED)
+            .with("target", target_desc)
+            .with("action", format!("{action:?}")),
+        &caller.identity.username,
+    )
+    .await;
+    Err(AdminError(Error::access_denied("recording access denied")))
+}
+
+#[derive(Deserialize)]
+pub struct RecordingsQuery {
+    pub user: Option<String>,
+    pub target: Option<String>,
+    /// Session kind filter: `ssh-pty`, `ssh-exec`, or `pathway`.
+    pub kind: Option<String>,
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn parse_kind(s: &str) -> AdminResult<pw_session::SessionKind> {
+    match s {
+        "ssh-pty" => Ok(pw_session::SessionKind::SshPty),
+        "ssh-exec" => Ok(pw_session::SessionKind::SshExec),
+        "pathway" => Ok(pw_session::SessionKind::Pathway),
+        other => Err(AdminError(Error::bad_parameter(format!(
+            "unknown recording kind '{other}' (use ssh-pty, ssh-exec, or pathway)"
+        )))),
+    }
+}
+
+/// List recordings, newest-first, filtered and paginated (REQ-018, REQ-024).
+pub async fn list_recordings(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<RecordingsQuery>,
+) -> AdminResult<Json<Vec<pw_recording::index::RecordingIndex>>> {
+    authorize_recording(&state, &caller, pw_rbac::Action::List, "*").await?;
+    let kind = match &q.kind {
+        Some(k) => Some(parse_kind(k)?),
+        None => None,
+    };
+    let filter = pw_recording::index::ListFilter {
+        user: q.user,
+        target: q.target,
+        kind,
+        from_ms: q.from,
+        to_ms: q.to,
+    };
+    let page = pw_recording::Page {
+        cursor: q.cursor,
+        limit: q.limit.unwrap_or(0),
+    };
+    Ok(Json(state.recordings.list(&filter, &page).await?))
+}
+
+/// Fetch one recording's metadata (REQ-026 labeling data).
+pub async fn get_recording(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> AdminResult<Json<pw_recording::index::RecordingIndex>> {
+    authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
+    Ok(Json(state.recordings.get(&id).await?))
+}
+
+#[derive(Deserialize)]
+pub struct StreamQuery {
+    /// Resume from this chunk sequence (0 = whole recording).
+    #[serde(default)]
+    pub from_seq: Option<u64>,
+}
+
+/// Build the asciicast v2 document (header + event lines) for a recording, resuming at `from_seq`.
+/// The header is emitted only when starting from the beginning.
+async fn asciicast_body(
+    state: &AdminState,
+    id: &str,
+    from_seq: u64,
+) -> AdminResult<String> {
+    let idx = state.recordings.get(id).await?;
+    let mut out = String::new();
+    if from_seq == 0 {
+        let title = format!("{:?} {}@{}", idx.kind, idx.user, idx.target);
+        let header = pw_recording::format::AsciicastHeader::new(
+            idx.cols,
+            idx.rows,
+            idx.started_ms / 1000,
+            Some(title),
+        );
+        out.push_str(&header.to_json_line()?);
+        out.push('\n');
+    }
+    for ev in state.recordings.stream_events(id, from_seq).await? {
+        out.push_str(&ev.to_asciicast_line()?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Stream a recording's asciicast events for playback, resuming from `from_seq` (REQ-027). Content
+/// access is audited (REQ-030). Retrieval is incremental via `from_seq`; a single response is
+/// currently materialized before sending (true chunked streaming is a later refinement).
+pub async fn stream_recording(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> AdminResult<axum::response::Response> {
+    authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
+    let from_seq = q.from_seq.unwrap_or(0);
+    let body = asciicast_body(&state, &id, from_seq).await?;
+    if from_seq == 0 {
+        audit(
+            &state,
+            AuditEvent::new(events::RECORDING_VIEWED)
+                .with("session_id", &id)
+                .with("mode", "stream"),
+            &caller.identity.username,
+        )
+        .await;
+    }
+    Ok((
+        [(http::header::CONTENT_TYPE, "application/x-asciicast")],
+        body,
+    )
+        .into_response())
+}
+
+/// Download a recording as a complete `.cast` file (REQ-028). Content access is audited (REQ-030).
+pub async fn export_recording(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> AdminResult<axum::response::Response> {
+    authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
+    let body = state.recordings.export_cast(&id).await?;
+    audit(
+        &state,
+        AuditEvent::new(events::RECORDING_VIEWED)
+            .with("session_id", &id)
+            .with("mode", "export"),
+        &caller.identity.username,
+    )
+    .await;
+    let disposition = format!("attachment; filename=\"{id}.cast\"");
+    Ok((
+        [
+            (http::header::CONTENT_TYPE, "application/x-asciicast".to_string()),
+            (http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 // --- locks -----------------------------------------------------------------------------------

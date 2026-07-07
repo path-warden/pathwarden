@@ -22,6 +22,7 @@ members = [
     "crates/webuser",
     "crates/inventory",
     "crates/session",
+    "crates/recording",
     "crates/authclient",
     "crates/mux",
     "services/proxy",

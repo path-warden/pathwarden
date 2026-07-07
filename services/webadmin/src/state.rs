@@ -11,6 +11,7 @@ use pw_metrics::Metrics;
 use pw_pathways_remote::HostRegistry;
 use pw_pathways_svc::Orchestrator;
 use pw_rbac::{Checker, RoleStore};
+use pw_recording::RecordingStore;
 use pw_tunnel::RelayPool;
 use pw_websession::SessionManager;
 use serde::Serialize;
@@ -42,6 +43,8 @@ pub struct AdminState {
     pub metrics: Arc<Metrics>,
     pub audit: Arc<dyn Log>,
     pub backend: Arc<dyn Backend>,
+    /// Read-side access to durable session recordings (specs/session-recording; REQ-024).
+    pub recordings: Arc<RecordingStore>,
     pub locks: Arc<dyn LockStore>,
     /// Local web-user store for console login + management (specs/admin-console-completion).
     pub web_users: Arc<pw_webuser::WebUserStore>,

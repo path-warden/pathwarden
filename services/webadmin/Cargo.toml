@@ -17,6 +17,8 @@ pw-pathways-svc = { path = "../pathways" }
 pw-config = { path = "../../crates/config" }
 pw-metrics = { path = "../../crates/metrics" }
 pw-audit = { path = "../../crates/audit" }
+pw-recording = { path = "../../crates/recording" }
+pw-session = { path = "../../crates/session" }
 pw-websession = { path = "../../crates/websession" }
 pw-backend = { path = "../../crates/backend" }
 pw-locks = { path = "../../crates/locks" }
