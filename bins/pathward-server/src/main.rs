@@ -877,6 +877,7 @@ async fn run() -> Result<()> {
                 role_kube_groups,
                 upstream_addr: kube_upstream,
                 registry,
+                audit: audit.clone(),
             }));
         }
     }
@@ -1507,6 +1508,8 @@ struct KubeAccessSvc {
     /// The upstream API server address (host:port) requests are forwarded to.
     upstream_addr: String,
     registry: Arc<dyn Registry>,
+    /// Audit sink for exec/port-forward events (Requirement 12.4).
+    audit: Arc<dyn pw_audit::Log>,
 }
 
 #[async_trait]
@@ -1554,6 +1557,7 @@ impl Service for KubeAccessSvc {
                     };
                     let map = self.role_kube_groups.clone();
                     let upstream = self.upstream_addr.clone();
+                    let audit = self.audit.clone();
                     tokio::spawn(async move {
                         let tls = match acceptor.accept(tcp).await {
                             Ok(s) => s,
@@ -1578,6 +1582,7 @@ impl Service for KubeAccessSvc {
                             &cluster,
                             &map,
                             &upstream,
+                            Some(audit),
                         )
                         .await
                         {

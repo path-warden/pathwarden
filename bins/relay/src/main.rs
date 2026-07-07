@@ -18,7 +18,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 mod config;
-use config::{load_relay_config, resolve_relay, RelayConfig, RelayOverrides};
+use config::{load_relay_config, resolve_relay, resolve_relay_opts, RelayConfig, RelayOverrides, ResolvedRelay};
+
+use pw_kube::relay::{run_kube_relay, KubeRelayConfig};
+use pw_kube::verify::KubeCertVerifier;
+use pw_rbac::{Action, KubeCluster, LabelSelector, ResourceKind, Role, RoleChecker, Rule};
 
 #[derive(Parser)]
 #[command(name = "relay", about = "pathwarden reverse-tunnel relay")]
@@ -44,6 +48,22 @@ struct Cli {
     /// Upstream URI for --app-name, e.g. tcp://127.0.0.1:8080.
     #[arg(long)]
     app_uri: Option<String>,
+    /// Upstream Kubernetes API server (host:port). When set, the relay runs as a KUBE relay instead
+    /// of an app relay: it forwards proxied kube connections here with identity impersonation
+    /// (Requirement 12; the pathward-proxy-kube path). Requires joining with the `kube-relay` role.
+    #[arg(long)]
+    kube_upstream: Option<String>,
+    /// Kube cluster name this relay serves (impersonation identity + audit). Only with --kube-upstream.
+    #[arg(long, default_value = "pathwarden")]
+    kube_cluster: String,
+    /// Role that grants kube access; its bearer's certificate may reach this cluster. Only with
+    /// --kube-upstream.
+    #[arg(long, default_value = "kube-user")]
+    kube_role: String,
+    /// Role→group impersonation map, e.g. "kube-user=viewers;admin=system:masters". Only with
+    /// --kube-upstream.
+    #[arg(long, default_value = "")]
+    kube_role_groups: String,
 }
 
 #[tokio::main]
@@ -66,21 +86,32 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     let cli = Cli::parse();
 
+    // Capture kube settings before `cli.app_*` are moved into the overrides below.
+    let kube = cli.kube_upstream.clone().map(|upstream| KubeSettings {
+        upstream,
+        cluster: cli.kube_cluster.clone(),
+        role: cli.kube_role.clone(),
+        role_groups: cli.kube_role_groups.clone(),
+    });
+
     // Resolve effective settings: CLI flags override the config file, which overrides defaults.
     let file = match &cli.config {
         Some(p) => load_relay_config(p)?,
         None => RelayConfig::default(),
     };
-    let cfg = resolve_relay(
-        file,
-        RelayOverrides {
-            proxy_addr: cli.proxy_addr,
-            proxy_sni: cli.proxy_sni,
-            node_name: cli.node_name,
-            app_name: cli.app_name,
-            app_uri: cli.app_uri,
-        },
-    )?;
+    let overrides = RelayOverrides {
+        proxy_addr: cli.proxy_addr,
+        proxy_sni: cli.proxy_sni,
+        node_name: cli.node_name,
+        app_name: cli.app_name,
+        app_uri: cli.app_uri,
+    };
+    // A kube relay serves an upstream API server, not advertised apps, so it needs no `apps` entry.
+    let cfg = if kube.is_some() {
+        resolve_relay_opts(file, overrides, false)?
+    } else {
+        resolve_relay(file, overrides)?
+    };
 
     // Bootstrap: fetch the cluster CA, then join to obtain the relay certificate.
     let client = Arc::new(Client::new(&cfg.proxy_addr, None, None)?);
@@ -116,6 +147,12 @@ async fn run() -> Result<()> {
     let cert_pem = string_field(&join, "cert_pem")?;
     let key_pem = string_field(&join, "key_pem")?;
     let ca_cert_pem = string_field(&join, "ca_cert_pem")?;
+
+    // Kube relay mode: forward proxied kube connections to the upstream API server with impersonation
+    // instead of advertising apps (Requirement 12; the pathward-proxy-kube path).
+    if let Some(kube) = kube {
+        return run_kube_relay_mode(&kube, &cfg, &cert_pem, &key_pem, &ca_cert_pem).await;
+    }
 
     tracing::info!(node = %cfg.node_name, apps = cfg.apps.len(), "relay joined; opening tunnel");
 
@@ -163,6 +200,94 @@ async fn run() -> Result<()> {
         let _ = h.await;
     }
     Ok(())
+}
+
+/// Resolved kube-relay settings (captured from CLI before the app overrides consume `cli`).
+struct KubeSettings {
+    upstream: String,
+    cluster: String,
+    role: String,
+    role_groups: String,
+}
+
+/// Run the relay as a kube relay: build the impersonating forwarder config and maintain one kube
+/// reverse tunnel per proxy instance until shutdown (Requirement 12).
+async fn run_kube_relay_mode(
+    kube: &KubeSettings,
+    cfg: &ResolvedRelay,
+    cert_pem: &str,
+    key_pem: &str,
+    ca_cert_pem: &str,
+) -> Result<()> {
+    // A relay-local policy: the configured role grants read/list on this cluster. Identity (and thus
+    // the role set) is derived from the user's certificate the proxy forwards, never a header.
+    let kube_role_def = Role {
+        name: kube.role.clone(),
+        allow: vec![Rule {
+            resources: vec![ResourceKind::KubeCluster],
+            actions: vec![Action::Read, Action::List],
+            labels: LabelSelector::default(),
+        }],
+        deny: Vec::new(),
+    };
+    let cfg_kube = Arc::new(KubeRelayConfig {
+        verifier: Arc::new(KubeCertVerifier::from_pem(&[ca_cert_pem.to_string()])?),
+        checker: Arc::new(RoleChecker::new(vec![kube_role_def])),
+        cluster: KubeCluster {
+            name: kube.cluster.clone(),
+            labels: Default::default(),
+        },
+        role_kube_groups: parse_role_kube_groups(&kube.role_groups),
+        upstream_addr: kube.upstream.clone(),
+        // Audit over the remote path ships from the relay; not wired to the auth store yet (the
+        // co-located KubeAccessSvc covers 12.4 audit end-to-end).
+        audit: None,
+    });
+
+    tracing::info!(
+        node = %cfg.node_name,
+        cluster = %kube.cluster,
+        upstream = %kube.upstream,
+        instances = cfg.proxy_addrs.len(),
+        "kube relay joined; opening a tunnel to each proxy instance"
+    );
+
+    let shutdown = CancellationToken::new();
+    spawn_signal_handler(shutdown.clone());
+
+    let mut handles = Vec::with_capacity(cfg.proxy_addrs.len());
+    for addr in cfg.proxy_addrs.clone() {
+        let sni = cfg.proxy_sni.clone();
+        let (cert, key, ca) = (cert_pem.to_string(), key_pem.to_string(), vec![ca_cert_pem.to_string()]);
+        let cfgk = cfg_kube.clone();
+        let sd = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = run_kube_relay(addr.clone(), sni, cert, key, ca, cfgk, sd).await {
+                tracing::warn!(proxy = %addr, "kube relay tunnel ended: {e}");
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
+}
+
+/// Parse a `role=g1,g2;role2=g3` role→groups impersonation map (empty entries ignored).
+fn parse_role_kube_groups(s: &str) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for entry in s.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        if let Some((role, groups)) = entry.split_once('=') {
+            let gs: Vec<String> = groups
+                .split(',')
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(String::from)
+                .collect();
+            map.insert(role.trim().to_string(), gs);
+        }
+    }
+    map
 }
 
 fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {
@@ -222,4 +347,28 @@ fn spawn_heartbeat(
             }
         }
     });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::parse_role_kube_groups;
+
+    #[test]
+    fn parses_multiple_roles_and_groups() {
+        let m = parse_role_kube_groups("kube-user=viewers,devs;admin=system:masters");
+        assert_eq!(m.get("kube-user").unwrap(), &vec!["viewers".to_string(), "devs".to_string()]);
+        assert_eq!(m.get("admin").unwrap(), &vec!["system:masters".to_string()]);
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn empty_and_malformed_entries_are_ignored() {
+        assert!(parse_role_kube_groups("").is_empty());
+        assert!(parse_role_kube_groups(";;").is_empty());
+        // An entry with no '=' is skipped; a trailing ';' and empty group tokens are dropped.
+        let m = parse_role_kube_groups("noequals;kube-user=a,,b;");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("kube-user").unwrap(), &vec!["a".to_string(), "b".to_string()]);
+    }
 }

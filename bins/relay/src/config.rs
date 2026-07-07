@@ -76,6 +76,16 @@ pub fn load_relay_config(path: &str) -> Result<RelayConfig> {
 /// Resolve the effective relay settings: CLI flag > config file > built-in default. A single
 /// `--app-name`/`--app-uri` pair (which must be given together) replaces the file's `apps` list.
 pub fn resolve_relay(file: RelayConfig, ov: RelayOverrides) -> Result<ResolvedRelay> {
+    resolve_relay_opts(file, ov, true)
+}
+
+/// As [`resolve_relay`], but `require_apps` gates the "at least one app" rule: a kube relay serves an
+/// upstream API server rather than advertised apps, so it resolves with an empty app list.
+pub fn resolve_relay_opts(
+    file: RelayConfig,
+    ov: RelayOverrides,
+    require_apps: bool,
+) -> Result<ResolvedRelay> {
     let proxy_addr = ov
         .proxy_addr
         .or(file.proxy_addr)
@@ -104,7 +114,7 @@ pub fn resolve_relay(file: RelayConfig, ov: RelayOverrides) -> Result<ResolvedRe
             ))
         }
     };
-    if apps.is_empty() {
+    if require_apps && apps.is_empty() {
         return Err(Error::bad_parameter(
             "relay: at least one app is required (config `apps` or --app-name + --app-uri)",
         ));

@@ -474,6 +474,26 @@ async fn register_tunnel(
         return Ok(());
     }
 
+    // Kube relay: a tunnel cert carrying the `kube-relay` role registers under `kube/<cn>` so kube
+    // user connections route to a kube-serving relay rather than an arbitrary app relay (Requirement
+    // 12; the pathward-proxy-kube path).
+    if cert.identity.roles.iter().any(|r| r == "kube-relay") {
+        if cn.is_empty() {
+            return Err(Error::access_denied("kube relay certificate has no CN"));
+        }
+        let ps = pw_tunnel::serve_proxy_server(accepted.stream, None).await?;
+        let relay_id = format!("kube/{cn}");
+        tracing::info!(kube_relay = %cn, "kube relay tunnel registered");
+        pool.register(relay_id.clone(), std::sync::Arc::new(ps.handle));
+        let (evict_pool, evict_id) = (pool.clone(), relay_id);
+        tokio::spawn(async move {
+            let _ = ps.closed.await;
+            evict_pool.remove(&evict_id);
+            tracing::info!(relay = %evict_id, "kube relay tunnel closed; evicted");
+        });
+        return Ok(());
+    }
+
     // Pathway in-VM agent (delegated cert routed to a pathway) → key by the pathway; relay otherwise.
     let relay_id = match &cert.route_to_app {
         Some(route) if route.name.starts_with("pathway/") => route.name.clone(),
@@ -575,12 +595,16 @@ async fn route_relay(
             name.clone()
         }
         // Target-aware routing (Requirement 8.1-8.2, 16.2): select a live relay that advertises the
-        // resolved app target (cert-routed or host/SNI), not an arbitrary one. No target (bare
-        // SSH/Kube) falls back to any live relay. A target no relay serves fails with a clear error.
+        // resolved app target (cert-routed or host/SNI), not an arbitrary one. Bare kube routes to a
+        // kube relay (`kube/<cn>`); other bare access (SSH) falls back to any live relay. A target no
+        // relay serves fails with a clear error.
         None => match &app_target {
             Some(app) => pool
                 .relay_for_target(app)
                 .ok_or_else(|| Error::not_found(format!("no relay serves target '{app}'")))?,
+            None if route == pw_mux::Route::ProxyKube => pool
+                .any_kube()
+                .ok_or_else(|| Error::unavailable("no kube relay available"))?,
             None => pool
                 .any()
                 .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,

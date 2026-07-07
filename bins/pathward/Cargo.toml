@@ -14,7 +14,11 @@ pw-errs = { path = "../../crates/errs" }
 pw-ca = { path = "../../crates/ca" }
 pw-identity = { path = "../../crates/identity" }
 pw-authclient = { path = "../../crates/authclient" }
+pw-tls = { path = "../../crates/tls" }
+pw-mux = { path = "../../crates/mux" }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
 http = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = { workspace = true }

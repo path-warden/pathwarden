@@ -16,10 +16,12 @@
 #![forbid(unsafe_code)]
 
 pub mod forward;
+pub mod relay;
 pub mod verify;
 
 use pw_errs::Result;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Compute the de-duplicated union of Kubernetes groups for a caller's roles.
@@ -69,8 +71,9 @@ pub fn authorize_kube(
 /// Serve one kube API connection end-to-end: derive identity from the presented client certificate
 /// (`cert_der`, verified against the cluster CA), enforce the RBAC kube-access check for `cluster`,
 /// and — on success — forward `downstream` to the upstream API server at `upstream_addr`, injecting
-/// the caller's impersonation headers on every request. This is the scaffold's composition entry
-/// (Requirement 12.1-12.2); a denied request returns before any bytes reach the upstream.
+/// the caller's impersonation headers on every request (Requirement 12.1-12.2). When `audit` is set,
+/// exec/port-forward requests emit `kube.exec`/`kube.exec.end`/`kube.portforward` events carrying the
+/// caller identity (Requirement 12.4). A denied request returns before any bytes reach the upstream.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_kube<D>(
     downstream: D,
@@ -80,13 +83,19 @@ pub async fn serve_kube<D>(
     cluster: &pw_rbac::KubeCluster,
     role_kube_groups: &BTreeMap<String, Vec<String>>,
     upstream_addr: &str,
+    audit: Option<Arc<dyn pw_audit::Log>>,
 ) -> Result<()>
 where
     D: AsyncRead + AsyncWrite + Unpin,
 {
     let id = verifier.verify(cert_der)?;
     let headers = authorize_kube(checker, &id, cluster, role_kube_groups)?;
-    forward::serve_kube_http(downstream, upstream_addr, &headers).await
+    let ctx = audit.map(|log| forward::KubeAuditCtx {
+        log,
+        user: id.username.clone(),
+        cluster: cluster.name.clone(),
+    });
+    forward::serve_kube_http(downstream, upstream_addr, &headers, ctx.as_ref()).await
 }
 
 #[cfg(test)]

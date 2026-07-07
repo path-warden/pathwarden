@@ -17,6 +17,9 @@ DEBUG=127.0.0.1:38434
 SSH_ACCESS=127.0.0.1:33022
 KUBE_ACCESS=127.0.0.1:33026
 KUBE_UPSTREAM=127.0.0.1:34567
+# The remote kube relay path (pathward-proxy-kube): its own upstream + local client-proxy port.
+KUBE_RELAY_UPSTREAM=127.0.0.1:34568
+LOCAL_KUBE=127.0.0.1:38460
 TOKEN=e2e-token
 WORK="$(mktemp -d)"
 export HOME="$WORK/home"
@@ -183,6 +186,57 @@ kccert=$(grep -c 'client-certificate-data:' "$kubeconfig_path")
 check "$kccert" "1" "the kubeconfig embeds a client certificate"
 kckey=$(grep -c 'client-key-data:' "$kubeconfig_path")
 check "$kckey" "1" "the kubeconfig embeds the client key"
+
+echo "== kube exec/portforward audit events (Requirement 12.4) =="
+# A request to the pod exec subresource path is classified + audited (kube.exec / kube.exec.end),
+# independent of the streaming upgrade protocol. Drive one via the kube listener with the user cert.
+curl -sk --http1.1 --cert "$CLIENT_CERT" --key "$CLIENT_KEY" \
+    "https://127.0.0.1:${KUBE_ACCESS##*:}/api/v1/namespaces/prod/pods/web-0/exec?command=sh" \
+    >/dev/null 2>&1
+sleep 0.5
+kexec=$($CTLADM audit --kind kube.exec 2>/dev/null | grep -c 'kube.exec')
+check "$kexec" "1" "a kube exec request emits a kube.exec audit event"
+kend=$($CTLADM audit --kind kube.exec.end 2>/dev/null | grep -c 'kube.exec.end')
+check "$kend" "1" "the kube exec session emits a kube.exec.end audit event"
+
+echo "== kube remote relay path: user -> proxy (pathward-proxy-kube) -> reverse tunnel -> relay (Requirement 12) =="
+# A dedicated kube relay dials the proxy over the reverse tunnel and forwards kube requests to its own
+# upstream API server with impersonation. The user reaches it through the SINGLE proxy port via a local
+# kube proxy (kubectl cannot speak the custom ALPN), proving the remote path end to end.
+python3 "$WORK/kube_upstream.py" "${KUBE_RELAY_UPSTREAM##*:}" "$WORK/kube-relay-upstream.log" &
+pids+=($!)
+for _ in $(seq 1 40); do (exec 3<>"/dev/tcp/127.0.0.1/${KUBE_RELAY_UPSTREAM##*:}") 2>/dev/null && break; sleep 0.25; done
+
+# Mint a single-use join token that grants ONLY the `kube-relay` role (so the app relay above is not
+# misrouted as a kube relay), then start the relay in kube mode against its upstream.
+relprov=$($CTLADM relay create --node-name kube-relay-e2e --role kube-relay \
+    --app dummy=tcp://127.0.0.1:1 --ttl-secs 3600 2>/dev/null)
+kube_relay_token=$(printf '%s' "$relprov" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' 2>/dev/null)
+check "$([ -n "$kube_relay_token" ] && echo yes)" "yes" "admin mints a kube-relay join token"
+./target/debug/relay --proxy-addr "localhost:${PROXY##*:}" --proxy-sni localhost \
+    --node-name kube-relay-e2e --token "$kube_relay_token" \
+    --kube-upstream "$KUBE_RELAY_UPSTREAM" --kube-cluster kube-1 --kube-role kube-user \
+    --kube-role-groups "kube-user=developers,viewers" >"$WORK/kube-relay.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 1 40); do grep -q 'kube relay tunnel registered' "$WORK/server.log" && break; sleep 0.25; done
+krelreg=$(grep -c 'kube relay tunnel registered' "$WORK/server.log")
+check "$krelreg" "1" "the kube relay registers in the proxy RelayPool"
+
+# Start the local kube proxy (uses the logged-in user's certificate as the tunnel client cert).
+./target/debug/pathward --proxy-addr "localhost:${PROXY##*:}" kube --proxy \
+    --listen "$LOCAL_KUBE" --proxy-sni localhost >"$WORK/local-kube.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 1 40); do grep -q 'kube proxy listening' "$WORK/local-kube.log" && break; sleep 0.25; done
+lkc=$(grep -c 'kube proxy listening' "$WORK/local-kube.log")
+check "$lkc" "1" "the local kube proxy starts and writes a kubeconfig"
+
+# Drive a request through the local proxy → single proxy port → tunnel → relay → upstream.
+rkout=$(curl -s "http://${LOCAL_KUBE}/api" 2>/dev/null)
+check "$rkout" "ok" "a kube request traverses the remote relay path to the upstream API server"
+rimp=$(grep -c 'Impersonate-User: laptop' "$WORK/kube-relay-upstream.log")
+check "$rimp" "1" "the remote relay injects Impersonate-User from the forwarded certificate"
+rgrp=$(grep -c 'Impersonate-Group: developers' "$WORK/kube-relay-upstream.log")
+check "$rgrp" "1" "the remote relay injects the mapped Impersonate-Group headers"
 
 echo "== pathways: create + list + get + delete (mock backend) =="
 PW="./target/debug/pathward --proxy-addr $PROXYH"

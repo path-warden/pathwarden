@@ -13,6 +13,8 @@ path = "src/main.rs"
 pw-errs = { path = "../../crates/errs" }
 pw-authclient = { path = "../../crates/authclient" }
 pw-app = { path = "../../services/app" }
+pw-kube = { path = "../../services/kube" }
+pw-rbac = { path = "../../crates/rbac" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }

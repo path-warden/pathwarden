@@ -13,6 +13,7 @@ use pw_authclient::Client;
 use pw_errs::{Error, Result};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "pathward", about = "pathwarden end-user CLI")]
@@ -51,8 +52,20 @@ enum Command {
         #[arg(value_name = "USER@NODE")]
         target: String,
     },
-    /// Obtain a short-lived TLS client certificate for Kubernetes access.
-    Kube,
+    /// Kubernetes access. By default, fetch a kubeconfig embedding a short-lived client certificate
+    /// (for the co-located kube listener). With `--proxy`, instead run a local proxy that tunnels
+    /// `kubectl` through the single proxy port (`pathward-proxy-kube`) to a remote kube relay.
+    Kube {
+        /// Run a local kube proxy (single-port `pathward-proxy-kube` path to a remote relay).
+        #[arg(long, default_value_t = false)]
+        proxy: bool,
+        /// Local address the kube proxy listens on (with `--proxy`).
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        listen: String,
+        /// SNI to present to the proxy for the tunnel (must match its server cert; with `--proxy`).
+        #[arg(long, default_value = "localhost")]
+        proxy_sni: String,
+    },
     /// Obtain a certificate to access a resource in a trusted leaf cluster (cross-cluster).
     Cluster {
         /// Target leaf cluster name.
@@ -198,7 +211,12 @@ async fn run() -> Result<String> {
                 cert_path.display()
             ))
         }
-        Command::Kube => {
+        Command::Kube { proxy, listen, proxy_sni } => {
+            if proxy {
+                // Local proxy path: tunnel kubectl through pathward-proxy-kube to a remote relay.
+                return run_kube_local_proxy(&cli.proxy_addr, &proxy_sni, &listen, &keys_dir, &cli.cluster)
+                    .await;
+            }
             let client = user_client(&cli.proxy_addr, &keys_dir)?;
             let body = authed_json(
                 &client,
@@ -417,4 +435,102 @@ fn write_file(path: &std::path::Path, content: &str, _mode: u32) -> Result<()> {
             .map_err(|e| Error::internal(format!("chmod {}: {e}", path.display())))?;
     }
     Ok(())
+}
+
+/// A minimal kubeconfig pointing kubectl at the local proxy over cleartext HTTP; identity is carried
+/// by the local proxy's mTLS certificate to the pathward proxy, not by kubectl.
+fn render_local_kubeconfig(cluster: &str, listen: &str) -> String {
+    format!(
+        "apiVersion: v1\n\
+         kind: Config\n\
+         clusters:\n\
+         - name: {cluster}\n\
+         \x20 cluster:\n\
+         \x20   server: http://{listen}\n\
+         contexts:\n\
+         - name: {cluster}\n\
+         \x20 context:\n\
+         \x20   cluster: {cluster}\n\
+         \x20   user: {cluster}\n\
+         current-context: {cluster}\n\
+         users:\n\
+         - name: {cluster}\n\
+         \x20 user: {{}}\n"
+    )
+}
+
+/// Run a local kube proxy: listen on `listen`, and for each inbound kubectl connection open a
+/// `pathward-proxy-kube` mTLS connection to the proxy (presenting the user's certificate) and bridge
+/// the streams. The proxy routes the tunnel to a remote kube relay, which impersonates the caller
+/// against the upstream API server (Requirement 12). Writes a kubeconfig pointing at `listen` and then
+/// serves until the process is stopped.
+async fn run_kube_local_proxy(
+    proxy_addr: &str,
+    proxy_sni: &str,
+    listen: &str,
+    keys_dir: &std::path::Path,
+    cluster: &str,
+) -> Result<String> {
+    use rustls::pki_types::ServerName;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
+
+    let read = |name: &str| {
+        std::fs::read_to_string(keys_dir.join(name))
+            .map_err(|e| Error::not_found(format!("read {name} (run `login` first): {e}")))
+    };
+    let cert = read("tls-cert.pem")?;
+    let key = read("tls-key.pem")?;
+    let ca = read("tls-ca-cert.pem")?;
+
+    let client_cfg =
+        pw_tls::client_config(&[ca], Some((&cert, &key)), &[pw_mux::ALPN_PROXY_KUBE])?;
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let server_name = ServerName::try_from(proxy_sni.to_string())
+        .map_err(|e| Error::bad_parameter(format!("proxy sni {proxy_sni}: {e}")))?;
+
+    std::fs::create_dir_all(keys_dir)
+        .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
+    let kc_path = keys_dir.join("kubeconfig");
+    write_file(&kc_path, &render_local_kubeconfig(cluster, listen), 0o600)?;
+
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(|e| Error::unavailable(format!("bind {listen}: {e}")))?;
+    println!(
+        "kube proxy listening on {listen}; kubeconfig at {p}\n  use it with:  export KUBECONFIG={p}",
+        p = kc_path.display()
+    );
+
+    loop {
+        let (mut inbound, _) = listener
+            .accept()
+            .await
+            .map_err(|e| Error::unavailable(format!("accept: {e}")))?;
+        let connector = connector.clone();
+        let name = server_name.clone();
+        let proxy_addr = proxy_addr.to_string();
+        tokio::spawn(async move {
+            let tcp = match TcpStream::connect(&proxy_addr).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing_err(format!("dial proxy {proxy_addr}: {e}"));
+                    return;
+                }
+            };
+            let mut tls = match connector.connect(name, tcp).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing_err(format!("tunnel tls: {e}"));
+                    return;
+                }
+            };
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut tls).await;
+        });
+    }
+}
+
+/// Print a proxy-side error to stderr (the CLI has no tracing subscriber).
+fn tracing_err(msg: String) {
+    eprintln!("kube proxy: {msg}");
 }

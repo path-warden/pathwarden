@@ -204,6 +204,9 @@ pub enum RelayKind {
     Pathway,
     /// A trusted-cluster (leaf) reverse tunnel, keyed `leaf/<cluster>` (specs/trusted-clusters).
     Leaf,
+    /// A Kubernetes relay reverse tunnel, keyed `kube/<cn>` — kube connections route to one of these
+    /// (Requirement 12; the `pathward-proxy-kube` single-port path).
+    Kube,
 }
 
 impl RelayKind {
@@ -213,6 +216,8 @@ impl RelayKind {
             RelayKind::Pathway
         } else if relay_id.starts_with("leaf/") {
             RelayKind::Leaf
+        } else if relay_id.starts_with("kube/") {
+            RelayKind::Kube
         } else {
             RelayKind::ClusterNode
         }
@@ -292,6 +297,15 @@ impl RelayPool {
     /// app name to the relay advertising it).
     pub fn any(&self) -> Option<String> {
         self.relays.iter().next().map(|e| e.key().clone())
+    }
+
+    /// The id of a live kube relay (registered `kube/<cn>`), if any. Kube connections route to a
+    /// kube-serving relay rather than an arbitrary one (Requirement 12).
+    pub fn any_kube(&self) -> Option<String> {
+        self.relays
+            .iter()
+            .map(|e| e.key().clone())
+            .find(|id| RelayKind::of(id) == RelayKind::Kube)
     }
 
     /// The id of a live relay advertising `target` (an app/resource name), if any — the basis for

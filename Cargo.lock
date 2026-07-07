@@ -1845,8 +1845,12 @@ dependencies = [
  "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-mux",
+ "pw-tls",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2437,12 +2441,19 @@ dependencies = [
 name = "pw-kube"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "pw-audit",
  "pw-ca",
  "pw-errs",
  "pw-identity",
  "pw-rbac",
+ "pw-tls",
+ "pw-tunnel",
+ "rustls",
  "rustls-pemfile",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
  "x509-parser",
 ]
@@ -2676,6 +2687,8 @@ dependencies = [
  "pw-app",
  "pw-authclient",
  "pw-errs",
+ "pw-kube",
+ "pw-rbac",
  "serde",
  "serde_json",
  "serde_yaml",

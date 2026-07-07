@@ -7,11 +7,87 @@
 //! connection) keeps keep-alive requests authenticated. This is a focused HTTP/1.1 implementation
 //! (Content-Length framed bodies), mirroring the application relay's `http_proxy`.
 
+use pw_audit::{events, AuditEvent, Log};
 use pw_errs::{Error, Result};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// A `kubectl` subresource operation recognized on the request path, for auditing (Requirement 12.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KubeOpKind {
+    Exec,
+    PortForward,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KubeOp {
+    kind: KubeOpKind,
+    namespace: String,
+    pod: String,
+}
+
+/// Audit context for the kube forwarder: the shared log plus the caller/cluster identity, so
+/// exec/port-forward events carry who did what and where (Requirement 12.4).
+pub struct KubeAuditCtx {
+    pub log: Arc<dyn Log>,
+    pub user: String,
+    pub cluster: String,
+}
+
+impl KubeAuditCtx {
+    fn event(&self, kind: &str, op: &KubeOp) -> AuditEvent {
+        AuditEvent::new(kind)
+            .with("user", &self.user)
+            .with("cluster", &self.cluster)
+            .with("namespace", &op.namespace)
+            .with("pod", &op.pod)
+    }
+    async fn emit_start(&self, op: &KubeOp) {
+        let kind = match op.kind {
+            KubeOpKind::Exec => events::KUBE_EXEC,
+            KubeOpKind::PortForward => events::KUBE_PORTFORWARD,
+        };
+        let _ = self.log.emit(self.event(kind, op)).await;
+    }
+    async fn emit_end(&self, op: &KubeOp) {
+        let _ = self.log.emit(self.event(events::KUBE_EXEC_END, op)).await;
+    }
+}
+
+/// Extract the request-target path from an HTTP request head (`METHOD PATH HTTP/x` on the first line).
+fn request_path(head: &[u8]) -> String {
+    let text = String::from_utf8_lossy(head);
+    text.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Classify a request path as a `kubectl` exec / port-forward subresource, extracting the namespace
+/// and pod: `/api/v1/namespaces/<ns>/pods/<pod>/{exec,portforward}` (query string ignored). `None` for
+/// any other request (which is forwarded without an audit event).
+fn classify_kube_request(path: &str) -> Option<KubeOp> {
+    let path = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let ns_i = segs.iter().position(|s| *s == "namespaces")?;
+    let pods_i = segs.iter().position(|s| *s == "pods")?;
+    let namespace = segs.get(ns_i + 1)?.to_string();
+    let pod = segs.get(pods_i + 1)?.to_string();
+    let kind = match *segs.get(pods_i + 2)? {
+        "exec" => KubeOpKind::Exec,
+        "portforward" => KubeOpKind::PortForward,
+        _ => return None,
+    };
+    Some(KubeOp {
+        kind,
+        namespace,
+        pod,
+    })
+}
 /// Header-name prefix the service owns; any inbound header starting with it is stripped before the
 /// trusted impersonation headers are injected (covers `Impersonate-User/Group/Uid/Extra-*`).
 const IMPERSONATE_PREFIX: &str = "impersonate-";
@@ -98,6 +174,7 @@ async fn proxy_once<D>(
     downstream: &mut D,
     upstream_addr: &str,
     headers: &[(String, String)],
+    audit: Option<&KubeAuditCtx>,
 ) -> Result<bool>
 where
     D: AsyncRead + AsyncWrite + Unpin,
@@ -105,6 +182,12 @@ where
     let Some((head, body)) = read_message(downstream).await? else {
         return Ok(false);
     };
+    // Audit exec/port-forward by request path (Requirement 12.4). Classification is on the path, so it
+    // works regardless of the upgrade protocol the streaming body would use.
+    let op = classify_kube_request(&request_path(&head));
+    if let (Some(ctx), Some(op)) = (audit, &op) {
+        ctx.emit_start(op).await;
+    }
     let stripped = strip_impersonation(&head);
     let new_head = inject_headers(&stripped, headers);
 
@@ -135,6 +218,12 @@ where
         .flush()
         .await
         .map_err(|e| Error::unavailable(format!("flush: {e}")))?;
+    // The exec request/response cycle completed — pair the start event with an end (Requirement 12.4).
+    if let (Some(ctx), Some(op)) = (audit, &op) {
+        if op.kind == KubeOpKind::Exec {
+            ctx.emit_end(op).await;
+        }
+    }
     Ok(true)
 }
 
@@ -145,12 +234,13 @@ pub async fn serve_kube_http<D>(
     mut downstream: D,
     upstream_addr: &str,
     headers: &[(String, String)],
+    audit: Option<&KubeAuditCtx>,
 ) -> Result<()>
 where
     D: AsyncRead + AsyncWrite + Unpin,
 {
     loop {
-        match proxy_once(&mut downstream, upstream_addr, headers).await {
+        match proxy_once(&mut downstream, upstream_addr, headers, audit).await {
             Ok(true) => continue,
             Ok(false) => return Ok(()),
             Err(e) => return Err(e),
@@ -201,7 +291,7 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers()).await;
+            let _ = serve_kube_http(server_side, &up, &headers(), None).await;
         });
 
         let mut client = client_side;
@@ -228,7 +318,7 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers()).await;
+            let _ = serve_kube_http(server_side, &up, &headers(), None).await;
         });
 
         let mut client = client_side;
@@ -260,5 +350,99 @@ mod tests {
         assert!(out.contains("Host: x"));
         assert!(out.contains("Accept: */*"));
         assert!(!out.contains("Impersonate-User"));
+    }
+
+    #[test]
+    fn classifies_exec_and_portforward_paths() {
+        let exec = classify_kube_request(
+            "/api/v1/namespaces/prod/pods/web-0/exec?command=sh&stdin=true",
+        )
+        .unwrap();
+        assert_eq!(exec.kind, KubeOpKind::Exec);
+        assert_eq!(exec.namespace, "prod");
+        assert_eq!(exec.pod, "web-0");
+
+        let pf = classify_kube_request("/api/v1/namespaces/kube-system/pods/dns-1/portforward")
+            .unwrap();
+        assert_eq!(pf.kind, KubeOpKind::PortForward);
+        assert_eq!(pf.namespace, "kube-system");
+        assert_eq!(pf.pod, "dns-1");
+    }
+
+    #[test]
+    fn ignores_non_subresource_paths() {
+        // Ordinary API calls (list/get) produce no audit op.
+        assert!(classify_kube_request("/api/v1/namespaces/prod/pods").is_none());
+        assert!(classify_kube_request("/api/v1/namespaces/prod/pods/web-0/log").is_none());
+        assert!(classify_kube_request("/healthz").is_none());
+    }
+
+    #[test]
+    fn request_path_extracts_target() {
+        assert_eq!(request_path(b"POST /api/v1/x HTTP/1.1\r\nHost: k\r\n\r\n"), "/api/v1/x");
+        assert_eq!(request_path(b"garbage"), "");
+    }
+
+    #[tokio::test]
+    async fn exec_request_emits_start_and_end_audit_events() {
+        // Requirement 12.4: a forwarded exec emits kube.exec then kube.exec.end, carrying identity.
+        let upstream = header_echo_upstream().await;
+        let log = Arc::new(pw_audit::BufferLog::new(16));
+        let ctx = KubeAuditCtx {
+            log: log.clone(),
+            user: "alice".into(),
+            cluster: "kube-1".into(),
+        };
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        let up = upstream.clone();
+        let proxy = tokio::spawn(async move {
+            let _ = serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await;
+        });
+
+        let mut client = client_side;
+        client
+            .write_all(
+                b"POST /api/v1/namespaces/prod/pods/web-0/exec?command=sh HTTP/1.1\r\n\
+                  Host: kube\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let _ = read_message(&mut client).await.unwrap();
+        drop(client);
+        let _ = proxy.await;
+
+        let start = log.search(Some("kube.exec".into()), 0).await.unwrap();
+        assert_eq!(start.len(), 1, "one kube.exec start event");
+        assert_eq!(start[0].fields.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(start[0].fields.get("pod").map(String::as_str), Some("web-0"));
+        assert_eq!(start[0].fields.get("namespace").map(String::as_str), Some("prod"));
+        let end = log.search(Some("kube.exec.end".into()), 0).await.unwrap();
+        assert_eq!(end.len(), 1, "one kube.exec.end event");
+    }
+
+    #[tokio::test]
+    async fn ordinary_request_emits_no_audit_event() {
+        let upstream = header_echo_upstream().await;
+        let log = Arc::new(pw_audit::BufferLog::new(16));
+        let ctx = KubeAuditCtx {
+            log: log.clone(),
+            user: "alice".into(),
+            cluster: "kube-1".into(),
+        };
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        let up = upstream.clone();
+        let proxy = tokio::spawn(async move {
+            let _ = serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await;
+        });
+        let mut client = client_side;
+        client
+            .write_all(b"GET /api/v1/namespaces/prod/pods HTTP/1.1\r\nHost: k\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = read_message(&mut client).await.unwrap();
+        drop(client);
+        let _ = proxy.await;
+
+        assert!(log.search(None, 0).await.unwrap().is_empty(), "no audit events for a plain list");
     }
 }
