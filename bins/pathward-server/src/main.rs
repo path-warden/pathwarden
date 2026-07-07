@@ -16,7 +16,7 @@ use pw_ca::{CertAuthority, Encryptor};
 use pw_debug::DebugState;
 use pw_errs::{Error, Result};
 use pw_ca::{Issuer, TlsCertReq};
-use pw_inventory::BackendRegistry;
+use pw_inventory::{BackendRegistry, Registry};
 use pw_join::{AllowedToken, RateLimiter, TokenValidator};
 use pw_locks::BackendLockStore;
 use pw_pathways_remote::HostRegistry;
@@ -178,6 +178,22 @@ fn pathway_user_role() -> pw_rbac::Role {
                 m.insert("owner".into(), "{{internal.username}}".into());
                 m
             }),
+        }],
+        deny: Vec::new(),
+    }
+}
+
+/// The default cluster-wide `kube-user` role, seeded as an immutable config role so a fresh cluster
+/// with the kube access service enabled has a role that actually grants Kubernetes access (mirrors
+/// [`pathway_user_role`]). The kube access check is a `Read` on the `KubeCluster`; `List` is granted
+/// too so the resource can also be enumerated.
+fn kube_user_role() -> pw_rbac::Role {
+    pw_rbac::Role {
+        name: "kube-user".into(),
+        allow: vec![pw_rbac::Rule {
+            resources: vec![pw_rbac::ResourceKind::KubeCluster],
+            actions: vec![pw_rbac::Action::Read, pw_rbac::Action::List],
+            labels: pw_rbac::LabelSelector::default(),
         }],
         deny: Vec::new(),
     }
@@ -531,44 +547,50 @@ async fn run() -> Result<()> {
     // service once its listener is wired (pathwarden-rust-port task 11.4); it is constructed and its
     // crash-recovery pass run here so recording is validated and recovered at startup regardless.
     let recording_cfg = config_root.recording.clone().unwrap_or_default();
-    let retention_period = if recording_cfg.enabled {
-        match pw_recording::recover_interrupted(&backend).await {
-            Ok(n) if n > 0 => {
-                tracing::warn!("recovered {n} interrupted recording(s) from a prior run")
+    let (session_recorder, retention_period): (Option<Arc<dyn pw_session::Recorder>>, Option<Duration>) =
+        if recording_cfg.enabled {
+            match pw_recording::recover_interrupted(&backend).await {
+                Ok(n) if n > 0 => {
+                    tracing::warn!("recovered {n} interrupted recording(s) from a prior run")
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("recording recovery failed: {e}"),
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("recording recovery failed: {e}"),
-        }
-        let policy = match recording_cfg.failure_policy {
-            pw_config::FailurePolicy::BestEffort => pw_recording::FailurePolicy::BestEffort,
-            pw_config::FailurePolicy::Strict => pw_recording::FailurePolicy::Strict,
+            let policy = match recording_cfg.failure_policy {
+                pw_config::FailurePolicy::BestEffort => pw_recording::FailurePolicy::BestEffort,
+                pw_config::FailurePolicy::Strict => pw_recording::FailurePolicy::Strict,
+            };
+            let backend_rec = pw_recording::BackendRecorder::new(
+                backend.clone(),
+                audit.clone(),
+                recording_cfg.max_recording_bytes,
+            );
+            let recorder: Arc<dyn pw_session::Recorder> = Arc::new(pw_recording::PolicyRecorder::new(
+                Arc::new(backend_rec),
+                audit.clone(),
+                policy,
+            ));
+            tracing::info!(
+                "session recording enabled (policy {:?})",
+                recording_cfg.failure_policy
+            );
+            (Some(recorder), recording_cfg.retention_duration()?)
+        } else {
+            (None, None)
         };
-        let backend_rec = pw_recording::BackendRecorder::new(
-            backend.clone(),
-            audit.clone(),
-            recording_cfg.max_recording_bytes,
-        );
-        let recorder: Arc<dyn pw_session::Recorder> = Arc::new(pw_recording::PolicyRecorder::new(
-            Arc::new(backend_rec),
-            audit.clone(),
-            policy,
-        ));
-        // Held for the SSH access service (task 11.4); underscore-bound until that listener consumes it.
-        let _session_recorder = recorder;
-        tracing::info!(
-            "session recording enabled (policy {:?})",
-            recording_cfg.failure_policy
-        );
-        recording_cfg.retention_duration()?
-    } else {
-        None
-    };
+    // Terminator for the Pathway reverse recording channel: decodes agent frames into the shared
+    // durable recorder (specs/session-recording §3.4). Wired into the proxy `Enforcement` below.
+    let recording_terminator: Option<Arc<dyn pw_tunnel::ChannelHandler>> = session_recorder
+        .as_ref()
+        .map(|r| Arc::new(RecordingTerminator { recorder: r.clone() }) as Arc<dyn pw_tunnel::ChannelHandler>);
 
     // One role store backs both the orchestrator's authorization and the admin console, so role
     // edits made through the console take effect on Pathway decisions without a restart
     // (Requirement 8.4). Built-in + the `pathway-user` config role are immutable; the console manages
     // additional editable roles. Its `DynamicChecker` is the cluster's authoritative checker.
-    let role_store = pw_rbac::BackendRoleStore::new(backend.clone(), vec![pathway_user_role()]).await?;
+    let role_store =
+        pw_rbac::BackendRoleStore::new(backend.clone(), vec![pathway_user_role(), kube_user_role()])
+            .await?;
 
     // Trusted-cluster (federation) trust store + single-use join tokens, shared with the auth
     // handlers (and, later, the leaf tunnel dialer and the dynamic tunnel verifier).
@@ -593,6 +615,19 @@ async fn run() -> Result<()> {
     // as the orchestrator's injected proxy_addr and the config's proxy.public_addr.
     let proxy_public_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
     let proxy_sni = settings.proxy_hostname.clone();
+
+    // The public address a kubectl client reaches the kube access listener at, for kubeconfigs issued
+    // by `POST /kube/v1/kubeconfig` (Requirement 12.3). `Some` only when the kube access service will
+    // actually run (both listen + upstream set), so a kubeconfig never points at a dead port.
+    let kube_public_addr = {
+        let listen = env_or("PATHWARD_KUBEACCESS_LISTEN", "");
+        let upstream = env_or("PATHWARD_KUBEACCESS_UPSTREAM", "");
+        if listen.is_empty() || upstream.is_empty() {
+            None
+        } else {
+            Some(format!("{}:{}", settings.proxy_hostname, port_of(&listen)))
+        }
+    };
 
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
@@ -623,6 +658,7 @@ async fn run() -> Result<()> {
         persistent_ca,
         proxy_public_addr: proxy_public_addr.clone(),
         proxy_sni: proxy_sni.clone(),
+        kube_public_addr,
     });
 
     // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
@@ -689,7 +725,7 @@ async fn run() -> Result<()> {
         // Inspect/stage against the real effective config (Requirement 12), merging any previously
         // staged pending-restart patches over it.
         let config_handle = Arc::new(
-            pw_config::ConfigHandle::restore(config_root, backend.clone()).await?,
+            pw_config::ConfigHandle::restore(config_root.clone(), backend.clone()).await?,
         );
         let admin_state = Arc::new(pw_webadmin::AdminState {
             sessions: web_sessions.clone(),
@@ -757,6 +793,7 @@ async fn run() -> Result<()> {
         auth_addr: dial_addr(&settings.auth_listen),
         web,
         enforcement: pw_proxy::Enforcement {
+            recording_terminator,
             resolver: Some(Arc::new(RelayDefResolver {
                 backend: backend.clone(),
             })),
@@ -771,6 +808,78 @@ async fn run() -> Result<()> {
         state: debug_state,
         listen: settings.debug_listen.clone(),
     }));
+
+    // SSH access service on the configured listen addr (opt-in via PATHWARD_SSHACCESS_LISTEN, e.g.
+    // "0.0.0.0:3022"). Serves cert-authenticated SSH to the local host with recording + live lock
+    // kill (pathwarden-rust-port task 11.4), a CA-provisioned auto-renewed host certificate (task
+    // 11.1), and inventory registration of the node. Off by default so existing deployments are
+    // unchanged.
+    let ssh_access_listen = env_or("PATHWARD_SSHACCESS_LISTEN", "");
+    if !ssh_access_listen.is_empty() {
+        let ssh_ca_pems = ca.ca_certs(pw_ca::CaType::Ssh).await?;
+        let ssh_recorder: Arc<dyn pw_session::Recorder> = session_recorder
+            .clone()
+            .unwrap_or_else(|| Arc::new(pw_session::NoopRecorder));
+        let node_name = env_or("PATHWARD_SSHACCESS_NODE", &settings.proxy_hostname);
+        let host_issuer: Arc<dyn pw_ssh::host::HostCertIssuer> =
+            Arc::new(CaHostIssuer { ca: ca.clone() });
+        let registry: Arc<dyn Registry> = Arc::new(BackendRegistry::new(backend.clone()));
+        tracing::info!("SSH access service enabled on {ssh_access_listen} (node {node_name})");
+        supervisor.register(Box::new(SshAccessSvc {
+            listen: ssh_access_listen,
+            ssh_ca_pems,
+            recorder: ssh_recorder,
+            locks: locks.clone(),
+            node_name,
+            host_issuer,
+            host_dir: ssh_host_dir(&config_root),
+            registry,
+        }));
+    }
+
+    // Kubernetes access service: a terminating mTLS listener (opt-in via PATHWARD_KUBEACCESS_LISTEN,
+    // e.g. "0.0.0.0:3026"). Verifies the client certificate against the cluster CA, derives identity
+    // from it, enforces the RBAC kube check, and forwards to the upstream API server
+    // (PATHWARD_KUBEACCESS_UPSTREAM) with impersonation headers (Requirement 12). Off by default.
+    // NOTE: the prefix is `KUBEACCESS` not `KUBE` on purpose — `PATHWARD_KUBE_*` would be routed into
+    // the `kube` config section by the env-override path (which denies unknown fields), breaking the
+    // whole config parse (the same collision the SSH access service avoids with `SSHACCESS`).
+    let kube_listen = env_or("PATHWARD_KUBEACCESS_LISTEN", "");
+    if !kube_listen.is_empty() {
+        let kube_upstream = env_or("PATHWARD_KUBEACCESS_UPSTREAM", "");
+        if kube_upstream.is_empty() {
+            tracing::warn!(
+                "PATHWARD_KUBEACCESS_LISTEN is set but PATHWARD_KUBEACCESS_UPSTREAM is empty; kube access disabled"
+            );
+        } else {
+            let server_cfg = pw_tls::server_config(
+                &proxy_cert.cert_pem,
+                &proxy_cert.key_pem,
+                &ca_pems,
+                &[b"http/1.1"],
+            )?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+            let verifier = Arc::new(pw_kube::verify::KubeCertVerifier::from_pem(&ca_pems)?);
+            let cluster_name = env_or("PATHWARD_KUBEACCESS_CLUSTER", &settings.cluster);
+            let role_kube_groups =
+                parse_role_kube_groups(&env_or("PATHWARD_KUBEACCESS_ROLE_GROUPS", ""));
+            let checker: Arc<dyn pw_rbac::Checker> = role_store.checker();
+            let registry: Arc<dyn Registry> = Arc::new(BackendRegistry::new(backend.clone()));
+            tracing::info!(
+                "kube access service enabled on {kube_listen} (cluster {cluster_name}, upstream {kube_upstream})"
+            );
+            supervisor.register(Box::new(KubeAccessSvc {
+                listen: kube_listen,
+                acceptor,
+                verifier,
+                checker,
+                cluster_name,
+                role_kube_groups,
+                upstream_addr: kube_upstream,
+                registry,
+            }));
+        }
+    }
 
     let shutdown = CancellationToken::new();
     spawn_signal_handler(shutdown.clone());
@@ -991,6 +1100,19 @@ fn dial_addr(listen: &str) -> String {
     listen.to_string()
 }
 
+/// A [`pw_tunnel::ChannelHandler`] terminating the Pathway reverse recording channel: it decodes the
+/// agent's recording frames into calls on the shared durable recorder (specs/session-recording §3.4).
+struct RecordingTerminator {
+    recorder: Arc<dyn pw_session::Recorder>,
+}
+
+#[async_trait]
+impl pw_tunnel::ChannelHandler for RecordingTerminator {
+    async fn handle(&self, stream: Box<dyn pw_tunnel::RwStream>) -> Result<()> {
+        pw_recording::replay_frames(stream, self.recorder.clone()).await
+    }
+}
+
 /// Periodically sweep recordings past their retention period (REQ-033, REQ-036). Cadence is the
 /// retention period capped to [60s, 1h]; on the Postgres backend the sweep's CAS claim keeps
 /// concurrent instances from double-deleting.
@@ -1152,6 +1274,324 @@ impl Service for ProxySvc {
     }
 }
 
+/// Adapts the in-process cluster CA to [`pw_ssh::host::HostCertIssuer`], so the SSH access service
+/// provisions its host key + certificate from `issue_ssh_host` without the SSH crate depending on the
+/// full CA crate (pathwarden-rust-port task 11.1).
+struct CaHostIssuer {
+    ca: Arc<CertAuthority>,
+}
+
+#[async_trait]
+impl pw_ssh::host::HostCertIssuer for CaHostIssuer {
+    async fn issue_host(
+        &self,
+        node_name: &str,
+        principals: &[String],
+        ttl: Duration,
+    ) -> Result<(String, String)> {
+        let pair = self
+            .ca
+            .issue_ssh_host(pw_ca::SshHostReq {
+                node_name: node_name.to_string(),
+                principals: principals.to_vec(),
+                ttl,
+            })
+            .await?;
+        Ok((pair.key_pem, pair.cert_pem))
+    }
+}
+
+/// Directory the SSH access service persists its host key + certificate into (mode 0600). Honors
+/// `PATHWARD_SSHACCESS_HOSTKEY_DIR`, else `<data_dir>/ssh` when a durable data dir is configured, else
+/// a per-user temp dir (dev/in-memory deployments have no data dir).
+fn ssh_host_dir(config_root: &pw_config::Root) -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("PATHWARD_SSHACCESS_HOSTKEY_DIR") {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    match config_root
+        .proxy
+        .as_ref()
+        .and_then(|p| p.data_dir.clone())
+        .filter(|d| !d.is_empty())
+    {
+        Some(d) => std::path::Path::new(&d).join("ssh"),
+        None => std::env::temp_dir().join("pathwarden-ssh"),
+    }
+}
+
+/// SSH node presence TTL; re-registered at half this interval (mirrors the relay heartbeat cadence).
+const SSH_NODE_TTL_SECS: u64 = 600;
+/// SSH host-certificate lifetime (the CA caps host certs at 24h; Requirement 6.3), auto-renewed.
+const SSH_HOST_CERT_TTL_SECS: u64 = 24 * 3600;
+
+/// Re-register a resource in inventory at half the TTL until shutdown, so its presence does not expire
+/// while the service runs (Requirement 10.7). `kind` is the inventory kind (e.g. `node`,
+/// `kube_cluster`), `name`/`addr` the resource's identity + reachable address.
+fn spawn_inventory_heartbeat(
+    registry: Arc<dyn Registry>,
+    kind: &'static str,
+    name: String,
+    addr: String,
+    shutdown: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(SSH_NODE_TTL_SECS / 2)) => {}
+            }
+            let mut res = pw_inventory::Resource::new(kind, &name);
+            res.addr = addr.clone();
+            match registry.register(res, Duration::from_secs(SSH_NODE_TTL_SECS)).await {
+                Ok(()) => tracing::debug!(kind, name = %name, "inventory heartbeat"),
+                Err(e) => tracing::warn!(kind, name = %name, "inventory heartbeat failed: {e}"),
+            }
+        }
+    });
+}
+
+/// Parse `role=group1,group2;role2=group3` into a role→kube-groups map (used to build
+/// `Impersonate-Group` headers). Blank entries and empty group names are skipped.
+fn parse_role_kube_groups(s: &str) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for entry in s.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        if let Some((role, groups)) = entry.split_once('=') {
+            let role = role.trim().to_string();
+            if role.is_empty() {
+                continue;
+            }
+            let groups = groups
+                .split(',')
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .map(String::from)
+                .collect();
+            map.insert(role, groups);
+        }
+    }
+    map
+}
+
+/// The SSH access service: listens on a TCP address and serves each accepted connection through the
+/// cert-authenticated SSH access handler, with session recording and live lock kill
+/// (pathwarden-rust-port task 11.4). At startup it provisions a stable host key + auto-renewed host
+/// certificate from the CA (task 11.1) and registers the node in inventory. Recording uses the shared
+/// durable recorder; a lock on the authenticated principal drops the connection immediately.
+struct SshAccessSvc {
+    listen: String,
+    /// The cluster SSH CA public keys (OpenSSH PEMs), parsed once at startup.
+    ssh_ca_pems: Vec<String>,
+    recorder: Arc<dyn pw_session::Recorder>,
+    locks: Arc<BackendLockStore>,
+    node_name: String,
+    /// Issues + renews this server's host certificate (delegates to the in-process CA).
+    host_issuer: Arc<dyn pw_ssh::host::HostCertIssuer>,
+    /// Where the host key + certificate are persisted (mode 0600).
+    host_dir: std::path::PathBuf,
+    registry: Arc<dyn Registry>,
+}
+
+#[async_trait]
+impl Service for SshAccessSvc {
+    fn name(&self) -> &str {
+        "ssh-access"
+    }
+    async fn run(&self, shutdown: CancellationToken) -> Result<()> {
+        let ca_pubkeys = pw_ssh::server::parse_ssh_ca_pubkeys(&self.ssh_ca_pems)?;
+
+        // Provision a stable host key + certificate (0600) from the CA and keep it fresh on a timer
+        // (task 11.1). Subsequent connections read the current key from `host_key`, which the renewal
+        // task swaps on re-issuance.
+        let host_ttl = Duration::from_secs(SSH_HOST_CERT_TTL_SECS);
+        let host_principals = vec![self.node_name.clone()];
+        let host_id = pw_ssh::host::provision_host_identity(
+            &self.host_issuer,
+            &self.node_name,
+            &host_principals,
+            host_ttl,
+            &self.host_dir,
+        )
+        .await?;
+        tracing::info!(node = %self.node_name, dir = %self.host_dir.display(), "ssh host certificate provisioned");
+        let host_key: pw_ssh::host::SharedHostKey =
+            Arc::new(std::sync::Mutex::new(Arc::new(host_id.key)));
+        pw_ssh::host::spawn_host_cert_renewal(
+            self.host_issuer.clone(),
+            host_key.clone(),
+            self.node_name.clone(),
+            host_principals,
+            host_ttl,
+            self.host_dir.clone(),
+            host_id.valid_before,
+            shutdown.clone(),
+        );
+
+        // Register the node in inventory now (so it is present before the first connection) and keep
+        // it alive with a half-TTL heartbeat (Requirement 10.7).
+        let mut res = pw_inventory::Resource::new("node", &self.node_name);
+        res.addr = self.listen.clone();
+        self.registry
+            .register(res, Duration::from_secs(SSH_NODE_TTL_SECS))
+            .await?;
+        tracing::info!(node = %self.node_name, addr = %self.listen, "ssh access node registered in inventory");
+        spawn_inventory_heartbeat(
+            self.registry.clone(),
+            "node",
+            self.node_name.clone(),
+            self.listen.clone(),
+            shutdown.clone(),
+        );
+
+        let listener = tokio::net::TcpListener::bind(&self.listen)
+            .await
+            .map_err(|e| Error::unavailable(format!("ssh access bind {}: {e}", self.listen)))?;
+        tracing::info!("ssh access listening on {}", self.listen);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (tcp, _) = match accepted {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("ssh access accept error: {e}");
+                            continue;
+                        }
+                    };
+                    // Serve the current (stable, renewable) host key rather than a fresh per-connection
+                    // one (task 11.1), so a host-key-pinning client sees a consistent key.
+                    let host_key = match host_key.lock() {
+                        Ok(guard) => (**guard).clone(),
+                        Err(e) => {
+                            tracing::warn!("ssh access host key lock poisoned: {e}");
+                            continue;
+                        }
+                    };
+                    let ca_pubkeys = ca_pubkeys.clone();
+                    let recorder = self.recorder.clone();
+                    let locks: Arc<dyn pw_locks::LockStore> = self.locks.clone();
+                    let node = self.node_name.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = pw_ssh::server::serve_ssh_session(
+                            tcp, host_key, ca_pubkeys, recorder, node, Some(locks),
+                        )
+                        .await
+                        {
+                            tracing::debug!("ssh access session: {e}");
+                        }
+                    });
+                }
+            }
+        }
+        // Best-effort deregister so the node's presence clears promptly on graceful shutdown.
+        let _ = self.registry.deregister("node", &self.node_name).await;
+        Ok(())
+    }
+}
+
+/// The Kubernetes access service: a terminating mTLS listener that mirrors the SSH `:3022` service.
+/// Each `kubectl`/HTTPS connection is TLS-terminated with a required, CA-verified client certificate;
+/// the caller's identity is derived from that certificate (never a header, Requirement 12.1), the
+/// RBAC kube-access check is enforced, and the request is forwarded to the upstream API server with
+/// `Impersonate-*` headers derived from the caller's roles (Requirement 12.2). The `kube_cluster`
+/// resource is registered in inventory. Opt-in via `PATHWARD_KUBE_LISTEN`; off by default.
+struct KubeAccessSvc {
+    listen: String,
+    acceptor: tokio_rustls::TlsAcceptor,
+    verifier: Arc<pw_kube::verify::KubeCertVerifier>,
+    checker: Arc<dyn pw_rbac::Checker>,
+    /// The kube cluster's RBAC + inventory name.
+    cluster_name: String,
+    role_kube_groups: BTreeMap<String, Vec<String>>,
+    /// The upstream API server address (host:port) requests are forwarded to.
+    upstream_addr: String,
+    registry: Arc<dyn Registry>,
+}
+
+#[async_trait]
+impl Service for KubeAccessSvc {
+    fn name(&self) -> &str {
+        "kube-access"
+    }
+    async fn run(&self, shutdown: CancellationToken) -> Result<()> {
+        // Register the cluster in inventory before serving, then keep it alive at half the TTL.
+        let mut res = pw_inventory::Resource::new("kube_cluster", &self.cluster_name);
+        res.addr = self.listen.clone();
+        self.registry
+            .register(res, Duration::from_secs(SSH_NODE_TTL_SECS))
+            .await?;
+        tracing::info!(cluster = %self.cluster_name, addr = %self.listen, "kube access cluster registered in inventory");
+        spawn_inventory_heartbeat(
+            self.registry.clone(),
+            "kube_cluster",
+            self.cluster_name.clone(),
+            self.listen.clone(),
+            shutdown.clone(),
+        );
+
+        let listener = tokio::net::TcpListener::bind(&self.listen)
+            .await
+            .map_err(|e| Error::unavailable(format!("kube access bind {}: {e}", self.listen)))?;
+        tracing::info!("kube access listening on {}", self.listen);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (tcp, _) = match accepted {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("kube access accept error: {e}");
+                            continue;
+                        }
+                    };
+                    let acceptor = self.acceptor.clone();
+                    let verifier = self.verifier.clone();
+                    let checker = self.checker.clone();
+                    let cluster = pw_rbac::KubeCluster {
+                        name: self.cluster_name.clone(),
+                        labels: Default::default(),
+                    };
+                    let map = self.role_kube_groups.clone();
+                    let upstream = self.upstream_addr.clone();
+                    tokio::spawn(async move {
+                        let tls = match acceptor.accept(tcp).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::debug!("kube tls accept: {e}");
+                                return;
+                            }
+                        };
+                        // Identity comes from the CA-verified client certificate (Requirement 12.1).
+                        let der = match tls.get_ref().1.peer_certificates().and_then(|c| c.first()) {
+                            Some(c) => c.as_ref().to_vec(),
+                            None => {
+                                tracing::debug!("kube: connection without a client certificate");
+                                return;
+                            }
+                        };
+                        if let Err(e) = pw_kube::serve_kube(
+                            tls,
+                            &der,
+                            &verifier,
+                            checker.as_ref(),
+                            &cluster,
+                            &map,
+                            &upstream,
+                        )
+                        .await
+                        {
+                            tracing::debug!("kube session: {e}");
+                        }
+                    });
+                }
+            }
+        }
+        let _ = self.registry.deregister("kube_cluster", &self.cluster_name).await;
+        Ok(())
+    }
+}
+
 struct DebugSvc {
     state: Arc<DebugState>,
     listen: String,
@@ -1235,6 +1675,18 @@ mod tests {
         let mut evict = leaf_tunnels_to_evict(&ids, &enabled);
         evict.sort();
         assert_eq!(evict, vec!["leaf/a".to_string(), "leaf/b".to_string()]);
+    }
+
+    #[test]
+    fn parse_role_kube_groups_maps_roles_to_groups() {
+        let m = parse_role_kube_groups("dev=developers,viewers; ops = admins ;empty=");
+        assert_eq!(m.get("dev").unwrap(), &vec!["developers".to_string(), "viewers".to_string()]);
+        assert_eq!(m.get("ops").unwrap(), &vec!["admins".to_string()]);
+        // A role with no groups maps to an empty vec (still present).
+        assert_eq!(m.get("empty").unwrap(), &Vec::<String>::new());
+        // Malformed / blank input yields no entries.
+        assert!(parse_role_kube_groups("").is_empty());
+        assert!(parse_role_kube_groups("no-equals-sign").is_empty());
     }
 
     #[test]

@@ -306,6 +306,10 @@ pub struct Enforcement {
     pub resolver: Option<Arc<dyn TargetResolver>>,
     pub locks: Option<Arc<dyn pw_locks::LockStore>>,
     pub audit: Option<Arc<dyn pw_audit::Log>>,
+    /// Terminator for the reverse recording channel a Pathway agent opens (specs/session-recording
+    /// §3.4). Assembled in `pathward-server` around the shared durable recorder; `None` disables
+    /// pathway recording (agents' recording channels are then rejected).
+    pub recording_terminator: Option<Arc<dyn pw_tunnel::ChannelHandler>>,
 }
 
 impl Enforcement {
@@ -381,7 +385,14 @@ async fn dispatch(
             }
         }
         Some(pw_mux::Route::Tunnel) => {
-            if let Err(e) = register_tunnel(accepted, pool, hosts, enforcement.resolver.as_ref()).await
+            if let Err(e) = register_tunnel(
+                accepted,
+                pool,
+                hosts,
+                enforcement.resolver.as_ref(),
+                enforcement.recording_terminator.as_ref(),
+            )
+            .await
             {
                 tracing::warn!("tunnel registration failed: {e}");
             }
@@ -414,6 +425,7 @@ async fn register_tunnel(
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
     resolver: Option<&Arc<dyn TargetResolver>>,
+    recording: Option<&Arc<dyn pw_tunnel::ChannelHandler>>,
 ) -> Result<()> {
     let der = accepted
         .peer_cert_der()
@@ -428,7 +440,7 @@ async fn register_tunnel(
         if cn.is_empty() {
             return Err(Error::access_denied("host certificate has no CN"));
         }
-        let ps = pw_tunnel::serve_proxy_server(accepted.stream).await?;
+        let ps = pw_tunnel::serve_proxy_server(accepted.stream, None).await?;
         let handle = std::sync::Arc::new(ps.handle);
         pw_pathways_remote::register_host(
             registry,
@@ -448,7 +460,7 @@ async fn register_tunnel(
         if cn.is_empty() {
             return Err(Error::access_denied("leaf certificate has no CN"));
         }
-        let ps = pw_tunnel::serve_proxy_server(accepted.stream).await?;
+        let ps = pw_tunnel::serve_proxy_server(accepted.stream, None).await?;
         let relay_id = format!("leaf/{cn}");
         tracing::info!(leaf = %cn, "leaf cluster tunnel registered");
         pool.register(relay_id.clone(), std::sync::Arc::new(ps.handle));
@@ -470,7 +482,14 @@ async fn register_tunnel(
     if relay_id.is_empty() {
         return Err(Error::access_denied("relay certificate has no CN"));
     }
-    let ps = pw_tunnel::serve_proxy_server(accepted.stream).await?;
+    // Only Pathway agents open a reverse recording channel; regular relays never do, so the
+    // terminator is wired for pathway tunnels alone (an incoming channel elsewhere is rejected).
+    let incoming = if relay_id.starts_with("pathway/") {
+        recording.cloned()
+    } else {
+        None
+    };
+    let ps = pw_tunnel::serve_proxy_server(accepted.stream, incoming).await?;
     // Populate the relay's routing targets (its served app names + cluster hostnames) so the proxy can
     // route by target (Requirement 8.1). Resolved from `/relay_defs` by CN via the injected resolver.
     let targets = match resolver {
@@ -757,6 +776,7 @@ mod enforcement_tests {
             resolver: Some(Arc::new(StubResolver { required })),
             locks: Some(Arc::new(StubLocks { locked })),
             audit: None,
+            recording_terminator: None,
         }
     }
 
@@ -812,12 +832,14 @@ mod enforcement_tests {
             resolver: None,
             locks: Some(Arc::new(StubLocks { locked: false })),
             audit: None,
+            recording_terminator: None,
         };
         assert!(enforce_access(&allowed, "alice", "x", &[]).await.is_ok());
         let locked = Enforcement {
             resolver: None,
             locks: Some(Arc::new(StubLocks { locked: true })),
             audit: None,
+            recording_terminator: None,
         };
         assert!(enforce_access(&locked, "alice", "x", &[]).await.is_err());
     }

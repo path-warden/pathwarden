@@ -503,6 +503,127 @@ pub async fn issue_ssh_host(
     }))
 }
 
+/// Render a kubeconfig (YAML) embedding the client certificate, its key, and the cluster CA, targeting
+/// the kube access listener at `server` (Requirement 12.3). Pure, so it is unit-testable.
+fn render_kubeconfig(
+    cluster: &str,
+    server: &str,
+    ca_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    username: &str,
+) -> String {
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+    format!(
+        "apiVersion: v1
+kind: Config
+clusters:
+- name: {cluster}
+  cluster:
+    server: https://{server}
+    certificate-authority-data: {ca}
+contexts:
+- name: {cluster}
+  context:
+    cluster: {cluster}
+    user: {username}
+current-context: {cluster}
+users:
+- name: {username}
+  user:
+    client-certificate-data: {cert}
+    client-key-data: {key}
+",
+        ca = b64(ca_pem),
+        cert = b64(cert_pem),
+        key = b64(key_pem),
+    )
+}
+
+/// `POST /kube/v1/kubeconfig` — issue a short-lived client certificate for the authenticated caller
+/// and return a ready-to-use kubeconfig embedding it (Requirement 12.3). The certificate carries the
+/// caller's roles, so the kube access listener's RBAC check + impersonation apply. Returns `503` when
+/// the kube access service is not configured on this cluster.
+pub async fn kube_kubeconfig(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    body: Option<Json<KubeconfigReq>>,
+) -> ApiResult<KubeconfigResp> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let id = authed_identity(&state, &headers).await?;
+    state.locks.check(&id.identity.username).await?;
+    let server = state
+        .kube_public_addr
+        .clone()
+        .ok_or_else(|| ApiError(Error::unavailable("kube access is not configured on this cluster")))?;
+    let ttl = req_ttl(req.ttl_secs, state.caps.renewal);
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: id.identity.username.clone(),
+            roles: id.identity.roles.clone(),
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+        })
+        .await?;
+    let ca_pem = state
+        .ca
+        .ca_certs(CaType::Tls)
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let kubeconfig = render_kubeconfig(
+        &state.cluster,
+        &server,
+        &ca_pem,
+        &pair.cert_pem,
+        &pair.key_pem,
+        &id.identity.username,
+    );
+    emit(
+        &state,
+        AuditEvent::new(events::CERT_ISSUED)
+            .with("user", &id.identity.username)
+            .with("cert_type", "kube"),
+    )
+    .await;
+    Ok(Json(KubeconfigResp { kubeconfig }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod kubeconfig_tests {
+    use super::*;
+
+    #[test]
+    fn render_embeds_server_context_and_b64_material() {
+        let yaml = render_kubeconfig(
+            "prod",
+            "kube.example:3026",
+            "CA-PEM",
+            "CERT-PEM",
+            "KEY-PEM",
+            "alice",
+        );
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        assert!(yaml.contains("server: https://kube.example:3026"), "{yaml}");
+        assert!(yaml.contains("current-context: prod"));
+        assert!(yaml.contains("user: alice"));
+        assert!(yaml.contains(&format!("client-certificate-data: {}", b64("CERT-PEM"))));
+        assert!(yaml.contains(&format!("client-key-data: {}", b64("KEY-PEM"))));
+        assert!(yaml.contains(&format!("certificate-authority-data: {}", b64("CA-PEM"))));
+    }
+}
+
 pub async fn issue_jwt_app(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,

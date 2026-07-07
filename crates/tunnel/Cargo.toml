@@ -23,3 +23,8 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 [dev-dependencies]
 tokio = { workspace = true }
 serde_json = { workspace = true }
+pw-recording = { path = "../recording" }
+pw-session = { path = "../session" }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+async-trait = { workspace = true }

@@ -92,6 +92,10 @@ pub struct AuthState {
     /// (specs/resources-console; Requirement 4). Mirrors the values the orchestrator injects.
     pub proxy_public_addr: String,
     pub proxy_sni: String,
+    /// The public `host:port` a `kubectl` client reaches the kube access listener at, embedded as the
+    /// `server` in kubeconfigs issued by `POST /kube/v1/kubeconfig` (Requirement 12.3). `None` when the
+    /// kube access service is not enabled, in which case the endpoint returns `503`.
+    pub kube_public_addr: Option<String>,
 }
 
 /// Build the auth API router.
@@ -121,6 +125,7 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/issue/ssh", post(handlers::issue_ssh))
         .route("/auth/v1/issue/ssh/host", post(handlers::issue_ssh_host))
         .route("/auth/v1/issue/jwt/app", post(handlers::issue_jwt_app))
+        .route("/kube/v1/kubeconfig", post(handlers::kube_kubeconfig))
         .route("/auth/v1/bots/:name", get(handlers::get_bot))
         .route(
             "/auth/v1/web_sessions",
@@ -335,6 +340,7 @@ mod tests {
             persistent_ca,
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
+            kube_public_addr: None,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -450,6 +456,7 @@ mod tests {
             persistent_ca: true,
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
+            kube_public_addr: None,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks,
@@ -631,6 +638,7 @@ mod tests {
             persistent_ca: true,
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
+            kube_public_addr: None,
             validator: Arc::new(TokenValidator::new(vec![], backend.clone())),
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),

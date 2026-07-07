@@ -14,6 +14,9 @@ PROXY=127.0.0.1:38443
 # CLI must reach the proxy as `localhost` (not 127.0.0.1) or the TLS handshake fails on a name mismatch.
 PROXYH=localhost:38443
 DEBUG=127.0.0.1:38434
+SSH_ACCESS=127.0.0.1:33022
+KUBE_ACCESS=127.0.0.1:33026
+KUBE_UPSTREAM=127.0.0.1:34567
 TOKEN=e2e-token
 WORK="$(mktemp -d)"
 export HOME="$WORK/home"
@@ -45,16 +48,36 @@ PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
     PATHWARD_DEV="true" PATHWARD_ENCRYPTION_KEY="e2e-stable-encryption-key" \
     PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="$TOKEN" \
-    PATHWARD_JOIN_ROLES="node,app,proxy,bot,pathway-user" \
+    PATHWARD_JOIN_ROLES="node,app,proxy,bot,pathway-user,kube-user" \
     PATHWARD_PATHWAYS_ENABLED="true" PATHWARD_PATHWAYS_DEFAULT_BACKEND="mock" \
     PATHWARD_PATHWAYS_REQUIRE_TUNNEL="false" \
+    PATHWARD_RECORDING_ENABLED="true" PATHWARD_RECORDING_RETENTION="30d" \
+    PATHWARD_SSHACCESS_LISTEN="$SSH_ACCESS" PATHWARD_SSHACCESS_NODE="node-1" \
+    PATHWARD_SSHACCESS_HOSTKEY_DIR="$WORK/ssh-host" \
+    PATHWARD_KUBEACCESS_LISTEN="$KUBE_ACCESS" PATHWARD_KUBEACCESS_UPSTREAM="$KUBE_UPSTREAM" \
+    PATHWARD_KUBEACCESS_CLUSTER="kube-1" PATHWARD_KUBEACCESS_ROLE_GROUPS="kube-user=developers,viewers" \
     ./target/debug/pathward-server >"$WORK/server.log" 2>&1 &
 pids+=($!)
-sleep 3
 
 echo "== health =="
-code=$(curl -s -o /dev/null -w "%{http_code}" "http://$DEBUG/healthz")
+# Poll for readiness rather than a fixed sleep: the debug listener comes up last (after all service
+# wiring), so a 200 here means the whole server — including the recording + retention wiring logged
+# just before — is fully started.
+code=000
+for _ in $(seq 1 40); do
+    code=$(curl -s -o /dev/null -w "%{http_code}" "http://$DEBUG/healthz" 2>/dev/null)
+    [ "$code" = "200" ] && break
+    sleep 0.5
+done
 check "$code" "200" "healthz returns 200"
+
+echo "== session recording wiring (env-enabled) =="
+# The recording subsystem is enabled purely via env (PATHWARD_RECORDING_*), exercising the
+# config→recorder→retention-sweep wiring in the real binary (specs/session-recording tasks 2, 11).
+rec=$(grep -c 'session recording enabled' "$WORK/server.log")
+check "$rec" "1" "server enables session recording from env config"
+sweep=$(grep -c 'recording retention sweep enabled' "$WORK/server.log")
+check "$sweep" "1" "retention sweep starts when a retention period is configured"
 
 echo "== single-port join via ALPN pathward-auth through proxy =="
 body="{\"token\":\"$TOKEN\",\"node_name\":\"n1\"}"
@@ -86,8 +109,80 @@ who=$(./target/debug/pathward --proxy-addr "$PROXYH" whoami 2>/dev/null | grep -
 check "$who" "1" "pathward whoami shows the logged-in identity"
 jwt=$(./target/debug/pathward --proxy-addr "$PROXYH" app --name grafana 2>/dev/null | grep -c 'eyJ')
 check "$jwt" "1" "pathward app issues a JWT"
-ssh=$(./target/debug/pathward --proxy-addr "$PROXYH" ssh laptop@node-1 2>/dev/null | grep -c 'ssh -i')
-check "$ssh" "1" "pathward ssh issues an SSH certificate"
+sshout=$(./target/debug/pathward --proxy-addr "$PROXYH" ssh laptop@node-1 2>/dev/null)
+check "$(printf '%s' "$sshout" | grep -c 'ssh -i')" "1" "pathward ssh issues an SSH certificate"
+
+echo "== SSH access on :3022 with recording (real ssh client) =="
+# Drive the real openssh client against the access listener with the minted user certificate, run a
+# command, and confirm the session was recorded (recording.closed audit) — the full record path.
+sshkey=$(printf '%s\n' "$sshout" | sed -n 's/.*ssh -i \([^ ]*\).*/\1/p')
+sshcert=$(printf '%s\n' "$sshout" | sed -n 's/.*CertificateFile=\([^ ]*\).*/\1/p')
+sout=$(ssh -i "$sshkey" -o "CertificateFile=$sshcert" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR \
+    -p "${SSH_ACCESS##*:}" laptop@127.0.0.1 'echo hello-recorded' 2>/dev/null)
+check "$(printf '%s' "$sout" | grep -c 'hello-recorded')" "1" "ssh to :3022 runs a command over the access service"
+sleep 1
+CTLADM="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem"
+rec=$($CTLADM audit --kind recording.closed 2>/dev/null | grep -c 'recording.closed')
+check "$rec" "1" "the SSH session was recorded (recording.closed audit)"
+
+echo "== SSH host-cert provisioning + node inventory registration (task 11.1) =="
+# The access service provisions a CA-signed host key + certificate (persisted 0600) and registers
+# the node in inventory before serving (pathwarden-rust-port task 11.1).
+prov=$(grep -c 'ssh host certificate provisioned' "$WORK/server.log")
+check "$prov" "1" "the SSH access service provisions a host certificate from the CA"
+key0600=$(stat -f '%Lp' "$WORK/ssh-host/ssh_host_key" 2>/dev/null || stat -c '%a' "$WORK/ssh-host/ssh_host_key" 2>/dev/null)
+check "$key0600" "600" "the persisted host key is mode 0600"
+node=$(grep -c 'ssh access node registered in inventory' "$WORK/server.log")
+check "$node" "1" "the SSH node is registered in inventory"
+
+echo "== kube access: mTLS terminate + cert identity + RBAC + impersonation (real client) =="
+# Stand up a mock upstream API server that records the request headers it receives, then drive the
+# kube listener with the logged-in user's client certificate. The service must verify the cert, derive
+# identity from it (not a header), pass the RBAC kube check (the seeded kube-user role), and forward to
+# the upstream injecting Impersonate-* headers (pathwarden-rust-port task 17.1 wiring; Requirement 12).
+cat >"$WORK/kube_upstream.py" <<'PY'
+import http.server, sys
+logf = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(logf, 'a').write(str(self.headers))
+        self.send_response(200)
+        self.send_header('Content-Length', '2')
+        self.end_headers()
+        self.wfile.write(b'ok')
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+PY
+python3 "$WORK/kube_upstream.py" "${KUBE_UPSTREAM##*:}" "$WORK/kube-upstream.log" &
+pids+=($!)
+# Wait for the mock upstream and the kube listener to accept TCP before driving a request.
+for _ in $(seq 1 40); do (exec 3<>"/dev/tcp/127.0.0.1/${KUBE_UPSTREAM##*:}") 2>/dev/null && break; sleep 0.25; done
+for _ in $(seq 1 40); do (exec 3<>"/dev/tcp/127.0.0.1/${KUBE_ACCESS##*:}") 2>/dev/null && break; sleep 0.25; done
+CLIENT_CERT="$HOME/.pathward/keys/pathwarden/tls-cert.pem"
+CLIENT_KEY="$HOME/.pathward/keys/pathwarden/tls-key.pem"
+kout=$(curl -sk --http1.1 --cert "$CLIENT_CERT" --key "$CLIENT_KEY" \
+    "https://127.0.0.1:${KUBE_ACCESS##*:}/api" 2>/dev/null)
+check "$kout" "ok" "kube mTLS request is forwarded to the upstream API server"
+imp=$(grep -c 'Impersonate-User: laptop' "$WORK/kube-upstream.log")
+check "$imp" "1" "the kube service injects Impersonate-User from the verified certificate"
+grp=$(grep -c 'Impersonate-Group: developers' "$WORK/kube-upstream.log")
+check "$grp" "1" "the kube service injects the mapped Impersonate-Group headers"
+kreg=$(grep -c 'kube access cluster registered in inventory' "$WORK/server.log")
+check "$kreg" "1" "the kube cluster is registered in inventory"
+
+echo "== kube: POST /kube/v1/kubeconfig issues a ready-to-use kubeconfig (Requirement 12.3) =="
+# `pathward kube` calls the endpoint and writes a kubeconfig embedding a short-lived client cert.
+./target/debug/pathward --proxy-addr "$PROXYH" kube >/dev/null 2>&1
+kubeconfig_path="$HOME/.pathward/keys/pathwarden/kubeconfig"
+check "$(test -f "$kubeconfig_path" && echo yes)" "yes" "pathward kube writes a kubeconfig file"
+kcsrv=$(grep -c "server: https://.*:${KUBE_ACCESS##*:}" "$kubeconfig_path")
+check "$kcsrv" "1" "the kubeconfig server targets the kube access listener"
+kccert=$(grep -c 'client-certificate-data:' "$kubeconfig_path")
+check "$kccert" "1" "the kubeconfig embeds a client certificate"
+kckey=$(grep -c 'client-key-data:' "$kubeconfig_path")
+check "$kckey" "1" "the kubeconfig embeds the client key"
 
 echo "== pathways: create + list + get + delete (mock backend) =="
 PW="./target/debug/pathward --proxy-addr $PROXYH"

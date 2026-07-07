@@ -146,6 +146,25 @@ pub async fn serve_relay_with<R>(
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_relay_with_aux(stream, ssh_key, handler, None).await
+}
+
+/// A callback invoked once, after inner-SSH auth, with a channel the relay opens *toward* the proxy.
+/// Used by the Pathway agent to establish its recording channel (specs/session-recording §3.4).
+pub type AuxChannelCb = Box<dyn FnOnce(Box<dyn RwStream>) + Send>;
+
+/// Like [`serve_relay_with`], but after authenticating, opens one extra channel toward the proxy and
+/// hands its byte stream to `on_aux` (before entering the run loop). If opening the aux channel fails
+/// it is logged and the tunnel still runs (recording is best-effort at the transport level).
+pub async fn serve_relay_with_aux<R>(
+    stream: R,
+    ssh_key: russh::keys::PrivateKey,
+    handler: Arc<dyn ChannelHandler>,
+    on_aux: Option<AuxChannelCb>,
+) -> Result<()>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use russh::keys::key::PrivateKeyWithHashAlg;
     let config = Arc::new(russh::client::Config::default());
     let mut handle = russh::client::connect_stream(config, stream, RelayClientHandler::new(handler))
@@ -161,6 +180,12 @@ where
         .map_err(|e| Error::unavailable(format!("relay ssh auth: {e}")))?;
     if !accepted {
         return Err(Error::access_denied("relay inner ssh auth rejected"));
+    }
+    if let Some(cb) = on_aux {
+        match handle.channel_open_session().await {
+            Ok(channel) => cb(Box::new(channel.into_stream())),
+            Err(e) => tracing::warn!("relay aux (recording) channel open failed: {e}"),
+        }
     }
     // Run until the proxy closes the session; channels the proxy opens fire on the handler meanwhile.
     handle
