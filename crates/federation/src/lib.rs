@@ -370,6 +370,9 @@ pub fn authorize(
         username: root_identity.username.clone(),
         roles: local_roles,
         traits: root_identity.traits.clone(),
+        // Carry the root user's per-session MFA status across the cluster boundary, so a leaf role
+        // requiring MFA is satisfied by a root-side step-up (specs/per-session-mfa-and-ttl).
+        mfa_verified: root_identity.mfa_verified,
     };
     checker.check_access(&local, kind, action, labels)
 }
@@ -888,6 +891,7 @@ mod tests {
             username: "u".into(),
             roles: roles.iter().map(|s| s.to_string()).collect(),
             traits: Default::default(),
+            mfa_verified: false,
         }
     }
 
@@ -902,6 +906,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: vec![],
+        session_ttl: None,
+        require_mfa: false,
         };
         let checker = RoleChecker::new(vec![readonly]);
         let tc = sample_trusted("root"); // role_map: admin -> readonly
@@ -926,6 +932,8 @@ mod tests {
                 labels: LabelSelector(m),
             }],
             deny: vec![],
+        session_ttl: None,
+        require_mfa: false,
         };
         let checker = RoleChecker::new(vec![gate]);
         assert!(cluster_route_allowed(&checker, &ident(&["router"]), "leaf-east").is_ok());

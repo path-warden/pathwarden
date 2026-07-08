@@ -2682,9 +2682,11 @@ dependencies = [
 name = "pw-relay-bin"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "http",
  "pw-app",
+ "pw-audit",
  "pw-authclient",
  "pw-errs",
  "pw-kube",

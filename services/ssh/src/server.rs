@@ -24,7 +24,7 @@ use pw_errs::{Error, Result};
 use pw_locks::LockStore;
 use pw_session::{CloseReason, NoopRecorder, Recorder, SessionKind, SessionMeta};
 use russh::server::{Auth, Config, Handler, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec};
+use russh::{Channel, ChannelId, CryptoVec, Disconnect};
 use ssh_key::{Certificate, PrivateKey, PublicKey};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -309,18 +309,28 @@ impl Handler for SshAccessHandler {
     ) -> std::result::Result<(), Self::Error> {
         let command = String::from_utf8_lossy(data).to_string();
         let session_id = new_session_id();
-        match record_and_exec(&self.recorder, &session_id, &self.login, &self.target, &command).await
-        {
-            Some((output, code)) => {
-                session.channel_success(channel)?;
-                session.data(channel, CryptoVec::from(output))?;
-                let _ = session.exit_status_request(channel, code.max(0) as u32);
+        // Race the command against the lock watcher: a long-running exec must not block the session
+        // event loop, or a mid-exec lock could not tear the connection down (Requirement 11.5). On
+        // cancellation we drop the command future (ending the child) and close the channel so the
+        // client returns promptly; `serve_ssh_session` then sends the disconnect.
+        let exec = record_and_exec(&self.recorder, &session_id, &self.login, &self.target, &command);
+        tokio::select! {
+            outcome = exec => match outcome {
+                Some((output, code)) => {
+                    session.channel_success(channel)?;
+                    session.data(channel, CryptoVec::from(output))?;
+                    let _ = session.exit_status_request(channel, code.max(0) as u32);
+                    let _ = session.eof(channel);
+                    let _ = session.close(channel);
+                }
+                None => {
+                    // Strict recording refusal: reject the session before any output flows.
+                    session.channel_failure(channel)?;
+                    let _ = session.close(channel);
+                }
+            },
+            _ = self.cancel.cancelled() => {
                 let _ = session.eof(channel);
-                let _ = session.close(channel);
-            }
-            None => {
-                // Strict recording refusal: reject the session before any output flows.
-                session.channel_failure(channel)?;
                 let _ = session.close(channel);
             }
         }
@@ -472,11 +482,18 @@ where
     let running = russh::server::run_stream(Arc::new(config), stream, handler)
         .await
         .map_err(|e| Error::unavailable(format!("ssh server start: {e}")))?;
-    // Run until the session ends or a lock cancels it — dropping `running` closes the connection.
+    // russh runs the session in a detached task; simply dropping `running` (its `JoinHandle`) would
+    // leave that task — and the client's connection — alive. So on a lock we send an explicit
+    // SSH_MSG_DISCONNECT via the session handle, which tears the live connection down (Requirement
+    // 11.5). The handle is cloned before the select so `running` can still be moved into it.
+    let handle = running.handle();
     tokio::select! {
         r = running => r.map_err(|e| Error::unavailable(format!("ssh session: {e}")))?,
         _ = cancel.cancelled() => {
             tracing::info!("ssh session terminated by lock");
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "session locked".into(), String::new())
+                .await;
         }
     }
     Ok(())

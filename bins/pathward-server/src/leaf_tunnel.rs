@@ -285,6 +285,7 @@ impl Dialer {
                 pinned_ip: None,
                 route_to_app: None,
                 route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
             })
             .await?;
 
@@ -384,6 +385,8 @@ impl ChannelHandler for LeafChannelHandler {
             username: cert.identity.username.clone(),
             roles: local_roles,
             traits: cert.identity.traits.clone(),
+            // Carry per-session MFA status across the cluster boundary (specs/per-session-mfa-and-ttl).
+            mfa_verified: cert.identity.mfa_verified,
         };
         self.checker
             .check_access(&local, ResourceKind::App, Action::Read, &Labels::new())?;
@@ -402,6 +405,7 @@ impl ChannelHandler for LeafChannelHandler {
                 pinned_ip: None,
                 route_to_app: cert.route_to_app.clone(),
                 route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
             })
             .await?;
         let local_der = pem_to_der(&reissued.cert_pem)?;

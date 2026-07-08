@@ -42,6 +42,12 @@ pub const OID_BOT_INSTANCE: &str = "1.3.6.1.4.1.61434.1.8";
 /// Monotonic generation counter for a renewable bot cert; compare-and-swapped on every renewal so a
 /// cloned credential is detected (teleport-parity-hardening Requirement 1.1). ASCII decimal.
 pub const OID_GENERATION: &str = "1.3.6.1.4.1.61434.1.9";
+/// Per-session MFA marker (specs/per-session-mfa-and-ttl; REQ-138). Presence encodes that this
+/// certificate was issued through a fresh, single-use WebAuthn step-up — mirroring `OID_RENEWABLE`,
+/// the extension's presence is the truth and it carries no value. Because it is a CA-signed extension
+/// inside the holder's own certificate, the marker is bound to that identity and cannot be lifted onto
+/// another certificate (REQ-139). No predecessor arc (introduced after the `1.3.9999.x` migration).
+pub const OID_MFA_VERIFIED: &str = "1.3.6.1.4.1.61434.1.10";
 
 /// Predecessor arc (collides with Teleport's `1.3.9999.x` meanings). Accepted on **decode only**
 /// during a grace window >= the maximum certificate TTL, so certificates issued before the migration
@@ -81,6 +87,11 @@ pub struct Identity {
     pub roles: Vec<String>,
     #[serde(default)]
     pub traits: Traits,
+    /// True iff the certificate carried a fresh per-session MFA step-up marker (`OID_MFA_VERIFIED`).
+    /// A policy input consumed by the RBAC checker when a role requires per-session MFA (REQ-142).
+    /// `#[serde(default)]` keeps identities serialized before this feature readable (defaults false).
+    #[serde(default)]
+    pub mfa_verified: bool,
 }
 
 /// Routing facts encoded in an app-scoped certificate.
@@ -185,6 +196,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
     let mut route_to_cluster = None;
     let mut bot_instance = None;
     let mut generation = None;
+    let mut mfa_verified = false;
     for ext in cert.extensions() {
         // Dual-read: accept the current arc and its predecessor during the grace window (Req 3.4).
         match ext.oid.to_id_string().as_str() {
@@ -221,6 +233,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok());
             }
+            OID_MFA_VERIFIED => mfa_verified = true,
             _ => {}
         }
     }
@@ -232,6 +245,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
             username,
             roles,
             traits,
+            mfa_verified,
         },
         cluster,
         renewable,
@@ -441,6 +455,22 @@ mod tests {
     }
 
     #[test]
+    fn mfa_verified_extension_decodes_to_true_and_absence_to_false() {
+        // Presence of OID_MFA_VERIFIED marks the identity MFA-verified (REQ-137/138).
+        let with = cert_with_exts(&[
+            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()]).unwrap()),
+            (OID_MFA_VERIFIED, vec![1u8]),
+        ]);
+        assert!(parse_cert_der(&with).unwrap().identity.mfa_verified);
+
+        // A cert without the extension (as every pre-feature cert) decodes to not-verified (REQ-150).
+        let without = cert_with_exts(&[
+            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()]).unwrap()),
+        ]);
+        assert!(!parse_cert_der(&without).unwrap().identity.mfa_verified);
+    }
+
+    #[test]
     fn extension_oids_are_on_the_pen_arc_not_teleports() {
         // Guards against regressing to the colliding arc (Req 3.1).
         for oid in [
@@ -451,6 +481,7 @@ mod tests {
             OID_ROUTE_TO_APP,
             OID_ROLES,
             OID_ROUTE_TO_CLUSTER,
+            OID_MFA_VERIFIED,
         ] {
             assert!(oid.starts_with("1.3.6.1.4.1.61434.1."), "{oid} not on PEN arc");
             assert!(!oid.starts_with("1.3.9999."), "{oid} still on the colliding arc");

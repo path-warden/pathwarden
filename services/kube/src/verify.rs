@@ -83,6 +83,7 @@ mod tests {
                 route_to_cluster: None,
                 bot_instance: None,
                 generation: None,
+            mfa_verified: false,
             })
             .await
             .unwrap();

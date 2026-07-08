@@ -95,6 +95,8 @@ pub async fn require_admin(
             username: session.username.clone(),
             roles: session.roles.clone(),
             traits: session.traits.clone(),
+            // Web-console sessions are not a cert step-up path; per-session MFA does not apply here.
+            mfa_verified: false,
         },
         session_id: session.id.clone(),
     };

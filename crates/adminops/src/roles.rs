@@ -14,6 +14,9 @@ pub async fn create(
     actor: &str,
     role: Role,
 ) -> Result<()> {
+    // Reject a structurally invalid role (e.g. session_ttl == 0) at the door, before persistence
+    // (specs/per-session-mfa-and-ttl; REQ-126).
+    role.validate()?;
     if roles.get(&role.name).await?.is_some() {
         return Err(Error::already_exists(format!(
             "role '{}' already exists",

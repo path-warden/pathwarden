@@ -61,6 +61,9 @@ pub struct TlsCertReq {
     /// `OID_BOT_INSTANCE`/`OID_GENERATION` only when `Some` (teleport-parity-hardening Req 1.1, 1.7).
     pub bot_instance: Option<String>,
     pub generation: Option<u64>,
+    /// When true, stamp the per-session MFA marker (`OID_MFA_VERIFIED`) into the cert: this cert was
+    /// issued through a fresh, single-use WebAuthn step-up (specs/per-session-mfa-and-ttl; REQ-133).
+    pub mfa_verified: bool,
 }
 
 /// Request for an SSH user certificate.
@@ -461,6 +464,13 @@ impl Issuer for CertAuthority {
                 generation.to_string().into_bytes(),
             ));
         }
+        // Per-session MFA marker: presence encodes truth, mirroring OID_RENEWABLE (REQ-133/137).
+        if req.mfa_verified {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_MFA_VERIFIED),
+                vec![1u8],
+            ));
+        }
 
         let leaf = params
             .signed_by(&leaf_key, &ca_cert, &ca_key)
@@ -665,6 +675,7 @@ pub fn identity_of(req: &TlsCertReq) -> Identity {
         username: req.username.clone(),
         roles: req.roles.clone(),
         traits: req.traits.clone(),
+        mfa_verified: req.mfa_verified,
     }
 }
 
@@ -708,6 +719,7 @@ mod tests {
             route_to_cluster: Some("leaf-east".into()),
             bot_instance: Some("inst-abc".into()),
             generation: Some(7),
+        mfa_verified: false,
         };
         let pair = ca.issue_tls(req).await.unwrap();
         let der = pem_to_der(&pair.cert_pem).unwrap();
@@ -724,6 +736,24 @@ mod tests {
         assert_eq!(parsed.route_to_cluster.as_deref(), Some("leaf-east"));
         assert_eq!(parsed.bot_instance.as_deref(), Some("inst-abc"));
         assert_eq!(parsed.generation, Some(7));
+        // This req did not set mfa_verified, so the marker must be absent.
+        assert!(!parsed.identity.mfa_verified);
+    }
+
+    #[tokio::test]
+    async fn mfa_verified_flag_stamps_and_omits_the_marker() {
+        let ca = ca();
+        // With the flag set, the issued cert carries the MFAVerified marker (REQ-133).
+        let mut req = tls_req("alice");
+        req.mfa_verified = true;
+        let pair = ca.issue_tls(req).await.unwrap();
+        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
+        assert!(parsed.identity.mfa_verified, "flag set -> marker present");
+
+        // Without it, no marker (REQ-137).
+        let pair = ca.issue_tls(tls_req("bob")).await.unwrap();
+        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
+        assert!(!parsed.identity.mfa_verified, "flag unset -> no marker");
     }
 
     #[tokio::test]
@@ -740,6 +770,7 @@ mod tests {
             pinned_ip: None,
             route_to_app: None,
             route_to_cluster: None, bot_instance: None, generation: None,
+        mfa_verified: false,
         };
         let pair = ca.issue_tls(req).await.unwrap();
         let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
@@ -800,6 +831,7 @@ mod tests {
             pinned_ip: None,
             route_to_app: None,
             route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
         }
     }
 

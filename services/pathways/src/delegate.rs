@@ -107,6 +107,7 @@ impl Delegator for CaDelegator {
                 pinned_ip: None,
                 route_to_app: Some(route),
                 route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
             })
             .await?;
         let ca_pem = self
@@ -140,6 +141,7 @@ mod tests {
                 username: "alice".into(),
                 roles: roles.iter().map(|s| s.to_string()).collect(),
                 traits: Default::default(),
+                mfa_verified: false,
             },
             cluster: "test".into(),
             renewable: false,

@@ -73,6 +73,13 @@ pub mod events {
     pub const KUBE_EXEC_END: &str = "kube.exec.end";
     /// A `kubectl port-forward` request was authorized and forwarded to the API server.
     pub const KUBE_PORTFORWARD: &str = "kube.portforward";
+
+    // Per-session MFA (specs/per-session-mfa-and-ttl; REQ-146/147).
+    /// A step-up WebAuthn assertion succeeded and an MFA-verified certificate was issued.
+    pub const MFA_VERIFIED: &str = "mfa.verified";
+    /// Access was denied because a role required per-session MFA the certificate did not prove;
+    /// distinct from an ordinary RBAC denial.
+    pub const ACCESS_MFA_REQUIRED: &str = "access.mfa_required";
 }
 
 /// A structured audit event: a unique id (assigned when persisted), a type, a timestamp, and
@@ -304,6 +311,18 @@ mod tests {
         // Events still reach the inner log.
         assert_eq!(log.search(Some(events::CERT_ISSUED.into()), 0).await.unwrap().len(), 2);
         assert_eq!(inner.search(None, 0).await.unwrap().len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod event_kind_tests {
+    use super::events;
+
+    #[test]
+    fn mfa_event_kinds_have_stable_wire_strings() {
+        // Downstream services (auth emit, proxy gate, CLI filters) match these exact strings.
+        assert_eq!(events::MFA_VERIFIED, "mfa.verified");
+        assert_eq!(events::ACCESS_MFA_REQUIRED, "access.mfa_required");
     }
 }
 
