@@ -8,9 +8,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod k8s;
 mod node_tokens;
 mod ratelimit;
 
+pub use k8s::{K8sGrant, K8sJoinToken};
 pub use node_tokens::{NodeTokenRecord, NodeTokenStore};
 pub use ratelimit::RateLimiter;
 
