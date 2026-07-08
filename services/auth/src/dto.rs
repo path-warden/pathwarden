@@ -50,11 +50,17 @@ pub struct BotInstance {
 
 #[derive(Debug, Deserialize)]
 pub struct JoinReq {
+    /// The bearer secret for a token join, or — when `method` is `"kubernetes"` — the projected
+    /// ServiceAccount JWT to verify (specs/kubernetes-serviceaccount-join).
     pub token: String,
     #[serde(default)]
     pub node_name: Option<String>,
     #[serde(default)]
     pub bot_name: Option<String>,
+    /// Join method selector. Absent or `"token"` uses the secret-token path unchanged (REQ-161);
+    /// `"kubernetes"` verifies `token` as a ServiceAccount JWT (REQ-153).
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

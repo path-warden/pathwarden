@@ -36,5 +36,6 @@ pw-upgrade = { path = "../../crates/upgrade" }
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 async-trait = { workspace = true }
+jsonwebtoken = { workspace = true }
 pw-config = { path = "../../crates/config" }
 pw-pathways = { path = "../../crates/pathways" }

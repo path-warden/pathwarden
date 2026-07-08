@@ -17,7 +17,7 @@ use pw_debug::DebugState;
 use pw_errs::{Error, Result};
 use pw_ca::{Issuer, TlsCertReq};
 use pw_inventory::{BackendRegistry, Registry};
-use pw_join::{AllowedToken, RateLimiter, TokenValidator};
+use pw_join::{AllowedToken, K8sJoinToken, RateLimiter, TokenValidator};
 use pw_locks::BackendLockStore;
 use pw_pathways_remote::HostRegistry;
 use pw_pathways_svc::{
@@ -264,6 +264,50 @@ fn host_of(addr: &str) -> String {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Construct the Kubernetes ServiceAccount delegated-join token from the environment, or `None` when
+/// `PATHWARD_JOIN_K8S_JWKS` is unset (the method is simply not offered — a request that declares it is
+/// then denied). The JWKS value is treated as inline JSON when it begins with `{`, otherwise as a path
+/// to read. A malformed or unreadable JWKS is a fatal startup error, never a silent disable
+/// (specs/kubernetes-serviceaccount-join; REQ-153/162). These variables use the `JOIN` first token, so
+/// they stay out of the `PATHWARD_<SECTION>_<KEY>` config-override namespace and are read directly.
+fn build_k8s_join() -> pw_errs::Result<Option<Arc<K8sJoinToken>>> {
+    let jwks_src = env_or("PATHWARD_JOIN_K8S_JWKS", "");
+    let jwks_src = jwks_src.trim();
+    if jwks_src.is_empty() {
+        return Ok(None);
+    }
+    let jwks_json = if jwks_src.starts_with('{') {
+        jwks_src.to_string()
+    } else {
+        std::fs::read_to_string(jwks_src).map_err(|e| {
+            Error::bad_parameter(format!("read k8s join JWKS file {jwks_src}: {e}"))
+        })?
+    };
+    let list = |key: &str, default: &str| -> Vec<String> {
+        env_or(key, default)
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let issuer = env_or("PATHWARD_JOIN_K8S_ISSUER", "https://kubernetes.default.svc");
+    let audiences = list("PATHWARD_JOIN_K8S_AUDIENCES", "");
+    let subjects = list("PATHWARD_JOIN_K8S_SUBJECTS", "");
+    let roles = list("PATHWARD_JOIN_K8S_ROLES", "node");
+    if subjects.is_empty() {
+        tracing::warn!(
+            "PATHWARD_JOIN_K8S_JWKS is set but PATHWARD_JOIN_K8S_SUBJECTS is empty: every Kubernetes \
+             join will be denied (fail-closed)"
+        );
+    }
+    let subject_count = subjects.len();
+    let token = K8sJoinToken::from_jwks_json(issuer, audiences, &jwks_json, subjects, roles)?;
+    tracing::info!(
+        "Kubernetes ServiceAccount join enabled ({subject_count} subject(s) allowlisted)"
+    );
+    Ok(Some(Arc::new(token)))
 }
 
 fn port_of(addr: &str) -> String {
@@ -519,6 +563,9 @@ async fn run() -> Result<()> {
     // Enable the dynamic node-token path so admin-minted, per-relay join tokens (specs/resources-
     // console; Requirement 4) are accepted at join in addition to the static configured token.
     let validator = Arc::new(TokenValidator::new(vec![allowed], backend.clone()).with_dynamic(true));
+    // Kubernetes ServiceAccount delegated join (specs/kubernetes-serviceaccount-join); `None` unless a
+    // JWKS is configured. A malformed JWKS fails startup here rather than silently disabling the method.
+    let k8s_join = build_k8s_join()?;
 
     let (jwt_priv, jwt_pubs) = ca.jwt_signing_material()?;
     let jwt_pub_vecs: Vec<Vec<u8>> = jwt_pubs.iter().map(|p| p.as_bytes().to_vec()).collect();
@@ -664,6 +711,7 @@ async fn run() -> Result<()> {
         proxy_public_addr: proxy_public_addr.clone(),
         proxy_sni: proxy_sni.clone(),
         kube_public_addr,
+        k8s_join,
     });
 
     // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
@@ -1631,6 +1679,27 @@ mod tests {
         assert!(BackendKind::Sqlite.is_durable());
         assert!(BackendKind::Postgres.is_durable());
         assert!(BackendKind::Dynamo.is_durable());
+    }
+
+    #[test]
+    fn build_k8s_join_reflects_configuration() {
+        // No JWKS configured → the method is not offered.
+        std::env::remove_var("PATHWARD_JOIN_K8S_JWKS");
+        assert!(build_k8s_join().unwrap().is_none());
+
+        // A valid inline JWKS → the token is constructed.
+        std::env::set_var("PATHWARD_JOIN_K8S_JWKS", r#"{"keys":[]}"#);
+        std::env::set_var("PATHWARD_JOIN_K8S_SUBJECTS", "pathwarden:agent");
+        std::env::set_var("PATHWARD_JOIN_K8S_ROLES", "node,app");
+        assert!(build_k8s_join().unwrap().is_some());
+
+        // A malformed JWKS is a fatal startup error, not a silent disable (REQ-153).
+        std::env::set_var("PATHWARD_JOIN_K8S_JWKS", "{not json");
+        assert!(build_k8s_join().is_err());
+
+        std::env::remove_var("PATHWARD_JOIN_K8S_JWKS");
+        std::env::remove_var("PATHWARD_JOIN_K8S_SUBJECTS");
+        std::env::remove_var("PATHWARD_JOIN_K8S_ROLES");
     }
 
     #[test]

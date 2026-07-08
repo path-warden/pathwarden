@@ -45,6 +45,19 @@ check() {
 
 echo "== building binaries =="
 cargo build -q -p pathward-server -p pathward -p pathwardctl -p pw-relay-bin 2>&1 | tail -2
+cargo build -q -p pw-join --example mint_k8s_join 2>&1 | tail -2
+
+echo "== minting Kubernetes ServiceAccount join material =="
+# The K8s SA join validates offline against a static JWKS, so the harness needs no kube-apiserver —
+# only a signing key, its published JWKS, and JWTs signed by it (specs/kubernetes-serviceaccount-join).
+# One invocation emits a matched JWKS + one allowlisted and one non-allowlisted token.
+mkdir -p "$WORK/k8s"
+./target/debug/examples/mint_k8s_join --out-dir "$WORK/k8s" \
+    --issuer "https://kubernetes.default.svc" --audience "pathwarden" \
+    good=system:serviceaccount:pathwarden:e2e \
+    bad=system:serviceaccount:pathwarden:intruder
+K8S_GOOD_JWT=$(cat "$WORK/k8s/good.jwt")
+K8S_BAD_JWT=$(cat "$WORK/k8s/bad.jwt")
 
 echo "== starting server =="
 PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
@@ -52,6 +65,11 @@ PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
     PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="$TOKEN" \
     PATHWARD_JOIN_ROLES="node,app,proxy,bot,pathway-user,kube-user" \
+    PATHWARD_JOIN_K8S_JWKS="$WORK/k8s/jwks.json" \
+    PATHWARD_JOIN_K8S_ISSUER="https://kubernetes.default.svc" \
+    PATHWARD_JOIN_K8S_AUDIENCES="pathwarden" \
+    PATHWARD_JOIN_K8S_SUBJECTS="pathwarden:e2e" \
+    PATHWARD_JOIN_K8S_ROLES="node,kube-user" \
     PATHWARD_PATHWAYS_ENABLED="true" PATHWARD_PATHWAYS_DEFAULT_BACKEND="mock" \
     PATHWARD_PATHWAYS_REQUIRE_TUNNEL="false" \
     PATHWARD_RECORDING_ENABLED="true" PATHWARD_RECORDING_RETENTION="30d" \
@@ -88,6 +106,25 @@ req="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\
 join=$( { printf '%b' "$req"; sleep 2; } \
     | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
 check "$join" "1" "join through single-port proxy issues a cert"
+
+echo "== Kubernetes ServiceAccount delegated join =="
+# The real server read PATHWARD_JOIN_K8S_* at boot and built the join token from the minted JWKS.
+k8scfg=$(grep -c 'Kubernetes ServiceAccount join enabled' "$WORK/server.log")
+check "$k8scfg" "1" "server enables the Kubernetes join method from env config"
+
+# An allowlisted ServiceAccount JWT joins over the wire and receives a cert (REQ-153/158/163).
+kbody="{\"token\":\"$K8S_GOOD_JWT\",\"method\":\"kubernetes\"}"
+kreq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#kbody}\r\nConnection: close\r\n\r\n${kbody}"
+kjoin=$( { printf '%b' "$kreq"; sleep 2; } \
+    | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
+check "$kjoin" "1" "allowlisted ServiceAccount JWT joins via the kubernetes method"
+
+# A syntactically-valid token for a non-allowlisted subject is denied — no cert issued (REQ-159).
+bbody="{\"token\":\"$K8S_BAD_JWT\",\"method\":\"kubernetes\"}"
+breq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#bbody}\r\nConnection: close\r\n\r\n${bbody}"
+bjoin=$( { printf '%b' "$breq"; sleep 2; } \
+    | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
+check "$bjoin" "0" "a non-allowlisted ServiceAccount subject is denied"
 
 echo "== relay joins and registers =="
 # The relay reads non-secret settings from a YAML config file; the join token stays on --token.

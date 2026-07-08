@@ -184,21 +184,65 @@ pub async fn join(
         return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
     }
 
-    let ctx = JoinCtx {
-        token: req.token.clone(),
-        node_name: req.node_name.clone(),
-        bot_name: req.bot_name.clone(),
-    };
-    let granted = match state.validator.validate(ctx).await {
-        Ok(g) => g,
-        Err(e) => {
-            state.rate.record_failure(&ip);
-            emit(
-                &state,
-                AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", e.to_string()),
-            )
-            .await;
-            return Err(ApiError(e).into_response());
+    // Method routing: `"kubernetes"` verifies the SA JWT carried in `token`; anything else (absent or
+    // `"token"`) is the existing secret-token path, unchanged (specs/kubernetes-serviceaccount-join;
+    // REQ-161). Both lanes converge on a `Granted` and share the cert-issuance path below.
+    let granted = if req.method.as_deref() == Some("kubernetes") {
+        match &state.k8s_join {
+            None => {
+                // The method was requested but the cluster does not offer it (REQ-162).
+                state.rate.record_failure(&ip);
+                emit(
+                    &state,
+                    AuditEvent::new(events::BOT_JOIN_FAILURE)
+                        .with("reason", "k8s_join_not_configured"),
+                )
+                .await;
+                return Err(ApiError(Error::access_denied("k8s_join_not_configured"))
+                    .into_response());
+            }
+            Some(k8s) => match k8s.validate(&req.token, SystemTime::now()) {
+                Ok(grant) => {
+                    // Success audit records the method and the verified ServiceAccount subject, never
+                    // the JWT (REQ-164).
+                    emit(
+                        &state,
+                        AuditEvent::new(events::DELEGATED_JOIN)
+                            .with("method", "kubernetes")
+                            .with("subject", &grant.subject),
+                    )
+                    .await;
+                    grant.granted
+                }
+                Err(e) => {
+                    // `e` is a fixed reason token, never the JWT (REQ-165).
+                    state.rate.record_failure(&ip);
+                    emit(
+                        &state,
+                        AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", e.to_string()),
+                    )
+                    .await;
+                    return Err(ApiError(e).into_response());
+                }
+            },
+        }
+    } else {
+        let ctx = JoinCtx {
+            token: req.token.clone(),
+            node_name: req.node_name.clone(),
+            bot_name: req.bot_name.clone(),
+        };
+        match state.validator.validate(ctx).await {
+            Ok(g) => g,
+            Err(e) => {
+                state.rate.record_failure(&ip);
+                emit(
+                    &state,
+                    AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", e.to_string()),
+                )
+                .await;
+                return Err(ApiError(e).into_response());
+            }
         }
     };
     state.rate.record_success(&ip);

@@ -96,6 +96,10 @@ pub struct AuthState {
     /// `server` in kubeconfigs issued by `POST /kube/v1/kubeconfig` (Requirement 12.3). `None` when the
     /// kube access service is not enabled, in which case the endpoint returns `503`.
     pub kube_public_addr: Option<String>,
+    /// The Kubernetes ServiceAccount delegated-join token, when configured (specs/kubernetes-
+    /// serviceaccount-join). `None` means the Kubernetes join method is not offered — a request that
+    /// declares it is denied (REQ-162). The secret-token path is unaffected either way.
+    pub k8s_join: Option<Arc<pw_join::K8sJoinToken>>,
 }
 
 /// Build the auth API router.
@@ -321,14 +325,16 @@ mod tests {
     }
 
     fn build_state(persistent_ca: bool) -> (Arc<AuthState>, Arc<CertAuthority>) {
-        build_state_webauthn(persistent_ca, None)
+        build_state_webauthn(persistent_ca, None, None)
     }
 
     /// As [`build_state`], but with an optional WebAuthn manager override so a test can inject a stub
-    /// that isolates step-up issuance wiring from real WebAuthn crypto (which pw-webauthn tests).
+    /// that isolates step-up issuance wiring from real WebAuthn crypto (which pw-webauthn tests), and
+    /// an optional Kubernetes delegated-join token so a test can exercise the `kubernetes` join method.
     fn build_state_webauthn(
         persistent_ca: bool,
         webauthn_override: Option<Arc<dyn pw_webauthn::Manager>>,
+        k8s_join: Option<Arc<pw_join::K8sJoinToken>>,
     ) -> (Arc<AuthState>, Arc<CertAuthority>) {
         let backend = MemoryBackend::new();
         let ca = Arc::new(
@@ -354,6 +360,7 @@ mod tests {
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
             kube_public_addr: None,
+            k8s_join,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -474,6 +481,7 @@ mod tests {
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
             kube_public_addr: None,
+            k8s_join: None,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks,
@@ -657,6 +665,7 @@ mod tests {
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
             kube_public_addr: None,
+            k8s_join: None,
             validator: Arc::new(TokenValidator::new(vec![], backend.clone())),
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
@@ -741,6 +750,154 @@ mod tests {
         assert!(resp.cert_pem.contains("BEGIN CERTIFICATE"));
         assert!(!resp.ca_cert_pem.is_empty());
         assert_eq!(resp.token_hash.len(), 64);
+    }
+
+    // --- Kubernetes delegated join (specs/kubernetes-serviceaccount-join) --------------------------
+
+    const K8S_KID: &str = "auth-test-k8s-key";
+
+    /// Build a Kubernetes join token bound to `subjects` plus an ES256 signer for its JWKS key.
+    fn k8s_token_and_signer(
+        subjects: &[&str],
+        roles: &[&str],
+    ) -> (Arc<pw_join::K8sJoinToken>, String) {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let sec1 = key.public_key().as_ref();
+        let b64url = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let jwk = serde_json::json!({
+            "kty": "EC", "crv": "P-256", "x": b64url(&sec1[1..33]), "y": b64url(&sec1[33..65]),
+            "use": "sig", "alg": "ES256", "kid": K8S_KID,
+        });
+        let jwks = serde_json::from_value(serde_json::json!({ "keys": [jwk] })).unwrap();
+        let private_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref())
+        );
+        let token = pw_join::K8sJoinToken::new(
+            "https://kubernetes.default.svc",
+            vec!["pathwarden".into()],
+            jwks,
+            subjects.iter().map(|s| s.to_string()).collect(),
+            roles.iter().map(|s| s.to_string()).collect(),
+        );
+        (Arc::new(token), private_pem)
+    }
+
+    fn sign_sa_jwt(private_pem: &str, sub: &str) -> String {
+        let exp = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
+            + 3600) as i64;
+        let claims = serde_json::json!({
+            "iss": "https://kubernetes.default.svc",
+            "aud": ["pathwarden"],
+            "exp": exp,
+            "sub": sub,
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some(K8S_KID.to_string());
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    async fn audit_events(state: &Arc<AuthState>, ca: &Arc<CertAuthority>, kind: &str) -> Vec<pw_audit::AuditEvent> {
+        let admin = verified_cert(ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .uri(format!("/auth/v1/audit?kind={kind}"))
+            .header("x-pathward-verified-cert", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn k8s_join_with_valid_jwt_grants_roles_and_audits() {
+        let (k8s, signer) = k8s_token_and_signer(&["pathwarden:agent"], &["node", "app"]);
+        let (state, ca) = build_state_webauthn(true, None, Some(k8s));
+        let jwt = sign_sa_jwt(&signer, "system:serviceaccount:pathwarden:agent");
+        let (status, body) = send(
+            &state,
+            post(
+                "/auth/v1/join",
+                serde_json::json!({"token": jwt, "method": "kubernetes", "node_name": "agent-1"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: JoinResp = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.roles, vec!["node", "app"]);
+        assert!(resp.cert_pem.contains("BEGIN CERTIFICATE"));
+
+        // A delegated-join audit event records the method and the verified subject (REQ-164).
+        let events = audit_events(&state, &ca, "join.delegated").await;
+        let ev = events
+            .iter()
+            .find(|e| e.kind == "join.delegated")
+            .expect("delegated-join event emitted");
+        assert_eq!(ev.fields.get("method").map(String::as_str), Some("kubernetes"));
+        assert_eq!(ev.fields.get("subject").map(String::as_str), Some("pathwarden:agent"));
+    }
+
+    #[tokio::test]
+    async fn k8s_join_denied_when_method_not_configured() {
+        // The default fixture configures no Kubernetes join token.
+        let (state, _ca) = build();
+        let (status, _) = send(
+            &state,
+            post(
+                "/auth/v1/join",
+                serde_json::json!({"token": "irrelevant", "method": "kubernetes"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn k8s_join_bad_jwt_denied_and_audit_omits_jwt() {
+        let (k8s, _signer) = k8s_token_and_signer(&["pathwarden:agent"], &["node"]);
+        let (state, ca) = build_state_webauthn(true, None, Some(k8s));
+        let garbage = "not.a.valid.jwt";
+        let (status, _) = send(
+            &state,
+            post(
+                "/auth/v1/join",
+                serde_json::json!({"token": garbage, "method": "kubernetes"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // The failure is audited with a fixed reason token and never the presented JWT (REQ-165).
+        let events = audit_events(&state, &ca, "bot.join.failure").await;
+        let ev = events
+            .iter()
+            .find(|e| e.kind == "bot.join.failure")
+            .expect("join-failure event emitted");
+        let reason = ev.fields.get("reason").cloned().unwrap_or_default();
+        assert!(reason.contains("k8s_jwt_invalid"), "reason was {reason:?}");
+        assert!(!reason.contains(garbage), "reason must not echo the JWT");
+    }
+
+    #[tokio::test]
+    async fn join_without_method_uses_secret_path_even_when_k8s_configured() {
+        // Configuring the Kubernetes method must not disturb the secret-token path (REQ-161).
+        let (k8s, _signer) = k8s_token_and_signer(&["pathwarden:agent"], &["node"]);
+        let (state, _ca) = build_state_webauthn(true, None, Some(k8s));
+        let (status, body) = send(
+            &state,
+            post(
+                "/auth/v1/join",
+                serde_json::json!({"token": "nodetok", "node_name": "n1"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: JoinResp = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp.roles, vec!["node"]);
     }
 
     #[tokio::test]
@@ -1069,7 +1226,7 @@ mod tests {
     #[tokio::test]
     async fn mfa_step_up_issues_cert_with_claim_and_audits() {
         // REQ-133/146: a valid step-up issues a cert carrying the MFAVerified claim and audits it.
-        let (state, ca) = build_state_webauthn(true, Some(Arc::new(AlwaysOkWebauthn)));
+        let (state, ca) = build_state_webauthn(true, Some(Arc::new(AlwaysOkWebauthn)), None);
         let auth = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
         let req = http::Request::builder()
             .method("POST")

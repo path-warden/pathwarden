@@ -80,6 +80,11 @@ pub mod events {
     /// Access was denied because a role required per-session MFA the certificate did not prove;
     /// distinct from an ordinary RBAC denial.
     pub const ACCESS_MFA_REQUIRED: &str = "access.mfa_required";
+
+    // Delegated join (specs/kubernetes-serviceaccount-join; REQ-164).
+    /// A resource bootstrapped via a delegated (secretless) join method; carries `method` and the
+    /// verified `subject` (e.g. a Kubernetes `namespace:serviceaccount`).
+    pub const DELEGATED_JOIN: &str = "join.delegated";
 }
 
 /// A structured audit event: a unique id (assigned when persisted), a type, a timestamp, and
@@ -323,6 +328,12 @@ mod event_kind_tests {
         // Downstream services (auth emit, proxy gate, CLI filters) match these exact strings.
         assert_eq!(events::MFA_VERIFIED, "mfa.verified");
         assert_eq!(events::ACCESS_MFA_REQUIRED, "access.mfa_required");
+    }
+
+    #[test]
+    fn delegated_join_event_kind_has_stable_wire_string() {
+        // The auth join handler emits this and CLI/console filters match it verbatim.
+        assert_eq!(events::DELEGATED_JOIN, "join.delegated");
     }
 }
 
