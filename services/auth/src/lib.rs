@@ -105,6 +105,7 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/join", post(handlers::join))
         .route("/auth/v1/ca/certs", get(handlers::ca_certs))
         .route("/auth/v1/issue/tls", post(handlers::issue_tls))
+        .route("/auth/v1/issue/mfa", post(handlers::issue_tls_mfa))
         .route(
             "/auth/v1/issue/tls/impersonate",
             post(handlers::issue_tls_impersonate),
@@ -167,7 +168,10 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
             get(handlers::upgrade_get_artifact),
         )
         .route("/auth/v1/ca/rotate", post(handlers::rotate_ca))
-        .route("/auth/v1/audit", get(handlers::search_audit))
+        .route(
+            "/auth/v1/audit",
+            get(handlers::search_audit).post(handlers::ingest_audit),
+        )
         .route(
             "/auth/v1/webauthn/credentials",
             post(handlers::wa_store_credential),
@@ -317,6 +321,15 @@ mod tests {
     }
 
     fn build_state(persistent_ca: bool) -> (Arc<AuthState>, Arc<CertAuthority>) {
+        build_state_webauthn(persistent_ca, None)
+    }
+
+    /// As [`build_state`], but with an optional WebAuthn manager override so a test can inject a stub
+    /// that isolates step-up issuance wiring from real WebAuthn crypto (which pw-webauthn tests).
+    fn build_state_webauthn(
+        persistent_ca: bool,
+        webauthn_override: Option<Arc<dyn pw_webauthn::Manager>>,
+    ) -> (Arc<AuthState>, Arc<CertAuthority>) {
         let backend = MemoryBackend::new();
         let ca = Arc::new(
             CertAuthority::new("test", Encryptor::from_master(b"unit-key").unwrap()).unwrap(),
@@ -345,7 +358,9 @@ mod tests {
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             locks: Arc::new(BackendLockStore::new(backend.clone())),
             registry: Arc::new(BackendRegistry::new(backend.clone())),
-            webauthn: Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com")),
+            webauthn: webauthn_override.unwrap_or_else(|| {
+                Arc::new(pw_webauthn::BackendManager::new(backend.clone(), "cluster.example.com"))
+            }),
             scim_token: Some("scim-test-token".into()),
             backend,
             audit: Arc::new(pw_audit::BufferLog::new(256)),
@@ -406,6 +421,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let mut role_limits = std::collections::BTreeMap::new();
         role_limits.insert(
@@ -499,6 +516,7 @@ mod tests {
                 pinned_ip: None,
                 route_to_app: None,
                 route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
             })
             .await
             .unwrap();
@@ -690,6 +708,8 @@ mod tests {
                     labels: LabelSelector::default(),
                 }],
                 deny: Vec::new(),
+            session_ttl: None,
+            require_mfa: false,
             })
             .await
             .unwrap();
@@ -947,6 +967,159 @@ mod tests {
         let parsed = parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
         let max = SystemTime::now() + Duration::from_secs(13 * 3600);
         assert!(parsed.not_after <= max, "TTL must be capped to ~12h");
+    }
+
+    // --- per-session MFA + per-role session TTL (specs/per-session-mfa-and-ttl) ------------------
+
+    /// A WebAuthn manager stub whose `verify` always succeeds — isolates step-up issuance wiring from
+    /// real WebAuthn crypto (verified in pw-webauthn).
+    struct AlwaysOkWebauthn;
+    #[async_trait::async_trait]
+    impl pw_webauthn::Manager for AlwaysOkWebauthn {
+        async fn store_credential(&self, _u: &str, _c: pw_webauthn::Credential) -> pw_errs::Result<()> {
+            Ok(())
+        }
+        async fn list_credentials(&self, _u: &str) -> pw_errs::Result<Vec<pw_webauthn::Credential>> {
+            Ok(Vec::new())
+        }
+        async fn credential_ids(&self, _u: &str) -> pw_errs::Result<Vec<pw_webauthn::CredId>> {
+            Ok(Vec::new())
+        }
+        async fn delete_credential(&self, _u: &str, _id: &str) -> pw_errs::Result<()> {
+            Ok(())
+        }
+        async fn has_credentials(&self, _u: &str) -> pw_errs::Result<bool> {
+            Ok(true)
+        }
+        async fn new_challenge(&self, _u: &str) -> pw_errs::Result<pw_webauthn::Challenge> {
+            Err(pw_errs::Error::internal("unused in test"))
+        }
+        async fn verify(
+            &self,
+            _u: &str,
+            _c: &str,
+            _r: pw_webauthn::AssertionResponse,
+        ) -> pw_errs::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn dummy_assertion() -> serde_json::Value {
+        serde_json::json!({
+            "credential_id": "cred-1",
+            "authenticator_data": [],
+            "client_data_json": [],
+            "signature": []
+        })
+    }
+
+    #[tokio::test]
+    async fn role_create_rejects_zero_session_ttl() {
+        // REQ-126: a zero session_ttl is rejected at the create door.
+        let (state, ca) = build();
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/roles")
+            .header("x-pathward-verified-cert", &admin)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"name": "z", "session_ttl": 0})).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(send(&state, req).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn per_role_session_ttl_clamps_issued_cert() {
+        // REQ-127/130: a role's short session_ttl bounds the issued cert well under the 12h global cap.
+        let (state, ca) = build();
+        state
+            .roles
+            .put(pw_rbac::Role {
+                name: "shortsess".into(),
+                allow: Vec::new(),
+                deny: Vec::new(),
+                session_ttl: Some(300),
+                require_mfa: false,
+            })
+            .await
+            .unwrap();
+        let auth = verified_cert(&ca, "alice", vec!["shortsess".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/tls")
+            .header("x-pathward-verified-cert", &auth)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({"ttl_secs": 1000 * 3600})).unwrap(),
+            ))
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CertResp = serde_json::from_slice(&body).unwrap();
+        let parsed = parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        // 300s role cap applied, not the 12h global (distinguishes the two unambiguously).
+        assert!(parsed.not_after <= SystemTime::now() + Duration::from_secs(600));
+        assert!(parsed.not_after > SystemTime::now() + Duration::from_secs(120));
+        // And the ordinary path carries no MFA claim (REQ-137).
+        assert!(!parsed.identity.mfa_verified);
+    }
+
+    #[tokio::test]
+    async fn mfa_step_up_issues_cert_with_claim_and_audits() {
+        // REQ-133/146: a valid step-up issues a cert carrying the MFAVerified claim and audits it.
+        let (state, ca) = build_state_webauthn(true, Some(Arc::new(AlwaysOkWebauthn)));
+        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/mfa")
+            .header("x-pathward-verified-cert", &auth)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "challenge_id": "ch-1",
+                    "response": dummy_assertion(),
+                    "ttl_secs": 600
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CertResp = serde_json::from_slice(&body).unwrap();
+        let parsed = parse_cert_der(&pw_ca::pem_to_der(&resp.cert_pem).unwrap()).unwrap();
+        assert!(parsed.identity.mfa_verified, "step-up cert must carry the MFAVerified claim");
+        let events = state.audit.search(Some("mfa.verified".into()), 0).await.unwrap();
+        assert_eq!(events.len(), 1, "one mfa.verified audit event");
+        assert_eq!(events[0].fields.get("user").map(String::as_str), Some("alice"));
+    }
+
+    #[tokio::test]
+    async fn mfa_step_up_denied_on_bad_assertion() {
+        // REQ-134/148: a failed assertion denies issuance (no MFA cert) and audits an auth.failure.
+        let (state, ca) = build(); // real BackendManager: an unknown challenge fails verification.
+        let auth = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await;
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/auth/v1/issue/mfa")
+            .header("x-pathward-verified-cert", &auth)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "challenge_id": "does-not-exist",
+                    "response": dummy_assertion()
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (status, _) = send(&state, req).await;
+        assert_ne!(status, StatusCode::OK, "verification must fail");
+        let failures = state.audit.search(Some("auth.failure".into()), 0).await.unwrap();
+        assert!(
+            failures.iter().any(|e| e.fields.get("reason").map(String::as_str) == Some("mfa_step_up_failed")),
+            "an mfa_step_up_failed auth.failure must be recorded"
+        );
     }
 
     #[tokio::test]
@@ -1633,6 +1806,57 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let events: Vec<pw_audit::AuditEvent> = serde_json::from_slice(&body).unwrap();
         assert!(events.iter().any(|e| e.kind == "cert.issued"));
+    }
+
+    #[tokio::test]
+    async fn remote_kube_relay_ships_audit_and_ingest_is_guarded() {
+        let (state, ca) = build();
+        let relay = verified_cert(&ca, "kube-relay-1", vec!["kube-relay".into()], false, None).await;
+        let user = verified_cert(&ca, "laptop", vec!["kube-user".into()], false, None).await;
+
+        let ship = |auth: &str, kind: &str| {
+            http::Request::builder()
+                .method("POST")
+                .uri("/auth/v1/audit")
+                .header("x-pathward-verified-cert", auth)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "type": kind,
+                        "time": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
+                        "fields": { "user": "laptop", "pod": "web-0" }
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap()
+        };
+
+        // A relay ships a kube exec event — accepted.
+        let (status, _) = send(&state, ship(&relay, "kube.exec")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        // A non-relay identity may NOT ingest (audit is not user-writable).
+        let (status, _) = send(&state, ship(&user, "kube.exec")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A relay may not forge unrelated event kinds — only the kube exec/port-forward set.
+        let (status, _) = send(&state, ship(&relay, "lock.created")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The accepted event is persisted, tagged with the authenticated relay identity for provenance.
+        let admin = verified_cert(&ca, "root", vec!["admin".into()], false, None).await;
+        let req = http::Request::builder()
+            .uri("/auth/v1/audit?kind=kube.exec")
+            .header("x-pathward-verified-cert", &admin)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, body) = send(&state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let events: Vec<pw_audit::AuditEvent> = serde_json::from_slice(&body).unwrap();
+        let ev = events.iter().find(|e| e.kind == "kube.exec").expect("shipped exec present");
+        assert_eq!(ev.fields.get("user").map(String::as_str), Some("laptop"));
+        assert_eq!(ev.fields.get("pod").map(String::as_str), Some("web-0"));
+        assert_eq!(ev.fields.get("relay").map(String::as_str), Some("kube-relay-1"));
     }
 
     #[tokio::test]

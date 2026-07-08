@@ -210,6 +210,53 @@ struct KubeSettings {
     role_groups: String,
 }
 
+/// A [`pw_audit::Log`] that ships each event to the cluster auth store over the relay's authenticated
+/// client (`POST /auth/v1/audit`), so exec/port-forward events from the REMOTE kube path land in the
+/// same durable audit log as co-located access (Requirement 12.4). Emission is fire-and-forget so an
+/// audit round-trip never adds latency to (or blocks) an interactive session; failures are logged.
+/// `search` is unsupported here — the auth store is the system of record.
+struct RelayAuditShipper {
+    client: Arc<Client>,
+}
+
+#[async_trait::async_trait]
+impl pw_audit::Log for RelayAuditShipper {
+    async fn emit(&self, event: pw_audit::AuditEvent) -> Result<()> {
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let body = match serde_json::to_vec(&event) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!("audit ship encode failed: {e}");
+                    return;
+                }
+            };
+            match client
+                .do_with_headers(
+                    http::Method::POST,
+                    "/auth/v1/audit",
+                    &body,
+                    &[("content-type", "application/json")],
+                )
+                .await
+            {
+                Ok(resp) if resp.status < 400 => {}
+                Ok(resp) => tracing::warn!(status = resp.status, "audit ship rejected"),
+                Err(e) => tracing::warn!("audit ship failed: {e}"),
+            }
+        });
+        Ok(())
+    }
+
+    async fn search(
+        &self,
+        _kind: Option<String>,
+        _limit: usize,
+    ) -> Result<Vec<pw_audit::AuditEvent>> {
+        Ok(Vec::new())
+    }
+}
+
 /// Run the relay as a kube relay: build the impersonating forwarder config and maintain one kube
 /// reverse tunnel per proxy instance until shutdown (Requirement 12).
 async fn run_kube_relay_mode(
@@ -219,6 +266,15 @@ async fn run_kube_relay_mode(
     key_pem: &str,
     ca_cert_pem: &str,
 ) -> Result<()> {
+    // An authenticated client presenting the relay's issued certificate, so the audit-ship POST
+    // reaches the auth store with a proxy-verified identity (the `ingest_audit` endpoint requires the
+    // `kube-relay` role; the certless bootstrap client used for join/heartbeat would be rejected).
+    let audit_client = Arc::new(Client::with_identity(
+        &cfg.proxy_addr,
+        cert_pem,
+        key_pem,
+        ca_cert_pem.as_bytes(),
+    )?);
     // A relay-local policy: the configured role grants read/list on this cluster. Identity (and thus
     // the role set) is derived from the user's certificate the proxy forwards, never a header.
     let kube_role_def = Role {
@@ -229,6 +285,8 @@ async fn run_kube_relay_mode(
             labels: LabelSelector::default(),
         }],
         deny: Vec::new(),
+    session_ttl: None,
+    require_mfa: false,
     };
     let cfg_kube = Arc::new(KubeRelayConfig {
         verifier: Arc::new(KubeCertVerifier::from_pem(&[ca_cert_pem.to_string()])?),
@@ -239,9 +297,9 @@ async fn run_kube_relay_mode(
         },
         role_kube_groups: parse_role_kube_groups(&kube.role_groups),
         upstream_addr: kube.upstream.clone(),
-        // Audit over the remote path ships from the relay; not wired to the auth store yet (the
-        // co-located KubeAccessSvc covers 12.4 audit end-to-end).
-        audit: None,
+        // Ship exec/port-forward audit events from the remote path back to the durable cluster audit
+        // log over the relay's authenticated client (Requirement 12.4).
+        audit: Some(Arc::new(RelayAuditShipper { client: audit_client })),
     });
 
     tracing::info!(

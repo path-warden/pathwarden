@@ -164,6 +164,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         }
     }
 
@@ -172,6 +174,7 @@ mod tests {
             username: username.into(),
             roles: roles(rs),
             traits: Traits::new(),
+            mfa_verified: false,
         }
     }
 

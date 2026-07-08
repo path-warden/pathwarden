@@ -44,6 +44,8 @@ pub async fn execute_leaf_admin(
                     name: name.clone(),
                     allow,
                     deny: Vec::new(),
+                session_ttl: None,
+                require_mfa: false,
                 },
             )
             .await

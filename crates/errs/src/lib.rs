@@ -21,6 +21,11 @@ pub enum Error {
     /// The caller is authenticated but not authorized (403).
     #[error("access denied: {0}")]
     AccessDenied(String),
+    /// The caller is authorized by role but the resource requires a fresh per-session MFA step-up the
+    /// caller's certificate does not prove (403). Distinct from [`Error::AccessDenied`] so an MFA
+    /// denial is auditable and surfaceable to the user as "step up," not a flat authorization failure.
+    #[error("mfa required: {0}")]
+    MfaRequired(String),
     /// The request was malformed or semantically invalid (400).
     #[error("bad parameter: {0}")]
     BadParameter(String),
@@ -45,6 +50,7 @@ impl Error {
         match self {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::AccessDenied(_) => StatusCode::FORBIDDEN,
+            Error::MfaRequired(_) => StatusCode::FORBIDDEN,
             Error::BadParameter(_) => StatusCode::BAD_REQUEST,
             Error::AlreadyExists(_) => StatusCode::CONFLICT,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -60,6 +66,9 @@ impl Error {
     }
     pub fn access_denied(m: impl std::fmt::Display) -> Self {
         Error::AccessDenied(m.to_string())
+    }
+    pub fn mfa_required(m: impl std::fmt::Display) -> Self {
+        Error::MfaRequired(m.to_string())
     }
     pub fn bad_parameter(m: impl std::fmt::Display) -> Self {
         Error::BadParameter(m.to_string())
@@ -94,6 +103,10 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
+            Error::mfa_required("x").http_status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
             Error::bad_parameter("x").http_status(),
             StatusCode::BAD_REQUEST
         );
@@ -113,6 +126,15 @@ mod tests {
             Error::internal("x").http_status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn mfa_required_is_distinct_from_access_denied() {
+        // Both are 403, but they must be distinguishable so a gate can audit an MFA denial apart from
+        // an ordinary authorization failure (REQ-147).
+        assert!(matches!(Error::mfa_required("x"), Error::MfaRequired(_)));
+        assert!(!matches!(Error::mfa_required("x"), Error::AccessDenied(_)));
+        assert_eq!(Error::mfa_required("step up").to_string(), "mfa required: step up");
     }
 
     #[test]

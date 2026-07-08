@@ -141,6 +141,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         }
     }
 
@@ -187,6 +189,7 @@ mod tests {
                 route_to_cluster: None,
                 bot_instance: None,
                 generation: None,
+            mfa_verified: false,
             })
             .await
             .unwrap();

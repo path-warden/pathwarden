@@ -63,6 +63,8 @@ mod tests {
             name: "echo".into(),
             allow: vec![],
             deny: vec![],
+        session_ttl: None,
+        require_mfa: false,
         };
         roles::create(&store, &audit, "admin", role.clone()).await.unwrap();
         assert!(store.get("echo").await.unwrap().is_some());

@@ -184,6 +184,7 @@ mod tests {
                 pinned_ip: None,
                 route_to_app: None,
                 route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
             })
             .await
             .unwrap();

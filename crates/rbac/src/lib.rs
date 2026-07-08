@@ -86,6 +86,35 @@ pub struct Role {
     pub allow: Vec<Rule>,
     #[serde(default)]
     pub deny: Vec<Rule>,
+    /// Maximum session lifetime (seconds) this role imposes on issued credentials. `None` means the
+    /// role adds no cap beyond the global `TtlCaps` (specs/per-session-mfa-and-ttl; REQ-123/124). The
+    /// effective cap for a caller is the minimum over all their roles' `session_ttl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ttl: Option<u64>,
+    /// When true, holders are denied access unless their certificate proves a fresh per-session MFA
+    /// step-up (REQ-140/142). Default false keeps pre-feature roles unchanged (REQ-141).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_mfa: bool,
+}
+
+/// serde `skip_serializing_if` predicate: omit a `false` bool so pre-feature role docs are unchanged.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Role {
+    /// Validate a role's own fields (independent of the catalog). A `session_ttl` of `Some(0)` is
+    /// rejected — zero would issue a credential that is already expired, and must not be read as
+    /// "uncapped" (REQ-126).
+    pub fn validate(&self) -> Result<()> {
+        if self.session_ttl == Some(0) {
+            return Err(Error::bad_parameter(format!(
+                "role {}: session_ttl must be greater than zero",
+                self.name
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Minimal resource views used by the convenience check methods.
@@ -188,6 +217,20 @@ fn decide_access(
     action: Action,
     labels: &Labels,
 ) -> Result<()> {
+    // Per-session MFA precondition (REQ-142): if the caller holds any resolvable role that requires
+    // MFA and the certificate does not prove a fresh step-up, deny with a distinct MfaRequired error
+    // (auditable apart from an ordinary authorization denial, REQ-147) before evaluating rules.
+    if !id.mfa_verified {
+        for role_name in &id.roles {
+            if let Some(role) = roles.get(role_name) {
+                if role.require_mfa {
+                    return Err(Error::mfa_required(format!(
+                        "role {role_name} requires per-session MFA"
+                    )));
+                }
+            }
+        }
+    }
     let mut allow = Vec::new();
     let mut deny = Vec::new();
     for role_name in &id.roles {
@@ -302,11 +345,15 @@ pub fn builtin_roles() -> Vec<Role> {
             labels: LabelSelector::default(),
         }],
         deny: Vec::new(),
+    session_ttl: None,
+    require_mfa: false,
     };
     let empty = |name: &str| Role {
         name: name.to_string(),
         allow: Vec::new(),
         deny: Vec::new(),
+    session_ttl: None,
+    require_mfa: false,
     };
     vec![bot, empty("app"), empty("proxy"), empty("node")]
 }
@@ -354,6 +401,28 @@ pub trait RoleStore: Send + Sync {
     async fn get(&self, name: &str) -> Result<Option<StoredRole>>;
     async fn put(&self, role: Role) -> Result<()>;
     async fn delete(&self, name: &str) -> Result<()>;
+}
+
+/// The effective session-lifetime cap for a caller holding `roles`: the minimum of `global_cap` and
+/// every `session_ttl` declared on the caller's roles (specs/per-session-mfa-and-ttl; REQ-127/128).
+/// Roles that omit `session_ttl` contribute nothing (REQ-129); a role absent from the catalog is
+/// resolved to "not present" and likewise contributes nothing. **Fail-closed (REQ-132):** a store
+/// lookup error propagates as `Err`, so the caller denies issuance rather than issuing an
+/// over-long-lived credential on incomplete policy.
+pub async fn effective_session_cap(
+    roles: &[String],
+    store: &dyn RoleStore,
+    global_cap: std::time::Duration,
+) -> Result<std::time::Duration> {
+    let mut cap = global_cap;
+    for name in roles {
+        if let Some(stored) = store.get(name).await? {
+            if let Some(secs) = stored.role.session_ttl {
+                cap = cap.min(std::time::Duration::from_secs(secs));
+            }
+        }
+    }
+    Ok(cap)
 }
 
 /// A [`Checker`] whose role catalog can be swapped atomically at runtime. Decisions read a lock-free
@@ -563,12 +632,14 @@ impl RoleStore for BackendRoleStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn ident(roles: &[&str]) -> Identity {
         Identity {
             username: "alice".into(),
             roles: roles.iter().map(|s| s.to_string()).collect(),
             traits: Traits::new(),
+            mfa_verified: false,
         }
     }
 
@@ -588,6 +659,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         }
     }
 
@@ -645,6 +718,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let id = ident(&["prod-only"]);
@@ -670,6 +745,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let mut id = ident(&["team"]);
@@ -704,6 +781,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let mut id = ident(&["ssh"]);
@@ -765,6 +844,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let c = RoleChecker::new(vec![ssh_role]);
         let id = ident(&["ssh"]);
@@ -793,6 +874,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let c = RoleChecker::new(vec![auditor]);
         let id = ident(&["auditor"]);
@@ -824,6 +907,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let mut id = ident(&["pathway-user"]);
@@ -926,6 +1011,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         }
     }
 
@@ -934,6 +1021,7 @@ mod tests {
             username: name.into(),
             roles: vec!["pathway-user".into()],
             traits: Traits::new(),
+            mfa_verified: false,
         };
         id.traits.insert("username".into(), vec![name.into()]);
         id
@@ -950,6 +1038,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         }
     }
 
@@ -977,6 +1067,7 @@ mod tests {
             username: "u".into(),
             roles: vec!["readers".into()],
             traits: Traits::new(),
+            mfa_verified: false,
         };
 
         // Before creation: denied (role unknown).
@@ -1060,5 +1151,162 @@ mod tests {
             store.delete("ghost").await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    // --- per-session MFA + per-role session TTL (specs/per-session-mfa-and-ttl) -----------------
+
+    fn role_with(name: &str, session_ttl: Option<u64>, require_mfa: bool) -> Role {
+        Role { name: name.into(), allow: Vec::new(), deny: Vec::new(), session_ttl, require_mfa }
+    }
+
+    #[test]
+    fn role_validate_rejects_zero_session_ttl() {
+        // REQ-126: zero is invalid (would issue an already-expired credential), not "uncapped".
+        assert!(role_with("r", Some(0), false).validate().is_err());
+        // None and positive are valid.
+        assert!(role_with("r", None, false).validate().is_ok());
+        assert!(role_with("r", Some(1), false).validate().is_ok());
+    }
+
+    #[test]
+    fn role_new_fields_serde_roundtrip_and_defaults() {
+        // REQ-125/145: present values round-trip; absent stays absent/false.
+        let r = role_with("admin", Some(900), true);
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<Role>(&json).unwrap(), r);
+        // REQ-124/141: a pre-feature doc without the fields parses with None/false.
+        let legacy: Role = serde_json::from_str(r#"{"name":"old","allow":[],"deny":[]}"#).unwrap();
+        assert_eq!(legacy.session_ttl, None);
+        assert!(!legacy.require_mfa);
+        // The defaults are omitted from the serialized form (skip_serializing_if).
+        let plain = serde_json::to_string(&role_with("p", None, false)).unwrap();
+        assert!(!plain.contains("session_ttl"), "None omitted: {plain}");
+        assert!(!plain.contains("require_mfa"), "false omitted: {plain}");
+    }
+
+    async fn store_with(roles: Vec<Role>) -> Arc<BackendRoleStore> {
+        let backend = pw_backend::MemoryBackend::new();
+        let store = BackendRoleStore::new(backend, vec![]).await.unwrap();
+        for r in roles {
+            store.put(r).await.unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn effective_cap_is_global_when_no_role_declares_one() {
+        // REQ-129: roles without session_ttl leave the global cap unchanged.
+        let store = store_with(vec![role_with("dev", None, false)]).await;
+        let cap = effective_session_cap(&["dev".into()], store.as_ref(), Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(cap, Duration::from_secs(3600));
+    }
+
+    #[tokio::test]
+    async fn effective_cap_is_min_across_roles_below_global() {
+        // REQ-127/128: smallest declared session_ttl wins, floored by the global cap.
+        let store = store_with(vec![
+            role_with("a", Some(1800), false),
+            role_with("b", Some(300), false),
+            role_with("c", None, false),
+        ])
+        .await;
+        let cap = effective_session_cap(
+            &["a".into(), "b".into(), "c".into()],
+            store.as_ref(),
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cap, Duration::from_secs(300), "most restrictive role wins");
+    }
+
+    #[tokio::test]
+    async fn effective_cap_never_exceeds_global_even_if_role_is_larger() {
+        // A role asking for longer than the global cap cannot loosen it.
+        let store = store_with(vec![role_with("long", Some(99999), false)]).await;
+        let cap = effective_session_cap(&["long".into()], store.as_ref(), Duration::from_secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(cap, Duration::from_secs(3600));
+    }
+
+    /// A RoleStore whose `get` always errors, to exercise the fail-closed path (REQ-132).
+    struct FailingStore;
+    #[async_trait]
+    impl RoleStore for FailingStore {
+        async fn list(&self) -> Result<Vec<StoredRole>> {
+            Err(Error::unavailable("store down"))
+        }
+        async fn get(&self, _name: &str) -> Result<Option<StoredRole>> {
+            Err(Error::unavailable("store down"))
+        }
+        async fn put(&self, _role: Role) -> Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _name: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn effective_cap_fails_closed_on_store_error() {
+        // REQ-132: an unreadable store denies issuance rather than silently ignoring caps.
+        let r = effective_session_cap(&["x".into()], &FailingStore, Duration::from_secs(3600)).await;
+        assert!(r.is_err(), "store error must propagate");
+    }
+
+    #[test]
+    fn evaluate_enforces_require_mfa_fail_closed() {
+        let mfa_role = Role {
+            name: "prod-admin".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Node],
+                actions: vec![Action::Ssh],
+                labels: LabelSelector(BTreeMap::from([("*".into(), "*".into())])),
+            }],
+            deny: Vec::new(),
+            session_ttl: None,
+            require_mfa: true,
+        };
+        let checker = RoleChecker::new(vec![mfa_role]);
+        let node_labels = Labels::new();
+
+        // REQ-142/143: holder without the MFAVerified claim is denied with MfaRequired (not AccessDenied).
+        let mut unverified = ident(&["prod-admin"]);
+        unverified.mfa_verified = false;
+        let err = checker
+            .check_access(&unverified, ResourceKind::Node, Action::Ssh, &node_labels)
+            .unwrap_err();
+        assert!(matches!(err, Error::MfaRequired(_)), "got {err:?}");
+
+        // With the claim, the same request is allowed by the role's rule.
+        let mut verified = ident(&["prod-admin"]);
+        verified.mfa_verified = true;
+        assert!(checker
+            .check_access(&verified, ResourceKind::Node, Action::Ssh, &node_labels)
+            .is_ok());
+    }
+
+    #[test]
+    fn evaluate_ignores_mfa_claim_when_no_role_requires_it() {
+        // REQ-144: a role that does not require MFA is unaffected by the claim's presence/absence.
+        let checker = RoleChecker::new(vec![Role {
+            name: "viewer".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::App],
+                actions: vec![Action::Read],
+                labels: LabelSelector(BTreeMap::from([("*".into(), "*".into())])),
+            }],
+            deny: Vec::new(),
+            session_ttl: None,
+            require_mfa: false,
+        }]);
+        let mut id = ident(&["viewer"]);
+        id.mfa_verified = false;
+        assert!(checker
+            .check_access(&id, ResourceKind::App, Action::Read, &Labels::new())
+            .is_ok());
     }
 }

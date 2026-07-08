@@ -180,6 +180,8 @@ fn pathway_user_role() -> pw_rbac::Role {
             }),
         }],
         deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
     }
 }
 
@@ -196,6 +198,8 @@ fn kube_user_role() -> pw_rbac::Role {
             labels: pw_rbac::LabelSelector::default(),
         }],
         deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
     }
 }
 
@@ -477,6 +481,7 @@ async fn run() -> Result<()> {
                 pinned_ip: None,
                 route_to_app: None,
                 route_to_cluster: None, bot_instance: None, generation: None,
+                mfa_verified: false,
             })
             .await?;
         std::fs::create_dir_all(&dir)
@@ -674,6 +679,7 @@ async fn run() -> Result<()> {
             pinned_ip: None,
             route_to_app: None,
             route_to_cluster: None, bot_instance: None, generation: None,
+            mfa_verified: false,
         })
         .await?;
     let ca_pems = ca.ca_certs(pw_ca::CaType::Tls).await?;

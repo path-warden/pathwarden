@@ -203,7 +203,42 @@ echo "== kube remote relay path: user -> proxy (pathward-proxy-kube) -> reverse 
 # A dedicated kube relay dials the proxy over the reverse tunnel and forwards kube requests to its own
 # upstream API server with impersonation. The user reaches it through the SINGLE proxy port via a local
 # kube proxy (kubectl cannot speak the custom ALPN), proving the remote path end to end.
-python3 "$WORK/kube_upstream.py" "${KUBE_RELAY_UPSTREAM##*:}" "$WORK/kube-relay-upstream.log" &
+#
+# This upstream also models the interactive exec path: a request carrying `Connection: Upgrade` gets a
+# 101 Switching Protocols and the socket then raw-echoes every byte, so we can prove the forwarder
+# splices the two connections and streams both directions (not just Content-Length framed responses).
+cat >"$WORK/kube_stream_upstream.py" <<'PY'
+import socket, sys
+port = int(sys.argv[1]); logf = sys.argv[2]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', port)); srv.listen(16)
+while True:
+    conn, _ = srv.accept()
+    try:
+        data = b''
+        while b'\r\n\r\n' not in data:
+            c = conn.recv(4096)
+            if not c:
+                break
+            data += c
+        head = data.split(b'\r\n\r\n', 1)[0]
+        open(logf, 'a').write(head.decode('latin1'))
+        if b'upgrade' in head.lower():
+            conn.sendall(b'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n')
+            while True:
+                b = conn.recv(4096)
+                if not b:
+                    break
+                conn.sendall(b)
+        else:
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    except Exception:
+        pass
+    finally:
+        conn.close()
+PY
+python3 "$WORK/kube_stream_upstream.py" "${KUBE_RELAY_UPSTREAM##*:}" "$WORK/kube-relay-upstream.log" &
 pids+=($!)
 for _ in $(seq 1 40); do (exec 3<>"/dev/tcp/127.0.0.1/${KUBE_RELAY_UPSTREAM##*:}") 2>/dev/null && break; sleep 0.25; done
 
@@ -238,6 +273,48 @@ check "$rimp" "1" "the remote relay injects Impersonate-User from the forwarded 
 rgrp=$(grep -c 'Impersonate-Group: developers' "$WORK/kube-relay-upstream.log")
 check "$rgrp" "1" "the remote relay injects the mapped Impersonate-Group headers"
 
+# Interactive exec streaming: an Upgrade request must yield a 101 and then stream raw bytes both ways
+# through local proxy -> proxy port -> tunnel -> relay -> upstream (Requirement 12.4). curl can't drive a
+# post-upgrade bidirectional stream, so a tiny raw-socket client does: send an upgrade, read the 101,
+# write a frame, and expect it echoed back verbatim.
+cat >"$WORK/kube_stream_client.py" <<'PY'
+import socket, sys
+host, port = sys.argv[1].split(':')
+s = socket.socket(); s.connect((host, int(port)))
+s.sendall(
+    b'POST /api/v1/namespaces/prod/pods/web-0/exec?command=sh HTTP/1.1\r\n'
+    b'Host: kube\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nContent-Length: 0\r\n\r\n')
+buf = b''
+while b'\r\n\r\n' not in buf:
+    c = s.recv(4096)
+    if not c:
+        break
+    buf += c
+if b'101' not in buf.split(b'\r\n', 1)[0]:
+    print('NO101'); sys.exit(0)
+s.sendall(b'ping-stream')
+data = b''
+while len(data) < len(b'ping-stream'):
+    c = s.recv(4096)
+    if not c:
+        break
+    data += c
+print('STREAM_OK' if data == b'ping-stream' else 'BAD:' + data.decode('latin1'))
+PY
+rstream=$(python3 "$WORK/kube_stream_client.py" "$LOCAL_KUBE" 2>/dev/null)
+check "$rstream" "STREAM_OK" "an exec Upgrade streams raw bytes bidirectionally through the remote relay"
+
+# The remote relay ships the exec audit event back to the durable cluster audit store, tagged with the
+# relay identity (`relay: kube-relay-e2e`) so it is distinguishable from the co-located exec above
+# (Requirement 12.4). Shipping is fire-and-forget, so poll the audit endpoint briefly.
+rsexec=0
+for _ in $(seq 1 40); do
+    rsexec=$($CTLADM audit --kind kube.exec 2>/dev/null | grep -c 'kube-relay-e2e')
+    [ "$rsexec" -ge 1 ] && break
+    sleep 0.25
+done
+check "$([ "$rsexec" -ge 1 ] && echo yes)" "yes" "the remote relay ships the exec audit event to the durable auth store"
+
 echo "== pathways: create + list + get + delete (mock backend) =="
 PW="./target/debug/pathward --proxy-addr $PROXYH"
 created=$($PW pathway create --backend mock 2>/dev/null)
@@ -251,6 +328,26 @@ adm=$(./target/debug/pathwardctl --proxy-addr "$PROXYH" --cert "$WORK/admin/admi
 check "$adm" "1" "pathwardctl admin sees the pathway across owners"
 del=$($PW pathway delete "$pwid" 2>/dev/null | grep -c "deleted pathway $pwid")
 check "$del" "1" "pathway delete tears it down"
+
+echo "== SSH live-session lock kill (real ssh client, Requirement 11.5 / task 11.4) =="
+# Start a long-lived SSH session, confirm it is live, then lock the principal and assert the wired
+# :3022 access service tears down the IN-FLIGHT session (not merely refusing new connections). Runs
+# last among laptop operations so locking `laptop` cannot affect earlier checks.
+ssh -i "$sshkey" -o "CertificateFile=$sshcert" -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR \
+    -p "${SSH_ACCESS##*:}" laptop@127.0.0.1 'sleep 30' >/dev/null 2>&1 &
+sshpid=$!
+sleep 2  # allow auth + session establishment (the lock watcher starts on successful auth)
+livebefore=$(kill -0 "$sshpid" 2>/dev/null && echo yes || echo no)
+check "$livebefore" "yes" "the interactive SSH session is live before the lock"
+$CTLADM lock create --user laptop --reason e2e-live-kill >/dev/null 2>&1
+killed=no
+for _ in $(seq 1 20); do
+    if ! kill -0 "$sshpid" 2>/dev/null; then killed=yes; break; fi
+    sleep 0.25
+done
+check "$killed" "yes" "creating a lock tears down the live SSH session (Requirement 11.5)"
+wait "$sshpid" 2>/dev/null
 
 echo "== admin: lock + audit via pathwardctl =="
 CTL="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem"

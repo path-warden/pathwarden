@@ -23,6 +23,29 @@ async fn emit(state: &AuthState, ev: AuditEvent) {
     let _ = state.audit.emit(ev).await;
 }
 
+/// Audit event kind for an access denial: a per-session-MFA denial is recorded distinctly from an
+/// ordinary RBAC denial so an auditor can evidence MFA enforcement (specs/per-session-mfa-and-ttl;
+/// REQ-147).
+fn denial_audit_kind(err: &Error) -> &'static str {
+    if matches!(err, Error::MfaRequired(_)) {
+        events::ACCESS_MFA_REQUIRED
+    } else {
+        events::ACCESS_DENIED
+    }
+}
+
+#[cfg(test)]
+mod denial_kind_tests {
+    use super::*;
+
+    #[test]
+    fn mfa_denial_is_distinct_from_ordinary_denial() {
+        assert_eq!(denial_audit_kind(&Error::mfa_required("x")), events::ACCESS_MFA_REQUIRED);
+        assert_eq!(denial_audit_kind(&Error::access_denied("x")), events::ACCESS_DENIED);
+        assert_eq!(denial_audit_kind(&Error::not_found("x")), events::ACCESS_DENIED);
+    }
+}
+
 /// The caller's source IP, read ONLY from the proxy-set trusted header (Requirement 2.2). The proxy
 /// strips any client-supplied copy, so this value cannot be spoofed by the caller.
 fn client_ip(headers: &HeaderMap) -> String {
@@ -127,6 +150,21 @@ async fn authed_identity(
 
 fn req_ttl(secs: u64, max: Duration) -> Duration {
     cap_ttl(Duration::from_secs(secs), max, max)
+}
+
+/// Resolve the effective session TTL for a caller: clamp the requested `secs` to the minimum of the
+/// global cap `global` and every `session_ttl` declared on the caller's `roles`
+/// (specs/per-session-mfa-and-ttl; REQ-127/128/130/131). Fails closed if the role store cannot be
+/// consulted (REQ-132) — the `?` surfaces the store error as a denied request rather than issuing an
+/// over-long credential on incomplete policy.
+async fn effective_ttl(
+    state: &AuthState,
+    roles: &[String],
+    secs: u64,
+    global: Duration,
+) -> Result<Duration, ApiError> {
+    let cap = pw_rbac::effective_session_cap(roles, state.roles.as_ref(), global).await?;
+    Ok(cap_ttl(Duration::from_secs(secs), cap, cap))
 }
 
 // --- join ------------------------------------------------------------------------------------
@@ -238,6 +276,7 @@ pub async fn join(
             route_to_cluster: None,
             bot_instance: bot_instance.clone(),
             generation: bot_instance.as_ref().map(|_| 1),
+        mfa_verified: false,
         })
         .await
     {
@@ -310,7 +349,7 @@ pub async fn issue_tls(
         None
     };
 
-    let ttl = req_ttl(req.ttl_secs, state.caps.renewal);
+    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.renewal).await?;
     let pair = state
         .ca
         .issue_tls(TlsCertReq {
@@ -326,6 +365,7 @@ pub async fn issue_tls(
             route_to_cluster: None,
             bot_instance: if id.renewable { id.bot_instance.clone() } else { None },
             generation,
+        mfa_verified: false,
         })
         .await?;
     emit(
@@ -333,6 +373,76 @@ pub async fn issue_tls(
         AuditEvent::new(events::CERT_ISSUED)
             .with("user", &id.identity.username)
             .with("cert_type", "tls"),
+    )
+    .await;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+    }))
+}
+
+/// Step-up MFA issuance request: a single-use WebAuthn assertion plus the desired TTL. The username
+/// is never taken from the body — it is the authenticated caller's (REQ-139-style binding).
+#[derive(serde::Deserialize)]
+pub struct MfaIssueReq {
+    pub challenge_id: String,
+    pub response: pw_webauthn::AssertionResponse,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+/// `POST /auth/v1/issue/mfa` — per-session MFA step-up issuance (specs/per-session-mfa-and-ttl). The
+/// caller, authenticated by their existing certificate, proves presence with a single-use WebAuthn
+/// assertion; on success a fresh, short-lived, non-renewable TLS user certificate carrying the
+/// `MFAVerified` claim is issued for the SAME identity (REQ-133). A failed / expired / reused
+/// challenge denies and emits `auth.failure` without leaking assertion material (REQ-134/148); the
+/// claim is never emitted on the ordinary path (REQ-137).
+pub async fn issue_tls_mfa(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<MfaIssueReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    state.locks.check(&id.identity.username).await?;
+    // Delegate the assertion check to the WebAuthn manager, which enforces signature, challenge match,
+    // single-use consumption, and expiry (verified exhaustively in pw-webauthn).
+    if let Err(e) = state
+        .webauthn
+        .verify(&id.identity.username, &req.challenge_id, req.response)
+        .await
+    {
+        emit(
+            &state,
+            AuditEvent::new(events::AUTH_FAILURE)
+                .with("reason", "mfa_step_up_failed")
+                .with("user", &id.identity.username),
+        )
+        .await;
+        return Err(ApiError(e));
+    }
+    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.renewal).await?;
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: id.identity.username.clone(),
+            roles: id.identity.roles.clone(),
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            // A step-up cert is a fresh short-lived credential, never a renewable/bot cert.
+            renewable: false,
+            bot_name: None,
+            pinned_ip: id.pinned_ip,
+            route_to_app: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: true,
+        })
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new(events::MFA_VERIFIED).with("user", &id.identity.username),
     )
     .await;
     Ok(Json(CertResp {
@@ -446,7 +556,7 @@ pub async fn issue_ssh(
     } else {
         req.principals
     };
-    let ttl = req_ttl(req.ttl_secs, state.caps.ssh_user);
+    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.ssh_user).await?;
     let pair = state
         .ca
         .issue_ssh_user(SshUserReq {
@@ -572,6 +682,7 @@ pub async fn kube_kubeconfig(
             route_to_cluster: None,
             bot_instance: None,
             generation: None,
+        mfa_verified: false,
         })
         .await?;
     let ca_pem = state
@@ -631,7 +742,7 @@ pub async fn issue_jwt_app(
 ) -> ApiResult<JwtResp> {
     let id = authed_identity(&state, &headers).await?;
     state.locks.check(&id.identity.username).await?;
-    let ttl = req_ttl(req.ttl_secs, state.caps.app_jwt);
+    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.app_jwt).await?;
     let audience = if req.audience.is_empty() {
         req.app_name.clone()
     } else {
@@ -712,6 +823,7 @@ pub async fn issue_tls_impersonate(
             pinned_ip: None,
             route_to_app: None,
             route_to_cluster: None, bot_instance: None, generation: None,
+        mfa_verified: false,
         })
         .await?;
     emit(
@@ -745,13 +857,24 @@ pub async fn issue_tls_app(
     // Optional cluster-wide RBAC: when enabled, app access is decided by the shared dynamic checker,
     // so a role edited in the admin console takes effect here live (Requirement 11).
     if state.enforce_app_rbac {
-        state.checker.check_app_access(
+        if let Err(e) = state.checker.check_app_access(
             &id.identity,
             &pw_rbac::App {
                 name: req.app_name.clone(),
                 labels: Default::default(),
             },
-        )?;
+        ) {
+            // Distinguish an MFA-required denial from an ordinary RBAC denial in the audit log
+            // (specs/per-session-mfa-and-ttl; REQ-147).
+            emit(
+                &state,
+                AuditEvent::new(denial_audit_kind(&e))
+                    .with("user", &id.identity.username)
+                    .with("app", &req.app_name),
+            )
+            .await;
+            return Err(ApiError(e));
+        }
     }
 
     let session_id = if req.session_id.is_empty() {
@@ -779,6 +902,7 @@ pub async fn issue_tls_app(
             pinned_ip: None,
             route_to_app: Some(route),
             route_to_cluster: None, bot_instance: None, generation: None,
+        mfa_verified: false,
         })
         .await?;
     emit(
@@ -853,6 +977,7 @@ pub async fn issue_tls_delegated(
             pinned_ip: None,
             route_to_app: Some(route),
             route_to_cluster: None, bot_instance: None, generation: None,
+        mfa_verified: false,
         })
         .await?;
     emit(
@@ -1326,6 +1451,47 @@ pub async fn search_audit(
     Ok(Json(events))
 }
 
+/// Role a caller must bear to ship audit events over `POST /auth/v1/audit` (the REMOTE kube relay).
+const KUBE_RELAY_ROLE: &str = "kube-relay";
+
+/// Event kinds a kube relay may ship. Restricting the set stops a relay credential from forging
+/// unrelated audit records (e.g. `lock.created`, `cert.issued`).
+fn is_shippable_kube_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        events::KUBE_EXEC | events::KUBE_EXEC_END | events::KUBE_PORTFORWARD
+    )
+}
+
+/// `POST /auth/v1/audit` — a REMOTE kube relay ships an exec/port-forward audit event into the durable
+/// cluster audit log, so remote-path access records land alongside co-located access (Requirement
+/// 12.4). Authenticated by the relay's proxy-verified certificate: only a caller bearing the
+/// `kube-relay` role may ingest, and only the kube exec/port-forward event kinds are accepted. The
+/// event's id is cleared (the store assigns the authoritative one) and it is tagged with the
+/// authenticated relay identity (`relay` field) for provenance.
+pub async fn ingest_audit(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(mut event): Json<AuditEvent>,
+) -> Result<StatusCode, ApiError> {
+    let id = authed_identity(&state, &headers).await?;
+    if !id.identity.roles.iter().any(|r| r == KUBE_RELAY_ROLE) {
+        return Err(ApiError(Error::access_denied("kube-relay role required")));
+    }
+    if !is_shippable_kube_kind(&event.kind) {
+        return Err(ApiError(Error::bad_parameter(format!(
+            "audit kind not shippable by a relay: {}",
+            event.kind
+        ))));
+    }
+    event.id = None;
+    event
+        .fields
+        .insert("relay".to_string(), id.identity.username.clone());
+    emit(&state, event).await;
+    Ok(StatusCode::ACCEPTED)
+}
+
 // --- trusted clusters (federation) -----------------------------------------------------------
 
 /// `POST /auth/v1/federation/tokens` — admin mints a single-use trusted-cluster join token,
@@ -1488,6 +1654,7 @@ pub async fn issue_tls_cluster(
             route_to_cluster: Some(req.cluster.clone()),
             bot_instance: None,
             generation: None,
+        mfa_verified: false,
         })
         .await?;
     emit(

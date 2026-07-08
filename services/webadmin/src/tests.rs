@@ -180,6 +180,8 @@ fn admin_pathway_role() -> Role {
             labels: LabelSelector(owner),
         }],
         deny: Vec::new(),
+    session_ttl: None,
+    require_mfa: false,
     }
 }
 
@@ -359,6 +361,7 @@ fn caller_with_roles(user: &str, roles: &[&str]) -> crate::Caller {
             username: user.into(),
             roles: roles.iter().map(|s| s.to_string()).collect(),
             traits: Traits::new(),
+            mfa_verified: false,
         },
         session_id: format!("sess-{user}"),
     }
@@ -459,6 +462,8 @@ async fn authorize_recording_grant_and_deny() {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
+        session_ttl: None,
+        require_mfa: false,
         })
         .await
         .unwrap();

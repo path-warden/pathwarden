@@ -31,6 +31,7 @@ fn owner(name: &str, roles: &[&str]) -> CertIdentity {
             username: name.into(),
             roles: roles.iter().map(|s| s.to_string()).collect(),
             traits: Default::default(),
+            mfa_verified: false,
         },
         cluster: "test".into(),
         renewable: false,
@@ -56,6 +57,8 @@ fn pathway_user_role() -> Role {
             }),
         }],
         deny: Vec::new(),
+    session_ttl: None,
+    require_mfa: false,
     }
 }
 
@@ -371,6 +374,8 @@ fn editor_role() -> Role {
             }),
         }],
         deny: Vec::new(),
+    session_ttl: None,
+    require_mfa: false,
     }
 }
 
