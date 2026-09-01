@@ -82,18 +82,19 @@ impl BackendRegistry {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::mock::MockBackend;
+    use pw_test_support::TestResult;
 
     #[test]
-    fn resolve_registered_backend() {
+    fn resolve_registered_backend() -> TestResult {
         let mut reg = BackendRegistry::new();
         reg.register(Arc::new(MockBackend::new("mock")));
         assert!(reg.contains("mock"));
-        let be = reg.get("mock").unwrap();
+        let be = reg.get("mock")?;
         assert_eq!(be.name(), "mock");
+        Ok(())
     }
 
     #[test]

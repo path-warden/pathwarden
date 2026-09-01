@@ -60,7 +60,6 @@ pub fn can_transition(from: ComputeStatus, to: ComputeStatus) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::ComputeStatus::*;
     use super::*;
@@ -91,7 +90,10 @@ mod tests {
     #[test]
     fn every_valid_edge_is_permitted() {
         for (from, to) in VALID {
-            assert!(can_transition(from, to), "{from:?} -> {to:?} should be valid");
+            assert!(
+                can_transition(from, to),
+                "{from:?} -> {to:?} should be valid"
+            );
         }
     }
 

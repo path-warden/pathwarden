@@ -22,3 +22,6 @@ rustls = { workspace = true }
 http = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../../crates/test-support" }

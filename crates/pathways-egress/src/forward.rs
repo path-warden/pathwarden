@@ -65,47 +65,39 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use std::sync::Arc;
+    use tokio::io::DuplexStream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
 
-    async fn echo_server() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    loop {
-                        match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if sock.write_all(&buf[..n]).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
+    fn echo_server() -> (DuplexStream, tokio::task::JoinHandle<TestResult>) {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let n = server.read(&mut buf).await?;
+            if n > 0 {
+                server.write_all(&buf[..n]).await?;
             }
+            Ok(())
         });
-        addr
+        (client, task)
     }
 
     /// A stub dialer that connects every flow to a fixed echo server (stands in for the app tunnel).
     struct StubDialer {
-        addr: std::net::SocketAddr,
+        upstream: tokio::sync::Mutex<Option<DuplexStream>>,
     }
     #[async_trait]
     impl Dialer for StubDialer {
         async fn dial_internal_app(&self, _name: &str) -> Result<Box<dyn Upstream>> {
-            let s = TcpStream::connect(self.addr)
+            self.upstream
+                .lock()
                 .await
-                .map_err(|e| Error::unavailable(format!("dial: {e}")))?;
-            Ok(Box::new(s))
+                .take()
+                .map(|stream| Box::new(stream) as Box<dyn Upstream>)
+                .ok_or_else(|| Error::unavailable("stub upstream already consumed"))
         }
         async fn dial_external(&self, _host: &str) -> Result<Box<dyn Upstream>> {
             self.dial_internal_app("").await
@@ -113,37 +105,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_app_flow_is_pumped_to_upstream() {
-        let addr = echo_server().await;
-        let dialer = Arc::new(StubDialer { addr });
+    async fn internal_app_flow_is_pumped_to_upstream() -> TestResult {
+        let (upstream, server) = echo_server();
+        let dialer = Arc::new(StubDialer {
+            upstream: tokio::sync::Mutex::new(Some(upstream)),
+        });
         let (mut guest_client, guest_server) = tokio::io::duplex(4096);
 
         let d = dialer.clone();
-        let task = tokio::spawn(async move {
-            forward_internal_app(&*d, "grafana", guest_server).await
-        });
+        let task =
+            tokio::spawn(async move { forward_internal_app(&*d, "grafana", guest_server).await });
 
-        guest_client.write_all(b"hello-app").await.unwrap();
+        guest_client.write_all(b"hello-app").await?;
         let mut buf = [0u8; 9];
-        guest_client.read_exact(&mut buf).await.unwrap();
+        guest_client.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"hello-app");
         drop(guest_client);
-        let _ = task.await;
+        task.await??;
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn external_flow_is_pumped_to_upstream() {
-        let addr = echo_server().await;
-        let dialer = StubDialer { addr };
+    async fn external_flow_is_pumped_to_upstream() -> TestResult {
+        let (upstream, server) = echo_server();
+        let dialer = StubDialer {
+            upstream: tokio::sync::Mutex::new(Some(upstream)),
+        };
         let (mut guest_client, guest_server) = tokio::io::duplex(4096);
         let task = tokio::spawn(async move {
-            forward_external(&dialer, "example.com", EgressMode::Unrestricted, guest_server).await
+            forward_external(
+                &dialer,
+                "example.com",
+                EgressMode::Unrestricted,
+                guest_server,
+            )
+            .await
         });
-        guest_client.write_all(b"ext").await.unwrap();
+        guest_client.write_all(b"ext").await?;
         let mut buf = [0u8; 3];
-        guest_client.read_exact(&mut buf).await.unwrap();
+        guest_client.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"ext");
         drop(guest_client);
-        let _ = task.await;
+        task.await??;
+        server.await??;
+        Ok(())
     }
 }

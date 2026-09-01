@@ -20,7 +20,11 @@ impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.0.http_status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(serde_json::json!({ "error": self.0.to_string() }))).into_response()
+        (
+            status,
+            Json(serde_json::json!({ "error": self.0.to_string() })),
+        )
+            .into_response()
     }
 }
 

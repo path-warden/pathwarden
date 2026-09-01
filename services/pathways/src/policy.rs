@@ -149,7 +149,10 @@ impl RoleLimits {
 }
 
 /// Widen an optional allow-set: `None` (any) on either side stays `None`; otherwise union.
-fn widen_set(acc: Option<HashSet<String>>, role: &Option<HashSet<String>>) -> Option<HashSet<String>> {
+fn widen_set(
+    acc: Option<HashSet<String>>,
+    role: &Option<HashSet<String>>,
+) -> Option<HashSet<String>> {
     match (acc, role) {
         (None, _) | (_, None) => None,
         (Some(mut a), Some(r)) => {
@@ -286,8 +289,14 @@ mod tests {
         let p = PathwayPolicy::from_config(&cfg()).unwrap();
         let eff = p.effective(&["small".into()]);
         assert!(eff.check_spec(&spec("mock", 2)).is_ok());
-        assert!(eff.check_spec(&spec("mock", 3)).is_err(), "over vcpu ceiling");
-        assert!(eff.check_spec(&spec("firecracker", 1)).is_err(), "backend not allowed");
+        assert!(
+            eff.check_spec(&spec("mock", 3)).is_err(),
+            "over vcpu ceiling"
+        );
+        assert!(
+            eff.check_spec(&spec("firecracker", 1)).is_err(),
+            "backend not allowed"
+        );
         assert!(eff.delegatable.contains("viewer"));
     }
 

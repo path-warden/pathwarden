@@ -1,50 +1,77 @@
 #!/usr/bin/env bash
-# Workspace CI gate: lint (warnings = errors), no-panic gate, and tests.
-# Reference: tasks.md 1.3; Requirement 23.1-2.
+# Workspace CI gate with explicit status for every required verification target.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-# Make the rustup toolchain available in non-login shells.
 if [ -f "$HOME/.cargo/env" ]; then
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
 fi
 
-echo "== frontend (admin console SPA) =="
-# Build, type-check, and unit-test the SvelteKit console, then verify the committed embed folder
-# (services/webadmin/ui/build) is in sync with source. The Rust build embeds ui/build via rust-embed,
-# so a stale commit would ship an out-of-date console. Requires Node/npm.
-if ! command -v npm >/dev/null 2>&1; then
-    echo "ERROR: npm is required to build the admin console frontend (install Node 20+)" >&2
-    exit 1
-fi
-(
-    cd "$root/services/webadmin/ui"
-    npm ci
-    npm run check
-    npm test
-    npm run build
-)
-echo "== frontend embed in sync =="
-# Use porcelain so NEW (untracked) hashed assets are caught too, not just modified tracked files.
-# Note: this assumes a reproducible build — pin the CI Node version to match deploy/docker/Dockerfile
-# (node:22) so Vite emits stable content hashes.
-if [ -n "$(git status --porcelain -- services/webadmin/ui/build)" ]; then
-    echo "ERROR: services/webadmin/ui/build is out of sync with source." >&2
-    echo "Run: (cd services/webadmin/ui && npm run build) and commit the result." >&2
-    git --no-pager status --porcelain -- services/webadmin/ui/build >&2 || true
-    exit 1
-fi
+export CI_STATUS_FILE="${CI_STATUS_FILE:-$root/target/ci-status.tsv}"
+mkdir -p "$(dirname "$CI_STATUS_FILE")"
+# shellcheck source=ci-status.sh
+. "$root/scripts/ci-status.sh"
 
-echo "== clippy =="
-cargo clippy --workspace --all-targets -- -D warnings
+frontend_verify() {
+    if ! command -v npm >/dev/null 2>&1; then
+        printf 'ERROR: npm is required to build the admin console frontend (install Node 20+)\n' >&2
+        return 127
+    fi
+    (
+        cd "$root/services/webadmin/ui"
+        npm ci
+        npm run check
+        npm test
+        npm run build
+    )
+    if [ -n "$(git status --porcelain -- services/webadmin/ui/build)" ]; then
+        printf 'ERROR: services/webadmin/ui/build is out of sync with source.\n' >&2
+        printf 'Run the frontend build and commit the generated assets.\n' >&2
+        git --no-pager status --porcelain -- services/webadmin/ui/build >&2 || true
+        return 1
+    fi
+}
 
-echo "== no-panic gate =="
-bash "$root/scripts/check-no-panic.sh"
+supply_chain_deny() {
+    if ! command -v cargo-deny >/dev/null 2>&1; then
+        printf 'ERROR: cargo-deny is required (run: cargo install cargo-deny)\n' >&2
+        return 127
+    fi
+    cargo deny check
+}
 
-echo "== tests =="
-cargo test --workspace
+supply_chain_audit() {
+    if ! command -v cargo-audit >/dev/null 2>&1; then
+        printf 'ERROR: cargo-audit is required (run: cargo install cargo-audit)\n' >&2
+        return 127
+    fi
+    cargo audit
+}
 
-echo "CI: all checks passed"
+run_required frontend frontend_verify
+run_required source-policy-self-test bash "$root/scripts/test-check-no-panic.sh"
+run_required source-policy-ratchet bash "$root/scripts/check-no-panic.sh" \
+    --ratchet "$root/scripts/no-panic-baseline.tsv"
+run_required workspace-clippy cargo clippy --workspace --all-targets -- -D warnings
+run_required dynamodb-clippy cargo clippy \
+    --manifest-path "$root/crates/backend-dynamo/Cargo.toml" --all-targets -- -D warnings
+run_required workspace-tests cargo test --workspace --no-fail-fast
+run_required supply-chain-deny supply_chain_deny
+run_required supply-chain-audit supply_chain_audit
+
+for required_step in \
+    frontend \
+    source-policy-self-test \
+    source-policy-ratchet \
+    workspace-clippy \
+    dynamodb-clippy \
+    workspace-tests \
+    supply-chain-deny \
+    supply-chain-audit; do
+    require_executed "$required_step"
+done
+
+printf 'CI: all required checks passed\n'

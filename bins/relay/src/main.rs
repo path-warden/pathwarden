@@ -18,7 +18,10 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 mod config;
-use config::{load_relay_config, resolve_relay, resolve_relay_opts, RelayConfig, RelayOverrides, ResolvedRelay};
+use config::{
+    load_relay_config, resolve_relay, resolve_relay_opts, RelayConfig, RelayOverrides,
+    ResolvedRelay,
+};
 
 use pw_kube::relay::{run_kube_relay, KubeRelayConfig};
 use pw_kube::verify::KubeCertVerifier;
@@ -68,12 +71,16 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let _ = tracing_subscriber::fmt()
+    if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .try_init();
+        .try_init()
+    {
+        eprintln!("relay logging initialization failed: {error}");
+        return ExitCode::FAILURE;
+    }
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -166,7 +173,10 @@ async fn run() -> Result<()> {
                 tcp_ports: a
                     .tcp_ports
                     .iter()
-                    .map(|p| TcpPort { port: *p, end_port: 0 })
+                    .map(|p| TcpPort {
+                        port: *p,
+                        end_port: 0,
+                    })
                     .collect(),
             },
         );
@@ -176,14 +186,20 @@ async fn run() -> Result<()> {
     spawn_signal_handler(shutdown.clone());
 
     // Register every app in inventory and heartbeat at half the TTL.
-    let heartbeat_apps: Vec<(String, String)> =
-        cfg.apps.iter().map(|a| (a.name.clone(), a.uri.clone())).collect();
+    let heartbeat_apps: Vec<(String, String)> = cfg
+        .apps
+        .iter()
+        .map(|a| (a.name.clone(), a.uri.clone()))
+        .collect();
     spawn_heartbeat(client.clone(), heartbeat_apps, shutdown.clone());
 
     // Maintain one reverse tunnel per configured proxy instance (connect-to-every-instance,
     // Requirement 7.5): a user connection landing on any instance can then reach this relay locally.
     // Each tunnel runs its own reconnect loop; all share the shutdown token.
-    tracing::info!(instances = cfg.proxy_addrs.len(), "opening a tunnel to each proxy instance");
+    tracing::info!(
+        instances = cfg.proxy_addrs.len(),
+        "opening a tunnel to each proxy instance"
+    );
     let mut handles = Vec::with_capacity(cfg.proxy_addrs.len());
     for addr in cfg.proxy_addrs {
         let sni = cfg.proxy_sni.clone();
@@ -197,7 +213,8 @@ async fn run() -> Result<()> {
         }));
     }
     for h in handles {
-        let _ = h.await;
+        h.await
+            .map_err(|error| Error::internal(format!("relay tunnel task failed: {error}")))?;
     }
     Ok(())
 }
@@ -285,8 +302,8 @@ async fn run_kube_relay_mode(
             labels: LabelSelector::default(),
         }],
         deny: Vec::new(),
-    session_ttl: None,
-    require_mfa: false,
+        session_ttl: None,
+        require_mfa: false,
     };
     let cfg_kube = Arc::new(KubeRelayConfig {
         verifier: Arc::new(KubeCertVerifier::from_pem(&[ca_cert_pem.to_string()])?),
@@ -299,7 +316,9 @@ async fn run_kube_relay_mode(
         upstream_addr: kube.upstream.clone(),
         // Ship exec/port-forward audit events from the remote path back to the durable cluster audit
         // log over the relay's authenticated client (Requirement 12.4).
-        audit: Some(Arc::new(RelayAuditShipper { client: audit_client })),
+        audit: Some(Arc::new(RelayAuditShipper {
+            client: audit_client,
+        })),
     });
 
     tracing::info!(
@@ -316,7 +335,11 @@ async fn run_kube_relay_mode(
     let mut handles = Vec::with_capacity(cfg.proxy_addrs.len());
     for addr in cfg.proxy_addrs.clone() {
         let sni = cfg.proxy_sni.clone();
-        let (cert, key, ca) = (cert_pem.to_string(), key_pem.to_string(), vec![ca_cert_pem.to_string()]);
+        let (cert, key, ca) = (
+            cert_pem.to_string(),
+            key_pem.to_string(),
+            vec![ca_cert_pem.to_string()],
+        );
         let cfgk = cfg_kube.clone();
         let sd = shutdown.clone();
         handles.push(tokio::spawn(async move {
@@ -326,7 +349,8 @@ async fn run_kube_relay_mode(
         }));
     }
     for h in handles {
-        let _ = h.await;
+        h.await
+            .map_err(|error| Error::internal(format!("kube relay task failed: {error}")))?;
     }
     Ok(())
 }
@@ -358,13 +382,19 @@ fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {
 fn string_array(v: &serde_json::Value, key: &str) -> Result<Vec<String>> {
     v.get(key)
         .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .ok_or_else(|| Error::internal(format!("missing array: {key}")))
 }
 
 fn spawn_signal_handler(shutdown: CancellationToken) {
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!("failed to monitor shutdown signal: {error}");
+        }
         shutdown.cancel();
     });
 }
@@ -372,20 +402,21 @@ fn spawn_signal_handler(shutdown: CancellationToken) {
 const INVENTORY_TTL_SECS: u64 = 600;
 
 /// Register every app in inventory and re-register all of them at half the TTL until shutdown.
-fn spawn_heartbeat(
-    client: Arc<Client>,
-    apps: Vec<(String, String)>,
-    shutdown: CancellationToken,
-) {
+fn spawn_heartbeat(client: Arc<Client>, apps: Vec<(String, String)>, shutdown: CancellationToken) {
     tokio::spawn(async move {
         loop {
             for (app_name, app_uri) in &apps {
                 let path = format!("/auth/v1/resources/app/default/{app_name}");
-                let body = serde_json::to_vec(&serde_json::json!({
+                let body = match serde_json::to_vec(&serde_json::json!({
                     "addr": app_uri,
                     "ttl_secs": INVENTORY_TTL_SECS,
-                }))
-                .unwrap_or_default();
+                })) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        tracing::error!(app = %app_name, "inventory heartbeat encoding failed: {error}");
+                        continue;
+                    }
+                };
                 match client
                     .do_with_headers(
                         http::Method::PUT,
@@ -408,25 +439,38 @@ fn spawn_heartbeat(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::parse_role_kube_groups;
+    use super::{parse_role_kube_groups, Error, Result};
 
     #[test]
-    fn parses_multiple_roles_and_groups() {
+    fn parses_multiple_roles_and_groups() -> Result<()> {
         let m = parse_role_kube_groups("kube-user=viewers,devs;admin=system:masters");
-        assert_eq!(m.get("kube-user").unwrap(), &vec!["viewers".to_string(), "devs".to_string()]);
-        assert_eq!(m.get("admin").unwrap(), &vec!["system:masters".to_string()]);
+        assert_eq!(
+            m.get("kube-user")
+                .ok_or_else(|| Error::internal("missing kube-user mapping"))?,
+            &vec!["viewers".to_string(), "devs".to_string()]
+        );
+        assert_eq!(
+            m.get("admin")
+                .ok_or_else(|| Error::internal("missing admin mapping"))?,
+            &vec!["system:masters".to_string()]
+        );
         assert_eq!(m.len(), 2);
+        Ok(())
     }
 
     #[test]
-    fn empty_and_malformed_entries_are_ignored() {
+    fn empty_and_malformed_entries_are_ignored() -> Result<()> {
         assert!(parse_role_kube_groups("").is_empty());
         assert!(parse_role_kube_groups(";;").is_empty());
         // An entry with no '=' is skipped; a trailing ';' and empty group tokens are dropped.
         let m = parse_role_kube_groups("noequals;kube-user=a,,b;");
         assert_eq!(m.len(), 1);
-        assert_eq!(m.get("kube-user").unwrap(), &vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            m.get("kube-user")
+                .ok_or_else(|| Error::internal("missing kube-user mapping"))?,
+            &vec!["a".to_string(), "b".to_string()]
+        );
+        Ok(())
     }
 }

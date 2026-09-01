@@ -13,4 +13,5 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../../crates/test-support" }
 tokio = { workspace = true }

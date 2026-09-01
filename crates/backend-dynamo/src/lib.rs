@@ -71,7 +71,9 @@ impl DynamoBackend {
     }
 
     fn emit(&self, event: Event) {
-        let _ = self.tx.send(event);
+        match self.tx.send(event) {
+            Ok(_) | Err(broadcast::error::SendError(_)) => {}
+        }
     }
 
     fn item_attrs(&self, item: &Item) -> HashMap<String, AttributeValue> {
@@ -98,11 +100,15 @@ impl DynamoBackend {
         };
         let revision = match attrs.get("revision") {
             Some(AttributeValue::S(s)) => s.clone(),
-            _ => String::new(),
+            _ => return Err(Error::internal("dynamo item missing revision")),
         };
         let expires = match attrs.get("expires") {
-            Some(AttributeValue::N(n)) => n.parse::<i64>().ok(),
-            _ => None,
+            Some(AttributeValue::N(n)) => Some(
+                n.parse::<i64>()
+                    .map_err(|error| Error::internal(format!("invalid dynamo expiry: {error}")))?,
+            ),
+            Some(_) => return Err(Error::internal("dynamo item expiry has the wrong type")),
+            None => None,
         };
         Ok(Item {
             key: key.to_string(),
@@ -199,37 +205,47 @@ impl Backend for DynamoBackend {
 
     async fn delete_range(&self, start: &str, end: &str) -> Result<()> {
         for item in self.get_range(start, end, 0).await? {
-            let _ = self
-                .client
+            self.client
                 .delete_item()
                 .table_name(&self.table)
                 .key("pk", AttributeValue::S(item.key.clone()))
                 .send()
-                .await;
+                .await
+                .map_err(dberr)?;
             self.emit(Event::Delete { key: item.key });
         }
         Ok(())
     }
 
     async fn get_range(&self, start: &str, end: &str, limit: usize) -> Result<Vec<Item>> {
-        let out = self
-            .client
-            .scan()
-            .table_name(&self.table)
-            .filter_expression(
-                "pk >= :start AND pk < :end AND (attribute_not_exists(expires) OR expires > :now)",
-            )
-            .expression_attribute_values(":start", AttributeValue::S(start.to_string()))
-            .expression_attribute_values(":end", AttributeValue::S(end.to_string()))
-            .expression_attribute_values(":now", AttributeValue::N(now_ms().to_string()))
-            .send()
-            .await
-            .map_err(dberr)?;
         let mut items = Vec::new();
-        for attrs in out.items.unwrap_or_default() {
-            if let Some(AttributeValue::S(pk)) = attrs.get("pk") {
-                let pk = pk.clone();
+        let mut exclusive_start_key = None;
+        loop {
+            let out = self
+                .client
+                .scan()
+                .table_name(&self.table)
+                .filter_expression(
+                    "pk >= :start AND pk < :end AND (attribute_not_exists(expires) OR expires > :now)",
+                )
+                .expression_attribute_values(":start", AttributeValue::S(start.to_string()))
+                .expression_attribute_values(":end", AttributeValue::S(end.to_string()))
+                .expression_attribute_values(":now", AttributeValue::N(now_ms().to_string()))
+                .set_exclusive_start_key(exclusive_start_key)
+                .send()
+                .await
+                .map_err(dberr)?;
+            for attrs in out.items.unwrap_or_default() {
+                let pk = match attrs.get("pk") {
+                    Some(AttributeValue::S(pk)) => pk.clone(),
+                    Some(_) => return Err(Error::internal("dynamo item pk has the wrong type")),
+                    None => return Err(Error::internal("dynamo item missing pk")),
+                };
                 items.push(self.parse_item(&pk, &attrs)?);
+            }
+            exclusive_start_key = out.last_evaluated_key;
+            if exclusive_start_key.as_ref().is_none_or(HashMap::is_empty) {
+                break;
             }
         }
         items.sort_by(|a, b| a.key.cmp(&b.key));
@@ -301,5 +317,62 @@ impl Watcher for DynamoWatcher {
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pw_test_support::{required, TestResult};
+
+    #[tokio::test]
+    async fn watcher_filters_prefix_and_preserves_delivery_order() -> TestResult {
+        let (tx, rx) = broadcast::channel(8);
+        let mut watcher = DynamoWatcher {
+            rx,
+            prefix: "/wanted/".to_string(),
+        };
+        tx.send(Event::Put(Item::new("/other/a", b"x".to_vec())))?;
+        tx.send(Event::Put(Item::new("/wanted/a", b"1".to_vec())))?;
+        tx.send(Event::Delete {
+            key: "/wanted/a".to_string(),
+        })?;
+
+        let first = required(watcher.next().await, "first watcher event")?;
+        let second = required(watcher.next().await, "second watcher event")?;
+        assert!(matches!(first, Event::Put(item) if item.key == "/wanted/a"));
+        assert!(matches!(second, Event::Delete { key } if key == "/wanted/a"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watcher_recovers_after_lag_and_observes_latest_event() -> TestResult {
+        let (tx, rx) = broadcast::channel(2);
+        let mut watcher = DynamoWatcher {
+            rx,
+            prefix: "/wanted/".to_string(),
+        };
+        for index in 0..4 {
+            tx.send(Event::Put(Item::new(
+                format!("/wanted/{index}"),
+                vec![index],
+            )))?;
+        }
+
+        let event = required(watcher.next().await, "event after watcher lag")?;
+        assert!(matches!(event, Event::Put(item) if item.key == "/wanted/2"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn watcher_closes_when_all_senders_are_dropped() -> TestResult {
+        let (tx, rx) = broadcast::channel(2);
+        let mut watcher = DynamoWatcher {
+            rx,
+            prefix: "/wanted/".to_string(),
+        };
+        drop(tx);
+        assert!(watcher.next().await.is_none());
+        Ok(())
     }
 }

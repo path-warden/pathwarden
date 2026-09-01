@@ -79,7 +79,10 @@ async fn healthz(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
         }
     }
     if reasons.is_empty() {
-        (StatusCode::OK, axum::Json(serde_json::json!({"status": "ok"})))
+        (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({"status": "ok"})),
+        )
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -111,14 +114,17 @@ async fn set_log_level(body: String) -> impl IntoResponse {
         "trace" | "debug" | "info" | "warn" | "error" => {
             (StatusCode::OK, format!("log level set to {}", body.trim()))
         }
-        other => (StatusCode::BAD_REQUEST, format!("invalid log level: {other}")),
+        other => (
+            StatusCode::BAD_REQUEST,
+            format!("invalid log level: {other}"),
+        ),
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use tower::ServiceExt;
 
     struct Healthy;
@@ -143,42 +149,53 @@ mod tests {
         }
     }
 
-    async fn status(state: Arc<DebugState>, uri: &str) -> StatusCode {
+    async fn status(state: Arc<DebugState>, uri: &str) -> TestResult<StatusCode> {
         let req = http::Request::builder()
             .uri(uri)
-            .body(axum::body::Body::empty())
-            .unwrap();
-        router(state).oneshot(req).await.unwrap().status()
+            .body(axum::body::Body::empty())?;
+        Ok(router(state).oneshot(req).await?.status())
+    }
+
+    async fn put_status(state: Arc<DebugState>, level: &'static str) -> TestResult<StatusCode> {
+        let req = http::Request::builder()
+            .method("PUT")
+            .uri("/log-level")
+            .body(axum::body::Body::from(level))?;
+        Ok(router(state).oneshot(req).await?.status())
     }
 
     #[tokio::test]
-    async fn healthz_ok_when_no_checks_fail() {
+    async fn healthz_ok_when_no_checks_fail() -> TestResult {
         let state = Arc::new(DebugState::new());
-        assert_eq!(status(state, "/healthz").await, StatusCode::OK);
+        assert_eq!(status(state, "/healthz").await?, StatusCode::OK);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn healthz_ok_with_passing_check() {
+    async fn healthz_ok_with_passing_check() -> TestResult {
         let mut s = DebugState::new();
         s.register(Box::new(Healthy));
-        assert_eq!(status(Arc::new(s), "/healthz").await, StatusCode::OK);
+        assert_eq!(status(Arc::new(s), "/healthz").await?, StatusCode::OK);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn healthz_503_when_a_check_fails() {
+    async fn healthz_503_when_a_check_fails() -> TestResult {
         let mut s = DebugState::new();
         s.register(Box::new(Healthy));
         s.register(Box::new(Unhealthy));
         assert_eq!(
-            status(Arc::new(s), "/healthz").await,
+            status(Arc::new(s), "/healthz").await?,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn metrics_served() {
+    async fn metrics_served() -> TestResult {
         let state = Arc::new(DebugState::new());
-        assert_eq!(status(state, "/metrics").await, StatusCode::OK);
+        assert_eq!(status(state, "/metrics").await?, StatusCode::OK);
+        Ok(())
     }
 
     struct StubMetrics;
@@ -196,37 +213,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_includes_snapshot_when_source_set() {
+    async fn metrics_includes_snapshot_when_source_set() -> TestResult {
         let mut s = DebugState::new();
         s.set_metrics(Arc::new(StubMetrics));
         let state = Arc::new(s);
         let req = http::Request::builder()
             .uri("/metrics")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let resp = router(state).oneshot(req).await.unwrap();
+            .body(axum::body::Body::empty())?;
+        let resp = router(state).oneshot(req).await?;
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await?;
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("pathwarden_up 1"));
         assert!(text.contains("pathwarden_relays_connected 4"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn log_level_validates_input() {
+    async fn log_level_validates_input() -> TestResult {
         let state = Arc::new(DebugState::new());
-        let put = |level: &'static str| {
-            let state = state.clone();
-            async move {
-                let req = http::Request::builder()
-                    .method("PUT")
-                    .uri("/log-level")
-                    .body(axum::body::Body::from(level))
-                    .unwrap();
-                router(state).oneshot(req).await.unwrap().status()
-            }
-        };
-        assert_eq!(put("debug").await, StatusCode::OK);
-        assert_eq!(put("bogus").await, StatusCode::BAD_REQUEST);
+        assert_eq!(put_status(state.clone(), "debug").await?, StatusCode::OK);
+        assert_eq!(put_status(state, "bogus").await?, StatusCode::BAD_REQUEST);
+        Ok(())
     }
 }

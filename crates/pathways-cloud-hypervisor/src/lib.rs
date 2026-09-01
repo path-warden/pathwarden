@@ -89,7 +89,10 @@ async fn ch_put(socket: &str, path: &str, body: &[u8]) -> Result<bool> {
             .await
             .map_err(|e| Error::unavailable(format!("ch write body: {e}")))?;
     }
-    stream.flush().await.ok();
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::unavailable(format!("ch flush: {e}")))?;
     let mut buf = Vec::new();
     stream
         .read_to_end(&mut buf)
@@ -121,19 +124,31 @@ impl VmBackend for CloudHypervisorBackend {
         let (kernel, rootfs) = match &spec.image {
             ImageSource::KernelRootfs { kernel, rootfs } => (kernel.clone(), rootfs.clone()),
             ImageSource::Oci(_) => {
-                return Err(Error::bad_parameter("cloud-hypervisor requires kernel+rootfs"))
+                return Err(Error::bad_parameter(
+                    "cloud-hypervisor requires kernel+rootfs",
+                ))
             }
         };
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
         let id = format!("ch-{n}");
         let socket = format!("{}/{id}.sock", self.config.run_dir);
-        let _ = tokio::fs::remove_file(&socket).await;
+        match tokio::fs::remove_file(&socket).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::unavailable(format!(
+                    "remove stale ch socket: {error}"
+                )))
+            }
+        }
 
         let child = Command::new(&self.config.binary)
             .args(["--api-socket", &socket])
             .spawn()
             .map_err(|e| Error::unavailable(format!("spawn cloud-hypervisor: {e}")))?;
-        let pid = child.id().unwrap_or(0);
+        let pid = child
+            .id()
+            .ok_or_else(|| Error::internal("cloud-hypervisor child has no process id"))?;
         // Detach without leaking the Child (tokio does not kill on drop).
         drop(child);
 
@@ -151,9 +166,25 @@ impl VmBackend for CloudHypervisorBackend {
             "disks": [{"path": rootfs}],
             "net": [{"tap": format!("ch{n}tap")}],
         });
-        if !ch_put(&socket, "/api/v1/vm.create", vm_config.to_string().as_bytes()).await? {
-            let _ = kill_pid(pid).await;
-            return Err(Error::unavailable("cloud-hypervisor vm.create failed"));
+        let create_error = match ch_put(
+            &socket,
+            "/api/v1/vm.create",
+            vm_config.to_string().as_bytes(),
+        )
+        .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(Error::unavailable("cloud-hypervisor vm.create failed")),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = create_error {
+            if let Err(cleanup_error) = kill_pid(pid).await {
+                tracing::warn!(%cleanup_error, pid, "failed to stop cloud-hypervisor after create failure");
+            }
+            if let Err(cleanup_error) = remove_socket(&socket).await {
+                tracing::warn!(%cleanup_error, socket, "failed to remove cloud-hypervisor socket after create failure");
+            }
+            return Err(error);
         }
         ChHandle { id, socket, pid }.encode()
     }
@@ -173,7 +204,7 @@ impl VmBackend for CloudHypervisorBackend {
             if !pid_alive(h.pid) {
                 return Err(Error::unavailable("cloud-hypervisor process exited"));
             }
-            if ch_put(&h.socket, "/api/v1/vm.ping", b"").await.unwrap_or(false) {
+            if ch_put(&h.socket, "/api/v1/vm.ping", b"").await? {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -201,55 +232,84 @@ impl VmBackend for CloudHypervisorBackend {
 
     async fn destroy(&self, handle: &VmHandle) -> Result<()> {
         let h = ChHandle::decode(handle)?;
-        let _ = ch_put(&h.socket, "/api/v1/vm.shutdown", b"").await;
-        let _ = kill_pid(h.pid).await;
-        let _ = tokio::fs::remove_file(&h.socket).await;
+        if let Err(error) = ch_put(&h.socket, "/api/v1/vm.shutdown", b"").await {
+            tracing::debug!(%error, "cloud-hypervisor graceful shutdown unavailable; forcing stop");
+        }
+        let process_result = kill_pid(h.pid).await;
+        let socket_result = remove_socket(&h.socket).await;
+        process_result?;
+        socket_result?;
         Ok(())
     }
 }
 
 fn pid_alive(pid: u32) -> bool {
-    pid != 0
-        && std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    if pid == 0 {
+        return false;
+    }
+    match std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
 }
 
 async fn kill_pid(pid: u32) -> Result<()> {
-    if pid != 0 {
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status().await;
+    if pid == 0 || !pid_alive(pid) {
+        return Ok(());
     }
-    Ok(())
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .map_err(|e| Error::unavailable(format!("kill cloud-hypervisor {pid}: {e}")))?;
+    if status.success() || !pid_alive(pid) {
+        Ok(())
+    } else {
+        Err(Error::unavailable(format!(
+            "kill cloud-hypervisor {pid} exited with {status}"
+        )))
+    }
+}
+
+async fn remove_socket(path: &str) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::unavailable(format!("remove socket {path}: {error}"))),
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[test]
-    fn capabilities_and_handle() {
+    fn capabilities_and_handle() -> TestResult {
         let be = CloudHypervisorBackend::new(CloudHypervisorConfig::default());
         assert_eq!(be.name(), "cloud-hypervisor");
-        assert!(be.capabilities().image_kinds.contains(&ImageKind::KernelRootfs));
+        assert!(be
+            .capabilities()
+            .image_kinds
+            .contains(&ImageKind::KernelRootfs));
         assert!(be.capabilities().supports_snapshot);
         let h = ChHandle {
             id: "ch-1".into(),
             socket: "/run/x.sock".into(),
             pid: 42,
         };
-        assert_eq!(ChHandle::decode(&h.encode().unwrap()).unwrap().pid, 42);
+        assert_eq!(ChHandle::decode(&h.encode()?)?.pid, 42);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ch_conformance_gated() {
-        if std::env::var("PATHWAYS_CH_TEST").is_err() {
-            eprintln!("skipping cloud-hypervisor conformance (set PATHWAYS_CH_TEST=1)");
-            return;
-        }
+    #[ignore = "requires Cloud Hypervisor and KVM; owned by the Task 16 runtime runner"]
+    async fn ch_conformance_gated() -> TestResult {
         let be = CloudHypervisorBackend::new(CloudHypervisorConfig::default());
-        pw_pathways::run_conformance(&be).await.unwrap();
+        pw_pathways::run_conformance(&be).await?;
+        Ok(())
     }
 }

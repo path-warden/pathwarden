@@ -20,11 +20,3 @@ spec:
       {{- if eq .Values.server.service.type "NodePort" }}
       nodePort: {{ .Values.server.service.nodePort }}
       {{- end }}
-    {{- if .Values.roleSetup.enabled }}
-    # Internal auth-API port, published only so the in-cluster pathwardctl role-setup Job can reach
-    # the auth service directly (it speaks plain HTTP to host:port, not via the proxy ALPN).
-    - name: auth
-      port: 3025
-      targetPort: 3025
-      protocol: TCP
-    {{- end }}

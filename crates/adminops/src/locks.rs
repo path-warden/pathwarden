@@ -33,13 +33,13 @@ pub async fn create(
             expires_at,
         })
         .await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new(events::LOCK_CREATED)
                 .with("target", target)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }
 
@@ -51,13 +51,13 @@ pub async fn delete(
     target: &str,
 ) -> Result<()> {
     locks.delete(target).await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new(events::LOCK_DELETED)
                 .with("target", target)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }
 

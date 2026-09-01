@@ -105,7 +105,6 @@ pub async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Ve
     Ok(cert)
 }
 
-#[async_trait]
 impl ClientHandler for RelayClientHandler {
     type Error = russh::Error;
 
@@ -120,8 +119,10 @@ impl ClientHandler for RelayClientHandler {
     async fn server_channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: russh::client::ChannelOpenHandle,
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
+        reply.accept().await;
         let handler = self.handler.clone();
         tokio::spawn(async move {
             let stream = channel.into_stream();
@@ -167,18 +168,15 @@ where
 {
     use russh::keys::key::PrivateKeyWithHashAlg;
     let config = Arc::new(russh::client::Config::default());
-    let mut handle = russh::client::connect_stream(config, stream, RelayClientHandler::new(handler))
-        .await
-        .map_err(|e| Error::unavailable(format!("relay ssh connect: {e}")))?;
+    let mut handle =
+        russh::client::connect_stream(config, stream, RelayClientHandler::new(handler))
+            .await
+            .map_err(|e| Error::unavailable(format!("relay ssh connect: {e}")))?;
     let accepted = handle
-        .authenticate_publickey(
-            "relay",
-            PrivateKeyWithHashAlg::new(Arc::new(ssh_key), None)
-                .map_err(|e| Error::internal(format!("relay ssh key: {e}")))?,
-        )
+        .authenticate_publickey("relay", PrivateKeyWithHashAlg::new(Arc::new(ssh_key), None))
         .await
         .map_err(|e| Error::unavailable(format!("relay ssh auth: {e}")))?;
-    if !accepted {
+    if !accepted.success() {
         return Err(Error::access_denied("relay inner ssh auth rejected"));
     }
     if let Some(cb) = on_aux {
@@ -204,6 +202,9 @@ pub async fn serve_relay<R>(
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let handler = Arc::new(CertRoutedHandler::new(cfg.verifier.clone(), cfg.bridge.clone()));
+    let handler = Arc::new(CertRoutedHandler::new(
+        cfg.verifier.clone(),
+        cfg.bridge.clone(),
+    ));
     serve_relay_with(stream, host_key, handler).await
 }

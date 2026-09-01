@@ -56,7 +56,9 @@ impl MemoryBackend {
 
     fn emit(&self, event: Event) {
         // No receivers is not an error: events for an unwatched prefix are simply dropped.
-        let _ = self.tx.send(event);
+        match self.tx.send(event) {
+            Ok(_) | Err(broadcast::error::SendError(_)) => {}
+        }
     }
 }
 
@@ -79,7 +81,9 @@ async fn sweep_loop(inner: Arc<Mutex<Inner>>, tx: broadcast::Sender<Event>) {
             keys
         };
         for key in expired {
-            let _ = tx.send(Event::Delete { key });
+            match tx.send(Event::Delete { key }) {
+                Ok(_) | Err(broadcast::error::SendError(_)) => {}
+            }
         }
     }
 }

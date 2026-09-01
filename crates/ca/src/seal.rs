@@ -48,9 +48,16 @@ impl Encryptor {
     /// no key, no opt-in — is the safe error. `allow_ephemeral` must come from explicit configuration,
     /// never inference (Requirement 4.4). The caller logs the prominent ephemeral warning.
     pub fn from_env_strict(allow_ephemeral: bool) -> Result<Self> {
-        let key = std::env::var("PATHWARD_ENCRYPTION_KEY")
-            .ok()
-            .filter(|v| !v.is_empty());
+        let key = match std::env::var("PATHWARD_ENCRYPTION_KEY") {
+            Ok(value) if value.is_empty() => None,
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Error::bad_parameter(
+                    "PATHWARD_ENCRYPTION_KEY contains invalid Unicode",
+                ));
+            }
+        };
         Self::from_key_source(key.as_deref(), allow_ephemeral)
     }
 
@@ -112,69 +119,81 @@ impl Encryptor {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[test]
-    fn seal_open_roundtrip() {
-        let enc = Encryptor::from_master(b"master-secret").unwrap();
-        let blob = enc.seal(b"hello ca key").unwrap();
+    fn seal_open_roundtrip() -> TestResult {
+        let enc = Encryptor::from_master(b"master-secret")?;
+        let blob = enc.seal(b"hello ca key")?;
         assert_ne!(blob, b"hello ca key");
-        assert_eq!(enc.open(&blob).unwrap(), b"hello ca key");
+        assert_eq!(enc.open(&blob)?, b"hello ca key");
+        Ok(())
     }
 
     #[test]
-    fn wrong_key_fails_to_open() {
-        let a = Encryptor::from_master(b"key-a").unwrap();
-        let b = Encryptor::from_master(b"key-b").unwrap();
-        let blob = a.seal(b"secret").unwrap();
+    fn wrong_key_fails_to_open() -> TestResult {
+        let a = Encryptor::from_master(b"key-a")?;
+        let b = Encryptor::from_master(b"key-b")?;
+        let blob = a.seal(b"secret")?;
         assert!(matches!(b.open(&blob), Err(Error::AccessDenied(_))));
+        Ok(())
     }
 
     #[test]
-    fn nonce_is_unique_per_seal() {
-        let enc = Encryptor::from_master(b"k").unwrap();
-        let one = enc.seal(b"same").unwrap();
-        let two = enc.seal(b"same").unwrap();
+    fn nonce_is_unique_per_seal() -> TestResult {
+        let enc = Encryptor::from_master(b"k")?;
+        let one = enc.seal(b"same")?;
+        let two = enc.seal(b"same")?;
         assert_ne!(one, two, "fresh nonce must randomize ciphertext");
+        Ok(())
     }
 
     #[test]
-    fn tampered_blob_rejected() {
-        let enc = Encryptor::from_master(b"k").unwrap();
-        let mut blob = enc.seal(b"secret").unwrap();
+    fn tampered_blob_rejected() -> TestResult {
+        let enc = Encryptor::from_master(b"k")?;
+        let mut blob = enc.seal(b"secret")?;
         let last = blob.len() - 1;
         blob[last] ^= 0xff;
         assert!(enc.open(&blob).is_err());
+        Ok(())
     }
 
     #[test]
-    fn missing_key_without_optin_fails_closed() {
+    fn missing_key_without_optin_fails_closed() -> TestResult {
         // No key + no explicit insecure opt-in -> refuse (Requirement 4.1, 4.4). `let-else` avoids
         // needing `Encryptor: Debug` on the Ok arm.
-        let Err(Error::BadParameter(msg)) = Encryptor::from_key_source(None, false) else {
-            panic!("expected fail-closed BadParameter for a missing key with no opt-in");
+        let msg = match Encryptor::from_key_source(None, false) {
+            Err(Error::BadParameter(msg)) => msg,
+            _ => {
+                return Err(
+                    "expected fail-closed BadParameter for a missing key with no opt-in".into(),
+                )
+            }
         };
         // The message names the missing var and the opt-in that permits insecure operation (Req 4.5).
         assert!(msg.contains("PATHWARD_ENCRYPTION_KEY"));
         assert!(msg.contains("dev"));
+        Ok(())
     }
 
     #[test]
-    fn missing_key_with_optin_is_ephemeral() {
+    fn missing_key_with_optin_is_ephemeral() -> TestResult {
         // Explicit opt-in permits an ephemeral key, flagged so the caller warns (Requirement 4.2).
-        let enc = Encryptor::from_key_source(None, true).unwrap();
+        let enc = Encryptor::from_key_source(None, true)?;
         assert!(enc.ephemeral);
+        Ok(())
     }
 
     #[test]
-    fn present_key_is_deterministic_and_not_ephemeral() {
-        let a = Encryptor::from_key_source(Some("stable-key"), false).unwrap();
-        let b = Encryptor::from_key_source(Some("stable-key"), false).unwrap();
+    fn present_key_is_deterministic_and_not_ephemeral() -> TestResult {
+        let a = Encryptor::from_key_source(Some("stable-key"), false)?;
+        let b = Encryptor::from_key_source(Some("stable-key"), false)?;
         assert!(!a.ephemeral);
         // Same key -> a blob sealed by one opens under the other (deterministic derivation).
-        let blob = a.seal(b"payload").unwrap();
-        assert_eq!(b.open(&blob).unwrap(), b"payload");
+        let blob = a.seal(b"payload")?;
+        assert_eq!(b.open(&blob)?, b"payload");
+        Ok(())
     }
 }

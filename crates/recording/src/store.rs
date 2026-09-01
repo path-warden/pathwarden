@@ -65,7 +65,7 @@ impl RecordingStore {
 
         let start_at = match &page.cursor {
             Some(cursor) => match records.iter().position(|idx| &idx.key() == cursor) {
-                Some(pos) => pos + 1, // strictly after the cursor
+                Some(pos) => pos + 1,  // strictly after the cursor
                 None => records.len(), // unknown cursor → empty tail
             },
             None => 0,
@@ -101,12 +101,7 @@ impl RecordingStore {
     pub async fn export_cast(&self, session_id: &str) -> Result<String> {
         let idx = self.get(session_id).await?;
         let title = format!("{:?} {}@{}", idx.kind, idx.user, idx.target);
-        let header = AsciicastHeader::new(
-            idx.cols,
-            idx.rows,
-            idx.started_ms / 1000,
-            Some(title),
-        );
+        let header = AsciicastHeader::new(idx.cols, idx.rows, idx.started_ms / 1000, Some(title));
         let mut out = String::new();
         out.push_str(&header.to_json_line()?);
         out.push('\n');
@@ -119,13 +114,13 @@ impl RecordingStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::BackendRecorder;
     use pw_audit::BufferLog;
     use pw_backend::MemoryBackend;
     use pw_session::{Recorder, SessionKind, SessionMeta};
+    use pw_test_support::{required, TestResult};
 
     async fn record_session(
         rec: &BackendRecorder,
@@ -134,11 +129,12 @@ mod tests {
         user: &str,
         target: &str,
         output: &[u8],
-    ) {
+    ) -> TestResult {
         let meta = SessionMeta::new(id, kind, user, target);
-        rec.start(&meta).await.unwrap();
-        rec.write(id, output).await.unwrap();
-        rec.close(id).await.unwrap();
+        rec.start(&meta).await?;
+        rec.write(id, output).await?;
+        rec.close(id).await?;
+        Ok(())
     }
 
     fn recorder(backend: Arc<dyn Backend>) -> BackendRecorder {
@@ -146,60 +142,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_returns_record_or_not_found() {
+    async fn get_returns_record_or_not_found() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let rec = recorder(backend.clone());
-        record_session(&rec, "s1", SessionKind::SshPty, "alice", "n1", b"hi").await;
+        record_session(&rec, "s1", SessionKind::SshPty, "alice", "n1", b"hi").await?;
         let store = RecordingStore::new(backend.clone());
-        assert_eq!(store.get("s1").await.unwrap().user, "alice");
+        assert_eq!(store.get("s1").await?.user, "alice");
         assert!(matches!(store.get("ghost").await, Err(Error::NotFound(_))));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_filters_by_user_target_and_kind() {
+    async fn list_filters_by_user_target_and_kind() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let rec = recorder(backend.clone());
-        record_session(&rec, "a", SessionKind::SshPty, "alice", "n1", b"x").await;
-        record_session(&rec, "b", SessionKind::SshExec, "bob", "n2", b"y").await;
-        record_session(&rec, "c", SessionKind::Pathway, "alice", "pw-1", b"z").await;
+        record_session(&rec, "a", SessionKind::SshPty, "alice", "n1", b"x").await?;
+        record_session(&rec, "b", SessionKind::SshExec, "bob", "n2", b"y").await?;
+        record_session(&rec, "c", SessionKind::Pathway, "alice", "pw-1", b"z").await?;
         let store = RecordingStore::new(backend.clone());
 
         let by_user = store
-            .list(&ListFilter { user: Some("alice".into()), ..Default::default() }, &Page::default())
-            .await
-            .unwrap();
+            .list(
+                &ListFilter {
+                    user: Some("alice".into()),
+                    ..Default::default()
+                },
+                &Page::default(),
+            )
+            .await?;
         assert_eq!(by_user.len(), 2);
         assert!(by_user.iter().all(|i| i.user == "alice"));
 
         let by_kind = store
             .list(
-                &ListFilter { kind: Some(SessionKind::Pathway), ..Default::default() },
+                &ListFilter {
+                    kind: Some(SessionKind::Pathway),
+                    ..Default::default()
+                },
                 &Page::default(),
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(by_kind.len(), 1);
         assert_eq!(by_kind[0].session_id, "c");
 
         let by_target = store
-            .list(&ListFilter { target: Some("n2".into()), ..Default::default() }, &Page::default())
-            .await
-            .unwrap();
+            .list(
+                &ListFilter {
+                    target: Some("n2".into()),
+                    ..Default::default()
+                },
+                &Page::default(),
+            )
+            .await?;
         assert_eq!(by_target.len(), 1);
         assert_eq!(by_target[0].session_id, "b");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_is_newest_first_and_paginates_without_overlap() {
+    async fn list_is_newest_first_and_paginates_without_overlap() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let rec = recorder(backend.clone());
         // Distinct start times so the ordering is deterministic.
         for id in ["r1", "r2", "r3", "r4"] {
-            record_session(&rec, id, SessionKind::SshPty, "u", "n", b"o").await;
+            record_session(&rec, id, SessionKind::SshPty, "u", "n", b"o").await?;
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let store = RecordingStore::new(backend.clone());
-        let all = store.list(&ListFilter::default(), &Page::default()).await.unwrap();
+        let all = store.list(&ListFilter::default(), &Page::default()).await?;
         assert_eq!(
             all.iter().map(|i| i.session_id.clone()).collect::<Vec<_>>(),
             vec!["r4", "r3", "r2", "r1"],
@@ -207,54 +217,80 @@ mod tests {
         );
 
         let page1 = store
-            .list(&ListFilter::default(), &Page { cursor: None, limit: 2 })
-            .await
-            .unwrap();
-        assert_eq!(page1.iter().map(|i| i.session_id.clone()).collect::<Vec<_>>(), vec!["r4", "r3"]);
+            .list(
+                &ListFilter::default(),
+                &Page {
+                    cursor: None,
+                    limit: 2,
+                },
+            )
+            .await?;
+        assert_eq!(
+            page1
+                .iter()
+                .map(|i| i.session_id.clone())
+                .collect::<Vec<_>>(),
+            vec!["r4", "r3"]
+        );
         let cursor = page1[1].key();
         let page2 = store
-            .list(&ListFilter::default(), &Page { cursor: Some(cursor), limit: 2 })
-            .await
-            .unwrap();
-        assert_eq!(page2.iter().map(|i| i.session_id.clone()).collect::<Vec<_>>(), vec!["r2", "r1"]);
+            .list(
+                &ListFilter::default(),
+                &Page {
+                    cursor: Some(cursor),
+                    limit: 2,
+                },
+            )
+            .await?;
+        assert_eq!(
+            page2
+                .iter()
+                .map(|i| i.session_id.clone())
+                .collect::<Vec<_>>(),
+            vec!["r2", "r1"]
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn stream_events_is_ordered_and_resumable() {
+    async fn stream_events_is_ordered_and_resumable() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let rec = recorder(backend.clone()); // flush every 4 bytes → several chunks
         let meta = SessionMeta::new("s", SessionKind::SshPty, "u", "n");
-        rec.start(&meta).await.unwrap();
+        rec.start(&meta).await?;
         for piece in ["0000", "1111", "2222", "3333"] {
-            rec.write("s", piece.as_bytes()).await.unwrap();
+            rec.write("s", piece.as_bytes()).await?;
         }
-        rec.close("s").await.unwrap();
+        rec.close("s").await?;
         let store = RecordingStore::new(backend.clone());
 
-        let all = store.stream_events("s", 0).await.unwrap();
-        let joined: Vec<u8> = crate::format::reassemble_output(&all).unwrap();
+        let all = store.stream_events("s", 0).await?;
+        let joined: Vec<u8> = crate::format::reassemble_output(&all)?;
         assert_eq!(joined, b"0000111122223333");
 
         // Resuming from a later sequence yields a strict suffix of the chunks.
-        let from2 = store.stream_events("s", 2).await.unwrap();
+        let from2 = store.stream_events("s", 2).await?;
         assert!(from2.len() < all.len(), "resuming skips earlier chunks");
-        let suffix: Vec<u8> = crate::format::reassemble_output(&from2).unwrap();
+        let suffix: Vec<u8> = crate::format::reassemble_output(&from2)?;
         assert!(b"0000111122223333".ends_with(&suffix[..]));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn export_cast_starts_with_header_then_events() {
+    async fn export_cast_starts_with_header_then_events() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let rec = recorder(backend.clone());
-        let meta = SessionMeta::new("s", SessionKind::SshPty, "alice", "node-7").with_geometry(100, 30);
-        rec.start(&meta).await.unwrap();
-        rec.write("s", b"hello\r\n").await.unwrap();
-        rec.close("s").await.unwrap();
+        let meta =
+            SessionMeta::new("s", SessionKind::SshPty, "alice", "node-7").with_geometry(100, 30);
+        rec.start(&meta).await?;
+        rec.write("s", b"hello\r\n").await?;
+        rec.close("s").await?;
         let store = RecordingStore::new(backend.clone());
 
-        let cast = store.export_cast("s").await.unwrap();
+        let cast = store.export_cast("s").await?;
         let mut lines = cast.lines();
-        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_str(required(lines.next(), "cast header")?)?;
         assert_eq!(header["version"], 2);
         assert_eq!(header["width"], 100);
         assert_eq!(header["height"], 30);
@@ -264,7 +300,7 @@ mod tests {
             if line.trim().is_empty() {
                 continue;
             }
-            let ev: serde_json::Value = serde_json::from_str(line).unwrap();
+            let ev: serde_json::Value = serde_json::from_str(line)?;
             assert!(ev.is_array());
             if ev[1] == "o" {
                 saw_output = true;
@@ -272,5 +308,6 @@ mod tests {
             }
         }
         assert!(saw_output);
+        Ok(())
     }
 }

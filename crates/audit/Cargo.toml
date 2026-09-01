@@ -15,4 +15,5 @@ serde_json = { workspace = true }
 parking_lot = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }

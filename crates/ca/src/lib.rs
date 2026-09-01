@@ -16,7 +16,7 @@ use base64::Engine;
 use parking_lot::RwLock;
 use pw_backend::{Backend, Item};
 use pw_errs::{Error, Result};
-use pw_identity::{Identity, RouteToApp, Traits};
+use pw_identity::{Identity, RouteToApp, RouteToDatabase, Traits};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -54,6 +54,7 @@ pub struct TlsCertReq {
     pub bot_name: Option<String>,
     pub pinned_ip: Option<std::net::IpAddr>,
     pub route_to_app: Option<RouteToApp>,
+    pub route_to_database: Option<RouteToDatabase>,
     /// Target leaf cluster for a cross-cluster (trusted-clusters) request; encoded as
     /// `OID_ROUTE_TO_CLUSTER` (Requirement 5.1). `None` for ordinary local certs.
     pub route_to_cluster: Option<String>,
@@ -289,13 +290,9 @@ async fn load_class<T: DeserializeOwned>(
 }
 
 /// JSON-encode and upsert a CA class (`&[T]`) into `store` under `key`.
-async fn persist_class<T: Serialize>(
-    store: &Arc<dyn Backend>,
-    key: &str,
-    v: &[T],
-) -> Result<()> {
-    let bytes =
-        serde_json::to_vec(v).map_err(|e| Error::internal(format!("ca persist encode {key}: {e}")))?;
+async fn persist_class<T: Serialize>(store: &Arc<dyn Backend>, key: &str, v: &[T]) -> Result<()> {
+    let bytes = serde_json::to_vec(v)
+        .map_err(|e| Error::internal(format!("ca persist encode {key}: {e}")))?;
     store.put(Item::new(key.to_string(), bytes)).await?;
     Ok(())
 }
@@ -307,15 +304,20 @@ fn now_secs() -> Result<u64> {
         .map_err(|_| Error::internal("system clock before epoch"))
 }
 
-fn oid_vec(s: &str) -> Vec<u64> {
-    s.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
+fn oid_vec(s: &str) -> Result<Vec<u64>> {
+    s.split('.')
+        .map(|part| {
+            part.parse::<u64>()
+                .map_err(|error| Error::internal(format!("invalid certificate OID {s}: {error}")))
+        })
+        .collect()
 }
 
 fn generate_tls_ca(cluster: &str, enc: &Encryptor) -> Result<TlsCa> {
     use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
     let key = KeyPair::generate().map_err(|e| Error::internal(format!("ca keygen: {e}")))?;
-    let mut params =
-        CertificateParams::new(Vec::new()).map_err(|e| Error::internal(format!("ca params: {e}")))?;
+    let mut params = CertificateParams::new(Vec::new())
+        .map_err(|e| Error::internal(format!("ca params: {e}")))?;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, format!("pathwarden {cluster} TLS CA"));
     params.distinguished_name = dn;
@@ -394,11 +396,12 @@ impl Issuer for CertAuthority {
             dn.push(DnType::OrganizationName, first.clone());
         }
         params.distinguished_name = dn;
-        params
-            .subject_alt_names
-            .push(SanType::DnsName(req.username.clone().try_into().map_err(
-                |e| Error::bad_parameter(format!("username not a valid SAN: {e}")),
-            )?));
+        params.subject_alt_names.push(SanType::DnsName(
+            req.username
+                .clone()
+                .try_into()
+                .map_err(|e| Error::bad_parameter(format!("username not a valid SAN: {e}")))?,
+        ));
 
         let now = SystemTime::now();
         let not_before = now - Duration::from_secs(60);
@@ -409,67 +412,97 @@ impl Issuer for CertAuthority {
         // Authoritative roles + traits + flags as custom extensions.
         let roles_json = serde_json::to_vec(&req.roles)
             .map_err(|e| Error::internal(format!("roles json: {e}")))?;
-        params.custom_extensions.push(CustomExtension::from_oid_content(
-            &oid_vec(pw_identity::OID_ROLES),
-            roles_json,
-        ));
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_ROLES)?,
+                roles_json,
+            ));
         let traits_json = serde_json::to_vec(&req.traits)
             .map_err(|e| Error::internal(format!("traits json: {e}")))?;
-        params.custom_extensions.push(CustomExtension::from_oid_content(
-            &oid_vec(pw_identity::OID_TRAITS),
-            traits_json,
-        ));
-        if req.renewable {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_RENEWABLE),
-                vec![1u8],
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_TRAITS)?,
+                traits_json,
             ));
+        if req.renewable {
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_RENEWABLE)?,
+                    vec![1u8],
+                ));
         }
         if let Some(bot) = &req.bot_name {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_BOT_NAME),
-                bot.as_bytes().to_vec(),
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_BOT_NAME)?,
+                    bot.as_bytes().to_vec(),
+                ));
         }
         if let Some(ip) = &req.pinned_ip {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_PINNED_IP),
-                ip.to_string().into_bytes(),
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_PINNED_IP)?,
+                    ip.to_string().into_bytes(),
+                ));
         }
         if let Some(route) = &req.route_to_app {
             let route_json = serde_json::to_vec(route)
                 .map_err(|e| Error::internal(format!("route json: {e}")))?;
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_ROUTE_TO_APP),
-                route_json,
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_ROUTE_TO_APP)?,
+                    route_json,
+                ));
+        }
+        if let Some(route) = &req.route_to_database {
+            let route_json = serde_json::to_vec(route)
+                .map_err(|e| Error::internal(format!("database route json: {e}")))?;
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_ROUTE_TO_DATABASE)?,
+                    route_json,
+                ));
         }
         if let Some(cluster) = &req.route_to_cluster {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_ROUTE_TO_CLUSTER),
-                cluster.as_bytes().to_vec(),
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_ROUTE_TO_CLUSTER)?,
+                    cluster.as_bytes().to_vec(),
+                ));
         }
         // Bot-instance id + generation counter for renewable bot certs (Req 1.1); absent otherwise (1.7).
         if let Some(instance) = &req.bot_instance {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_BOT_INSTANCE),
-                instance.as_bytes().to_vec(),
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_BOT_INSTANCE)?,
+                    instance.as_bytes().to_vec(),
+                ));
         }
         if let Some(generation) = req.generation {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_GENERATION),
-                generation.to_string().into_bytes(),
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_GENERATION)?,
+                    generation.to_string().into_bytes(),
+                ));
         }
         // Per-session MFA marker: presence encodes truth, mirroring OID_RENEWABLE (REQ-133/137).
         if req.mfa_verified {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid_vec(pw_identity::OID_MFA_VERIFIED),
-                vec![1u8],
-            ));
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_MFA_VERIFIED)?,
+                    vec![1u8],
+                ));
         }
 
         let leaf = params
@@ -482,11 +515,21 @@ impl Issuer for CertAuthority {
     }
 
     async fn issue_ssh_user(&self, req: SshUserReq) -> Result<CertPair> {
-        self.issue_ssh(ssh_key::certificate::CertType::User, &req.username, &req.principals, req.ttl)
+        self.issue_ssh(
+            ssh_key::certificate::CertType::User,
+            &req.username,
+            &req.principals,
+            req.ttl,
+        )
     }
 
     async fn issue_ssh_host(&self, req: SshHostReq) -> Result<CertPair> {
-        self.issue_ssh(ssh_key::certificate::CertType::Host, &req.node_name, &req.principals, req.ttl)
+        self.issue_ssh(
+            ssh_key::certificate::CertType::Host,
+            &req.node_name,
+            &req.principals,
+            req.ttl,
+        )
     }
 
     async fn issue_jwt_app(&self, req: JwtAppReq) -> Result<(String, SystemTime)> {
@@ -521,8 +564,20 @@ impl Issuer for CertAuthority {
 
     async fn ca_certs(&self, t: CaType) -> Result<Vec<String>> {
         match t {
-            CaType::Tls => Ok(self.tls.read().iter().rev().map(|c| c.cert_pem.clone()).collect()),
-            CaType::Jwt => Ok(self.jwt.read().iter().rev().map(|c| c.public_pem.clone()).collect()),
+            CaType::Tls => Ok(self
+                .tls
+                .read()
+                .iter()
+                .rev()
+                .map(|c| c.cert_pem.clone())
+                .collect()),
+            CaType::Jwt => Ok(self
+                .jwt
+                .read()
+                .iter()
+                .rev()
+                .map(|c| c.public_pem.clone())
+                .collect()),
             CaType::Ssh => Ok(self
                 .ssh
                 .read()
@@ -680,14 +735,17 @@ pub fn identity_of(req: &TlsCertReq) -> Identity {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_identity::parse_cert_der;
+    use pw_test_support::{required, TestResult};
     use std::collections::BTreeMap;
 
-    fn ca() -> CertAuthority {
-        CertAuthority::new("test-cluster", Encryptor::from_master(b"unit-test-key").unwrap()).unwrap()
+    fn ca() -> TestResult<CertAuthority> {
+        Ok(CertAuthority::new(
+            "test-cluster",
+            Encryptor::from_master(b"unit-test-key")?,
+        )?)
     }
 
     fn sample_traits() -> Traits {
@@ -698,13 +756,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tls_roundtrips_every_oid() {
-        let ca = ca();
+    async fn tls_roundtrips_every_oid() -> TestResult {
+        let ca = ca()?;
         let route = RouteToApp {
             name: "web".into(),
             session_id: "sess-1".into(),
             target_port: 8080,
             cluster: "test-cluster".into(),
+        };
+        let database_route = RouteToDatabase {
+            resource: "payments".into(),
+            protocol: "postgresql".into(),
+            session_id: "db-sess-1".into(),
         };
         let req = TlsCertReq {
             username: "alice".into(),
@@ -714,16 +777,17 @@ mod tests {
             ttl: Duration::from_secs(3600),
             renewable: true,
             bot_name: Some("bot-7".into()),
-            pinned_ip: Some("10.0.0.5".parse().unwrap()),
+            pinned_ip: Some("10.0.0.5".parse()?),
             route_to_app: Some(route.clone()),
             route_to_cluster: Some("leaf-east".into()),
             bot_instance: Some("inst-abc".into()),
             generation: Some(7),
-        mfa_verified: false,
+            mfa_verified: false,
+            route_to_database: Some(database_route.clone()),
         };
-        let pair = ca.issue_tls(req).await.unwrap();
-        let der = pem_to_der(&pair.cert_pem).unwrap();
-        let parsed = parse_cert_der(&der).unwrap();
+        let pair = ca.issue_tls(req).await?;
+        let der = pem_to_der(&pair.cert_pem)?;
+        let parsed = parse_cert_der(&der)?;
 
         assert_eq!(parsed.identity.username, "alice");
         assert_eq!(parsed.identity.roles, vec!["viewer", "dev"]);
@@ -731,34 +795,37 @@ mod tests {
         assert_eq!(parsed.identity.traits, sample_traits());
         assert!(parsed.renewable);
         assert_eq!(parsed.bot_name.as_deref(), Some("bot-7"));
-        assert_eq!(parsed.pinned_ip, Some("10.0.0.5".parse().unwrap()));
+        assert_eq!(parsed.pinned_ip, Some("10.0.0.5".parse()?));
         assert_eq!(parsed.route_to_app, Some(route));
+        assert_eq!(parsed.route_to_database, Some(database_route));
         assert_eq!(parsed.route_to_cluster.as_deref(), Some("leaf-east"));
         assert_eq!(parsed.bot_instance.as_deref(), Some("inst-abc"));
         assert_eq!(parsed.generation, Some(7));
         // This req did not set mfa_verified, so the marker must be absent.
         assert!(!parsed.identity.mfa_verified);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mfa_verified_flag_stamps_and_omits_the_marker() {
-        let ca = ca();
+    async fn mfa_verified_flag_stamps_and_omits_the_marker() -> TestResult {
+        let ca = ca()?;
         // With the flag set, the issued cert carries the MFAVerified marker (REQ-133).
         let mut req = tls_req("alice");
         req.mfa_verified = true;
-        let pair = ca.issue_tls(req).await.unwrap();
-        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
+        let pair = ca.issue_tls(req).await?;
+        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem)?)?;
         assert!(parsed.identity.mfa_verified, "flag set -> marker present");
 
         // Without it, no marker (REQ-137).
-        let pair = ca.issue_tls(tls_req("bob")).await.unwrap();
-        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
+        let pair = ca.issue_tls(tls_req("bob")).await?;
+        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem)?)?;
         assert!(!parsed.identity.mfa_verified, "flag unset -> no marker");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn non_renewable_cert_has_no_renewable_flag() {
-        let ca = ca();
+    async fn non_renewable_cert_has_no_renewable_flag() -> TestResult {
+        let ca = ca()?;
         let req = TlsCertReq {
             username: "bob".into(),
             roles: vec!["viewer".into()],
@@ -769,34 +836,40 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None, bot_instance: None, generation: None,
-        mfa_verified: false,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: false,
+            route_to_database: None,
         };
-        let pair = ca.issue_tls(req).await.unwrap();
-        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem).unwrap()).unwrap();
+        let pair = ca.issue_tls(req).await?;
+        let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem)?)?;
         assert!(!parsed.renewable);
         assert_eq!(parsed.bot_name, None);
         // A non-renewable cert embeds neither the instance nor the generation OID (Req 1.7).
         assert_eq!(parsed.bot_instance, None);
         assert_eq!(parsed.generation, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn tls_rotation_keeps_old_ca_active() {
-        let ca = ca();
-        let before = ca.ca_certs(CaType::Tls).await.unwrap();
+    async fn tls_rotation_keeps_old_ca_active() -> TestResult {
+        let ca = ca()?;
+        let before = ca.ca_certs(CaType::Tls).await?;
         assert_eq!(before.len(), 1);
-        ca.rotate(CaType::Tls).await.unwrap();
-        let after = ca.ca_certs(CaType::Tls).await.unwrap();
+        ca.rotate(CaType::Tls).await?;
+        let after = ca.ca_certs(CaType::Tls).await?;
         assert_eq!(after.len(), 2, "old + new CA both active during grace");
         // Newest is first; the old CA is still present.
-        assert!(after.contains(&before[0]));
+        let old_ca = required(before.first(), "initial TLS CA list is empty")?;
+        assert!(after.contains(old_ca));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn jwt_issues_and_decodes() {
+    async fn jwt_issues_and_decodes() -> TestResult {
         use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-        let ca = ca();
+        let ca = ca()?;
         let req = JwtAppReq {
             username: "carol".into(),
             roles: vec!["app".into()],
@@ -806,17 +879,19 @@ mod tests {
             audience: "grafana.example.com".into(),
             ttl: Duration::from_secs(3600),
         };
-        let (token, exp) = ca.issue_jwt_app(req).await.unwrap();
+        let (token, exp) = ca.issue_jwt_app(req).await?;
         assert!(exp > SystemTime::now());
 
-        let pubs = ca.ca_certs(CaType::Jwt).await.unwrap();
-        let key = DecodingKey::from_ec_pem(pubs[0].as_bytes()).unwrap();
+        let pubs = ca.ca_certs(CaType::Jwt).await?;
+        let public_key = required(pubs.first(), "JWT CA list is empty")?;
+        let key = DecodingKey::from_ec_pem(public_key.as_bytes())?;
         let mut v = Validation::new(Algorithm::ES256);
         v.set_audience(&["grafana.example.com"]);
-        let data = decode::<AppJwtClaims>(&token, &key, &v).unwrap();
+        let data = decode::<AppJwtClaims>(&token, &key, &v)?;
         assert_eq!(data.claims.sub, "carol");
         assert_eq!(data.claims.app_name, "grafana");
         assert_eq!(data.claims.iss, "test-cluster");
+        Ok(())
     }
 
     fn tls_req(username: &str) -> TlsCertReq {
@@ -830,91 +905,117 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None, bot_instance: None, generation: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
             mfa_verified: false,
+            route_to_database: None,
         }
     }
 
     #[tokio::test]
-    async fn load_or_init_persists_then_reloads_identical_keys() {
+    async fn load_or_init_persists_then_reloads_identical_keys() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"persist-key").unwrap(), backend.clone())
-            .await
-            .unwrap();
-        let tls1 = ca1.ca_certs(CaType::Tls).await.unwrap();
-        let ssh1 = ca1.ca_certs(CaType::Ssh).await.unwrap();
-        let jwt1 = ca1.ca_certs(CaType::Jwt).await.unwrap();
+        let ca1 = CertAuthority::load_or_init(
+            "c",
+            Encryptor::from_master(b"persist-key")?,
+            backend.clone(),
+        )
+        .await?;
+        let tls1 = ca1.ca_certs(CaType::Tls).await?;
+        let ssh1 = ca1.ca_certs(CaType::Ssh).await?;
+        let jwt1 = ca1.ca_certs(CaType::Jwt).await?;
         // A cert issued before the "restart".
-        let pre = ca1.issue_tls(tls_req("alice")).await.unwrap();
+        let pre = ca1.issue_tls(tls_req("alice")).await?;
         drop(ca1);
 
         // Reload with the SAME sealing key + backend: every class must come back identical.
-        let ca2 = CertAuthority::load_or_init("c", Encryptor::from_master(b"persist-key").unwrap(), backend.clone())
-            .await
-            .unwrap();
-        assert_eq!(ca2.ca_certs(CaType::Tls).await.unwrap(), tls1, "TLS CA persists");
-        assert_eq!(ca2.ca_certs(CaType::Ssh).await.unwrap(), ssh1, "SSH CA persists");
-        assert_eq!(ca2.ca_certs(CaType::Jwt).await.unwrap(), jwt1, "JWT CA persists");
+        let ca2 = CertAuthority::load_or_init(
+            "c",
+            Encryptor::from_master(b"persist-key")?,
+            backend.clone(),
+        )
+        .await?;
+        assert_eq!(ca2.ca_certs(CaType::Tls).await?, tls1, "TLS CA persists");
+        assert_eq!(ca2.ca_certs(CaType::Ssh).await?, ssh1, "SSH CA persists");
+        assert_eq!(ca2.ca_certs(CaType::Jwt).await?, jwt1, "JWT CA persists");
 
         // The pre-restart cert chains to the reloaded CA: its issuer CA cert is byte-identical (so
         // the signing key is preserved), and the reloaded CA can still open its sealed key to issue.
-        let _ = pre;
-        assert!(ca2.issue_tls(tls_req("bob")).await.is_ok(), "reloaded CA still issues");
+        assert!(
+            !pre.cert_pem.is_empty(),
+            "pre-restart certificate was issued"
+        );
+        assert!(
+            ca2.issue_tls(tls_req("bob")).await.is_ok(),
+            "reloaded CA still issues"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn load_or_init_changed_sealing_key_is_access_denied() {
+    async fn load_or_init_changed_sealing_key_is_access_denied() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"key-1").unwrap(), backend.clone())
-            .await
-            .unwrap();
+        let ca1 =
+            CertAuthority::load_or_init("c", Encryptor::from_master(b"key-1")?, backend.clone())
+                .await?;
         drop(ca1);
         // A different sealing key must NOT silently regenerate the CA — it must fail closed.
-        let err = CertAuthority::load_or_init("c", Encryptor::from_master(b"key-2").unwrap(), backend.clone()).await;
-        assert!(matches!(err, Err(Error::AccessDenied(_))), "changed key denies, not regenerates");
+        let err =
+            CertAuthority::load_or_init("c", Encryptor::from_master(b"key-2")?, backend.clone())
+                .await;
+        assert!(
+            matches!(err, Err(Error::AccessDenied(_))),
+            "changed key denies, not regenerates"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rotation_history_survives_reload() {
+    async fn rotation_history_survives_reload() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k").unwrap(), backend.clone())
-            .await
-            .unwrap();
-        ca1.rotate(CaType::Tls).await.unwrap();
-        let before = ca1.ca_certs(CaType::Tls).await.unwrap();
+        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k")?, backend.clone())
+            .await?;
+        ca1.rotate(CaType::Tls).await?;
+        let before = ca1.ca_certs(CaType::Tls).await?;
         assert_eq!(before.len(), 2, "old + new TLS CA after rotate");
         drop(ca1);
 
-        let ca2 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k").unwrap(), backend.clone())
-            .await
-            .unwrap();
-        let after = ca2.ca_certs(CaType::Tls).await.unwrap();
-        assert_eq!(after, before, "rotated CA set (both keys, newest-first) persists across reload");
+        let ca2 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k")?, backend.clone())
+            .await?;
+        let after = ca2.ca_certs(CaType::Tls).await?;
+        assert_eq!(
+            after, before,
+            "rotated CA set (both keys, newest-first) persists across reload"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn new_ca_does_not_persist() {
+    async fn new_ca_does_not_persist() -> TestResult {
         // The in-memory constructor must not touch a backend; two `new` CAs differ.
-        let a = CertAuthority::new("c", Encryptor::from_master(b"k").unwrap()).unwrap();
-        let b = CertAuthority::new("c", Encryptor::from_master(b"k").unwrap()).unwrap();
+        let a = CertAuthority::new("c", Encryptor::from_master(b"k")?)?;
+        let b = CertAuthority::new("c", Encryptor::from_master(b"k")?)?;
         assert_ne!(
-            a.ca_certs(CaType::Tls).await.unwrap(),
-            b.ca_certs(CaType::Tls).await.unwrap(),
+            a.ca_certs(CaType::Tls).await?,
+            b.ca_certs(CaType::Tls).await?,
             "non-persistent CAs generate fresh keys each time"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ssh_user_cert_issues_with_principal() {
-        let ca = ca();
+    async fn ssh_user_cert_issues_with_principal() -> TestResult {
+        let ca = ca()?;
         let req = SshUserReq {
             username: "alice".into(),
             principals: vec!["alice".into(), "root".into()],
             ttl: Duration::from_secs(3600),
         };
-        let pair = ca.issue_ssh_user(req).await.unwrap();
-        let cert = ssh_key::Certificate::from_openssh(&pair.cert_pem).unwrap();
+        let pair = ca.issue_ssh_user(req).await?;
+        let cert = ssh_key::Certificate::from_openssh(&pair.cert_pem)?;
         assert!(cert.valid_principals().iter().any(|p| p == "alice"));
         assert_eq!(cert.cert_type(), ssh_key::certificate::CertType::User);
+        Ok(())
     }
 }

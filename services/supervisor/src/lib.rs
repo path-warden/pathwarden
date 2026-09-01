@@ -83,10 +83,11 @@ impl Supervisor {
         shutdown.cancel();
 
         // Drain remaining services within the timeout.
-        let drain = async {
-            while set.join_next().await.is_some() {}
-        };
-        if tokio::time::timeout(self.shutdown_timeout, drain).await.is_err() {
+        let drain = async { while set.join_next().await.is_some() {} };
+        if tokio::time::timeout(self.shutdown_timeout, drain)
+            .await
+            .is_err()
+        {
             tracing::warn!("supervisor: shutdown timed out; aborting remaining services");
             set.shutdown().await;
         }
@@ -95,9 +96,9 @@ impl Supervisor {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -131,7 +132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_stops_all_services() {
+    async fn cancellation_stops_all_services() -> TestResult {
         let stopped = Arc::new(AtomicUsize::new(0));
         let mut sup = Supervisor::new();
         sup.register(Box::new(LoopService {
@@ -147,16 +148,19 @@ mod tests {
         // Let services start, then request shutdown.
         tokio::time::sleep(Duration::from_millis(20)).await;
         token.cancel();
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(stopped.load(Ordering::SeqCst), 2, "both services stopped cleanly");
+        let joined = tokio::time::timeout(Duration::from_secs(2), handle).await?;
+        let service_result = joined?;
+        service_result?;
+        assert_eq!(
+            stopped.load(Ordering::SeqCst),
+            2,
+            "both services stopped cleanly"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn one_service_failure_triggers_shutdown_of_others() {
+    async fn one_service_failure_triggers_shutdown_of_others() -> TestResult {
         let stopped = Arc::new(AtomicUsize::new(0));
         let mut sup = Supervisor::new();
         sup.register(Box::new(LoopService {
@@ -166,14 +170,12 @@ mod tests {
         sup.register(Box::new(FailFast));
         let token = CancellationToken::new();
         // run() should return on its own because FailFast exits and triggers shutdown.
-        tokio::time::timeout(Duration::from_secs(2), sup.run(token))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sup.run(token)).await??;
         assert_eq!(
             stopped.load(Ordering::SeqCst),
             1,
             "the long-running service was cancelled by the failure"
         );
+        Ok(())
     }
 }

@@ -65,7 +65,11 @@ pub fn authorize_kube(
 ) -> Result<Vec<(String, String)>> {
     let groups = impersonation_groups(&id.roles, role_kube_groups);
     checker.check_kube_access(id, cluster, &groups)?;
-    Ok(impersonation_headers(&id.username, &id.roles, role_kube_groups))
+    Ok(impersonation_headers(
+        &id.username,
+        &id.roles,
+        role_kube_groups,
+    ))
 }
 
 /// Serve one kube API connection end-to-end: derive identity from the presented client certificate
@@ -99,9 +103,9 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn map(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
         pairs
@@ -124,7 +128,10 @@ mod tests {
 
     #[test]
     fn multiple_roles_union_and_dedup() {
-        let m = map(&[("dev", &["developers", "viewers"]), ("ops", &["viewers", "admins"])]);
+        let m = map(&[
+            ("dev", &["developers", "viewers"]),
+            ("ops", &["viewers", "admins"]),
+        ]);
         let mut g = impersonation_groups(&roles(&["dev", "ops"]), &m);
         g.sort();
         assert_eq!(g, vec!["admins", "developers", "viewers"]);
@@ -164,8 +171,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         }
     }
 
@@ -186,15 +193,21 @@ mod tests {
     }
 
     #[test]
-    fn authorize_allows_and_returns_impersonation_headers() {
+    fn authorize_allows_and_returns_impersonation_headers() -> TestResult {
         // Requirement 12.1-12.2: an identity with a kube role passes the RBAC check and gets the
         // Impersonate-User + mapped Impersonate-Group headers.
         let checker = RoleChecker::new(vec![kube_role()]);
         let m = map(&[("kube-dev", &["developers", "viewers"])]);
-        let headers =
-            authorize_kube(&checker, &ident("alice", &["kube-dev"]), &cluster(), &m).unwrap();
+        let headers = authorize_kube(&checker, &ident("alice", &["kube-dev"]), &cluster(), &m)?;
         assert!(headers.contains(&("Impersonate-User".to_string(), "alice".to_string())));
-        assert_eq!(headers.iter().filter(|(k, _)| k == "Impersonate-Group").count(), 2);
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(k, _)| k == "Impersonate-Group")
+                .count(),
+            2
+        );
+        Ok(())
     }
 
     #[test]

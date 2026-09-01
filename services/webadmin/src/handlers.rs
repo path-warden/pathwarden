@@ -2,10 +2,10 @@
 //! `Result<Json<T>, AdminError>`. Reads are secret-free projections; mutations validate, are audited,
 //! and never partially apply (Requirements 2–14, 16).
 
+use crate::audit;
 use crate::auth::Caller;
 use crate::error::{AdminError, AdminResult};
 use crate::state::{AdminState, ConnectorInfo};
-use crate::audit;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
@@ -286,7 +286,9 @@ pub async fn create_relay(
 pub async fn list_relay_defs(
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<Vec<pw_adminops::relays::RelayDef>>> {
-    Ok(Json(pw_adminops::relays::list_relay_defs(&state.backend).await?))
+    Ok(Json(
+        pw_adminops::relays::list_relay_defs(&state.backend).await?,
+    ))
 }
 
 #[derive(Serialize)]
@@ -309,11 +311,7 @@ pub async fn resources_summary(
         .into_iter()
         .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
         .count();
-    let connectors = state
-        .backend
-        .get_range("/bots/", "/bots0", 0)
-        .await?
-        .len();
+    let connectors = state.backend.get_range("/bots/", "/bots0", 0).await?.len();
     let pathways = match &state.pathways {
         Some(orch) => orch.list_all().await?.len(),
         None => 0,
@@ -492,7 +490,9 @@ pub async fn federation_delete_remote(
         &name,
     )
     .await?;
-    Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "deleted", "name": name }),
+    ))
 }
 
 /// `DELETE /admin/v1/federation/trusted/:name` — remove trust in a root (Requirement 7.1).
@@ -509,7 +509,9 @@ pub async fn federation_delete_trusted(
         &name,
     )
     .await?;
-    Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "deleted", "name": name }),
+    ))
 }
 
 // --- pathways --------------------------------------------------------------------------------
@@ -678,7 +680,10 @@ pub async fn create_pathway(
         bot_name: None,
         pinned_ip: None,
         route_to_app: None,
-        route_to_cluster: None, bot_instance: None, generation: None,
+        route_to_database: None,
+        route_to_cluster: None,
+        bot_instance: None,
+        generation: None,
         not_after: SystemTime::now() + std::time::Duration::from_secs(3600),
     };
     let pathway = orch.create(&owner, create_req).await?;
@@ -707,7 +712,9 @@ pub async fn terminate_pathway(
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "terminating", "id": id })))
+    Ok(Json(
+        serde_json::json!({ "status": "terminating", "id": id }),
+    ))
 }
 
 // --- connectors ------------------------------------------------------------------------------
@@ -764,7 +771,9 @@ pub async fn create_role(
 ) -> AdminResult<Json<Value>> {
     let name = role.name.clone();
     pw_adminops::roles::create(&state.roles, &state.audit, &caller.identity.username, role).await?;
-    Ok(Json(serde_json::json!({ "status": "created", "name": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "created", "name": name }),
+    ))
 }
 
 pub async fn update_role(
@@ -791,7 +800,9 @@ pub async fn update_role(
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "updated", "name": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "updated", "name": name }),
+    ))
 }
 
 pub async fn delete_role(
@@ -799,8 +810,11 @@ pub async fn delete_role(
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    pw_adminops::roles::delete(&state.roles, &state.audit, &caller.identity.username, &name).await?;
-    Ok(Json(serde_json::json!({ "status": "deleted", "name": name })))
+    pw_adminops::roles::delete(&state.roles, &state.audit, &caller.identity.username, &name)
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "status": "deleted", "name": name }),
+    ))
 }
 
 // --- users / groups (SCIM-backed, read-only) -------------------------------------------------
@@ -847,7 +861,9 @@ async fn put_json<T: Serialize>(state: &AdminState, key: &str, value: &T) -> Adm
 /// Reject creating a record whose key already exists (so create is not a silent overwrite).
 async fn ensure_absent(state: &AdminState, key: &str, what: &str) -> AdminResult<()> {
     match state.backend.get(key).await {
-        Ok(_) => Err(AdminError(Error::already_exists(format!("{what} already exists")))),
+        Ok(_) => Err(AdminError(Error::already_exists(format!(
+            "{what} already exists"
+        )))),
         Err(Error::NotFound(_)) => Ok(()),
         Err(e) => Err(AdminError(e)),
     }
@@ -881,7 +897,9 @@ pub async fn create_user(
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "created", "username": req.username })))
+    Ok(Json(
+        serde_json::json!({ "status": "created", "username": req.username }),
+    ))
 }
 
 pub async fn delete_user(
@@ -889,14 +907,19 @@ pub async fn delete_user(
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state.backend.delete(&format!("/scim_users/default/{name}")).await?;
+    state
+        .backend
+        .delete(&format!("/scim_users/default/{name}"))
+        .await?;
     audit(
         &state,
         AuditEvent::new("scim.user.deleted").with("user", &name),
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "deleted", "username": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "deleted", "username": name }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -927,7 +950,9 @@ pub async fn create_group(
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "created", "group": req.name })))
+    Ok(Json(
+        serde_json::json!({ "status": "created", "group": req.name }),
+    ))
 }
 
 pub async fn delete_group(
@@ -935,14 +960,19 @@ pub async fn delete_group(
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state.backend.delete(&format!("/usergroups/default/{name}")).await?;
+    state
+        .backend
+        .delete(&format!("/usergroups/default/{name}"))
+        .await?;
     audit(
         &state,
         AuditEvent::new("scim.group.deleted").with("group", &name),
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "deleted", "group": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "deleted", "group": name }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1017,14 +1047,19 @@ pub async fn create_webuser(
             req.username
         ))));
     }
-    state.web_users.put(&req.username, req.roles, &req.password).await?;
+    state
+        .web_users
+        .put(&req.username, req.roles, &req.password)
+        .await?;
     audit(
         &state,
         AuditEvent::new("webuser.created").with("user", &req.username),
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "created", "username": req.username })))
+    Ok(Json(
+        serde_json::json!({ "status": "created", "username": req.username }),
+    ))
 }
 
 pub async fn update_webuser(
@@ -1048,7 +1083,9 @@ pub async fn update_webuser(
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "updated", "username": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "updated", "username": name }),
+    ))
 }
 
 pub async fn delete_webuser(
@@ -1058,14 +1095,16 @@ pub async fn delete_webuser(
 ) -> AdminResult<Json<Value>> {
     state.web_users.delete(&name).await?;
     // Revoke any live sessions for the deleted user so access ends immediately.
-    let _ = state.sessions.revoke_all(&name).await;
+    state.sessions.revoke_all(&name).await?;
     audit(
         &state,
         AuditEvent::new("webuser.deleted").with("user", &name),
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "status": "deleted", "username": name })))
+    Ok(Json(
+        serde_json::json!({ "status": "deleted", "username": name }),
+    ))
 }
 
 // --- config ----------------------------------------------------------------------------------
@@ -1139,7 +1178,9 @@ pub async fn put_config(
         &caller.identity.username,
     )
     .await;
-    Ok(Json(serde_json::json!({ "outcome": outcome_str, "path": path })))
+    Ok(Json(
+        serde_json::json!({ "outcome": outcome_str, "path": path }),
+    ))
 }
 
 // --- audit -----------------------------------------------------------------------------------
@@ -1264,11 +1305,7 @@ pub struct StreamQuery {
 
 /// Build the asciicast v2 document (header + event lines) for a recording, resuming at `from_seq`.
 /// The header is emitted only when starting from the beginning.
-async fn asciicast_body(
-    state: &AdminState,
-    id: &str,
-    from_seq: u64,
-) -> AdminResult<String> {
+async fn asciicast_body(state: &AdminState, id: &str, from_seq: u64) -> AdminResult<String> {
     let idx = state.recordings.get(id).await?;
     let mut out = String::new();
     if from_seq == 0 {
@@ -1337,7 +1374,10 @@ pub async fn export_recording(
     let disposition = format!("attachment; filename=\"{id}.cast\"");
     Ok((
         [
-            (http::header::CONTENT_TYPE, "application/x-asciicast".to_string()),
+            (
+                http::header::CONTENT_TYPE,
+                "application/x-asciicast".to_string(),
+            ),
             (http::header::CONTENT_DISPOSITION, disposition),
         ],
         body,
@@ -1393,7 +1433,9 @@ pub async fn create_lock(
         req.ttl_secs,
     )
     .await?;
-    Ok(Json(serde_json::json!({ "status": "locked", "target": req.target })))
+    Ok(Json(
+        serde_json::json!({ "status": "locked", "target": req.target }),
+    ))
 }
 
 pub async fn delete_lock(
@@ -1401,15 +1443,22 @@ pub async fn delete_lock(
     Extension(caller): Extension<Caller>,
     Path(target): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    pw_adminops::locks::delete(&state.locks, &state.audit, &caller.identity.username, &target)
-        .await?;
-    Ok(Json(serde_json::json!({ "status": "unlocked", "target": target })))
+    pw_adminops::locks::delete(
+        &state.locks,
+        &state.audit,
+        &caller.identity.username,
+        &target,
+    )
+    .await?;
+    Ok(Json(
+        serde_json::json!({ "status": "unlocked", "target": target }),
+    ))
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod pathway_req_tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn minimal() -> CreatePathwayReq {
         CreatePathwayReq {
@@ -1428,8 +1477,9 @@ mod pathway_req_tests {
     }
 
     #[test]
-    fn build_create_req_applies_defaults() {
-        let req = build_create_req(minimal()).unwrap();
+    fn build_create_req_applies_defaults() -> TestResult {
+        let req = build_create_req(minimal())
+            .map_err(|error| std::io::Error::other(format!("create request: {}", error.0)))?;
         assert_eq!(req.spec.backend, ""); // left empty → orchestrator fills its default
         assert_eq!(req.spec.network, NetworkMode::InMemory);
         assert_eq!(req.spec.vcpus, DEFAULT_PATHWAY_VCPUS);
@@ -1441,10 +1491,11 @@ mod pathway_req_tests {
             req.spec.egress.mode,
             pw_pathways::EgressMode::Restricted
         ));
+        Ok(())
     }
 
     #[test]
-    fn build_create_req_honors_explicit_values() {
+    fn build_create_req_honors_explicit_values() -> TestResult {
         let mut r = minimal();
         r.backend = "mock".into();
         r.image = Some("alpine".into());
@@ -1454,7 +1505,8 @@ mod pathway_req_tests {
         r.unrestricted_egress = true;
         r.ttl_secs = 600;
         r.roles = vec!["pathway-user".into()];
-        let req = build_create_req(r).unwrap();
+        let req = build_create_req(r)
+            .map_err(|error| std::io::Error::other(format!("create request: {}", error.0)))?;
         assert_eq!(req.spec.backend, "mock");
         assert_eq!(req.spec.image, ImageSource::Oci("alpine".into()));
         assert_eq!(req.spec.vcpus, 2);
@@ -1466,6 +1518,7 @@ mod pathway_req_tests {
         ));
         assert_eq!(req.spec.ttl_secs, 600);
         assert_eq!(req.roles, vec!["pathway-user"]);
+        Ok(())
     }
 
     #[test]

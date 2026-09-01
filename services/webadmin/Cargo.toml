@@ -41,3 +41,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+pw-test-support = { path = "../../crates/test-support" }

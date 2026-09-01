@@ -76,7 +76,9 @@ impl Delegator for CaDelegator {
             )));
         }
         // A delegated identity may never carry control-plane authority, even if the owner holds it.
-        if let Some(privileged) = roles.iter().find(|r| DENIED_DELEGATED_ROLES.contains(&r.as_str()))
+        if let Some(privileged) = roles
+            .iter()
+            .find(|r| DENIED_DELEGATED_ROLES.contains(&r.as_str()))
         {
             return Err(Error::access_denied(format!(
                 "role '{privileged}' may not be delegated into a Pathway"
@@ -106,8 +108,11 @@ impl Delegator for CaDelegator {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: Some(route),
-                route_to_cluster: None, bot_instance: None, generation: None,
-            mfa_verified: false,
+                route_to_database: None,
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
+                mfa_verified: false,
             })
             .await?;
         let ca_pem = self
@@ -148,14 +153,18 @@ mod tests {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None, bot_instance: None, generation: None,
+            route_to_database: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
             not_after: SystemTime::now() + Duration::from_secs(3600),
         }
     }
 
     fn delegator() -> (CaDelegator, Arc<BackendLockStore>) {
         let backend = MemoryBackend::new();
-        let ca = Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
+        let ca =
+            Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
         let locks = Arc::new(BackendLockStore::new(backend));
         (CaDelegator::new(ca, locks.clone(), "test"), locks)
     }
@@ -164,7 +173,12 @@ mod tests {
     async fn delegate_mints_owner_scoped_nonrenewable_cert() {
         let (d, _locks) = delegator();
         let creds = d
-            .delegate(&owner(&["viewer", "dev"]), vec!["viewer".into()], "pw-1", Duration::from_secs(600))
+            .delegate(
+                &owner(&["viewer", "dev"]),
+                vec!["viewer".into()],
+                "pw-1",
+                Duration::from_secs(600),
+            )
             .await
             .unwrap();
         let parsed = parse_cert_der(&pw_ca::pem_to_der(&creds.cert_pem).unwrap()).unwrap();
@@ -180,7 +194,12 @@ mod tests {
     async fn delegate_rejects_role_owner_lacks() {
         let (d, _locks) = delegator();
         let r = d
-            .delegate(&owner(&["viewer"]), vec!["admin".into()], "pw-1", Duration::from_secs(600))
+            .delegate(
+                &owner(&["viewer"]),
+                vec!["admin".into()],
+                "pw-1",
+                Duration::from_secs(600),
+            )
             .await;
         assert!(matches!(r, Err(Error::AccessDenied(_))));
     }
@@ -191,21 +210,35 @@ mod tests {
         // The owner holds admin, but admin must never be delegated into a Pathway.
         for role in ["admin", "bot", "pathways-orchestrator", "proxy"] {
             let r = d
-                .delegate(&owner(&[role]), vec![role.into()], "pw-1", Duration::from_secs(600))
+                .delegate(
+                    &owner(&[role]),
+                    vec![role.into()],
+                    "pw-1",
+                    Duration::from_secs(600),
+                )
                 .await;
-            assert!(matches!(r, Err(Error::AccessDenied(_))), "{role} must be denied");
+            assert!(
+                matches!(r, Err(Error::AccessDenied(_))),
+                "{role} must be denied"
+            );
         }
     }
 
     #[tokio::test]
     async fn delegate_clamps_ttl_to_max() {
         let backend = MemoryBackend::new();
-        let ca = Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
+        let ca =
+            Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
         let locks = Arc::new(BackendLockStore::new(backend));
         let d = CaDelegator::with_max_ttl(ca, locks, "test", Duration::from_secs(60));
         // Request a 10-hour Pathway; the cert must be clamped to ~60s.
         let creds = d
-            .delegate(&owner(&["viewer"]), vec!["viewer".into()], "pw-1", Duration::from_secs(36_000))
+            .delegate(
+                &owner(&["viewer"]),
+                vec!["viewer".into()],
+                "pw-1",
+                Duration::from_secs(36_000),
+            )
             .await
             .unwrap();
         let parsed = parse_cert_der(&pw_ca::pem_to_der(&creds.cert_pem).unwrap()).unwrap();
@@ -231,7 +264,12 @@ mod tests {
             .await
             .unwrap();
         let r = d
-            .delegate(&owner(&["viewer"]), vec!["viewer".into()], "pw-1", Duration::from_secs(600))
+            .delegate(
+                &owner(&["viewer"]),
+                vec!["viewer".into()],
+                "pw-1",
+                Duration::from_secs(600),
+            )
             .await;
         assert!(r.is_err());
     }

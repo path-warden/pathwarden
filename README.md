@@ -12,6 +12,16 @@ tunnel.
 > New to the internals? Read [`ARCHITECTURE.md`](ARCHITECTURE.md) for the system design, and each
 > component's `DESIGN.md` for implementation detail.
 
+## Documentation
+
+The [`docs/`](docs/README.md) set is the operator- and evaluator-facing documentation:
+
+- [Quickstart](docs/quickstart.md) — a working cluster and one reachable resource, single binary or Helm.
+- [Admin guide](docs/admin-guide.md) — configuration, roles, join methods, SSO, recording, session controls.
+- [PathWarden vs Teleport](docs/pathwarden-vs-teleport.md) — an honest, verified capability comparison.
+- [Migrating from Teleport](docs/migrating-from-teleport.md) — import an existing Teleport RBAC config.
+- [Threat model](docs/threat-model.md) — trust boundaries, mitigations, and residual risks (v1.0 self-assessment).
+
 ---
 
 ## Why pathwarden
@@ -245,7 +255,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) §6 for the full trust model.
 ```
 crates/      deep library modules (errs, config, identity, mux, audit, backend[-*],
              ca, authclient, connector, rbac, join, adminops, locks, inventory,
-             session, websession, webauthn, sso, scim, tunnel)
+             session, recording, websession, webauthn, sso, scim, tunnel)
 services/    thin service wiring (auth, proxy, app, ssh, kube, supervisor, debug,
              webadmin — the admin console API + embedded SvelteKit SPA)
 bins/        executables (pathward-server, pathward, pathwardctl, relay, connector,
@@ -269,6 +279,26 @@ bash scripts/check-no-panic.sh    # enforces no unwrap/expect/panic in non-test 
 bash test/e2e.sh                  # full end-to-end smoke against the real binaries
 ```
 
+## Security
+
+Found a vulnerability? Do not open a public issue — report it privately per [`SECURITY.md`](./SECURITY.md).
+
+## Contributing
+
+Contributions are welcome. External contributions require signing a Contributor License Agreement (a
+license grant, not a copyright assignment) and a DCO sign-off. See [`CONTRIBUTING.md`](./CONTRIBUTING.md)
+and the [Individual](./CLA/INDIVIDUAL.md) / [Corporate](./CLA/CORPORATE.md) CLAs.
+
 ## License
 
-Apache-2.0 (see crate manifests).
+PathWarden is **fair source**, released under the [Functional Source License, Version 1.1, Apache 2.0
+Future License](./LICENSE) (`FSL-1.1-ALv2`). You may use, copy, modify, and redistribute the source for
+any purpose except a **Competing Use** (offering it to others as a substitute for PathWarden). Internal
+use, non-commercial education and research, and professional services to licensees are expressly
+permitted.
+
+Every release additionally converts to the **Apache License, Version 2.0** on the **second anniversary**
+of its publication — a fixed, parameter-free grant with nothing that can be tightened later.
+
+This is source-available / fair source, **not** an OSI-approved "open source" license; please describe
+it as such. Full terms are in [`LICENSE`](./LICENSE).

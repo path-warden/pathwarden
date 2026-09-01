@@ -22,13 +22,13 @@ pub use registry::{HostEntry, HostHandle, HostInfo, HostRegistry};
 pub use remote::{register_host, RemoteBackend};
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use pw_pathways::{
         run_conformance, Capabilities, ComputeStatus, EgressPolicy, ImageKind, ImageSource,
         MockBackend, MockControls, NetworkMode, PathwaySpec, VmBackend,
     };
+    use pw_test_support::{required, TestResult};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -46,20 +46,24 @@ mod tests {
     }
 
     /// Spin up an in-process host agent over a duplex, returning a registry holding its live tunnel.
-    async fn wired_registry(controls: MockControls) -> Arc<HostRegistry> {
+    async fn wired_registry(controls: MockControls) -> TestResult<Arc<HostRegistry>> {
         let (agent_io, control_io) = tokio::io::duplex(1 << 20);
         let backend: Arc<dyn VmBackend> = Arc::new(MockBackend::with_controls("mock", controls));
-        let host_key = pw_tunnel::generate_host_key().unwrap();
+        let host_key = pw_tunnel::generate_host_key()?;
         tokio::spawn(async move {
-            let _ = HostAgentServer::serve(agent_io, host_key, backend).await;
+            if let Err(error) = HostAgentServer::serve(agent_io, host_key, backend).await {
+                tracing::debug!(%error, "test host agent stopped");
+            }
         });
-        let handle = Arc::new(pw_tunnel::serve_proxy_server(control_io, None).await.unwrap().handle);
+        let handle = Arc::new(
+            pw_tunnel::serve_proxy_server(control_io, None)
+                .await?
+                .handle,
+        );
 
         let registry = Arc::new(HostRegistry::new());
-        register_host(&registry, "host-1", handle, BTreeMap::new(), 0)
-            .await
-            .unwrap();
-        registry
+        register_host(&registry, "host-1", handle, BTreeMap::new(), 0).await?;
+        Ok(registry)
     }
 
     fn remote(registry: Arc<HostRegistry>) -> RemoteBackend {
@@ -85,41 +89,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_lifecycle_roundtrip_over_rpc() {
-        let registry = wired_registry(MockControls::default()).await;
+    async fn remote_lifecycle_roundtrip_over_rpc() -> TestResult {
+        let registry = wired_registry(MockControls::default()).await?;
         let be = remote(registry);
 
         // capabilities cross the wire via register_host; spec validates against them.
         assert!(spec().validate_against(&be.capabilities()).is_ok());
 
-        let handle = be.provision(&spec()).await.unwrap();
-        assert!(handle.0.starts_with("host-1::"), "handle is host-routed: {}", handle.0);
-        be.start(&handle).await.unwrap();
+        let handle = be.provision(&spec()).await?;
+        assert!(
+            handle.0.starts_with("host-1::"),
+            "handle is host-routed: {}",
+            handle.0
+        );
+        be.start(&handle).await?;
         be.wait_ready(&handle, Instant::now() + Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert_eq!(be.status(&handle).await.unwrap(), ComputeStatus::Ready);
-        let info = be.connect_info(&handle).await.unwrap();
+            .await?;
+        assert_eq!(be.status(&handle).await?, ComputeStatus::Ready);
+        let info = be.connect_info(&handle).await?;
         assert!(!info.tunnel_key.is_empty());
-        be.destroy(&handle).await.unwrap();
+        be.destroy(&handle).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn remote_passes_conformance_suite() {
-        let registry = wired_registry(MockControls::default()).await;
+    async fn remote_passes_conformance_suite() -> TestResult {
+        let registry = wired_registry(MockControls::default()).await?;
         let be = remote(registry);
-        run_conformance(&be).await.unwrap();
+        run_conformance(&be).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provision_failure_propagates_across_the_wire() {
+    async fn provision_failure_propagates_across_the_wire() -> TestResult {
         let registry = wired_registry(MockControls {
             fail_provision: true,
             ..Default::default()
         })
-        .await;
+        .await?;
         let be = remote(registry);
         assert!(be.provision(&spec()).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -130,16 +140,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_host_makes_status_failed() {
-        let registry = wired_registry(MockControls::default()).await;
+    async fn dropped_host_makes_status_failed() -> TestResult {
+        let registry = wired_registry(MockControls::default()).await?;
         let be = remote(registry.clone());
-        let handle = be.provision(&spec()).await.unwrap();
+        let handle = be.provision(&spec()).await?;
 
         // Host disconnects: its Pathways become unreachable -> Status reports Failed (Req 5.8),
         // and destroy is a no-op success (the runtime is already gone).
         registry.remove("host-1").await;
-        assert_eq!(be.status(&handle).await.unwrap(), ComputeStatus::Failed);
-        be.destroy(&handle).await.unwrap();
+        assert_eq!(be.status(&handle).await?, ComputeStatus::Failed);
+        be.destroy(&handle).await?;
+        Ok(())
     }
 
     /// A backend that records the `identity` of the last spec it provisioned, so we can prove the
@@ -156,18 +167,16 @@ mod tests {
             mock_caps()
         }
         async fn provision(&self, spec: &PathwaySpec) -> pw_errs::Result<pw_pathways::VmHandle> {
-            *self.seen.lock().map_err(|_| pw_errs::Error::internal("poison"))? =
-                spec.identity.clone();
+            *self
+                .seen
+                .lock()
+                .map_err(|_| pw_errs::Error::internal("poison"))? = spec.identity.clone();
             Ok(pw_pathways::VmHandle::new("cap-0"))
         }
         async fn start(&self, _h: &pw_pathways::VmHandle) -> pw_errs::Result<()> {
             Ok(())
         }
-        async fn wait_ready(
-            &self,
-            _h: &pw_pathways::VmHandle,
-            _d: Instant,
-        ) -> pw_errs::Result<()> {
+        async fn wait_ready(&self, _h: &pw_pathways::VmHandle, _d: Instant) -> pw_errs::Result<()> {
             Ok(())
         }
         async fn connect_info(
@@ -185,19 +194,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_identity_survives_the_wire() {
+    async fn injected_identity_survives_the_wire() -> TestResult {
         let seen = Arc::new(std::sync::Mutex::new(None));
         let backend: Arc<dyn VmBackend> = Arc::new(CapturingBackend { seen: seen.clone() });
         let (agent_io, control_io) = tokio::io::duplex(1 << 20);
-        let host_key = pw_tunnel::generate_host_key().unwrap();
+        let host_key = pw_tunnel::generate_host_key()?;
         tokio::spawn(async move {
-            let _ = HostAgentServer::serve(agent_io, host_key, backend).await;
+            if let Err(error) = HostAgentServer::serve(agent_io, host_key, backend).await {
+                tracing::debug!(%error, "test capturing host agent stopped");
+            }
         });
-        let handle = Arc::new(pw_tunnel::serve_proxy_server(control_io, None).await.unwrap().handle);
+        let handle = Arc::new(
+            pw_tunnel::serve_proxy_server(control_io, None)
+                .await?
+                .handle,
+        );
         let registry = Arc::new(HostRegistry::new());
-        register_host(&registry, "host-1", handle, BTreeMap::new(), 0)
-            .await
-            .unwrap();
+        register_host(&registry, "host-1", handle, BTreeMap::new(), 0).await?;
         let be = remote(registry);
 
         let mut spec = spec();
@@ -209,22 +222,27 @@ mod tests {
             proxy_sni: "proxy".into(),
             pathway_id: "pw-xyz".into(),
         });
-        be.provision(&spec).await.unwrap();
+        be.provision(&spec).await?;
 
-        let captured = seen.lock().unwrap().clone();
-        let identity = captured.expect("host received the injected identity");
+        let captured = seen
+            .lock()
+            .map_err(|_| std::io::Error::other("captured identity mutex poisoned"))?
+            .clone();
+        let identity = required(captured, "host received injected identity")?;
         assert_eq!(identity.cert_pem, "CERT");
         assert_eq!(identity.pathway_id, "pw-xyz");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn host_selection_respects_labels() {
+    async fn host_selection_respects_labels() -> TestResult {
         // A host without the required label is not eligible.
-        let registry = wired_registry(MockControls::default()).await;
+        let registry = wired_registry(MockControls::default()).await?;
         let mut labels = BTreeMap::new();
         labels.insert("zone".to_string(), "us-west".to_string());
         let be = RemoteBackend::new("remote", registry, mock_caps(), labels);
         // host-1 carries no labels, so selection fails closed.
         assert!(be.provision(&spec()).await.is_err());
+        Ok(())
     }
 }

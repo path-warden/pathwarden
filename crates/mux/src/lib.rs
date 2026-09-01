@@ -11,6 +11,8 @@ pub const ALPN_TUNNEL_TLS: &[u8] = b"pathward-tunnel-tls";
 pub const ALPN_PROXY_SSH: &[u8] = b"pathward-proxy-ssh";
 pub const ALPN_PROXY_KUBE: &[u8] = b"pathward-proxy-kube";
 pub const ALPN_PROXY_APP: &[u8] = b"pathward-proxy-app";
+/// Database protocol proxy handler.
+pub const ALPN_PROXY_DB: &[u8] = b"pathward-proxy-db";
 pub const ALPN_H2: &[u8] = b"h2";
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
@@ -27,6 +29,8 @@ pub enum Route {
     ProxyKube,
     /// Application proxy handler.
     ProxyApp,
+    /// Database protocol proxy handler.
+    ProxyDatabase,
     /// Browser web UI (h2 / http/1.1).
     Web,
 }
@@ -44,6 +48,7 @@ pub fn route_for(alpn: &[u8]) -> Option<Route> {
         ALPN_PROXY_SSH => Some(Route::ProxySsh),
         ALPN_PROXY_KUBE => Some(Route::ProxyKube),
         ALPN_PROXY_APP => Some(Route::ProxyApp),
+        ALPN_PROXY_DB => Some(Route::ProxyDatabase),
         ALPN_H2 | ALPN_HTTP11 => Some(Route::Web),
         _ => None,
     }
@@ -67,6 +72,7 @@ pub fn open_alpns() -> Vec<Vec<u8>> {
         ALPN_PROXY_SSH.to_vec(),
         ALPN_PROXY_KUBE.to_vec(),
         ALPN_PROXY_APP.to_vec(),
+        ALPN_PROXY_DB.to_vec(),
         ALPN_HTTP11.to_vec(),
     ]
 }
@@ -93,6 +99,7 @@ mod tests {
         assert_eq!(route_for(ALPN_AUTH), Some(Route::Auth));
         assert_eq!(route_for(ALPN_TUNNEL_TLS), Some(Route::Tunnel));
         assert_eq!(route_for(ALPN_PROXY_APP), Some(Route::ProxyApp));
+        assert_eq!(route_for(ALPN_PROXY_DB), Some(Route::ProxyDatabase));
         assert_eq!(route_for(ALPN_H2), Some(Route::Web));
         assert_eq!(route_for(ALPN_HTTP11), Some(Route::Web));
         assert_eq!(route_for(b"unknown"), None);
@@ -103,8 +110,14 @@ mod tests {
         // The web bridge is HTTP/1.1-only; advertising h2 would make browsers negotiate HTTP/2 and
         // fail. Guard both directions so a regression is caught.
         let open = open_alpns();
-        assert!(open.contains(&ALPN_HTTP11.to_vec()), "http/1.1 must be offered for browsers");
-        assert!(!open.contains(&ALPN_H2.to_vec()), "h2 must not be offered until the bridge speaks it");
+        assert!(
+            open.contains(&ALPN_HTTP11.to_vec()),
+            "http/1.1 must be offered for browsers"
+        );
+        assert!(
+            !open.contains(&ALPN_H2.to_vec()),
+            "h2 must not be offered until the bridge speaks it"
+        );
     }
 
     #[test]

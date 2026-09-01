@@ -153,10 +153,9 @@ flag-overrides-file, `bot_name` required, invalid-app-name rejection), and the
 rejection of `../etc` and `a/b`). The credential-store logic (Join vs. Renew,
 save/load, expiry) is covered by `pw-connector`'s unit tests, and the proxy-app
 client config / ALPN by `pw-connector::forward`'s tests. The binary is otherwise
-smoke-tested via the e2e harness using `--once` for a deterministic single
-join+save+app-issuance pass; forward mode is exercised live by
-`deploy/scripts/mock-e2e.sh` (a mock initiator drives traffic through a connector
-forward to a relay-hosted mock responder). The auth API paths (`/join`,
+smoke-tested through `deploy/scripts/integration.sh`: the staged setup proves
+join+save+app-issuance, then the correlated generator sidecar drives one request
+through a connector forward to the relay-side target recorder. The auth API paths (`/join`,
 `/issue/tls`, `/issue/tls/impersonate`, `/issue/tls/app`) are validated by the Auth
 Service tests.
 

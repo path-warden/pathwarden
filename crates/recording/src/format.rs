@@ -86,8 +86,7 @@ impl StoredEvent {
             self.code.asciicast_code(),
             text,
         );
-        serde_json::to_string(&tuple)
-            .map_err(|e| Error::internal(format!("asciicast encode: {e}")))
+        serde_json::to_string(&tuple).map_err(|e| Error::internal(format!("asciicast encode: {e}")))
     }
 }
 
@@ -136,56 +135,64 @@ pub fn reassemble_output(events: &[StoredEvent]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[test]
-    fn output_event_roundtrips_raw_bytes() {
+    fn output_event_roundtrips_raw_bytes() -> TestResult {
         // Include a non-UTF-8 byte to prove byte-exactness (REQ-007).
         let raw = &[0x68, 0x69, 0xff, 0x0a];
         let ev = StoredEvent::output(1234, raw);
         assert_eq!(ev.offset_ms, 1234);
         assert_eq!(ev.code, EventCode::Output);
-        assert_eq!(ev.data().unwrap(), raw);
-        let line = ev.to_json_line().unwrap();
-        assert_eq!(StoredEvent::from_json_line(&line).unwrap(), ev);
+        assert_eq!(ev.data()?, raw);
+        let line = ev.to_json_line()?;
+        assert_eq!(StoredEvent::from_json_line(&line)?, ev);
+        Ok(())
     }
 
     #[test]
-    fn resize_event_encodes_geometry() {
+    fn resize_event_encodes_geometry() -> TestResult {
         let ev = StoredEvent::resize(500, 120, 40);
         assert_eq!(ev.code, EventCode::Resize);
-        assert_eq!(ev.data().unwrap(), b"120x40");
+        assert_eq!(ev.data()?, b"120x40");
+        Ok(())
     }
 
     #[test]
-    fn asciicast_line_has_seconds_code_and_text() {
+    fn asciicast_line_has_seconds_code_and_text() -> TestResult {
         let ev = StoredEvent::output(1500, b"hello\r\n");
-        assert_eq!(ev.to_asciicast_line().unwrap(), r#"[1.5,"o","hello\r\n"]"#);
+        assert_eq!(ev.to_asciicast_line()?, r#"[1.5,"o","hello\r\n"]"#);
         let r = StoredEvent::resize(0, 80, 24);
-        assert_eq!(r.to_asciicast_line().unwrap(), r#"[0.0,"r","80x24"]"#);
+        assert_eq!(r.to_asciicast_line()?, r#"[0.0,"r","80x24"]"#);
+        Ok(())
     }
 
     #[test]
-    fn header_defaults_zero_geometry() {
+    fn header_defaults_zero_geometry() -> TestResult {
         let h = AsciicastHeader::new(0, 0, 1751856000, Some("t".into()));
         assert_eq!(h.width, 80);
         assert_eq!(h.height, 24);
-        let line = h.to_json_line().unwrap();
+        let line = h.to_json_line()?;
         assert!(line.contains("\"version\":2"));
         assert!(line.contains("\"width\":80"));
         assert!(line.contains("\"timestamp\":1751856000"));
+        Ok(())
     }
 
     #[test]
-    fn reassemble_concatenates_output_in_order_skipping_resizes() {
+    fn reassemble_concatenates_output_in_order_skipping_resizes() -> TestResult {
         let events = vec![
             StoredEvent::output(0, b"ab"),
             StoredEvent::resize(10, 100, 30),
             StoredEvent::output(20, b"cd"),
             StoredEvent::output(30, &[0xff]),
         ];
-        assert_eq!(reassemble_output(&events).unwrap(), vec![b'a', b'b', b'c', b'd', 0xff]);
+        assert_eq!(
+            reassemble_output(&events)?,
+            vec![b'a', b'b', b'c', b'd', 0xff]
+        );
+        Ok(())
     }
 }

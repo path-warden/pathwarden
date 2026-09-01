@@ -10,7 +10,7 @@ use tokio::process::Command;
 /// side so the guest can reach the proxy and route egress.
 pub async fn create_tap(tap: &str, host_cidr: &str) -> Result<()> {
     // Remove any stale device first so creation is idempotent.
-    let _ = run("ip", &["link", "del", tap]).await;
+    delete_tap(tap).await?;
     run("ip", &["tuntap", "add", tap, "mode", "tap"]).await?;
     run("ip", &["addr", "add", host_cidr, "dev", tap]).await?;
     run("ip", &["link", "set", tap, "up"]).await?;
@@ -19,9 +19,23 @@ pub async fn create_tap(tap: &str, host_cidr: &str) -> Result<()> {
 
 /// Release a tap device. Idempotent: a missing device is success.
 pub async fn delete_tap(tap: &str) -> Result<()> {
-    // Ignore the error if the device is already gone.
-    let _ = run("ip", &["link", "del", tap]).await;
-    Ok(())
+    let output = Command::new("ip")
+        .args(["link", "del", tap])
+        .output()
+        .await
+        .map_err(|e| Error::unavailable(format!("ip link del {tap}: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("Cannot find device") || stderr.contains("does not exist") {
+        return Ok(());
+    }
+    Err(Error::unavailable(format!(
+        "ip link del {tap} exited with {}: {}",
+        output.status,
+        stderr.trim()
+    )))
 }
 
 async fn run(cmd: &str, args: &[&str]) -> Result<()> {

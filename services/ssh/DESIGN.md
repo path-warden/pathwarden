@@ -102,7 +102,8 @@ errors → `Error::unavailable`.
   `access.denied` audit events). Dev: `pw-ca` (issues SSH user certs for tests).
 - **External:** `ssh-key` (`Certificate`, `PublicKey`, `PrivateKey`, `CertType`, `HashAlg`), `russh`
   (server handler + transport), `pty-process` (async PTY + `/bin/sh`), `tokio` (process + IO),
-  `async-trait`, `tracing`. Dev: `rand_core`.
+  `async-trait`, `tracing`. Dev: `rand`, `signature`, and `ssh-encoding` for the in-process
+  OpenSSH-agent-compatible wire signer.
 
 ## Testing
 - `lib.rs` (the security-critical decision, exercised directly): valid cert for a listed login passes;
@@ -110,9 +111,9 @@ errors → `Error::unavailable`.
   expired cert → `cert_untrusted_or_expired`; a host cert is rejected as a user cert → `not_a_user_cert`;
   IP pin allows a matching source, rejects a mismatched source, and absence allows any source;
   `run_command` captures stdout/exit and reports a nonzero exit.
-- `server.rs`: `parse_ssh_ca_pubkeys` round-trips CA pubkeys from PEM.
-- **`#[ignore]`d:** `ssh_exec_with_valid_cert` — the end-to-end russh client↔server cert-auth
-  round-trip. In this `russh` (0.49) version the auth-request signature verification rejects *before*
-  `auth_openssh_certificate` is reached, even for a valid cert with a matching subject key. The
-  CA-trust decision the handler relies on is instead covered directly by the `validate_user_cert`
-  tests above.
+- `server.rs`: `parse_ssh_ca_pubkeys` round-trips CA pubkeys from PEM. The mandatory, non-ignored
+  wire tests use russh 0.62's external-signer certificate path (equivalent to an OpenSSH agent),
+  authenticate a valid certificate, execute a command, and assert its output. A companion wire test
+  rejects an untrusted CA, a login absent from the principals, an expired certificate, and a host
+  identity presented as a user identity. This compatibility path avoids russh 0.62's broken inline
+  `authenticate_openssh_cert` signer while retaining the complete client/server transport exchange.

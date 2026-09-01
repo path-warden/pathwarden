@@ -179,13 +179,15 @@ fn from_doc(doc: Value) -> Result<Root> {
 fn set_path(doc: &mut Value, path: &str, value: Value) -> Result<()> {
     let parts: Vec<&str> = path.split('.').collect();
     if parts.iter().any(|p| p.is_empty()) {
-        return Err(Error::bad_parameter(format!("config: malformed path '{path}'")));
+        return Err(Error::bad_parameter(format!(
+            "config: malformed path '{path}'"
+        )));
     }
     let mut cur = doc;
     for seg in &parts[..parts.len() - 1] {
-        let obj = cur
-            .as_object_mut()
-            .ok_or_else(|| Error::bad_parameter(format!("config: '{path}' traverses non-object")))?;
+        let obj = cur.as_object_mut().ok_or_else(|| {
+            Error::bad_parameter(format!("config: '{path}' traverses non-object"))
+        })?;
         cur = obj
             .entry((*seg).to_string())
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -194,9 +196,9 @@ fn set_path(doc: &mut Value, path: &str, value: Value) -> Result<()> {
         }
     }
     let last = parts[parts.len() - 1];
-    let obj = cur
-        .as_object_mut()
-        .ok_or_else(|| Error::bad_parameter(format!("config: parent of '{path}' is not an object")))?;
+    let obj = cur.as_object_mut().ok_or_else(|| {
+        Error::bad_parameter(format!("config: parent of '{path}' is not an object"))
+    })?;
     obj.insert(last.to_string(), value);
     Ok(())
 }
@@ -245,10 +247,10 @@ fn prefix_range(prefix: &str) -> (String, String) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::Root;
+    use pw_test_support::{required, TestResult};
 
     const BASE: &str = r#"
 version: v1
@@ -267,62 +269,75 @@ pathways:
   max_total: 100
 "#;
 
-    fn base() -> Root {
-        Root::from_yaml_str(BASE).unwrap()
+    fn base() -> TestResult<Root> {
+        Ok(Root::from_yaml_str(BASE)?)
     }
 
     #[tokio::test]
-    async fn runtime_mutable_patch_applies_live() {
+    async fn runtime_mutable_patch_applies_live() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let h = ConfigHandle::new(base(), backend);
-        assert_eq!(h.snapshot().pathways.as_ref().unwrap().max_total, Some(100));
+        let h = ConfigHandle::new(base()?, backend);
+        let snapshot = h.snapshot();
+        assert_eq!(
+            required(snapshot.pathways.as_ref(), "pathways section missing")?.max_total,
+            Some(100)
+        );
 
         let outcome = h
             .apply(ConfigPatch {
                 path: "pathways.max_total".into(),
                 value: serde_json::json!(7),
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(outcome, ApplyOutcome::AppliedLive);
         // Live snapshot reflects it immediately; nothing staged.
-        assert_eq!(h.snapshot().pathways.as_ref().unwrap().max_total, Some(7));
-        assert!(h.pending_paths().await.unwrap().is_empty());
+        let snapshot = h.snapshot();
+        assert_eq!(
+            required(snapshot.pathways.as_ref(), "pathways section missing")?.max_total,
+            Some(7)
+        );
+        assert!(h.pending_paths().await?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn non_mutable_patch_stages_and_merges_on_restore() {
+    async fn non_mutable_patch_stages_and_merges_on_restore() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let h = ConfigHandle::new(base(), backend.clone());
+        let h = ConfigHandle::new(base()?, backend.clone());
 
         let outcome = h
             .apply(ConfigPatch {
                 path: "proxy.public_addr".into(),
                 value: serde_json::json!("new.example.com:443"),
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(outcome, ApplyOutcome::StagedPendingRestart);
         // Live snapshot is unchanged (pending restart)...
+        let snapshot = h.snapshot();
         assert_eq!(
-            h.snapshot().proxy.as_ref().unwrap().public_addr,
+            required(snapshot.proxy.as_ref(), "proxy section missing")?.public_addr,
             "cluster.example.com:443"
         );
         // ...but it is staged.
-        assert_eq!(h.pending_paths().await.unwrap(), vec!["proxy.public_addr".to_string()]);
+        assert_eq!(
+            h.pending_paths().await?,
+            vec!["proxy.public_addr".to_string()]
+        );
 
         // A fresh handle restored over the same overlay sees the merged value.
-        let restored = ConfigHandle::restore(base(), backend).await.unwrap();
+        let restored = ConfigHandle::restore(base()?, backend).await?;
+        let snapshot = restored.snapshot();
         assert_eq!(
-            restored.snapshot().proxy.as_ref().unwrap().public_addr,
+            required(snapshot.proxy.as_ref(), "proxy section missing")?.public_addr,
             "new.example.com:443"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn invalid_patch_rejected_with_no_write() {
+    async fn invalid_patch_rejected_with_no_write() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let h = ConfigHandle::new(base(), backend);
+        let h = ConfigHandle::new(base()?, backend);
 
         // An unknown field is rejected by deny_unknown_fields.
         assert!(matches!(
@@ -344,22 +359,27 @@ pathways:
         ));
         // Neither touched the live snapshot nor the overlay.
         assert_eq!(h.snapshot().cluster_name, "test-cluster");
-        assert!(h.pending_paths().await.unwrap().is_empty());
+        assert!(h.pending_paths().await?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn redacted_value_hides_secrets() {
+    async fn redacted_value_hides_secrets() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let h = ConfigHandle::new(base(), backend);
-        let doc = h.redacted_value().unwrap();
+        let h = ConfigHandle::new(base()?, backend);
+        let doc = h.redacted_value()?;
         assert_eq!(doc["proxy"]["join_token"], serde_json::json!(REDACTED));
         // Non-secret fields are untouched.
         assert_eq!(doc["cluster_name"], serde_json::json!("test-cluster"));
-        assert_eq!(doc["proxy"]["public_addr"], serde_json::json!("cluster.example.com:443"));
+        assert_eq!(
+            doc["proxy"]["public_addr"],
+            serde_json::json!("cluster.example.com:443")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn redacted_value_hides_sso_client_secrets() {
+    async fn redacted_value_hides_sso_client_secrets() -> TestResult {
         const SSO: &str = r#"
 version: v1
 cluster_name: c
@@ -372,18 +392,27 @@ sso:
       redirect_uri: "https://proxy/web/sso/oidc/okta/callback"
 "#;
         let backend = pw_backend::MemoryBackend::new();
-        let h = ConfigHandle::new(Root::from_yaml_str(SSO).unwrap(), backend);
-        let doc = h.redacted_value().unwrap();
-        assert_eq!(doc["sso"]["connectors"][0]["client_secret"], serde_json::json!(REDACTED));
+        let h = ConfigHandle::new(Root::from_yaml_str(SSO)?, backend);
+        let doc = h.redacted_value()?;
+        assert_eq!(
+            doc["sso"]["connectors"][0]["client_secret"],
+            serde_json::json!(REDACTED)
+        );
         // Non-secret connector fields remain.
-        assert_eq!(doc["sso"]["connectors"][0]["client_id"], serde_json::json!("abc"));
+        assert_eq!(
+            doc["sso"]["connectors"][0]["client_id"],
+            serde_json::json!("abc")
+        );
         assert!(!doc.to_string().contains("TOP-SECRET"));
+        Ok(())
     }
 
     #[test]
     fn runtime_mutable_classification() {
         assert!(is_runtime_mutable("pathways.max_total"));
-        assert!(is_runtime_mutable("pathways.role_limits.pathway-user.max_vcpus"));
+        assert!(is_runtime_mutable(
+            "pathways.role_limits.pathway-user.max_vcpus"
+        ));
         assert!(is_runtime_mutable("auth.cert_ttl"));
         assert!(!is_runtime_mutable("proxy.public_addr"));
         assert!(!is_runtime_mutable("cluster_name"));

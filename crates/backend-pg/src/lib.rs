@@ -5,7 +5,8 @@
 //! single-node backends cannot provide (Requirement 7): revisions from a shared sequence
 //! (`kv_rev_seq`) for globally-unique CAS, a `LISTEN`/`NOTIFY` consumer that fans watch events across
 //! instances, and a leader-elected (advisory-lock) TTL sweep. The adapter passes
-//! `pw_backend::backendtest::run_conformance` (gated behind a live database via `PG_TEST_URL`).
+//! `pw_backend::backendtest::run_conformance` (gated behind a live database via
+//! `PATHWARD_TEST_PG_URL`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -13,10 +14,10 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use pw_backend::{Backend, Event, Item, Watcher};
 use pw_errs::{Error, Result};
-use std::sync::Arc;
-use std::time::Duration;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -79,18 +80,25 @@ impl PgBackend {
         Ok(backend)
     }
 
-    async fn emit(&self, event: Event) {
-        // Best-effort cross-instance notify; the local broadcast drives in-process watchers.
+    async fn emit(&self, event: Event) -> Result<()> {
         let payload = match &event {
             Event::Put(i) => format!("put:{}", i.key),
             Event::Delete { key } => format!("del:{key}"),
         };
-        let _ = sqlx::query("SELECT pg_notify($1, $2)")
+        sqlx::query("SELECT pg_notify($1, $2)")
             .bind(NOTIFY_CHANNEL)
             .bind(payload)
             .execute(&self.pool)
-            .await;
-        let _ = self.tx.send(event);
+            .await
+            .map_err(map_db)?;
+        broadcast_event(&self.tx, event);
+        Ok(())
+    }
+}
+
+fn broadcast_event(tx: &broadcast::Sender<Event>, event: Event) {
+    match tx.send(event) {
+        Ok(_) | Err(broadcast::error::SendError(_)) => {}
     }
 }
 
@@ -105,44 +113,65 @@ async fn sweep_loop(pool: PgPool, tx: broadcast::Sender<Event>) {
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         ticker.tick().await;
-        let Ok(mut conn) = pool.acquire().await else {
-            continue;
+        let mut conn = match pool.acquire().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                tracing::warn!(%error, "postgres TTL sweep could not acquire a connection");
+                continue;
+            }
         };
-        let is_leader: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        let is_leader: bool = match sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(SWEEP_LOCK_ID)
             .fetch_one(&mut *conn)
             .await
-            .unwrap_or(false);
+        {
+            Ok(is_leader) => is_leader,
+            Err(error) => {
+                tracing::warn!(%error, "postgres TTL sweep could not acquire the advisory lock");
+                continue;
+            }
+        };
         if !is_leader {
             continue;
         }
-        let now = now_ms();
-        let keys: Vec<String> =
-            match sqlx::query("SELECT key FROM kv WHERE expires IS NOT NULL AND expires <= $1")
-                .bind(now)
-                .fetch_all(&mut *conn)
-                .await
-            {
-                Ok(rows) => rows
-                    .iter()
-                    .filter_map(|r| r.try_get::<String, _>("key").ok())
-                    .collect(),
-                Err(_) => Vec::new(),
-            };
-        if !keys.is_empty() {
-            let _ = sqlx::query("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= $1")
-                .bind(now)
-                .execute(&mut *conn)
-                .await;
-            for key in keys {
-                let _ = tx.send(Event::Delete { key });
+
+        let sweep_result: Result<()> = async {
+            let now = now_ms();
+            let rows =
+                sqlx::query("SELECT key FROM kv WHERE expires IS NOT NULL AND expires <= $1")
+                    .bind(now)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(map_db)?;
+            let mut keys = Vec::with_capacity(rows.len());
+            for row in rows {
+                keys.push(row.try_get::<String, _>("key").map_err(map_db)?);
             }
+            if !keys.is_empty() {
+                sqlx::query("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= $1")
+                    .bind(now)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_db)?;
+                for key in keys {
+                    broadcast_event(&tx, Event::Delete { key });
+                }
+            }
+            Ok(())
         }
+        .await;
+        if let Err(error) = sweep_result {
+            tracing::warn!(%error, "postgres TTL sweep failed");
+        }
+
         // Release leadership so it can rotate; the session lock also frees if this instance dies.
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        if let Err(error) = sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(SWEEP_LOCK_ID)
             .execute(&mut *conn)
-            .await;
+            .await
+        {
+            tracing::warn!(%error, "postgres TTL sweep could not release the advisory lock");
+        }
     }
 }
 
@@ -156,32 +185,46 @@ async fn listen_loop(url: String, pool: PgPool, tx: broadcast::Sender<Event>) {
     loop {
         let mut listener = match sqlx::postgres::PgListener::connect(&url).await {
             Ok(l) => l,
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(%error, "postgres notification listener could not connect");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
-        if listener.listen(NOTIFY_CHANNEL).await.is_err() {
+        if let Err(error) = listener.listen(NOTIFY_CHANNEL).await {
+            tracing::warn!(%error, "postgres notification listener could not subscribe");
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
         loop {
             let notification = match listener.recv().await {
                 Ok(n) => n,
-                Err(_) => break, // connection dropped → reconnect with a fresh LISTEN
+                Err(error) => {
+                    tracing::warn!(%error, "postgres notification listener disconnected");
+                    break;
+                }
             };
             let payload = notification.payload();
             if let Some(key) = payload.strip_prefix("del:") {
-                let _ = tx.send(Event::Delete { key: key.to_string() });
+                broadcast_event(
+                    &tx,
+                    Event::Delete {
+                        key: key.to_string(),
+                    },
+                );
             } else if let Some(key) = payload.strip_prefix("put:") {
                 // Reconstruct the Put from the current row; if the key is already gone, treat it as a
                 // delete so watchers converge on the true state.
                 match read_item(&pool, key).await {
-                    Some(item) => {
-                        let _ = tx.send(Event::Put(item));
-                    }
-                    None => {
-                        let _ = tx.send(Event::Delete { key: key.to_string() });
+                    Ok(Some(item)) => broadcast_event(&tx, Event::Put(item)),
+                    Ok(None) => broadcast_event(
+                        &tx,
+                        Event::Delete {
+                            key: key.to_string(),
+                        },
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, %key, "postgres notification row could not be read");
                     }
                 }
             }
@@ -190,23 +233,26 @@ async fn listen_loop(url: String, pool: PgPool, tx: broadcast::Sender<Event>) {
 }
 
 /// Read the live (unexpired) item for `key`, or `None`.
-async fn read_item(pool: &PgPool, key: &str) -> Option<Item> {
+async fn read_item(pool: &PgPool, key: &str) -> Result<Option<Item>> {
     let now = now_ms();
     let row = sqlx::query("SELECT value, revision, expires FROM kv WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
         .await
-        .ok()??;
-    let expires: Option<i64> = row.try_get("expires").ok()?;
+        .map_err(map_db)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let expires: Option<i64> = row.try_get("expires").map_err(map_db)?;
     if matches!(expires, Some(e) if now >= e) {
-        return None;
+        return Ok(None);
     }
-    Some(Item {
+    Ok(Some(Item {
         key: key.to_string(),
-        value: row.try_get("value").ok()?,
-        revision: row.try_get("revision").ok()?,
+        value: row.try_get("value").map_err(map_db)?,
+        revision: row.try_get("revision").map_err(map_db)?,
         expires: ms_to_expiry(expires),
-    })
+    }))
 }
 
 impl Drop for PgBackend {
@@ -246,7 +292,7 @@ impl Backend for PgBackend {
             return Err(Error::already_exists(format!("key exists: {}", item.key)));
         };
         item.revision = row.try_get("revision").map_err(map_db)?;
-        self.emit(Event::Put(item.clone())).await;
+        self.emit(Event::Put(item.clone())).await?;
         Ok(item)
     }
 
@@ -266,7 +312,7 @@ impl Backend for PgBackend {
         .await
         .map_err(map_db)?;
         item.revision = row.try_get("revision").map_err(map_db)?;
-        self.emit(Event::Put(item.clone())).await;
+        self.emit(Event::Put(item.clone())).await?;
         Ok(item)
     }
 
@@ -308,7 +354,7 @@ impl Backend for PgBackend {
         self.emit(Event::Delete {
             key: key.to_string(),
         })
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -319,10 +365,10 @@ impl Backend for PgBackend {
             .fetch_all(&self.pool)
             .await
             .map_err(map_db)?;
-        let keys: Vec<String> = rows
-            .iter()
-            .filter_map(|r| r.try_get::<String, _>("key").ok())
-            .collect();
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            keys.push(row.try_get::<String, _>("key").map_err(map_db)?);
+        }
         sqlx::query("DELETE FROM kv WHERE key >= $1 AND key < $2")
             .bind(start)
             .bind(end)
@@ -330,7 +376,7 @@ impl Backend for PgBackend {
             .await
             .map_err(map_db)?;
         for key in keys {
-            self.emit(Event::Delete { key }).await;
+            self.emit(Event::Delete { key }).await?;
         }
         Ok(())
     }
@@ -387,7 +433,7 @@ impl Backend for PgBackend {
             )));
         };
         replace.revision = row.try_get("revision").map_err(map_db)?;
-        self.emit(Event::Put(replace.clone())).await;
+        self.emit(Event::Put(replace.clone())).await?;
         Ok(replace)
     }
 
@@ -430,43 +476,36 @@ impl Watcher for PgWatcher {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::{required, TestResult};
 
-    // Runs only when a live database is provided, e.g.
-    //   PG_TEST_URL=postgres://localhost/pathwarden_test cargo test -p pw-backend-pg
+    // Owned by the PostgreSQL integration job, e.g.
+    //   PATHWARD_TEST_PG_URL=postgres://localhost/pathwarden_test cargo test -p pw-backend-pg -- --ignored
     #[tokio::test]
-    async fn pg_backend_passes_conformance_when_available() {
-        let Ok(url) = std::env::var("PG_TEST_URL") else {
-            eprintln!("PG_TEST_URL not set; skipping postgres conformance");
-            return;
-        };
-        let backend = PgBackend::connect(&url).await.unwrap();
+    #[ignore = "requires PATHWARD_TEST_PG_URL and is owned by the PostgreSQL integration job"]
+    async fn pg_backend_passes_conformance_when_available() -> TestResult {
+        let url = std::env::var("PATHWARD_TEST_PG_URL")?;
+        let backend = PgBackend::connect(&url).await?;
         // Start from a clean table.
-        backend.delete_range("", "\u{10ffff}").await.unwrap();
-        pw_backend::backendtest::run_conformance(backend.as_ref())
-            .await
-            .unwrap();
+        backend.delete_range("", "\u{10ffff}").await?;
+        pw_backend::backendtest::run_conformance(backend.as_ref()).await?;
+        Ok(())
     }
 
     /// Two backend handles against one database: revisions are shared and globally unique, so a
     /// concurrent compare-and-swap from different instances cannot both win (Requirement 7.3).
     #[tokio::test]
-    async fn two_handles_share_revisions_and_cas_is_exclusive() {
-        let Ok(url) = std::env::var("PG_TEST_URL") else {
-            return;
-        };
-        let a = PgBackend::connect(&url).await.unwrap();
-        let b = PgBackend::connect(&url).await.unwrap();
-        a.delete_range("/twohandle/", "/twohandle0").await.ok();
+    #[ignore = "requires PATHWARD_TEST_PG_URL and is owned by the PostgreSQL integration job"]
+    async fn two_handles_share_revisions_and_cas_is_exclusive() -> TestResult {
+        let url = std::env::var("PATHWARD_TEST_PG_URL")?;
+        let a = PgBackend::connect(&url).await?;
+        let b = PgBackend::connect(&url).await?;
+        a.delete_range("/twohandle/", "/twohandle0").await?;
 
-        let item = a
-            .create(Item::new("/twohandle/k", b"v0".to_vec()))
-            .await
-            .unwrap();
+        let item = a.create(Item::new("/twohandle/k", b"v0".to_vec())).await?;
         // Handle B reads the same revision handle A minted.
-        assert_eq!(b.get("/twohandle/k").await.unwrap().revision, item.revision);
+        assert_eq!(b.get("/twohandle/k").await?.revision, item.revision);
 
         // Concurrent CAS against the same expected revision from both handles: exactly one succeeds.
         let mut r1 = item.clone();
@@ -478,30 +517,32 @@ mod tests {
             b.compare_and_swap(item.clone(), r2)
         );
         assert_ne!(res_a.is_ok(), res_b.is_ok(), "exactly one CAS must win");
+        Ok(())
     }
 
     /// A watcher on one handle observes writes made through another handle, via the LISTEN/NOTIFY
     /// fan-out — the cross-instance watch guarantee (Requirement 7.1).
     #[tokio::test]
-    async fn cross_handle_watch_sees_other_instance_writes() {
-        let Ok(url) = std::env::var("PG_TEST_URL") else {
-            return;
-        };
-        let a = PgBackend::connect(&url).await.unwrap();
-        let b = PgBackend::connect(&url).await.unwrap();
-        a.delete_range("/xwatch/", "/xwatch0").await.ok();
+    #[ignore = "requires PATHWARD_TEST_PG_URL and is owned by the PostgreSQL integration job"]
+    async fn cross_handle_watch_sees_other_instance_writes() -> TestResult {
+        let url = std::env::var("PATHWARD_TEST_PG_URL")?;
+        let a = PgBackend::connect(&url).await?;
+        let b = PgBackend::connect(&url).await?;
+        a.delete_range("/xwatch/", "/xwatch0").await?;
 
-        let mut watcher = b.watch("/xwatch/").await.unwrap();
+        let mut watcher = b.watch("/xwatch/").await?;
         // Let the LISTEN task establish its connection.
         tokio::time::sleep(Duration::from_millis(400)).await;
-        a.put(Item::new("/xwatch/k", b"v".to_vec())).await.unwrap();
+        a.put(Item::new("/xwatch/k", b"v".to_vec())).await?;
 
         let ev = tokio::time::timeout(Duration::from_secs(5), watcher.next())
             .await
-            .expect("cross-handle watch timed out");
+            .map_err(|error| format!("cross-handle watch timed out: {error}"))?;
+        let ev = required(ev, "cross-handle watcher closed before receiving an event")?;
         assert!(
-            matches!(ev, Some(Event::Put(_))),
+            matches!(ev, Event::Put(_)),
             "watcher on handle B must see handle A's write"
         );
+        Ok(())
     }
 }

@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 mod config;
 use config::{
-    load_connector_config, resolve_connector, ConnectorConfig, ConnectorOverrides, ResolvedConnector,
+    load_connector_config, resolve_connector, ConnectorConfig, ConnectorOverrides,
+    ResolvedConnector,
 };
 
 #[derive(Parser)]
@@ -63,12 +64,16 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let _ = tracing_subscriber::fmt()
+    if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .try_init();
+        .try_init()
+    {
+        eprintln!("connector logging initialization failed: {error}");
+        return ExitCode::FAILURE;
+    }
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -110,7 +115,13 @@ async fn run() -> Result<()> {
         }
         StartupAction::Renew(existing) => {
             tracing::info!(bot = %cfg.bot_name, "renewing existing credentials");
-            renew(&cfg.proxy_addr, &existing).await.unwrap_or(existing)
+            match renew(&cfg.proxy_addr, &existing).await {
+                Ok(renewed) => renewed,
+                Err(error) => {
+                    tracing::warn!("initial credential renewal failed; retaining current credentials: {error}");
+                    existing
+                }
+            }
         }
     };
     store.save(&creds)?;
@@ -127,7 +138,9 @@ async fn run() -> Result<()> {
     {
         let sd = shutdown.clone();
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                tracing::error!("failed to monitor shutdown signal: {error}");
+            }
             sd.cancel();
         });
     }
@@ -211,8 +224,12 @@ async fn issue_one_app(
     roles: &[String],
 ) -> Result<(String, String)> {
     // Step 1: impersonate, authenticating as the bot (renewable bot cert) via mTLS.
-    let bot_client =
-        Client::with_identity(proxy_addr, &bot.cert_pem, &bot.key_pem, bot.ca_cert_pem.as_bytes())?;
+    let bot_client = Client::with_identity(
+        proxy_addr,
+        &bot.cert_pem,
+        &bot.key_pem,
+        bot.ca_cert_pem.as_bytes(),
+    )?;
     let imp_body = serde_json::to_vec(&serde_json::json!({"roles": roles}))
         .map_err(|e| Error::internal(format!("impersonate body: {e}")))?;
     let imp: serde_json::Value = serde_json::from_slice(
@@ -264,7 +281,8 @@ fn spawn_forwards(cfg: &ResolvedConnector, shutdown: CancellationToken) {
         let sd = shutdown.clone();
         tokio::spawn(async move {
             if let Err(e) =
-                run_forward_listener(&dest_dir, &app, &listen_addr, &proxy_addr, &proxy_sni, sd).await
+                run_forward_listener(&dest_dir, &app, &listen_addr, &proxy_addr, &proxy_sni, sd)
+                    .await
             {
                 tracing::error!(app = %app, listen = %listen_addr, "forward listener failed: {e}");
             }
@@ -340,7 +358,11 @@ async fn bootstrap(proxy_addr: &str) -> Result<Client> {
     let certs: Vec<String> = v
         .get("certs")
         .and_then(|c| c.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     if !certs.is_empty() {
         client.set_ca(certs.join("\n").as_bytes())?;
@@ -422,7 +444,6 @@ fn hex_sha256(s: &str) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -434,7 +455,9 @@ mod tests {
         )));
         assert!(is_bot_locked(&Error::access_denied("locked")));
         // A non-lock denial (e.g. not renewable) or a transient error must NOT be treated as fatal.
-        assert!(!is_bot_locked(&Error::access_denied("certificate is not renewable")));
+        assert!(!is_bot_locked(&Error::access_denied(
+            "certificate is not renewable"
+        )));
         assert!(!is_bot_locked(&Error::unavailable("connection refused")));
     }
 }

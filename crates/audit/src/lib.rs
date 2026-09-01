@@ -33,6 +33,8 @@ pub mod events {
     pub const CREDENTIAL_THEFT: &str = "credential.theft";
     pub const TUNNEL_RECONNECT: &str = "tunnel.reconnect";
     pub const BUFFER_OVERFLOW: &str = "audit.buffer_overflow";
+    /// A database session passed mandatory proxy admission and is about to be relayed.
+    pub const DATABASE_SESSION_START: &str = "database.session.start";
     // Pathways lifecycle + access events (specs/pathways; Requirement 13).
     pub const PATHWAY_CREATED: &str = "pathway.created";
     pub const PATHWAY_READY: &str = "pathway.ready";
@@ -256,10 +258,14 @@ impl BackendLog {
         // End is exclusive; step to the next millisecond so all of `to_millis` is included.
         let end = format!("{AUDIT_PREFIX}{:016x}-", to_millis.saturating_add(1));
         let items = self.backend.get_range(&start, &end, limit).await?;
-        Ok(items
-            .iter()
-            .filter_map(|i| serde_json::from_slice(&i.value).ok())
-            .collect())
+        let mut events: Vec<AuditEvent> = Vec::with_capacity(items.len());
+        for item in items {
+            events.push(
+                serde_json::from_slice(&item.value)
+                    .map_err(|error| Error::internal(format!("audit decode: {error}")))?,
+            );
+        }
+        Ok(events)
     }
 }
 
@@ -270,8 +276,8 @@ impl Log for BackendLog {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let key = format!("{AUDIT_PREFIX}{millis:016x}-{seq:08x}");
         event.id = Some(key.clone());
-        let value =
-            serde_json::to_vec(&event).map_err(|e| Error::internal(format!("audit encode: {e}")))?;
+        let value = serde_json::to_vec(&event)
+            .map_err(|e| Error::internal(format!("audit encode: {e}")))?;
         self.backend.create(Item::new(key, value)).await?;
         Ok(())
     }
@@ -279,10 +285,13 @@ impl Log for BackendLog {
     async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>> {
         // Newest-first over the whole durable range (keys sort ascending by time, so reverse).
         let items = self.backend.get_range(AUDIT_PREFIX, AUDIT_END, 0).await?;
-        let mut events: Vec<AuditEvent> = items
-            .iter()
-            .filter_map(|i| serde_json::from_slice(&i.value).ok())
-            .collect();
+        let mut events: Vec<AuditEvent> = Vec::with_capacity(items.len());
+        for item in items {
+            events.push(
+                serde_json::from_slice(&item.value)
+                    .map_err(|error| Error::internal(format!("audit decode: {error}")))?,
+            );
+        }
         events.reverse();
         Ok(events
             .into_iter()
@@ -293,29 +302,33 @@ impl Log for BackendLog {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[tokio::test]
-    async fn metrics_log_counts_by_event_kind_and_delegates() {
+    async fn metrics_log_counts_by_event_kind_and_delegates() -> TestResult {
         let inner: Arc<dyn Log> = Arc::new(BufferLog::new(16));
         let metrics = Arc::new(pw_metrics::Metrics::new());
         let log = MetricsLog::new(inner.clone(), metrics.clone());
 
-        log.emit(AuditEvent::new(events::CERT_ISSUED)).await.unwrap();
-        log.emit(AuditEvent::new(events::CERT_ISSUED)).await.unwrap();
-        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await.unwrap();
-        log.emit(AuditEvent::new(events::PATHWAY_CREATED)).await.unwrap();
+        log.emit(AuditEvent::new(events::CERT_ISSUED)).await?;
+        log.emit(AuditEvent::new(events::CERT_ISSUED)).await?;
+        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await?;
+        log.emit(AuditEvent::new(events::PATHWAY_CREATED)).await?;
         // An unrelated event does not bump any counter.
-        log.emit(AuditEvent::new(events::LOCK_CREATED)).await.unwrap();
+        log.emit(AuditEvent::new(events::LOCK_CREATED)).await?;
 
         assert_eq!(metrics.certs_issued(), 2);
         assert_eq!(metrics.auth_failures(), 1);
         assert_eq!(metrics.pathways_created(), 1);
         // Events still reach the inner log.
-        assert_eq!(log.search(Some(events::CERT_ISSUED.into()), 0).await.unwrap().len(), 2);
-        assert_eq!(inner.search(None, 0).await.unwrap().len(), 5);
+        assert_eq!(
+            log.search(Some(events::CERT_ISSUED.into()), 0).await?.len(),
+            2
+        );
+        assert_eq!(inner.search(None, 0).await?.len(), 5);
+        Ok(())
     }
 }
 
@@ -338,38 +351,47 @@ mod event_kind_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod buffer_tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[tokio::test]
-    async fn emit_and_search_roundtrip() {
+    async fn emit_and_search_roundtrip() -> TestResult {
         let log = BufferLog::new(10);
         log.emit(AuditEvent::new(events::CERT_ISSUED).with("user", "alice"))
-            .await
-            .unwrap();
-        let found = log.search(Some(events::CERT_ISSUED.into()), 0).await.unwrap();
+            .await?;
+        let found = log.search(Some(events::CERT_ISSUED.into()), 0).await?;
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].fields.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(
+            found[0].fields.get("user").map(String::as_str),
+            Some("alice")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn search_filters_by_kind() {
+    async fn search_filters_by_kind() -> TestResult {
         let log = BufferLog::new(10);
-        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await.unwrap();
-        log.emit(AuditEvent::new(events::CERT_ISSUED)).await.unwrap();
-        assert_eq!(log.search(Some(events::AUTH_FAILURE.into()), 0).await.unwrap().len(), 1);
-        assert_eq!(log.search(None, 0).await.unwrap().len(), 2);
+        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await?;
+        log.emit(AuditEvent::new(events::CERT_ISSUED)).await?;
+        assert_eq!(
+            log.search(Some(events::AUTH_FAILURE.into()), 0)
+                .await?
+                .len(),
+            1
+        );
+        assert_eq!(log.search(None, 0).await?.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn overflow_drops_oldest_and_records_marker() {
+    async fn overflow_drops_oldest_and_records_marker() -> TestResult {
         let log = BufferLog::new(2);
-        log.emit(AuditEvent::new("a")).await.unwrap();
-        log.emit(AuditEvent::new("b")).await.unwrap();
-        log.emit(AuditEvent::new("c")).await.unwrap(); // forces a drop of "a"
+        log.emit(AuditEvent::new("a")).await?;
+        log.emit(AuditEvent::new("b")).await?;
+        log.emit(AuditEvent::new("c")).await?; // forces a drop of "a"
 
-        let all = log.search(None, 0).await.unwrap();
+        let all = log.search(None, 0).await?;
         assert!(
             all.iter().any(|e| e.kind == events::BUFFER_OVERFLOW),
             "overflow must be recorded"
@@ -379,79 +401,89 @@ mod buffer_tests {
             "oldest event must be dropped"
         );
         assert!(all.iter().any(|e| e.kind == "c"), "newest retained");
+        Ok(())
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod backend_log_tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::{required, TestResult};
 
     #[tokio::test]
-    async fn persists_durably_with_id_and_survives_a_fresh_handle() {
+    async fn persists_durably_with_id_and_survives_a_fresh_handle() -> TestResult {
         let backend = MemoryBackend::new();
         let log = BackendLog::new(backend.clone());
         log.emit(AuditEvent::new(events::CERT_ISSUED).with("user", "alice"))
-            .await
-            .unwrap();
-        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await.unwrap();
+            .await?;
+        log.emit(AuditEvent::new(events::AUTH_FAILURE)).await?;
 
         // A *fresh* BackendLog over the same backend still sees the events — the record is durable,
         // not process-local (Requirement 6.1).
         let reader = BackendLog::new(backend.clone());
-        let all = reader.search(None, 0).await.unwrap();
+        let all = reader.search(None, 0).await?;
         assert_eq!(all.len(), 2);
         // Newest-first; every persisted event carries a unique id (Requirement 6.5).
         assert_eq!(all[0].kind, events::AUTH_FAILURE);
         assert!(all[0].id.is_some());
         assert_ne!(all[0].id, all[1].id);
         // Kind filter still works.
-        let certs = reader
-            .search(Some(events::CERT_ISSUED.into()), 0)
-            .await
-            .unwrap();
+        let certs = reader.search(Some(events::CERT_ISSUED.into()), 0).await?;
         assert_eq!(certs.len(), 1);
-        assert_eq!(certs[0].fields.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(
+            certs[0].fields.get("user").map(String::as_str),
+            Some("alice")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn append_only_does_not_overwrite_same_millisecond_events() {
+    async fn append_only_does_not_overwrite_same_millisecond_events() -> TestResult {
         let backend = MemoryBackend::new();
         let log = BackendLog::new(backend.clone());
         for _ in 0..5 {
-            log.emit(AuditEvent::new("x")).await.unwrap();
+            log.emit(AuditEvent::new("x")).await?;
         }
-        assert_eq!(log.search(None, 0).await.unwrap().len(), 5, "seq keeps keys distinct");
+        assert_eq!(
+            log.search(None, 0).await?.len(),
+            5,
+            "seq keeps keys distinct"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn search_range_paginates_without_overlap() {
+    async fn search_range_paginates_without_overlap() -> TestResult {
         let backend = MemoryBackend::new();
         let log = BackendLog::new(backend.clone());
         for _ in 0..5 {
-            log.emit(AuditEvent::new("e")).await.unwrap();
+            log.emit(AuditEvent::new("e")).await?;
         }
-        let page1 = log.search_range(0, u64::MAX, None, 2).await.unwrap();
+        let page1 = log.search_range(0, u64::MAX, None, 2).await?;
         assert_eq!(page1.len(), 2);
-        let cursor = page1[1].id.clone().unwrap();
-        let page2 = log.search_range(0, u64::MAX, Some(&cursor), 2).await.unwrap();
+        let cursor = required(page1[1].id.clone(), "persisted audit event has no id")?;
+        let page2 = log.search_range(0, u64::MAX, Some(&cursor), 2).await?;
         assert_eq!(page2.len(), 2);
         assert!(
-            page2.iter().all(|e| e.id.as_deref() != Some(cursor.as_str())),
+            page2
+                .iter()
+                .all(|e| e.id.as_deref() != Some(cursor.as_str())),
             "cursor page must not re-include the cursor event"
         );
         assert_ne!(page1[0].id, page2[0].id);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn search_range_respects_the_time_window() {
+    async fn search_range_respects_the_time_window() -> TestResult {
         let backend = MemoryBackend::new();
         let log = BackendLog::new(backend.clone());
-        log.emit(AuditEvent::new("in")).await.unwrap();
+        log.emit(AuditEvent::new("in")).await?;
         // A window ending at millis 0 (epoch) excludes a now-stamped event.
-        assert!(log.search_range(0, 0, None, 0).await.unwrap().is_empty());
+        assert!(log.search_range(0, 0, None, 0).await?.is_empty());
         // A window covering all time includes it.
-        assert_eq!(log.search_range(0, u64::MAX, None, 0).await.unwrap().len(), 1);
+        assert_eq!(log.search_range(0, u64::MAX, None, 0).await?.len(), 1);
+        Ok(())
     }
 }

@@ -59,26 +59,30 @@ impl DnsResolver {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn apps(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn internal_app_resolves_to_stable_local_address() {
-        let r = DnsResolver::new(apps(&["grafana", "vault"]), EgressPolicy::restricted(vec![]));
+    fn internal_app_resolves_to_stable_local_address() -> TestResult {
+        let r = DnsResolver::new(
+            apps(&["grafana", "vault"]),
+            EgressPolicy::restricted(vec![]),
+        );
         let a = r.resolve("grafana");
         // Stable across calls.
         assert_eq!(a, r.resolve("grafana"));
-        match a {
-            Resolution::Local(ip) => assert!(ip.octets()[0] == 100), // CGNAT range
-            other => panic!("expected Local, got {other:?}"),
-        }
-        // Distinct apps get distinct addresses.
+        let Resolution::Local(ip) = a else {
+            return Err(std::io::Error::other("internal app did not resolve locally").into());
+        };
+        assert!(ip.octets()[0] == 100); // CGNAT range
+                                        // Distinct apps get distinct addresses.
         assert_ne!(r.resolve("grafana"), r.resolve("vault"));
+        Ok(())
     }
 
     #[test]
@@ -89,13 +93,22 @@ mod tests {
 
     #[test]
     fn external_name_passed_through_when_allowed() {
-        let r = DnsResolver::new(apps(&[]), EgressPolicy::restricted(vec!["example.com".into()]));
-        assert_eq!(r.resolve("api.example.com"), Resolution::Passthrough("api.example.com".into()));
+        let r = DnsResolver::new(
+            apps(&[]),
+            EgressPolicy::restricted(vec!["example.com".into()]),
+        );
+        assert_eq!(
+            r.resolve("api.example.com"),
+            Resolution::Passthrough("api.example.com".into())
+        );
     }
 
     #[test]
     fn unrestricted_passes_external_through() {
         let r = DnsResolver::new(apps(&[]), EgressPolicy::unrestricted());
-        assert_eq!(r.resolve("anything.test"), Resolution::Passthrough("anything.test".into()));
+        assert_eq!(
+            r.resolve("anything.test"),
+            Resolution::Passthrough("anything.test".into())
+        );
     }
 }

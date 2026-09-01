@@ -20,7 +20,11 @@ pub enum EgressDecision {
 
 /// Decide the fate of a flow to `dest` under `policy`. `internal_apps` is the set of pathwarden app
 /// names this Pathway may reach internally.
-pub fn classify(dest: &str, policy: &EgressPolicy, internal_apps: &BTreeSet<String>) -> EgressDecision {
+pub fn classify(
+    dest: &str,
+    policy: &EgressPolicy,
+    internal_apps: &BTreeSet<String>,
+) -> EgressDecision {
     let dest = dest.trim().trim_end_matches('.').to_ascii_lowercase();
     if internal_apps.contains(&dest) {
         return EgressDecision::InternalApp(dest);
@@ -28,7 +32,11 @@ pub fn classify(dest: &str, policy: &EgressPolicy, internal_apps: &BTreeSet<Stri
     match policy.mode {
         EgressMode::Unrestricted => EgressDecision::ForwardExternal,
         EgressMode::Restricted => {
-            if policy.allowed.iter().any(|entry| domain_matches(&dest, entry)) {
+            if policy
+                .allowed
+                .iter()
+                .any(|entry| domain_matches(&dest, entry))
+            {
                 EgressDecision::ForwardExternal
             } else {
                 EgressDecision::Drop
@@ -76,30 +84,51 @@ mod tests {
     #[test]
     fn restricted_allows_exact_and_subdomain() {
         let policy = EgressPolicy::restricted(vec!["example.com".into()]);
-        assert_eq!(classify("example.com", &policy, &apps(&[])), EgressDecision::ForwardExternal);
-        assert_eq!(classify("api.example.com", &policy, &apps(&[])), EgressDecision::ForwardExternal);
+        assert_eq!(
+            classify("example.com", &policy, &apps(&[])),
+            EgressDecision::ForwardExternal
+        );
+        assert_eq!(
+            classify("api.example.com", &policy, &apps(&[])),
+            EgressDecision::ForwardExternal
+        );
     }
 
     #[test]
     fn restricted_drops_off_list_and_lookalikes() {
         let policy = EgressPolicy::restricted(vec!["example.com".into()]);
         // Off-list:
-        assert_eq!(classify("other.com", &policy, &apps(&[])), EgressDecision::Drop);
+        assert_eq!(
+            classify("other.com", &policy, &apps(&[])),
+            EgressDecision::Drop
+        );
         // Near-miss look-alike must NOT match (this is the key boundary):
-        assert_eq!(classify("evil-example.com", &policy, &apps(&[])), EgressDecision::Drop);
+        assert_eq!(
+            classify("evil-example.com", &policy, &apps(&[])),
+            EgressDecision::Drop
+        );
         // Suffix-but-not-subdomain must NOT match:
-        assert_eq!(classify("example.com.evil.com", &policy, &apps(&[])), EgressDecision::Drop);
+        assert_eq!(
+            classify("example.com.evil.com", &policy, &apps(&[])),
+            EgressDecision::Drop
+        );
     }
 
     #[test]
     fn restricted_empty_allowlist_drops_all_external() {
         let policy = EgressPolicy::restricted(vec![]);
-        assert_eq!(classify("example.com", &policy, &apps(&[])), EgressDecision::Drop);
+        assert_eq!(
+            classify("example.com", &policy, &apps(&[])),
+            EgressDecision::Drop
+        );
     }
 
     #[test]
     fn matching_is_case_and_trailing_dot_insensitive() {
         let policy = EgressPolicy::restricted(vec!["Example.COM".into()]);
-        assert_eq!(classify("API.example.com.", &policy, &apps(&[])), EgressDecision::ForwardExternal);
+        assert_eq!(
+            classify("API.example.com.", &policy, &apps(&[])),
+            EgressDecision::ForwardExternal
+        );
     }
 }

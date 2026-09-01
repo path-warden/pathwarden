@@ -13,9 +13,9 @@ use async_trait::async_trait;
 use pw_auth::{AuthState, TtlCaps};
 use pw_backend::{Backend, MemoryBackend};
 use pw_ca::{CertAuthority, Encryptor};
+use pw_ca::{Issuer, TlsCertReq};
 use pw_debug::DebugState;
 use pw_errs::{Error, Result};
-use pw_ca::{Issuer, TlsCertReq};
 use pw_inventory::{BackendRegistry, Registry};
 use pw_join::{AllowedToken, K8sJoinToken, RateLimiter, TokenValidator};
 use pw_locks::BackendLockStore;
@@ -84,12 +84,16 @@ fn resolve_storage(dev: bool, ephemeral: bool, kind: BackendKind) -> Result<bool
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let _ = tracing_subscriber::fmt()
+    if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .try_init();
+        .try_init()
+    {
+        eprintln!("pathward-server logging initialization failed: {error}");
+        return ExitCode::FAILURE;
+    }
 
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -209,7 +213,11 @@ fn kube_user_role() -> pw_rbac::Role {
 /// env-derived fields, not a synthetic subset (Requirement 12). For `--config` deployments the real
 /// parsed `Root` is used instead (see [`load_settings`]).
 fn env_effective_root(settings: &Settings) -> pw_config::Root {
-    let public_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
+    let public_addr = format!(
+        "{}:{}",
+        settings.proxy_hostname,
+        port_of(&settings.proxy_listen)
+    );
     let auth_addr = dial_addr(&settings.auth_listen);
     let base = format!(
         "version: v1\n\
@@ -225,32 +233,34 @@ fn env_effective_root(settings: &Settings) -> pw_config::Root {
     );
     // Apply env overrides through the real loader; fall back to the bare base if an override is
     // malformed (the console still shows the required fields).
-    pw_config::Root::load_str_with_env(&base, std::env::vars()).unwrap_or_else(|_| pw_config::Root {
-        version: "v1".to_string(),
-        cluster_name: settings.cluster.clone(),
-        auth: Some(pw_config::AuthConfig {
-            listen_addr: settings.auth_listen.clone(),
-            max_join_attempts_per_ip: None,
-            cert_ttl: None,
-        }),
-        proxy: Some(pw_config::ProxyConfig {
-            listen_addr: settings.proxy_listen.clone(),
-            public_addr,
-            auth_addr,
-            join_token: None,
-            data_dir: None,
-            admin_ui_enabled: env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true",
-        }),
-        ssh: None,
-        kube: None,
-        app: None,
-        connector: None,
-        debug: Some(pw_config::DebugConfig {
-            listen_addr: settings.debug_listen.clone(),
-        }),
-        pathways: Some(pw_config::PathwaysConfig::default()),
-        sso: None,
-        recording: None,
+    pw_config::Root::load_str_with_env(&base, std::env::vars()).unwrap_or_else(|_| {
+        pw_config::Root {
+            version: "v1".to_string(),
+            cluster_name: settings.cluster.clone(),
+            auth: Some(pw_config::AuthConfig {
+                listen_addr: settings.auth_listen.clone(),
+                max_join_attempts_per_ip: None,
+                cert_ttl: None,
+            }),
+            proxy: Some(pw_config::ProxyConfig {
+                listen_addr: settings.proxy_listen.clone(),
+                public_addr,
+                auth_addr,
+                join_token: None,
+                data_dir: None,
+                admin_ui_enabled: env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true",
+            }),
+            ssh: None,
+            kube: None,
+            app: None,
+            connector: None,
+            debug: Some(pw_config::DebugConfig {
+                listen_addr: settings.debug_listen.clone(),
+            }),
+            pathways: Some(pw_config::PathwaysConfig::default()),
+            sso: None,
+            recording: None,
+        }
     })
 }
 
@@ -264,6 +274,16 @@ fn host_of(addr: &str) -> String {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn optional_env(key: &str) -> Result<Option<String>> {
+    match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::bad_parameter(format!(
+            "environment variable {key} is not valid Unicode"
+        ))),
+    }
 }
 
 /// Construct the Kubernetes ServiceAccount delegated-join token from the environment, or `None` when
@@ -281,9 +301,8 @@ fn build_k8s_join() -> pw_errs::Result<Option<Arc<K8sJoinToken>>> {
     let jwks_json = if jwks_src.starts_with('{') {
         jwks_src.to_string()
     } else {
-        std::fs::read_to_string(jwks_src).map_err(|e| {
-            Error::bad_parameter(format!("read k8s join JWKS file {jwks_src}: {e}"))
-        })?
+        std::fs::read_to_string(jwks_src)
+            .map_err(|e| Error::bad_parameter(format!("read k8s join JWKS file {jwks_src}: {e}")))?
     };
     let list = |key: &str, default: &str| -> Vec<String> {
         env_or(key, default)
@@ -311,7 +330,9 @@ fn build_k8s_join() -> pw_errs::Result<Option<Arc<K8sJoinToken>>> {
 }
 
 fn port_of(addr: &str) -> String {
-    addr.rsplit_once(':').map(|(_, p)| p.to_string()).unwrap_or_else(|| "443".to_string())
+    addr.rsplit_once(':')
+        .map(|(_, p)| p.to_string())
+        .unwrap_or_else(|| "443".to_string())
 }
 
 /// Build the Pathways orchestrator when `PATHWARD_PATHWAYS_ENABLED=true`, else `None`.
@@ -351,8 +372,12 @@ fn build_orchestrator(
     reg.register(Arc::new(
         pw_pathways_cloud_hypervisor::CloudHypervisorBackend::new(Default::default()),
     ));
-    reg.register(Arc::new(pw_pathways_qemu::QemuBackend::new(Default::default())));
-    reg.register(Arc::new(pw_pathways_kata::KataBackend::new(Default::default())));
+    reg.register(Arc::new(pw_pathways_qemu::QemuBackend::new(
+        Default::default(),
+    )));
+    reg.register(Arc::new(pw_pathways_kata::KataBackend::new(
+        Default::default(),
+    )));
     let remote_caps = Capabilities {
         image_kinds: vec![ImageKind::KernelRootfs, ImageKind::Oci],
         network_modes: vec![NetworkMode::Tap, NetworkMode::InMemory],
@@ -406,7 +431,11 @@ fn build_orchestrator(
             .filter(|n| *n > 0)
             .unwrap_or(60),
     );
-    let proxy_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
+    let proxy_addr = format!(
+        "{}:{}",
+        settings.proxy_hostname,
+        port_of(&settings.proxy_listen)
+    );
 
     // Readiness composition: production waits for the in-VM agent to register its tunnel; a mock/dev
     // deployment (no real guest agent) can opt out so `create` returns as soon as the backend boots.
@@ -442,10 +471,9 @@ async fn run() -> Result<()> {
 
     // Dev mode (default off) permits an ephemeral in-memory deployment; production defaults to a
     // durable SQLite store (Requirement 14.5). Recognized via `--dev` or `PATHWARD_DEV=true`.
-    let dev = env_or("PATHWARD_DEV", "false") == "true"
-        || std::env::args().any(|a| a == "--dev");
+    let dev = env_or("PATHWARD_DEV", "false") == "true" || std::env::args().any(|a| a == "--dev");
     // Postgres is selected by providing its URL; it is the only multi-instance-capable backend.
-    let pg_url = std::env::var("PATHWARD_PG_URL").ok().filter(|s| !s.is_empty());
+    let pg_url = optional_env("PATHWARD_PG_URL")?.filter(|value| !value.is_empty());
     let kind = if dev {
         BackendKind::Memory
     } else if pg_url.is_some() {
@@ -509,10 +537,12 @@ async fn run() -> Result<()> {
     }
     // Load-or-init the CA from the backend so the same CA keys are restored across restarts
     // (Requirement 14). On a durable backend with a stable encryption key this is persistent.
-    let ca = Arc::new(CertAuthority::load_or_init(settings.cluster.clone(), enc, backend.clone()).await?);
+    let ca = Arc::new(
+        CertAuthority::load_or_init(settings.cluster.clone(), enc, backend.clone()).await?,
+    );
 
     // Optional bootstrap: write an admin certificate for pathwardctl to a directory.
-    if let Ok(dir) = std::env::var("PATHWARD_BOOTSTRAP_ADMIN_DIR") {
+    if let Some(dir) = optional_env("PATHWARD_BOOTSTRAP_ADMIN_DIR")? {
         let admin = ca
             .issue_tls(TlsCertReq {
                 username: "admin".to_string(),
@@ -524,7 +554,10 @@ async fn run() -> Result<()> {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None, bot_instance: None, generation: None,
+                route_to_database: None,
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
                 mfa_verified: false,
             })
             .await?;
@@ -562,7 +595,8 @@ async fn run() -> Result<()> {
         .with_impersonate(impersonate_roles);
     // Enable the dynamic node-token path so admin-minted, per-relay join tokens (specs/resources-
     // console; Requirement 4) are accepted at join in addition to the static configured token.
-    let validator = Arc::new(TokenValidator::new(vec![allowed], backend.clone()).with_dynamic(true));
+    let validator =
+        Arc::new(TokenValidator::new(vec![allowed], backend.clone()).with_dynamic(true));
     // Kubernetes ServiceAccount delegated join (specs/kubernetes-serviceaccount-join); `None` unless a
     // JWKS is configured. A malformed JWKS fails startup here rather than silently disabling the method.
     let k8s_join = build_k8s_join()?;
@@ -599,7 +633,10 @@ async fn run() -> Result<()> {
     // service once its listener is wired (pathwarden-rust-port task 11.4); it is constructed and its
     // crash-recovery pass run here so recording is validated and recovered at startup regardless.
     let recording_cfg = config_root.recording.clone().unwrap_or_default();
-    let (session_recorder, retention_period): (Option<Arc<dyn pw_session::Recorder>>, Option<Duration>) =
+    let (session_recorder, retention_period): (
+        Option<Arc<dyn pw_session::Recorder>>,
+        Option<Duration>,
+    ) =
         if recording_cfg.enabled {
             match pw_recording::recover_interrupted(&backend).await {
                 Ok(n) if n > 0 => {
@@ -617,11 +654,9 @@ async fn run() -> Result<()> {
                 audit.clone(),
                 recording_cfg.max_recording_bytes,
             );
-            let recorder: Arc<dyn pw_session::Recorder> = Arc::new(pw_recording::PolicyRecorder::new(
-                Arc::new(backend_rec),
-                audit.clone(),
-                policy,
-            ));
+            let recorder: Arc<dyn pw_session::Recorder> = Arc::new(
+                pw_recording::PolicyRecorder::new(Arc::new(backend_rec), audit.clone(), policy),
+            );
             tracing::info!(
                 "session recording enabled (policy {:?})",
                 recording_cfg.failure_policy
@@ -632,17 +667,22 @@ async fn run() -> Result<()> {
         };
     // Terminator for the Pathway reverse recording channel: decodes agent frames into the shared
     // durable recorder (specs/session-recording §3.4). Wired into the proxy `Enforcement` below.
-    let recording_terminator: Option<Arc<dyn pw_tunnel::ChannelHandler>> = session_recorder
-        .as_ref()
-        .map(|r| Arc::new(RecordingTerminator { recorder: r.clone() }) as Arc<dyn pw_tunnel::ChannelHandler>);
+    let recording_terminator: Option<Arc<dyn pw_tunnel::ChannelHandler>> =
+        session_recorder.as_ref().map(|r| {
+            Arc::new(RecordingTerminator {
+                recorder: r.clone(),
+            }) as Arc<dyn pw_tunnel::ChannelHandler>
+        });
 
     // One role store backs both the orchestrator's authorization and the admin console, so role
     // edits made through the console take effect on Pathway decisions without a restart
     // (Requirement 8.4). Built-in + the `pathway-user` config role are immutable; the console manages
     // additional editable roles. Its `DynamicChecker` is the cluster's authoritative checker.
-    let role_store =
-        pw_rbac::BackendRoleStore::new(backend.clone(), vec![pathway_user_role(), kube_user_role()])
-            .await?;
+    let role_store = pw_rbac::BackendRoleStore::new(
+        backend.clone(),
+        vec![pathway_user_role(), kube_user_role()],
+    )
+    .await?;
 
     // Trusted-cluster (federation) trust store + single-use join tokens, shared with the auth
     // handlers (and, later, the leaf tunnel dialer and the dynamic tunnel verifier).
@@ -665,7 +705,11 @@ async fn run() -> Result<()> {
 
     // Proxy public coordinates baked into generated relay YAML / federation leaf config. Same shape
     // as the orchestrator's injected proxy_addr and the config's proxy.public_addr.
-    let proxy_public_addr = format!("{}:{}", settings.proxy_hostname, port_of(&settings.proxy_listen));
+    let proxy_public_addr = format!(
+        "{}:{}",
+        settings.proxy_hostname,
+        port_of(&settings.proxy_listen)
+    );
     let proxy_sni = settings.proxy_hostname.clone();
 
     // The public address a kubectl client reaches the kube access listener at, for kubeconfigs issued
@@ -692,9 +736,7 @@ async fn run() -> Result<()> {
         web_sessions: web_sessions.clone(),
         webauthn,
         // SCIM provisioning token from the environment; absent → SCIM disabled (deny-all, Req 3.1).
-        scim_token: std::env::var("PATHWARD_SCIM_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        scim_token: optional_env("PATHWARD_SCIM_TOKEN")?.filter(|value| !value.is_empty()),
         group_role_bindings: Default::default(),
         cluster: settings.cluster.clone(),
         caps: TtlCaps::default(),
@@ -726,7 +768,10 @@ async fn run() -> Result<()> {
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None, bot_instance: None, generation: None,
+            route_to_database: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
             mfa_verified: false,
         })
         .await?;
@@ -778,9 +823,8 @@ async fn run() -> Result<()> {
     let console = if admin_ui_enabled {
         // Inspect/stage against the real effective config (Requirement 12), merging any previously
         // staged pending-restart patches over it.
-        let config_handle = Arc::new(
-            pw_config::ConfigHandle::restore(config_root.clone(), backend.clone()).await?,
-        );
+        let config_handle =
+            Arc::new(pw_config::ConfigHandle::restore(config_root.clone(), backend.clone()).await?);
         let admin_state = Arc::new(pw_webadmin::AdminState {
             sessions: web_sessions.clone(),
             // The same checker/store the orchestrator authorizes against, so edits are live.
@@ -886,7 +930,7 @@ async fn run() -> Result<()> {
             locks: locks.clone(),
             node_name,
             host_issuer,
-            host_dir: ssh_host_dir(&config_root),
+            host_dir: ssh_host_dir(&config_root)?,
             registry,
         }));
     }
@@ -973,7 +1017,7 @@ async fn run() -> Result<()> {
     // Declarative startup join: if configured to trust a root via env (Helm/config), perform the
     // handshake once before bringing up the dialer (specs/trusted-clusters; Requirement 2).
     if persistent_ca {
-        if let Ok(token) = std::env::var("PATHWARD_FEDERATION_TOKEN") {
+        if let Some(token) = optional_env("PATHWARD_FEDERATION_TOKEN")? {
             if !token.is_empty() {
                 let join = leaf_tunnel::BootstrapJoin {
                     name: env_or("PATHWARD_FEDERATION_NAME", "root"),
@@ -1203,30 +1247,35 @@ fn spawn_retention_sweep(
 
 fn spawn_signal_handler(shutdown: CancellationToken) {
     tokio::spawn(async move {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
+        let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
-            let mut term = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!("failed to install SIGTERM handler: {e}");
-                    ctrl_c.await;
-                    shutdown.cancel();
-                    return;
-                }
-            };
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!("failed to install SIGTERM handler: {e}");
+                        if let Err(error) = ctrl_c.await {
+                            tracing::error!("failed to monitor Ctrl-C signal: {error}");
+                        }
+                        shutdown.cancel();
+                        return;
+                    }
+                };
             tokio::select! {
-                _ = ctrl_c => {}
+                result = ctrl_c => {
+                    if let Err(error) = result {
+                        tracing::error!("failed to monitor Ctrl-C signal: {error}");
+                    }
+                }
                 _ = term.recv() => {}
             }
         }
         #[cfg(not(unix))]
         {
-            ctrl_c.await;
+            if let Err(error) = ctrl_c.await {
+                tracing::error!("failed to monitor Ctrl-C signal: {error}");
+            }
         }
         tracing::info!("shutdown signal received");
         shutdown.cancel();
@@ -1277,11 +1326,19 @@ impl pw_proxy::TargetResolver for RelayDefResolver {
     async fn targets_for(&self, relay_cn: &str) -> Vec<String> {
         let node = relay_cn.rsplit('/').next().unwrap_or(relay_cn);
         let key = format!("{}{}", pw_adminops::relays::RELAY_DEF_PREFIX, node);
-        let Ok(item) = self.backend.get(&key).await else {
-            return Vec::new();
+        let item = match self.backend.get(&key).await {
+            Ok(item) => item,
+            Err(error) => {
+                tracing::warn!(relay = %relay_cn, "relay definition lookup failed: {error}");
+                return Vec::new();
+            }
         };
-        let Ok(def) = serde_json::from_slice::<pw_adminops::relays::RelayDef>(&item.value) else {
-            return Vec::new();
+        let def = match serde_json::from_slice::<pw_adminops::relays::RelayDef>(&item.value) {
+            Ok(def) => def,
+            Err(error) => {
+                tracing::warn!(relay = %relay_cn, "relay definition decode failed: {error}");
+                return Vec::new();
+            }
         };
         let mut targets = Vec::new();
         for app in &def.apps {
@@ -1296,7 +1353,13 @@ impl pw_proxy::TargetResolver for RelayDefResolver {
     async fn required_roles_for(&self, target: &str) -> Option<Vec<String>> {
         // Scan the relay definitions for the app addressed by name or cluster hostname; `None` (an
         // unknown app or a backend error) makes the proxy deny (fail closed, Requirement 14.10).
-        let defs = pw_adminops::relays::list_relay_defs(&self.backend).await.ok()?;
+        let defs = match pw_adminops::relays::list_relay_defs(&self.backend).await {
+            Ok(defs) => defs,
+            Err(error) => {
+                tracing::error!(%target, "relay authorization lookup failed closed: {error}");
+                return None;
+            }
+        };
         for def in defs {
             for app in def.apps {
                 if app.name == target || app.cluster_hostname.as_deref() == Some(target) {
@@ -1359,13 +1422,13 @@ impl pw_ssh::host::HostCertIssuer for CaHostIssuer {
 /// Directory the SSH access service persists its host key + certificate into (mode 0600). Honors
 /// `PATHWARD_SSHACCESS_HOSTKEY_DIR`, else `<data_dir>/ssh` when a durable data dir is configured, else
 /// a per-user temp dir (dev/in-memory deployments have no data dir).
-fn ssh_host_dir(config_root: &pw_config::Root) -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("PATHWARD_SSHACCESS_HOSTKEY_DIR") {
+fn ssh_host_dir(config_root: &pw_config::Root) -> Result<std::path::PathBuf> {
+    if let Some(d) = optional_env("PATHWARD_SSHACCESS_HOSTKEY_DIR")? {
         if !d.is_empty() {
-            return std::path::PathBuf::from(d);
+            return Ok(std::path::PathBuf::from(d));
         }
     }
-    match config_root
+    Ok(match config_root
         .proxy
         .as_ref()
         .and_then(|p| p.data_dir.clone())
@@ -1373,7 +1436,7 @@ fn ssh_host_dir(config_root: &pw_config::Root) -> std::path::PathBuf {
     {
         Some(d) => std::path::Path::new(&d).join("ssh"),
         None => std::env::temp_dir().join("pathwarden-ssh"),
-    }
+    })
 }
 
 /// SSH node presence TTL; re-registered at half this interval (mirrors the relay heartbeat cadence).
@@ -1399,7 +1462,10 @@ fn spawn_inventory_heartbeat(
             }
             let mut res = pw_inventory::Resource::new(kind, &name);
             res.addr = addr.clone();
-            match registry.register(res, Duration::from_secs(SSH_NODE_TTL_SECS)).await {
+            match registry
+                .register(res, Duration::from_secs(SSH_NODE_TTL_SECS))
+                .await
+            {
                 Ok(()) => tracing::debug!(kind, name = %name, "inventory heartbeat"),
                 Err(e) => tracing::warn!(kind, name = %name, "inventory heartbeat failed: {e}"),
             }
@@ -1540,7 +1606,9 @@ impl Service for SshAccessSvc {
             }
         }
         // Best-effort deregister so the node's presence clears promptly on graceful shutdown.
-        let _ = self.registry.deregister("node", &self.node_name).await;
+        if let Err(error) = self.registry.deregister("node", &self.node_name).await {
+            tracing::warn!(node = %self.node_name, "SSH node deregistration failed: {error}");
+        }
         Ok(())
     }
 }
@@ -1646,7 +1714,13 @@ impl Service for KubeAccessSvc {
                 }
             }
         }
-        let _ = self.registry.deregister("kube_cluster", &self.cluster_name).await;
+        if let Err(error) = self
+            .registry
+            .deregister("kube_cluster", &self.cluster_name)
+            .await
+        {
+            tracing::warn!(cluster = %self.cluster_name, "Kubernetes cluster deregistration failed: {error}");
+        }
         Ok(())
     }
 }
@@ -1669,9 +1743,9 @@ impl Service for DebugSvc {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::{required, TestResult};
 
     #[test]
     fn backend_kind_durability() {
@@ -1682,16 +1756,16 @@ mod tests {
     }
 
     #[test]
-    fn build_k8s_join_reflects_configuration() {
+    fn build_k8s_join_reflects_configuration() -> TestResult {
         // No JWKS configured → the method is not offered.
         std::env::remove_var("PATHWARD_JOIN_K8S_JWKS");
-        assert!(build_k8s_join().unwrap().is_none());
+        assert!(build_k8s_join()?.is_none());
 
         // A valid inline JWKS → the token is constructed.
         std::env::set_var("PATHWARD_JOIN_K8S_JWKS", r#"{"keys":[]}"#);
         std::env::set_var("PATHWARD_JOIN_K8S_SUBJECTS", "pathwarden:agent");
         std::env::set_var("PATHWARD_JOIN_K8S_ROLES", "node,app");
-        assert!(build_k8s_join().unwrap().is_some());
+        assert!(build_k8s_join()?.is_some());
 
         // A malformed JWKS is a fatal startup error, not a silent disable (REQ-153).
         std::env::set_var("PATHWARD_JOIN_K8S_JWKS", "{not json");
@@ -1700,6 +1774,7 @@ mod tests {
         std::env::remove_var("PATHWARD_JOIN_K8S_JWKS");
         std::env::remove_var("PATHWARD_JOIN_K8S_SUBJECTS");
         std::env::remove_var("PATHWARD_JOIN_K8S_ROLES");
+        Ok(())
     }
 
     #[test]
@@ -1715,23 +1790,26 @@ mod tests {
     }
 
     #[test]
-    fn production_durable_with_key_is_persistent() {
+    fn production_durable_with_key_is_persistent() -> TestResult {
         assert!(
-            resolve_storage(false, false, BackendKind::Sqlite).unwrap(),
+            resolve_storage(false, false, BackendKind::Sqlite)?,
             "durable backend + stable key => persistent CA"
         );
+        Ok(())
     }
 
     #[test]
-    fn dev_allows_ephemeral_memory_but_marks_non_persistent() {
+    fn dev_allows_ephemeral_memory_but_marks_non_persistent() -> TestResult {
         // dev on: starts, but persistent_ca is false (federation disabled).
-        assert!(!resolve_storage(true, true, BackendKind::Memory).unwrap());
+        assert!(!resolve_storage(true, true, BackendKind::Memory)?);
+        Ok(())
     }
 
     #[test]
-    fn dev_with_durable_and_key_is_persistent() {
+    fn dev_with_durable_and_key_is_persistent() -> TestResult {
         // dev on but durable + stable key => still persistent (federation allowed).
-        assert!(resolve_storage(true, false, BackendKind::Sqlite).unwrap());
+        assert!(resolve_storage(true, false, BackendKind::Sqlite)?);
+        Ok(())
     }
 
     #[test]
@@ -1742,15 +1820,18 @@ mod tests {
             "relay-1".to_string(),     // ordinary relay -> never touched
             "pathway/abc".to_string(), // pathway -> never touched
         ];
-        let enabled: std::collections::HashSet<String> =
-            ["east".to_string()].into_iter().collect();
+        let enabled: std::collections::HashSet<String> = ["east".to_string()].into_iter().collect();
         let evict = leaf_tunnels_to_evict(&ids, &enabled);
         assert_eq!(evict, vec!["leaf/west".to_string()]);
     }
 
     #[test]
     fn evicts_all_leaf_tunnels_when_none_enabled() {
-        let ids = vec!["leaf/a".to_string(), "leaf/b".to_string(), "relay-x".to_string()];
+        let ids = vec![
+            "leaf/a".to_string(),
+            "leaf/b".to_string(),
+            "relay-x".to_string(),
+        ];
         let enabled = std::collections::HashSet::new();
         let mut evict = leaf_tunnels_to_evict(&ids, &enabled);
         evict.sort();
@@ -1758,21 +1839,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_role_kube_groups_maps_roles_to_groups() {
+    fn parse_role_kube_groups_maps_roles_to_groups() -> TestResult {
         let m = parse_role_kube_groups("dev=developers,viewers; ops = admins ;empty=");
-        assert_eq!(m.get("dev").unwrap(), &vec!["developers".to_string(), "viewers".to_string()]);
-        assert_eq!(m.get("ops").unwrap(), &vec!["admins".to_string()]);
+        assert_eq!(
+            required(m.get("dev"), "dev Kubernetes group mapping")?,
+            &vec!["developers".to_string(), "viewers".to_string()]
+        );
+        assert_eq!(
+            required(m.get("ops"), "ops Kubernetes group mapping")?,
+            &vec!["admins".to_string()]
+        );
         // A role with no groups maps to an empty vec (still present).
-        assert_eq!(m.get("empty").unwrap(), &Vec::<String>::new());
+        assert_eq!(
+            required(m.get("empty"), "empty Kubernetes group mapping")?,
+            &Vec::<String>::new()
+        );
         // Malformed / blank input yields no entries.
         assert!(parse_role_kube_groups("").is_empty());
         assert!(parse_role_kube_groups("no-equals-sign").is_empty());
+        Ok(())
     }
 
     #[test]
-    fn dev_memory_with_stable_key_is_still_non_persistent() {
+    fn dev_memory_with_stable_key_is_still_non_persistent() -> TestResult {
         // dev on + in-memory backend + stable key: starts, but the CA is NOT persistent because the
         // store is not durable — federation stays disabled regardless of the encryption key.
-        assert!(!resolve_storage(true, false, BackendKind::Memory).unwrap());
+        assert!(!resolve_storage(true, false, BackendKind::Memory)?);
+        Ok(())
     }
 }

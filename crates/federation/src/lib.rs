@@ -190,7 +190,11 @@ impl TrustStore {
         }
         let value = serde_json::to_vec(&tc)
             .map_err(|e| Error::internal(format!("federation encode: {e}")))?;
-        match self.backend.create(Item::new(trusted_key(&tc.name), value)).await {
+        match self
+            .backend
+            .create(Item::new(trusted_key(&tc.name), value))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(Error::AlreadyExists(_)) => Err(Error::already_exists(format!(
                 "trusted cluster '{}' already exists",
@@ -291,7 +295,11 @@ impl TrustStore {
         }
         let value = serde_json::to_vec(&rc)
             .map_err(|e| Error::internal(format!("federation encode: {e}")))?;
-        match self.backend.create(Item::new(remote_key(&rc.name), value)).await {
+        match self
+            .backend
+            .create(Item::new(remote_key(&rc.name), value))
+            .await
+        {
             Ok(_) => Ok(()),
             Err(Error::AlreadyExists(_)) => Err(Error::already_exists(format!(
                 "remote cluster '{}' already exists",
@@ -429,7 +437,9 @@ pub async fn accept_leaf(
 ) -> Result<JoinAccepted> {
     validate_cluster_name(&req.leaf_name)?;
     if req.leaf_host_ca_pems.is_empty() {
-        return Err(Error::bad_parameter("leaf must present at least one host CA"));
+        return Err(Error::bad_parameter(
+            "leaf must present at least one host CA",
+        ));
     }
     if req.leaf_host_ca_pems.len() > MAX_PEER_CA_PEMS {
         return Err(Error::bad_parameter(format!(
@@ -532,8 +542,14 @@ impl FederationTokens {
             .map_err(|e| Error::internal(format!("federation token decode: {e}")))?;
         if let Some(exp) = record.expires_at {
             if unix_secs(now) >= exp {
-                // Best-effort cleanup; ignore the result.
-                let _ = self.backend.delete(&key).await;
+                match self.backend.delete(&key).await {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(error) => {
+                        return Err(Error::unavailable(format!(
+                            "expired federation token cleanup: {error}"
+                        )))
+                    }
+                }
                 return Err(Error::access_denied("invalid join token"));
             }
         }
@@ -548,10 +564,10 @@ impl FederationTokens {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::{required, TestResult};
 
     fn entry(remote: &str, local: &[&str]) -> RoleMapEntry {
         RoleMapEntry {
@@ -601,10 +617,7 @@ mod tests {
 
     #[test]
     fn output_order_is_independent_of_input_role_order() {
-        let rm = RoleMap(vec![
-            entry("admin", &["a"]),
-            entry("ops", &["b"]),
-        ]);
+        let rm = RoleMap(vec![entry("admin", &["a"]), entry("ops", &["b"])]);
         let one = map_roles(&rm, &roles(&["admin", "ops"]));
         let two = map_roles(&rm, &roles(&["ops", "admin"]));
         assert_eq!(one, two, "result must not depend on cert role ordering");
@@ -653,68 +666,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_create_get_list_roundtrip() {
+    async fn trusted_create_get_list_roundtrip() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
-        let got = store.get_trusted("root1").await.unwrap().unwrap();
+        store.create_trusted(sample_trusted("root1")).await?;
+        let got = required(store.get_trusted("root1").await?, "created trusted cluster")?;
         assert_eq!(got, sample_trusted("root1"));
-        assert!(store.get_trusted("missing").await.unwrap().is_none());
+        assert!(store.get_trusted("missing").await?.is_none());
         // A leaf trusts at most one root (Requirement 12.4), so the list holds exactly one; the
         // second-root rejection is covered by `topology_leaf_attaches_to_at_most_one_root`.
-        let listed = store.list_trusted().await.unwrap();
+        let listed = store.list_trusted().await?;
         assert_eq!(listed.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn trusted_create_rejects_duplicate() {
+    async fn trusted_create_rejects_duplicate() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        store.create_trusted(sample_trusted("root1")).await?;
         assert!(matches!(
             store.create_trusted(sample_trusted("root1")).await,
             Err(Error::AlreadyExists(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn trusted_enable_disable_via_cas() {
+    async fn trusted_enable_disable_via_cas() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
-        store.set_trusted_enabled("root1", false).await.unwrap();
-        assert!(!store.get_trusted("root1").await.unwrap().unwrap().enabled);
-        store.set_trusted_enabled("root1", true).await.unwrap();
-        assert!(store.get_trusted("root1").await.unwrap().unwrap().enabled);
+        store.create_trusted(sample_trusted("root1")).await?;
+        store.set_trusted_enabled("root1", false).await?;
+        assert!(
+            !required(
+                store.get_trusted("root1").await?,
+                "disabled trusted cluster"
+            )?
+            .enabled
+        );
+        store.set_trusted_enabled("root1", true).await?;
+        assert!(required(store.get_trusted("root1").await?, "enabled trusted cluster")?.enabled);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn merge_root_cas_is_additive_and_idempotent() {
+    async fn merge_root_cas_is_additive_and_idempotent() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        store.create_trusted(sample_trusted("root1")).await?;
         // sample_trusted starts with user/host CA = ["USER-CA"]/["HOST-CA"].
         // Rotation: root now advertises old + new.
         let changed = store
-            .merge_root_cas("root1", &["USER-CA".into(), "HOST-CA".into(), "NEW-CA".into()])
-            .await
-            .unwrap();
+            .merge_root_cas(
+                "root1",
+                &["USER-CA".into(), "HOST-CA".into(), "NEW-CA".into()],
+            )
+            .await?;
         assert!(changed, "new CA should be merged");
-        let tc = store.get_trusted("root1").await.unwrap().unwrap();
+        let tc = required(store.get_trusted("root1").await?, "merged trusted cluster")?;
         // Old retained for grace + new added; deduped.
         assert!(tc.root_user_ca_pems.contains(&"USER-CA".to_string()));
         assert!(tc.root_user_ca_pems.contains(&"NEW-CA".to_string()));
         assert!(tc.root_host_ca_pems.contains(&"NEW-CA".to_string()));
         // Re-merging the same set changes nothing.
-        assert!(!store.merge_root_cas("root1", &["NEW-CA".into()]).await.unwrap());
+        assert!(!store.merge_root_cas("root1", &["NEW-CA".into()]).await?);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn trusted_delete_removes() {
+    async fn trusted_delete_removes() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
-        store.delete_trusted("root1").await.unwrap();
-        assert!(store.get_trusted("root1").await.unwrap().is_none());
+        store.create_trusted(sample_trusted("root1")).await?;
+        store.delete_trusted("root1").await?;
+        assert!(store.get_trusted("root1").await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn invalid_cluster_name_rejected_with_no_write() {
+    async fn invalid_cluster_name_rejected_with_no_write() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
         let mut bad = sample_trusted("../etc");
         bad.name = "../etc".into();
@@ -722,62 +748,74 @@ mod tests {
             store.create_trusted(bad).await,
             Err(Error::BadParameter(_))
         ));
-        assert!(store.list_trusted().await.unwrap().is_empty());
+        assert!(store.list_trusted().await?.is_empty());
         // Empty name too.
         let mut empty = sample_trusted("x");
         empty.name = "".into();
         assert!(matches!(
-            store.create_remote(RemoteCluster { name: "".into(), ..sample_remote("x") }).await,
+            store.create_trusted(empty).await,
             Err(Error::BadParameter(_))
         ));
-        let _ = empty;
+        assert!(matches!(
+            store
+                .create_remote(RemoteCluster {
+                    name: "".into(),
+                    ..sample_remote("x")
+                })
+                .await,
+            Err(Error::BadParameter(_))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn remote_create_get_list_enable_delete() {
+    async fn remote_create_get_list_enable_delete() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_remote(sample_remote("leaf1")).await.unwrap();
+        store.create_remote(sample_remote("leaf1")).await?;
         assert_eq!(
-            store.get_remote("leaf1").await.unwrap().unwrap(),
+            required(store.get_remote("leaf1").await?, "created remote cluster")?,
             sample_remote("leaf1")
         );
         assert!(matches!(
             store.create_remote(sample_remote("leaf1")).await,
             Err(Error::AlreadyExists(_))
         ));
-        store.set_remote_enabled("leaf1", false).await.unwrap();
-        assert!(!store.get_remote("leaf1").await.unwrap().unwrap().enabled);
-        assert_eq!(store.list_remote().await.unwrap().len(), 1);
-        store.delete_remote("leaf1").await.unwrap();
-        assert!(store.get_remote("leaf1").await.unwrap().is_none());
+        store.set_remote_enabled("leaf1", false).await?;
+        assert!(!required(store.get_remote("leaf1").await?, "disabled remote cluster")?.enabled);
+        assert_eq!(store.list_remote().await?.len(), 1);
+        store.delete_remote("leaf1").await?;
+        assert!(store.get_remote("leaf1").await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn topology_root_cannot_become_a_leaf() {
+    async fn topology_root_cannot_become_a_leaf() -> TestResult {
         // A cluster that has accepted a leaf (a root) may not trust a root (become a leaf) — Req 12.3.
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_remote(sample_remote("leaf1")).await.unwrap();
+        store.create_remote(sample_remote("leaf1")).await?;
         assert!(matches!(
             store.create_trusted(sample_trusted("root1")).await,
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn topology_leaf_cannot_become_a_root() {
+    async fn topology_leaf_cannot_become_a_root() -> TestResult {
         // A cluster that trusts a root (a leaf) may not accept its own leaves — Req 12.3.
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        store.create_trusted(sample_trusted("root1")).await?;
         assert!(matches!(
             store.create_remote(sample_remote("leaf1")).await,
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn topology_leaf_attaches_to_at_most_one_root() {
+    async fn topology_leaf_attaches_to_at_most_one_root() -> TestResult {
         let store = TrustStore::new(MemoryBackend::new());
-        store.create_trusted(sample_trusted("root1")).await.unwrap();
+        store.create_trusted(sample_trusted("root1")).await?;
         // A second, different root is rejected (Req 12.4)...
         assert!(matches!(
             store.create_trusted(sample_trusted("root2")).await,
@@ -788,6 +826,7 @@ mod tests {
             store.create_trusted(sample_trusted("root1")).await,
             Err(Error::AlreadyExists(_))
         ));
+        Ok(())
     }
 
     // --- handshake ------------------------------------------------------------------------------
@@ -797,7 +836,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_persists_both_records_and_only_public_cas_cross() {
+    async fn handshake_persists_both_records_and_only_public_cas_cross() -> TestResult {
         // Two independent backends model the two clusters.
         let root = TrustStore::new(MemoryBackend::new());
         let leaf = TrustStore::new(MemoryBackend::new());
@@ -814,8 +853,7 @@ mod tests {
             vec!["ROOT-HOST-CA".into()],
             t0(),
         )
-        .await
-        .unwrap();
+        .await?;
 
         // Leaf records the trust with the role map and the returned root CAs.
         let input = TrustedClusterInput {
@@ -824,53 +862,60 @@ mod tests {
             tunnel_addr: "root:443".into(),
             role_map: RoleMap(vec![entry("admin", &["readonly"])]),
         };
-        complete_trusted(&leaf, input, accepted, t0()).await.unwrap();
+        complete_trusted(&leaf, input, accepted, t0()).await?;
 
         // Root side: a remote cluster with ONLY the leaf host CA (no user CA stored anywhere).
-        let rc = root.get_remote("leaf-east").await.unwrap().unwrap();
+        let rc = required(root.get_remote("leaf-east").await?, "accepted leaf cluster")?;
         assert_eq!(rc.leaf_host_ca_pems, vec!["LEAF-HOST-CA".to_string()]);
         assert!(rc.enabled);
 
         // Leaf side: a trusted cluster with the root's user + host CAs and the role map.
-        let tc = leaf.get_trusted("root-main").await.unwrap().unwrap();
+        let tc = required(
+            leaf.get_trusted("root-main").await?,
+            "completed trusted root",
+        )?;
         assert_eq!(tc.root_user_ca_pems, vec!["ROOT-USER-CA".to_string()]);
         assert_eq!(tc.root_host_ca_pems, vec!["ROOT-HOST-CA".to_string()]);
-        assert_eq!(map_roles(&tc.role_map, &roles(&["admin"])), roles(&["readonly"]));
+        assert_eq!(
+            map_roles(&tc.role_map, &roles(&["admin"])),
+            roles(&["readonly"])
+        );
 
         // The exchanged material is exactly the public PEMs we passed — no private key crossed.
         assert!(!format!("{rc:?}{tc:?}").contains("PRIVATE"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn accept_leaf_duplicate_does_not_persist_twice() {
+    async fn accept_leaf_duplicate_does_not_persist_twice() -> TestResult {
         let root = TrustStore::new(MemoryBackend::new());
         let req = || JoinRequest {
             leaf_name: "leaf1".into(),
             leaf_host_ca_pems: vec!["CA".into()],
         };
-        accept_leaf(&root, req(), vec!["U".into()], vec!["H".into()], t0())
-            .await
-            .unwrap();
+        accept_leaf(&root, req(), vec!["U".into()], vec!["H".into()], t0()).await?;
         assert!(matches!(
             accept_leaf(&root, req(), vec!["U".into()], vec!["H".into()], t0()).await,
             Err(Error::AlreadyExists(_))
         ));
-        assert_eq!(root.list_remote().await.unwrap().len(), 1);
+        assert_eq!(root.list_remote().await?.len(), 1);
+        Ok(())
     }
 
     // --- federation tokens ----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn token_mint_then_consume_once() {
+    async fn token_mint_then_consume_once() -> TestResult {
         let toks = FederationTokens::new(MemoryBackend::new());
-        toks.mint("s3cret-token", None).await.unwrap();
+        toks.mint("s3cret-token", None).await?;
         // First consume succeeds...
-        toks.consume("s3cret-token", t0()).await.unwrap();
+        toks.consume("s3cret-token", t0()).await?;
         // ...second is rejected (single use).
         assert!(matches!(
             toks.consume("s3cret-token", t0()).await,
             Err(Error::AccessDenied(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -906,18 +951,42 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: vec![],
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let checker = RoleChecker::new(vec![readonly]);
         let tc = sample_trusted("root"); // role_map: admin -> readonly
 
         // Root admin -> mapped to readonly -> App Read allowed.
-        assert!(authorize(&checker, &tc, &ident(&["admin"]), ResourceKind::App, Action::Read, &Labels::new()).is_ok());
+        assert!(authorize(
+            &checker,
+            &tc,
+            &ident(&["admin"]),
+            ResourceKind::App,
+            Action::Read,
+            &Labels::new()
+        )
+        .is_ok());
         // App Write denied (readonly has no write).
-        assert!(authorize(&checker, &tc, &ident(&["admin"]), ResourceKind::App, Action::Write, &Labels::new()).is_err());
+        assert!(authorize(
+            &checker,
+            &tc,
+            &ident(&["admin"]),
+            ResourceKind::App,
+            Action::Write,
+            &Labels::new()
+        )
+        .is_err());
         // An unmapped root role yields an empty local set -> deny-by-default.
-        assert!(authorize(&checker, &tc, &ident(&["developer"]), ResourceKind::App, Action::Read, &Labels::new()).is_err());
+        assert!(authorize(
+            &checker,
+            &tc,
+            &ident(&["developer"]),
+            ResourceKind::App,
+            Action::Read,
+            &Labels::new()
+        )
+        .is_err());
     }
 
     #[test]
@@ -932,8 +1001,8 @@ mod tests {
                 labels: LabelSelector(m),
             }],
             deny: vec![],
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let checker = RoleChecker::new(vec![gate]);
         assert!(cluster_route_allowed(&checker, &ident(&["router"]), "leaf-east").is_ok());
@@ -944,16 +1013,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_expired_is_rejected_and_cleaned() {
+    async fn token_expired_is_rejected_and_cleaned() -> TestResult {
         let toks = FederationTokens::new(MemoryBackend::new());
         let exp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
-        toks.mint("expiring", Some(exp)).await.unwrap();
+        toks.mint("expiring", Some(exp)).await?;
         // now (t0 = 1_000_000s) is well past expiry.
         assert!(matches!(
             toks.consume("expiring", t0()).await,
             Err(Error::AccessDenied(_))
         ));
         // The record was cleaned up; a re-mint of the same secret succeeds (no leftover key).
-        toks.mint("expiring", None).await.unwrap();
+        toks.mint("expiring", None).await?;
+        Ok(())
     }
 }

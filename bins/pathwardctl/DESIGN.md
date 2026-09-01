@@ -112,9 +112,9 @@ multi-colon specs) and `parse_role_map`. Smoke-tested live via `test/e2e.sh`:
 after the server boots with a bootstrap admin dir, the script runs `pathwardctl
 --auth-addr $AUTH --cert $WORK/admin/admin-cert.pem` to lock a user (asserts
 `locked alice`) and to rotate the CA (asserts exit 0). The `role create` workflow
-is additionally exercised live by `deploy/scripts/mock-e2e.sh`, which runs the CLI
-from an in-cluster Job to create the access role for the second (CLI-configured)
-resource set. Correctness of the underlying lock/CA/audit/role operations is
+is also exercised by the `roleSetup` Job during `deploy/scripts/integration.sh setup`;
+connector app-certificate readiness and correlated traffic prove the role
+is effective. Correctness of the underlying lock/CA/audit/role operations is
 covered by the Auth Service and `pw-ca` tests.
 
 ## relay subcommand (specs/resources-console)

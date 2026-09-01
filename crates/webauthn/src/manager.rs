@@ -45,8 +45,12 @@ pub trait Manager: Send + Sync {
     async fn delete_credential(&self, username: &str, cred_id: &str) -> Result<()>;
     async fn has_credentials(&self, username: &str) -> Result<bool>;
     async fn new_challenge(&self, username: &str) -> Result<Challenge>;
-    async fn verify(&self, username: &str, challenge_id: &str, response: AssertionResponse)
-        -> Result<()>;
+    async fn verify(
+        &self,
+        username: &str,
+        challenge_id: &str,
+        response: AssertionResponse,
+    ) -> Result<()>;
 }
 
 /// Backend-backed [`Manager`].
@@ -92,9 +96,9 @@ impl Manager for BackendManager {
             .await?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            if let Ok(c) = serde_json::from_slice::<Credential>(&item.value) {
-                out.push(c);
-            }
+            let credential = serde_json::from_slice::<Credential>(&item.value)
+                .map_err(|e| Error::internal(format!("credential decode: {e}")))?;
+            out.push(credential);
         }
         Ok(out)
     }
@@ -171,22 +175,22 @@ impl Manager for BackendManager {
             .map_err(|e| Error::internal(format!("credential decode: {e}")))?;
 
         // Verify the assertion, then advance the sign count and consume the challenge.
-        let new_count = verify_assertion(&credential, &challenge.challenge, &self.rp_id, &response)?;
+        let new_count =
+            verify_assertion(&credential, &challenge.challenge, &self.rp_id, &response)?;
         credential.sign_count = new_count;
         self.store_credential(username, credential).await?;
-        let _ = self
-            .backend
+        self.backend
             .delete(&challenge_key(username, challenge_id))
-            .await;
+            .await?;
         Ok(())
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::TestResult;
 
     fn credential(id: &str) -> Credential {
         Credential {
@@ -198,36 +202,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_list_credential_ids_has_delete() {
+    async fn store_list_credential_ids_has_delete() -> TestResult {
         let m = BackendManager::new(MemoryBackend::new(), "cluster.example.com");
-        assert!(!m.has_credentials("alice").await.unwrap());
+        assert!(!m.has_credentials("alice").await?);
 
-        m.store_credential("alice", credential("cred1")).await.unwrap();
-        m.store_credential("alice", credential("cred2")).await.unwrap();
-        assert!(m.has_credentials("alice").await.unwrap());
-        assert_eq!(m.list_credentials("alice").await.unwrap().len(), 2);
+        m.store_credential("alice", credential("cred1")).await?;
+        m.store_credential("alice", credential("cred2")).await?;
+        assert!(m.has_credentials("alice").await?);
+        assert_eq!(m.list_credentials("alice").await?.len(), 2);
 
-        let ids = m.credential_ids("alice").await.unwrap();
+        let ids = m.credential_ids("alice").await?;
         assert_eq!(ids.len(), 2);
         assert!(ids.iter().any(|c| c.id == "cred1" && c.name == "yubikey"));
 
-        m.delete_credential("alice", "cred1").await.unwrap();
-        assert_eq!(m.list_credentials("alice").await.unwrap().len(), 1);
+        m.delete_credential("alice", "cred1").await?;
+        assert_eq!(m.list_credentials("alice").await?.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn new_challenge_is_stored_and_unique() {
+    async fn new_challenge_is_stored_and_unique() -> TestResult {
         let m = BackendManager::new(MemoryBackend::new(), "cluster.example.com");
-        let c1 = m.new_challenge("alice").await.unwrap();
-        let c2 = m.new_challenge("alice").await.unwrap();
+        let c1 = m.new_challenge("alice").await?;
+        let c2 = m.new_challenge("alice").await?;
         assert_ne!(c1.id, c2.id);
         assert_eq!(c1.challenge.len(), 32);
         // Stored and retrievable.
-        assert!(m
-            .backend
-            .get(&challenge_key("alice", &c1.id))
-            .await
-            .is_ok());
+        assert!(m.backend.get(&challenge_key("alice", &c1.id)).await.is_ok());
+        Ok(())
     }
 
     #[tokio::test]

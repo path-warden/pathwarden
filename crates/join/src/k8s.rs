@@ -163,12 +163,13 @@ fn parse_sa_subject(sub: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use base64::Engine;
+    use pw_test_support::TestResult;
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use std::io;
 
     const KID: &str = "k8s-key-1";
 
@@ -177,11 +178,12 @@ mod tests {
     }
 
     /// Build (private_pem, public_jwk_json) for an ES256 key with the given kid.
-    fn make_ec_key(kid: &str) -> (String, serde_json::Value) {
+    fn make_ec_key(kid: &str) -> TestResult<(String, serde_json::Value)> {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| io::Error::other("failed to generate Kubernetes test key"))?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .map_err(|_| io::Error::other("failed to parse Kubernetes test key"))?;
         let sec1 = key.public_key().as_ref(); // 0x04 || x || y
         let x = b64url(&sec1[1..33]);
         let y = b64url(&sec1[33..65]);
@@ -193,26 +195,25 @@ mod tests {
             "kty": "EC", "crv": "P-256", "x": x, "y": y,
             "use": "sig", "alg": "ES256", "kid": kid,
         });
-        (private_pem, jwk)
+        Ok((private_pem, jwk))
     }
 
-    fn jwks_of(jwks: &[serde_json::Value]) -> JwkSet {
-        serde_json::from_value(serde_json::json!({ "keys": jwks })).unwrap()
+    fn jwks_of(jwks: &[serde_json::Value]) -> TestResult<JwkSet> {
+        Ok(serde_json::from_value(serde_json::json!({ "keys": jwks }))?)
     }
 
-    fn sign_es256(private_pem: &str, kid: &str, claims: &serde_json::Value) -> String {
+    fn sign_es256(private_pem: &str, kid: &str, claims: &serde_json::Value) -> TestResult<String> {
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
         header.kid = Some(kid.to_string());
-        let key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes()).unwrap();
-        jsonwebtoken::encode(&header, claims, &key).unwrap()
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes())?;
+        Ok(jsonwebtoken::encode(&header, claims, &key)?)
     }
 
-    fn now_plus(secs: i64) -> i64 {
+    fn now_plus(secs: i64) -> TestResult<i64> {
         let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs() as i64;
-        now + secs
+        Ok(now + secs)
     }
 
     /// A well-formed SA-token claim set for `system:serviceaccount:pathwarden:agent`.
@@ -225,133 +226,168 @@ mod tests {
         })
     }
 
-    fn token(subjects: &[&str]) -> (K8sJoinToken, String) {
-        let (priv_pem, jwk) = make_ec_key(KID);
+    fn token(subjects: &[&str]) -> TestResult<(K8sJoinToken, String)> {
+        let (priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             subjects.iter().map(|s| s.to_string()).collect(),
             vec!["node".into(), "app".into()],
         );
         let jwt = sign_es256(
             &priv_pem,
             KID,
-            &sa_claims("https://kubernetes.default.svc", "pathwarden", now_plus(3600)),
-        );
-        (jt, jwt)
+            &sa_claims(
+                "https://kubernetes.default.svc",
+                "pathwarden",
+                now_plus(3600)?,
+            ),
+        )?;
+        Ok((jt, jwt))
     }
 
     #[test]
-    fn valid_allowlisted_join_grants_configured_roles() {
-        let (jt, jwt) = token(&["pathwarden:agent"]);
-        let grant = jt.validate(&jwt, SystemTime::now()).unwrap();
+    fn valid_allowlisted_join_grants_configured_roles() -> TestResult {
+        let (jt, jwt) = token(&["pathwarden:agent"])?;
+        let grant = jt.validate(&jwt, SystemTime::now())?;
         assert_eq!(grant.granted.roles, vec!["node", "app"]);
         assert_eq!(grant.granted.kind, TokenKind::Node);
         assert_eq!(grant.granted.bot_name, None);
         assert_eq!(grant.subject, "pathwarden:agent");
+        Ok(())
     }
 
     #[test]
-    fn subject_not_in_allowlist_is_denied() {
-        let (jt, jwt) = token(&["pathwarden:other"]);
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_subject_not_allowed");
+    fn subject_not_in_allowlist_is_denied() -> TestResult {
+        let (jt, jwt) = token(&["pathwarden:other"])?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_subject_not_allowed")
+        );
+        Ok(())
     }
 
     #[test]
-    fn empty_allowlist_denies_every_join() {
-        let (jt, jwt) = token(&[]);
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_subject_not_allowed");
+    fn empty_allowlist_denies_every_join() -> TestResult {
+        let (jt, jwt) = token(&[])?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_subject_not_allowed")
+        );
+        Ok(())
     }
 
     #[test]
-    fn wrong_issuer_is_denied() {
-        let (priv_pem, jwk) = make_ec_key(KID);
+    fn wrong_issuer_is_denied() -> TestResult {
+        let (priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
         let jwt = sign_es256(
             &priv_pem,
             KID,
-            &sa_claims("https://evil.example.com", "pathwarden", now_plus(3600)),
+            &sa_claims("https://evil.example.com", "pathwarden", now_plus(3600)?),
+        )?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_jwt_invalid")
         );
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_jwt_invalid");
+        Ok(())
     }
 
     #[test]
-    fn missing_required_audience_is_denied() {
-        let (priv_pem, jwk) = make_ec_key(KID);
+    fn missing_required_audience_is_denied() -> TestResult {
+        let (priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
         let jwt = sign_es256(
             &priv_pem,
             KID,
-            &sa_claims("https://kubernetes.default.svc", "someone-else", now_plus(3600)),
+            &sa_claims(
+                "https://kubernetes.default.svc",
+                "someone-else",
+                now_plus(3600)?,
+            ),
+        )?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_jwt_invalid")
         );
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_jwt_invalid");
+        Ok(())
     }
 
     #[test]
-    fn expired_token_is_denied() {
-        let (priv_pem, jwk) = make_ec_key(KID);
+    fn expired_token_is_denied() -> TestResult {
+        let (priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
         let jwt = sign_es256(
             &priv_pem,
             KID,
-            &sa_claims("https://kubernetes.default.svc", "pathwarden", now_plus(-3600)),
+            &sa_claims(
+                "https://kubernetes.default.svc",
+                "pathwarden",
+                now_plus(-3600)?,
+            ),
+        )?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_jwt_invalid")
         );
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_jwt_invalid");
+        Ok(())
     }
 
     #[test]
-    fn signature_by_foreign_key_is_denied() {
+    fn signature_by_foreign_key_is_denied() -> TestResult {
         // The JWKS advertises key A (kid=KID); the token is signed by a different key that reuses
         // that kid, so the kid resolves but the signature must not verify.
-        let (_pem_a, jwk_a) = make_ec_key(KID);
-        let (pem_b, _jwk_b) = make_ec_key(KID);
+        let (_pem_a, jwk_a) = make_ec_key(KID)?;
+        let (pem_b, _jwk_b) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk_a]),
+            jwks_of(&[jwk_a])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
         let jwt = sign_es256(
             &pem_b,
             KID,
-            &sa_claims("https://kubernetes.default.svc", "pathwarden", now_plus(3600)),
+            &sa_claims(
+                "https://kubernetes.default.svc",
+                "pathwarden",
+                now_plus(3600)?,
+            ),
+        )?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_jwt_invalid")
         );
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_jwt_invalid");
+        Ok(())
     }
 
     #[test]
-    fn unknown_kid_is_denied() {
-        let (priv_pem, jwk) = make_ec_key(KID);
+    fn unknown_kid_is_denied() -> TestResult {
+        let (priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
@@ -359,22 +395,29 @@ mod tests {
         let jwt = sign_es256(
             &priv_pem,
             "some-other-kid",
-            &sa_claims("https://kubernetes.default.svc", "pathwarden", now_plus(3600)),
+            &sa_claims(
+                "https://kubernetes.default.svc",
+                "pathwarden",
+                now_plus(3600)?,
+            ),
+        )?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_jwt_invalid")
         );
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_jwt_invalid");
+        Ok(())
     }
 
     #[test]
-    fn algorithm_confusion_hs256_header_is_denied() {
+    fn algorithm_confusion_hs256_header_is_denied() -> TestResult {
         // The JWKS key is EC (ES256). An attacker forges an HS256 token using the public key bytes as
         // the HMAC secret and reuses the kid. Because the accepted algorithm is pinned to the key type,
         // the HS256 header is never admitted (REQ-168).
-        let (_priv_pem, jwk) = make_ec_key(KID);
+        let (_priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
@@ -383,21 +426,27 @@ mod tests {
         let hmac_key = jsonwebtoken::EncodingKey::from_secret(b"public-key-bytes-as-secret");
         let jwt = jsonwebtoken::encode(
             &header,
-            &sa_claims("https://kubernetes.default.svc", "pathwarden", now_plus(3600)),
+            &sa_claims(
+                "https://kubernetes.default.svc",
+                "pathwarden",
+                now_plus(3600)?,
+            ),
             &hmac_key,
-        )
-        .unwrap();
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_jwt_invalid");
+        )?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_jwt_invalid")
+        );
+        Ok(())
     }
 
     #[test]
-    fn malformed_subject_is_denied() {
-        let (priv_pem, jwk) = make_ec_key(KID);
+    fn malformed_subject_is_denied() -> TestResult {
+        let (priv_pem, jwk) = make_ec_key(KID)?;
         let jt = K8sJoinToken::new(
             "https://kubernetes.default.svc",
             vec!["pathwarden".into()],
-            jwks_of(&[jwk]),
+            jwks_of(&[jwk])?,
             vec!["pathwarden:agent".into()],
             vec!["node".into()],
         );
@@ -405,12 +454,15 @@ mod tests {
         let claims = serde_json::json!({
             "iss": "https://kubernetes.default.svc",
             "aud": ["pathwarden"],
-            "exp": now_plus(3600),
+            "exp": now_plus(3600)?,
             "sub": "alice",
         });
-        let jwt = sign_es256(&priv_pem, KID, &claims);
-        let err = jt.validate(&jwt, SystemTime::now()).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: k8s_subject_not_allowed");
+        let jwt = sign_es256(&priv_pem, KID, &claims)?;
+        let result = jt.validate(&jwt, SystemTime::now());
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: k8s_subject_not_allowed")
+        );
+        Ok(())
     }
 
     #[test]
@@ -426,8 +478,8 @@ mod tests {
     }
 
     #[test]
-    fn from_jwks_json_parses_valid_and_rejects_malformed() {
-        let (_pem, jwk) = make_ec_key(KID);
+    fn from_jwks_json_parses_valid_and_rejects_malformed() -> TestResult {
+        let (_pem, jwk) = make_ec_key(KID)?;
         let good = serde_json::json!({ "keys": [jwk] }).to_string();
         let jt = K8sJoinToken::from_jwks_json(
             "https://kubernetes.default.svc",
@@ -446,26 +498,28 @@ mod tests {
             vec!["node".into()],
         );
         assert!(matches!(bad, Err(Error::BadParameter(_))));
+        Ok(())
     }
 
     #[test]
-    fn algorithm_for_jwk_pins_by_key_type_and_rejects_symmetric() {
+    fn algorithm_for_jwk_pins_by_key_type_and_rejects_symmetric() -> TestResult {
         let rsa: Jwk = serde_json::from_value(serde_json::json!({
             "kty": "RSA", "n": "abc", "e": "AQAB", "use": "sig", "kid": "r1",
-        }))
-        .unwrap();
-        assert_eq!(algorithm_for_jwk(&rsa).unwrap(), Algorithm::RS256);
+        }))?;
+        assert_eq!(algorithm_for_jwk(&rsa)?, Algorithm::RS256);
 
         let ec: Jwk = serde_json::from_value(serde_json::json!({
             "kty": "EC", "crv": "P-256", "x": "abc", "y": "def", "use": "sig", "kid": "e1",
-        }))
-        .unwrap();
-        assert_eq!(algorithm_for_jwk(&ec).unwrap(), Algorithm::ES256);
+        }))?;
+        assert_eq!(algorithm_for_jwk(&ec)?, Algorithm::ES256);
 
         let oct: Jwk = serde_json::from_value(serde_json::json!({
             "kty": "oct", "k": "c2VjcmV0", "kid": "o1",
-        }))
-        .unwrap();
-        assert!(algorithm_for_jwk(&oct).is_err(), "symmetric keys must be rejected");
+        }))?;
+        assert!(
+            algorithm_for_jwk(&oct).is_err(),
+            "symmetric keys must be rejected"
+        );
+        Ok(())
     }
 }

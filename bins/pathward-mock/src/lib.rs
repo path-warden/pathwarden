@@ -15,6 +15,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod http;
+
+pub use http::{
+    bind_http_control, bind_http_responder, execute_http_initiator, serve_http_responder,
+    serve_initiator_control, serve_responder_control, HttpInitiatorConfig, HttpInitiatorResult,
+    HttpObservation, HttpResultDocument, HttpTargetResponse, InitiatorResultStore, ObservationStore,
+};
+
 use pw_errs::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -103,7 +111,9 @@ pub fn parse_target(spec: &str) -> Result<Target> {
 /// 0 — can read the resolved local addresses before serving).
 pub async fn bind_all(binds: &[String]) -> Result<Vec<TcpListener>> {
     if binds.is_empty() {
-        return Err(Error::bad_parameter("responder requires at least one bind address"));
+        return Err(Error::bad_parameter(
+            "responder requires at least one bind address",
+        ));
     }
     let mut listeners = Vec::with_capacity(binds.len());
     for addr in binds {
@@ -191,7 +201,9 @@ pub async fn run_initiate(
     shutdown: CancellationToken,
 ) -> Result<()> {
     if cfg.targets.is_empty() {
-        return Err(Error::bad_parameter("initiator requires at least one target"));
+        return Err(Error::bad_parameter(
+            "initiator requires at least one target",
+        ));
     }
     if cfg.payload.is_empty() {
         return Err(Error::bad_parameter("initiator payload must not be empty"));
@@ -257,7 +269,9 @@ async fn drive_connection(
             .write_all(&cfg.payload)
             .await
             .map_err(|e| Error::unavailable(format!("write payload: {e}")))?;
-        metrics.bytes_sent.fetch_add(cfg.payload.len() as u64, Ordering::Relaxed);
+        metrics
+            .bytes_sent
+            .fetch_add(cfg.payload.len() as u64, Ordering::Relaxed);
 
         let read = tokio::time::timeout(cfg.read_timeout, stream.read_exact(&mut reply)).await;
         match read {
@@ -305,10 +319,17 @@ pub async fn serve_health(
                     Ok(v) => v,
                     Err(e) => { tracing::warn!("health accept error: {e}"); continue; }
                 };
-                let body = serde_json::to_string(&metrics.snapshot(&role))
-                    .unwrap_or_else(|_| "{}".to_string());
+                let body = match serde_json::to_string(&metrics.snapshot(&role)) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        tracing::error!("health metrics encoding failed: {error}");
+                        continue;
+                    }
+                };
                 tokio::spawn(async move {
-                    let _ = write_health_response(stream, &body).await;
+                    if let Err(error) = write_health_response(stream, &body).await {
+                        tracing::debug!("health response failed: {error}");
+                    }
                 });
             }
         }
@@ -318,7 +339,10 @@ pub async fn serve_health(
 async fn write_health_response(mut stream: TcpStream, body: &str) -> Result<()> {
     // Best-effort drain of the request so the client does not see a reset before our reply.
     let mut scratch = [0u8; 1024];
-    let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut scratch)).await;
+    match tokio::time::timeout(Duration::from_millis(200), stream.read(&mut scratch)).await {
+        Ok(Ok(_)) | Err(_) => {}
+        Ok(Err(error)) => tracing::debug!("health request drain failed: {error}"),
+    }
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -328,7 +352,10 @@ async fn write_health_response(mut stream: TcpStream, body: &str) -> Result<()> 
         .write_all(resp.as_bytes())
         .await
         .map_err(|e| Error::unavailable(format!("health write: {e}")))?;
-    let _ = stream.flush().await;
+    stream
+        .flush()
+        .await
+        .map_err(|error| Error::unavailable(format!("health flush: {error}")))?;
     Ok(())
 }
 
@@ -359,39 +386,51 @@ pub struct TargetSpec {
 pub fn load_file_config(path: &str) -> Result<FileConfig> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| Error::bad_parameter(format!("read config {path}: {e}")))?;
-    serde_yaml::from_str(&raw).map_err(|e| Error::bad_parameter(format!("parse config {path}: {e}")))
+    serde_yaml::from_str(&raw)
+        .map_err(|e| Error::bad_parameter(format!("parse config {path}: {e}")))
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::{required, TestResult};
 
     // `serve_echo`/`run_initiate` block on shutdown (correct for `main`), so tests run them on a task.
-    fn spawn_serve_echo(listeners: Vec<TcpListener>, metrics: Arc<Metrics>, shutdown: CancellationToken) {
-        tokio::spawn(async move {
-            let _ = serve_echo(listeners, metrics, shutdown).await;
-        });
+    fn spawn_serve_echo(
+        listeners: Vec<TcpListener>,
+        metrics: Arc<Metrics>,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        tokio::spawn(async move { serve_echo(listeners, metrics, shutdown).await })
     }
-    fn spawn_run_initiate(cfg: InitiateConfig, metrics: Arc<Metrics>, shutdown: CancellationToken) {
-        tokio::spawn(async move {
-            let _ = run_initiate(cfg, metrics, shutdown).await;
-        });
+    fn spawn_run_initiate(
+        cfg: InitiateConfig,
+        metrics: Arc<Metrics>,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        tokio::spawn(async move { run_initiate(cfg, metrics, shutdown).await })
     }
 
     #[test]
-    fn parse_target_named_and_bare() {
+    fn parse_target_named_and_bare() -> TestResult {
         assert_eq!(
-            parse_target("echo=127.0.0.1:9000").unwrap(),
-            Target { name: "echo".into(), addr: "127.0.0.1:9000".into() }
+            parse_target("echo=127.0.0.1:9000")?,
+            Target {
+                name: "echo".into(),
+                addr: "127.0.0.1:9000".into()
+            }
         );
         // Bare address: name defaults to the address.
         assert_eq!(
-            parse_target("127.0.0.1:9000").unwrap(),
-            Target { name: "127.0.0.1:9000".into(), addr: "127.0.0.1:9000".into() }
+            parse_target("127.0.0.1:9000")?,
+            Target {
+                name: "127.0.0.1:9000".into(),
+                addr: "127.0.0.1:9000".into()
+            }
         );
         // Whitespace is trimmed.
-        assert_eq!(parse_target("  db = host:5432 ").unwrap().name, "db");
+        assert_eq!(parse_target("  db = host:5432 ")?.name, "db");
+        Ok(())
     }
 
     #[test]
@@ -401,24 +440,24 @@ mod tests {
         assert!(parse_target("name=").is_err());
     }
 
-    #[test]
-    fn bind_all_rejects_empty() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        assert!(rt.block_on(bind_all(&[])).is_err());
+    #[tokio::test]
+    async fn bind_all_rejects_empty() -> TestResult {
+        assert!(bind_all(&[]).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn echo_responder_round_trips_and_counts() {
-        let listeners = bind_all(&["127.0.0.1:0".to_string()]).await.unwrap();
-        let addr = listeners[0].local_addr().unwrap();
+    async fn echo_responder_round_trips_and_counts() -> TestResult {
+        let listeners = bind_all(&["127.0.0.1:0".to_string()]).await?;
+        let addr = required(listeners.first(), "echo listener")?.local_addr()?;
         let metrics = Arc::new(Metrics::default());
         let shutdown = CancellationToken::new();
-        spawn_serve_echo(listeners, metrics.clone(), shutdown.clone());
+        let task = spawn_serve_echo(listeners, metrics.clone(), shutdown.clone());
 
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        c.write_all(b"ping-through-mock").await.unwrap();
+        let mut c = TcpStream::connect(addr).await?;
+        c.write_all(b"ping-through-mock").await?;
         let mut buf = [0u8; 17];
-        c.read_exact(&mut buf).await.unwrap();
+        c.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"ping-through-mock");
 
         // Give the counter increment a moment to land.
@@ -426,25 +465,31 @@ mod tests {
         assert_eq!(metrics.conns_accepted.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.bytes_echoed.load(Ordering::Relaxed), 17);
         shutdown.cancel();
+        task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn initiator_drives_traffic_against_responder() {
+    async fn initiator_drives_traffic_against_responder() -> TestResult {
         // Stand up an echo responder, then point an initiator at it.
-        let listeners = bind_all(&["127.0.0.1:0".to_string()]).await.unwrap();
-        let addr = listeners[0].local_addr().unwrap();
+        let listeners = bind_all(&["127.0.0.1:0".to_string()]).await?;
+        let addr = required(listeners.first(), "responder listener")?.local_addr()?;
         let resp_metrics = Arc::new(Metrics::default());
         let shutdown = CancellationToken::new();
-        spawn_serve_echo(listeners, resp_metrics.clone(), shutdown.clone());
+        let responder_task =
+            spawn_serve_echo(listeners, resp_metrics.clone(), shutdown.clone());
 
         let init_metrics = Arc::new(Metrics::default());
         let cfg = InitiateConfig {
-            targets: vec![Target { name: "echo".into(), addr: addr.to_string() }],
+            targets: vec![Target {
+                name: "echo".into(),
+                addr: addr.to_string(),
+            }],
             payload: b"sustained-mock-traffic".to_vec(),
             interval: Duration::from_millis(10),
             read_timeout: Duration::from_secs(2),
         };
-        spawn_run_initiate(cfg, init_metrics.clone(), shutdown.clone());
+        let initiator_task = spawn_run_initiate(cfg, init_metrics.clone(), shutdown.clone());
 
         // Wait for several round trips to complete.
         for _ in 0..50 {
@@ -454,26 +499,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         shutdown.cancel();
-        assert!(init_metrics.round_trips_ok.load(Ordering::Relaxed) >= 3, "expected sustained round trips");
+        assert!(
+            init_metrics.round_trips_ok.load(Ordering::Relaxed) >= 3,
+            "expected sustained round trips"
+        );
         assert_eq!(init_metrics.round_trips_failed.load(Ordering::Relaxed), 0);
         assert!(init_metrics.bytes_sent.load(Ordering::Relaxed) >= 3 * 22);
+        responder_task.await??;
+        initiator_task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn initiator_records_failure_against_dead_target() {
+    async fn initiator_records_failure_against_dead_target() -> TestResult {
         // Bind then drop a listener to get a definitely-closed port.
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead = l.local_addr().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let dead = l.local_addr()?;
         drop(l);
         let metrics = Arc::new(Metrics::default());
         let shutdown = CancellationToken::new();
         let cfg = InitiateConfig {
-            targets: vec![Target { name: "dead".into(), addr: dead.to_string() }],
+            targets: vec![Target {
+                name: "dead".into(),
+                addr: dead.to_string(),
+            }],
             payload: b"x".to_vec(),
             interval: Duration::from_millis(10),
             read_timeout: Duration::from_millis(200),
         };
-        spawn_run_initiate(cfg, metrics.clone(), shutdown.clone());
+        let task = spawn_run_initiate(cfg, metrics.clone(), shutdown.clone());
         for _ in 0..50 {
             if metrics.round_trips_failed.load(Ordering::Relaxed) >= 1 {
                 break;
@@ -483,45 +537,59 @@ mod tests {
         shutdown.cancel();
         assert!(metrics.round_trips_failed.load(Ordering::Relaxed) >= 1);
         assert_eq!(metrics.round_trips_ok.load(Ordering::Relaxed), 0);
+        task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn health_endpoint_serves_metrics_json() {
+    async fn health_endpoint_serves_metrics_json() -> TestResult {
         let metrics = Arc::new(Metrics::default());
         metrics.round_trips_ok.fetch_add(7, Ordering::Relaxed);
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = l.local_addr()?;
         drop(l);
         let shutdown = CancellationToken::new();
-        {
+        let task = {
             let (m, sd) = (metrics.clone(), shutdown.clone());
-            tokio::spawn(async move {
-                let _ = serve_health(addr.to_string(), "initiate".into(), m, sd).await;
-            });
-        }
+            tokio::spawn(async move { serve_health(addr.to_string(), "initiate".into(), m, sd).await })
+        };
         // Retry until serve_health has bound (avoids a fixed-sleep race on slow CI).
         let mut c = None;
+        let mut last_connect_error = None;
         for _ in 0..50 {
-            if let Ok(s) = TcpStream::connect(addr).await {
-                c = Some(s);
-                break;
+            match TcpStream::connect(addr).await {
+                Ok(stream) => {
+                    c = Some(stream);
+                    break;
+                }
+                Err(error) => last_connect_error = Some(error),
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let mut c = c.unwrap();
-        c.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let mut c = c.ok_or_else(|| {
+            std::io::Error::other(format!(
+                "health endpoint connection failed: {}",
+                last_connect_error
+                    .as_ref()
+                    .map_or_else(|| "no attempt recorded".to_string(), ToString::to_string)
+            ))
+        })?;
+        c.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await?;
         let mut raw = Vec::new();
-        c.read_to_end(&mut raw).await.unwrap();
+        c.read_to_end(&mut raw).await?;
         let text = String::from_utf8_lossy(&raw);
         let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
-        let snap: MetricsSnapshot = serde_json::from_str(body).unwrap();
+        let snap: MetricsSnapshot = serde_json::from_str(body)?;
         assert_eq!(snap.role, "initiate");
         assert_eq!(snap.round_trips_ok, 7);
         shutdown.cancel();
+        task.await??;
+        Ok(())
     }
 
     #[test]
-    fn file_config_parses_both_roles() {
+    fn file_config_parses_both_roles() -> TestResult {
         let yaml = r#"
 health_addr: "0.0.0.0:8080"
 binds:
@@ -533,12 +601,17 @@ targets:
 interval_ms: 250
 payload: "hello"
 "#;
-        let path = std::env::temp_dir().join("pw-mock-test-config.yaml");
-        std::fs::write(&path, yaml).unwrap();
-        let cfg = load_file_config(path.to_str().unwrap()).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "pw-mock-test-config-{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, yaml)?;
+        let cfg = load_file_config(required(path.to_str(), "UTF-8 test config path")?)?;
         assert_eq!(cfg.binds.len(), 2);
         assert_eq!(cfg.targets[0].name, "echo");
         assert_eq!(cfg.interval_ms, Some(250));
         assert_eq!(cfg.payload.as_deref(), Some("hello"));
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 }

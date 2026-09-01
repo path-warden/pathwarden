@@ -2,16 +2,19 @@
 
 use crate::dto::*;
 use crate::{bot_instance_key, bot_key, token_hash, AuthState};
-use base64::Engine;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::Engine;
 use http::{HeaderMap, StatusCode};
 use pw_audit::{events, AuditEvent};
 use pw_backend::Item;
 use pw_ca::{CaType, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
 use pw_errs::Error;
-use pw_identity::{cap_ttl, identity_from_trusted_header, CertIdentity, RouteToApp, HEADER_CLIENT_IP};
+use pw_identity::{
+    cap_ttl, identity_from_trusted_header, CertIdentity, RouteToApp, RouteToDatabase,
+    HEADER_CLIENT_IP,
+};
 use pw_inventory::Resource;
 use pw_join::JoinCtx;
 use pw_locks::Lock;
@@ -20,7 +23,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 async fn emit(state: &AuthState, ev: AuditEvent) {
-    let _ = state.audit.emit(ev).await;
+    if let Err(error) = state.audit.emit(ev).await {
+        tracing::warn!(%error, "auth audit event emission failed");
+    }
 }
 
 /// Audit event kind for an access denial: a per-session-MFA denial is recorded distinctly from an
@@ -40,20 +45,34 @@ mod denial_kind_tests {
 
     #[test]
     fn mfa_denial_is_distinct_from_ordinary_denial() {
-        assert_eq!(denial_audit_kind(&Error::mfa_required("x")), events::ACCESS_MFA_REQUIRED);
-        assert_eq!(denial_audit_kind(&Error::access_denied("x")), events::ACCESS_DENIED);
-        assert_eq!(denial_audit_kind(&Error::not_found("x")), events::ACCESS_DENIED);
+        assert_eq!(
+            denial_audit_kind(&Error::mfa_required("x")),
+            events::ACCESS_MFA_REQUIRED
+        );
+        assert_eq!(
+            denial_audit_kind(&Error::access_denied("x")),
+            events::ACCESS_DENIED
+        );
+        assert_eq!(
+            denial_audit_kind(&Error::not_found("x")),
+            events::ACCESS_DENIED
+        );
     }
 }
 
 /// The caller's source IP, read ONLY from the proxy-set trusted header (Requirement 2.2). The proxy
 /// strips any client-supplied copy, so this value cannot be spoofed by the caller.
 fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get(HEADER_CLIENT_IP)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string()
+    match headers.get(HEADER_CLIENT_IP) {
+        Some(value) => match value.to_str() {
+            Ok(ip) => ip.to_string(),
+            Err(error) => {
+                tracing::warn!(%error, "trusted client IP header is not valid text");
+                "unknown".to_string()
+            }
+        },
+        None => "unknown".to_string(),
+    }
 }
 
 /// Enforce certificate source-IP pinning against the trusted, proxy-set client IP (Requirement
@@ -70,12 +89,12 @@ fn enforce_ip_pin(pinned: Option<IpAddr>, observed: &str) -> Result<(), ApiError
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod ip_pin_tests {
     use super::*;
+    use pw_test_support::TestResult;
 
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
+    fn ip(s: &str) -> TestResult<IpAddr> {
+        Ok(s.parse()?)
     }
 
     #[test]
@@ -85,20 +104,23 @@ mod ip_pin_tests {
     }
 
     #[test]
-    fn pin_allows_matching_source() {
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "203.0.113.5").is_ok());
+    fn pin_allows_matching_source() -> TestResult {
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "203.0.113.5").is_ok());
+        Ok(())
     }
 
     #[test]
-    fn pin_denies_mismatched_source() {
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "203.0.113.6").is_err());
+    fn pin_denies_mismatched_source() -> TestResult {
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "203.0.113.6").is_err());
+        Ok(())
     }
 
     #[test]
-    fn pin_fails_closed_on_unknown_source() {
+    fn pin_fails_closed_on_unknown_source() -> TestResult {
         // Trusted client-IP header absent → `client_ip` returns "unknown" → a pinned cert is denied.
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "unknown").is_err());
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")), "").is_err());
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "unknown").is_err());
+        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "").is_err());
+        Ok(())
     }
 }
 
@@ -112,10 +134,7 @@ fn unix_secs(t: SystemTime) -> u64 {
 /// The proxy CA-verifies the client cert at TLS and strips any client-supplied copy, so this is the
 /// only trusted identity source; a request body or bearer token is never consulted (Requirement
 /// 1.1-1.5). Emits `auth.failure` on rejection.
-async fn authed_identity(
-    state: &AuthState,
-    headers: &HeaderMap,
-) -> Result<CertIdentity, ApiError> {
+async fn authed_identity(state: &AuthState, headers: &HeaderMap) -> Result<CertIdentity, ApiError> {
     match identity_from_trusted_header(headers) {
         Ok(id) => {
             if id.is_expired(SystemTime::now()) {
@@ -169,6 +188,9 @@ async fn effective_ttl(
 
 // --- join ------------------------------------------------------------------------------------
 
+// Axum's concrete response is the handler error contract; boxing it would add an allocation to
+// every rejected join solely to reduce the Result enum's stack size.
+#[allow(clippy::result_large_err)]
 pub async fn join(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,
@@ -198,8 +220,9 @@ pub async fn join(
                         .with("reason", "k8s_join_not_configured"),
                 )
                 .await;
-                return Err(ApiError(Error::access_denied("k8s_join_not_configured"))
-                    .into_response());
+                return Err(
+                    ApiError(Error::access_denied("k8s_join_not_configured")).into_response()
+                );
             }
             Some(k8s) => match k8s.validate(&req.token, SystemTime::now()) {
                 Ok(grant) => {
@@ -320,7 +343,8 @@ pub async fn join(
             route_to_cluster: None,
             bot_instance: bot_instance.clone(),
             generation: bot_instance.as_ref().map(|_| 1),
-        mfa_verified: false,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await
     {
@@ -357,11 +381,13 @@ pub async fn ca_certs(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,
 ) -> ApiResult<CaCertsResp> {
-    let t = match headers
-        .get("x-ca-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("tls")
-    {
+    let requested_type = match headers.get("x-ca-type") {
+        Some(value) => value.to_str().map_err(|error| {
+            ApiError(Error::bad_parameter(format!("x-ca-type header: {error}")))
+        })?,
+        None => "tls",
+    };
+    let t = match requested_type {
         "ssh" => CaType::Ssh,
         "jwt" => CaType::Jwt,
         _ => CaType::Tls,
@@ -380,7 +406,9 @@ pub async fn issue_tls(
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
     if req.renew && !id.renewable {
-        return Err(ApiError(Error::access_denied("certificate is not renewable")));
+        return Err(ApiError(Error::access_denied(
+            "certificate is not renewable",
+        )));
     }
     state.locks.check(&id.identity.username).await?;
 
@@ -407,9 +435,14 @@ pub async fn issue_tls(
             pinned_ip: id.pinned_ip,
             route_to_app: None,
             route_to_cluster: None,
-            bot_instance: if id.renewable { id.bot_instance.clone() } else { None },
+            bot_instance: if id.renewable {
+                id.bot_instance.clone()
+            } else {
+                None
+            },
             generation,
-        mfa_verified: false,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await?;
     emit(
@@ -482,6 +515,7 @@ pub async fn issue_tls_mfa(
             bot_instance: None,
             generation: None,
             mfa_verified: true,
+            route_to_database: None,
         })
         .await?;
     emit(
@@ -519,7 +553,9 @@ async fn advance_generation(state: &AuthState, id: &CertIdentity) -> Result<u64,
     // generation: lock the bot and audit the suspected theft, then deny (Req 1.3, 1.5).
     if id.generation != Some(stored.generation) {
         lock_and_audit_theft(state, &bot, &instance, stored.generation, id.generation).await;
-        return Err(Error::access_denied("credential generation mismatch; bot locked"));
+        return Err(Error::access_denied(
+            "credential generation mismatch; bot locked",
+        ));
     }
 
     let next = stored.generation + 1;
@@ -530,7 +566,8 @@ async fn advance_generation(state: &AuthState, id: &CertIdentity) -> Result<u64,
     };
     let replace = Item::new(
         key.clone(),
-        serde_json::to_vec(&updated).map_err(|e| Error::internal(format!("bot instance encode: {e}")))?,
+        serde_json::to_vec(&updated)
+            .map_err(|e| Error::internal(format!("bot instance encode: {e}")))?,
     );
 
     // Atomic CAS on the read revision: two concurrent renewals of the same generation cannot both
@@ -549,7 +586,9 @@ async fn advance_generation(state: &AuthState, id: &CertIdentity) -> Result<u64,
                 .map_err(|e| Error::internal(format!("bot instance decode: {e}")))?;
             if id.generation != Some(cur.generation) {
                 lock_and_audit_theft(state, &bot, &instance, cur.generation, id.generation).await;
-                Err(Error::access_denied("credential generation mismatch; bot locked"))
+                Err(Error::access_denied(
+                    "credential generation mismatch; bot locked",
+                ))
             } else {
                 Err(Error::unavailable("generation update conflict; retry"))
             }
@@ -566,13 +605,16 @@ async fn lock_and_audit_theft(
     expected: u64,
     observed: Option<u64>,
 ) {
-    let _ = state
+    if let Err(error) = state
         .locks
         .create(Lock::new(
             bot,
             "credential theft suspected: bot certificate generation mismatch",
         ))
-        .await;
+        .await
+    {
+        tracing::error!(%error, bot, instance, "failed to persist credential-theft lock");
+    }
     emit(
         state,
         AuditEvent::new(events::CREDENTIAL_THEFT)
@@ -581,7 +623,9 @@ async fn lock_and_audit_theft(
             .with("expected_generation", expected.to_string())
             .with(
                 "observed_generation",
-                observed.map(|g| g.to_string()).unwrap_or_else(|| "none".into()),
+                observed
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "none".into()),
             ),
     )
     .await;
@@ -600,7 +644,13 @@ pub async fn issue_ssh(
     } else {
         req.principals
     };
-    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.ssh_user).await?;
+    let ttl = effective_ttl(
+        &state,
+        &id.identity.roles,
+        req.ttl_secs,
+        state.caps.ssh_user,
+    )
+    .await?;
     let pair = state
         .ca
         .issue_ssh_user(SshUserReq {
@@ -706,10 +756,11 @@ pub async fn kube_kubeconfig(
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
     state.locks.check(&id.identity.username).await?;
-    let server = state
-        .kube_public_addr
-        .clone()
-        .ok_or_else(|| ApiError(Error::unavailable("kube access is not configured on this cluster")))?;
+    let server = state.kube_public_addr.clone().ok_or_else(|| {
+        ApiError(Error::unavailable(
+            "kube access is not configured on this cluster",
+        ))
+    })?;
     let ttl = req_ttl(req.ttl_secs, state.caps.renewal);
     let pair = state
         .ca
@@ -726,7 +777,8 @@ pub async fn kube_kubeconfig(
             route_to_cluster: None,
             bot_instance: None,
             generation: None,
-        mfa_verified: false,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await?;
     let ca_pem = state
@@ -755,7 +807,6 @@ pub async fn kube_kubeconfig(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod kubeconfig_tests {
     use super::*;
 
@@ -850,7 +901,9 @@ pub async fn issue_tls_impersonate(
         .map_err(|e| ApiError(Error::internal(format!("bot record decode: {e}"))))?;
     let permitted: std::collections::HashSet<&String> = record.permitted_roles.iter().collect();
     if !req.roles.iter().all(|r| permitted.contains(r)) {
-        return Err(ApiError(Error::access_denied("requested roles not permitted")));
+        return Err(ApiError(Error::access_denied(
+            "requested roles not permitted",
+        )));
     }
 
     let ttl = req_ttl(0, state.caps.impersonated);
@@ -866,8 +919,11 @@ pub async fn issue_tls_impersonate(
             bot_name: None,
             pinned_ip: None,
             route_to_app: None,
-            route_to_cluster: None, bot_instance: None, generation: None,
-        mfa_verified: false,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await?;
     emit(
@@ -945,8 +1001,11 @@ pub async fn issue_tls_app(
             bot_name: None,
             pinned_ip: None,
             route_to_app: Some(route),
-            route_to_cluster: None, bot_instance: None, generation: None,
-        mfa_verified: false,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await?;
     emit(
@@ -954,6 +1013,110 @@ pub async fn issue_tls_app(
         AuditEvent::new(events::CERT_ISSUED)
             .with("user", &id.identity.username)
             .with("cert_type", "app"),
+    )
+    .await;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+    }))
+}
+
+/// Issue a database-scoped certificate from the current reviewed resource policy.
+///
+/// Resource resolution, lock and RBAC checks happen before the admission record is persisted or a
+/// certificate is minted. The certificate carries no mapped upstream username or credential.
+pub async fn issue_database(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(req): Json<IssueDatabaseReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    state.locks.check(&id.identity.username).await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let stored = store.get(&req.resource).await?;
+    let resource = stored.resource;
+    if !resource.enabled {
+        return Err(ApiError(Error::access_denied(
+            "database resource is disabled",
+        )));
+    }
+    state
+        .checker
+        .check_access(
+            &id.identity,
+            pw_rbac::ResourceKind::Database,
+            pw_rbac::Action::Connect,
+            &pw_rbac::Labels::new(),
+        )
+        .map_err(ApiError)?;
+    let traits: Vec<(&str, &str)> = id
+        .identity
+        .traits
+        .iter()
+        .flat_map(|(name, values)| values.iter().map(|value| (name.as_str(), value.as_str())))
+        .collect();
+    if resource.resolve_upstream_user(&traits).is_none() {
+        return Err(ApiError(Error::access_denied(
+            "database identity mapping does not authorize this user",
+        )));
+    }
+    let session_id = if req.session_id.is_empty() {
+        random_id()
+    } else {
+        req.session_id
+    };
+    let ttl = req_ttl(
+        req.ttl_secs,
+        Duration::from_secs(resource.session_policy.max_ttl_secs),
+    );
+    let protocol = match resource.protocol {
+        pw_database::DatabaseProtocol::PostgreSql => "postgresql",
+        pw_database::DatabaseProtocol::MySql => "mysql",
+    };
+    let admission = serde_json::json!({
+        "user": id.identity.username,
+        "resource": resource.name,
+        "protocol": protocol,
+    });
+    state
+        .backend
+        .create(
+            Item::new(
+                format!("/database_admissions/{session_id}"),
+                serde_json::to_vec(&admission)
+                    .map_err(|e| Error::internal(format!("database admission encode: {e}")))?,
+            )
+            .with_expiry(SystemTime::now() + ttl),
+        )
+        .await?;
+    let pair = state
+        .ca
+        .issue_tls(TlsCertReq {
+            username: id.identity.username.clone(),
+            roles: id.identity.roles.clone(),
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+            route_to_database: Some(RouteToDatabase {
+                resource: resource.name,
+                protocol: protocol.into(),
+                session_id,
+            }),
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: id.identity.mfa_verified,
+        })
+        .await?;
+    emit(
+        &state,
+        AuditEvent::new(events::CERT_ISSUED)
+            .with("user", &id.identity.username)
+            .with("cert_type", "database"),
     )
     .await;
     Ok(Json(CertResp {
@@ -1020,8 +1183,11 @@ pub async fn issue_tls_delegated(
             bot_name: None,
             pinned_ip: None,
             route_to_app: Some(route),
-            route_to_cluster: None, bot_instance: None, generation: None,
-        mfa_verified: false,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await?;
     emit(
@@ -1104,7 +1270,7 @@ pub async fn create_web_session(
         Duration::from_secs(req.ttl_secs)
     };
     // Merge roles granted by SCIM group membership (Requirement 19.3).
-    let roles = merge_group_roles(&state, &req.username, req.roles).await;
+    let roles = merge_group_roles(&state, &req.username, req.roles).await?;
     let (token, session) = state
         .web_sessions
         .issue(&req.username, roles, req.traits, ttl, &req.connector_id)
@@ -1177,7 +1343,7 @@ pub async fn get_login_token(
         .map_err(|e| ApiError(Error::internal(format!("login token decode: {e}"))))?;
     // Consume-on-read once fulfilled: delete to minimize private-key exposure.
     if token.status == "fulfilled" {
-        let _ = state.backend.delete(&login_token_key(&id)).await;
+        state.backend.delete(&login_token_key(&id)).await?;
     }
     Ok(Json(token))
 }
@@ -1188,7 +1354,7 @@ pub async fn fulfill_login_token(
     Json(req): Json<FulfillReq>,
 ) -> Result<StatusCode, ApiError> {
     // Must still exist (not expired).
-    let _ = state.backend.get(&login_token_key(&id)).await?;
+    let _existing = state.backend.get(&login_token_key(&id)).await?;
     let token = LoginToken {
         id: id.clone(),
         status: "fulfilled".to_string(),
@@ -1220,7 +1386,7 @@ pub async fn upgrade_set_version(
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
     pw_adminops::upgrades::set_target_version(&state.backend, &req.kind, &req.version).await?;
-    let _ = state
+    if let Err(error) = state
         .audit
         .emit(
             pw_audit::AuditEvent::new("upgrade.version_set")
@@ -1228,7 +1394,10 @@ pub async fn upgrade_set_version(
                 .with("kind", &req.kind)
                 .with("version", &req.version),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(%error, "upgrade version audit emission failed");
+    }
     Ok(StatusCode::OK)
 }
 
@@ -1260,7 +1429,7 @@ pub async fn upgrade_register_artifact(
         &bytes,
     )
     .await?;
-    let _ = state
+    if let Err(error) = state
         .audit
         .emit(
             pw_audit::AuditEvent::new("upgrade.artifact_registered")
@@ -1268,7 +1437,10 @@ pub async fn upgrade_register_artifact(
                 .with("kind", &req.kind)
                 .with("version", &req.version),
         )
-        .await;
+        .await
+    {
+        tracing::warn!(%error, "upgrade artifact audit emission failed");
+    }
     Ok(Json(meta))
 }
 
@@ -1328,11 +1500,16 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn require_scim(state: &AuthState, headers: &HeaderMap) -> Result<(), ApiError> {
     let configured = state.scim_token.as_deref().filter(|t| !t.is_empty());
-    let presented = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim);
+    let presented = match headers.get(http::header::AUTHORIZATION) {
+        Some(value) => match value.to_str() {
+            Ok(text) => text.strip_prefix("Bearer ").map(str::trim),
+            Err(error) => {
+                tracing::warn!(%error, "SCIM authorization header is not valid text");
+                None
+            }
+        },
+        None => None,
+    };
     let ok = match (configured, presented) {
         (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
         _ => false,
@@ -1376,7 +1553,13 @@ pub async fn delete_lock(
     Path(target): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
-    pw_adminops::locks::delete(&state.locks, &state.audit, &admin.identity.username, &target).await?;
+    pw_adminops::locks::delete(
+        &state.locks,
+        &state.audit,
+        &admin.identity.username,
+        &target,
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -1458,6 +1641,96 @@ pub async fn list_relay_defs(
     Ok(Json(
         pw_adminops::relays::list_relay_defs(&state.backend).await?,
     ))
+}
+
+/// `POST /auth/v1/databases` — create a validated database resource. Admin only.
+pub async fn create_database_resource(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Json(resource): Json<pw_database::DatabaseResource>,
+) -> ApiResult<DatabaseResourceResp> {
+    let admin = require_admin(&state, &headers).await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let created = pw_adminops::database_resources::create(
+        &store,
+        &state.audit,
+        &admin.identity.username,
+        resource,
+    )
+    .await?;
+    Ok(Json(created.into()))
+}
+
+/// `GET /auth/v1/databases` — list configured database resources. Admin only.
+pub async fn list_database_resources(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<DatabaseResourceResp>> {
+    require_admin(&state, &headers).await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let resources = pw_adminops::database_resources::list(&store).await?;
+    Ok(Json(resources.into_iter().map(Into::into).collect()))
+}
+
+/// `PUT /auth/v1/databases/:name` — replace a resource if the caller's revision is current.
+pub async fn update_database_resource(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(request): Json<DatabaseResourceUpdateReq>,
+) -> ApiResult<DatabaseResourceResp> {
+    let admin = require_admin(&state, &headers).await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let updated = pw_adminops::database_resources::update(
+        &store,
+        &state.audit,
+        &admin.identity.username,
+        &name,
+        &request.revision,
+        request.resource,
+    )
+    .await?;
+    Ok(Json(updated.into()))
+}
+
+/// `POST /auth/v1/databases/:name/disable` — disable a resource at the reviewed revision.
+pub async fn disable_database_resource(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(request): Json<DatabaseResourceDeleteReq>,
+) -> ApiResult<DatabaseResourceResp> {
+    let admin = require_admin(&state, &headers).await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let disabled = pw_adminops::database_resources::disable(
+        &store,
+        &state.audit,
+        &admin.identity.username,
+        &name,
+        &request.revision,
+    )
+    .await?;
+    Ok(Json(disabled.into()))
+}
+
+/// `DELETE /auth/v1/databases/:name` — tombstone a reviewed resource. Admin only.
+pub async fn delete_database_resource(
+    State(state): State<Arc<AuthState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(request): Json<DatabaseResourceDeleteReq>,
+) -> Result<StatusCode, ApiError> {
+    let admin = require_admin(&state, &headers).await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    pw_adminops::database_resources::delete(
+        &store,
+        &state.audit,
+        &admin.identity.username,
+        &name,
+        &request.revision,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn rotate_ca(
@@ -1568,6 +1841,9 @@ pub async fn federation_mint_token(
 /// `x-federation-token` header (kept out of the request body), validated single-use, then the root
 /// records the remote cluster and returns its public CAs (Requirement 2.3–2.5). Fail-closed and
 /// generic on token errors (Requirement 1.5).
+// Axum's concrete response is the handler error contract; boxing it would add an allocation to
+// every rejected join solely to reduce the Result enum's stack size.
+#[allow(clippy::result_large_err)]
 pub async fn federation_join(
     State(state): State<Arc<AuthState>>,
     headers: HeaderMap,
@@ -1578,10 +1854,10 @@ pub async fn federation_join(
         return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
     }
     if !state.persistent_ca {
-        return Err(
-            ApiError(Error::bad_parameter("trusted clusters require a persistent CA"))
-                .into_response(),
-        );
+        return Err(ApiError(Error::bad_parameter(
+            "trusted clusters require a persistent CA",
+        ))
+        .into_response());
     }
     // Validate the leaf's claimed name and CA bundle *before* consuming the single-use token, so an
     // ill-formed request cannot burn a valid token without establishing trust (Requirement 2.6).
@@ -1593,10 +1869,17 @@ pub async fn federation_join(
     {
         return Err(ApiError(Error::bad_parameter("invalid leaf host CA bundle")).into_response());
     }
-    let token = headers
-        .get("x-federation-token")
-        .and_then(|v| v.to_str().ok())
-        .filter(|t| !t.is_empty());
+    let token = match headers.get("x-federation-token") {
+        Some(value) => match value.to_str() {
+            Ok(token) if !token.is_empty() => Some(token),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "federation token header is not valid text");
+                None
+            }
+        },
+        None => None,
+    };
     let token = match token {
         Some(t) => t,
         None => {
@@ -1698,7 +1981,8 @@ pub async fn issue_tls_cluster(
             route_to_cluster: Some(req.cluster.clone()),
             bot_instance: None,
             generation: None,
-        mfa_verified: false,
+            mfa_verified: false,
+            route_to_database: None,
         })
         .await?;
     emit(
@@ -1732,8 +2016,8 @@ pub async fn federation_create_trusted(
     }
 
     // 1. TOFU-fetch the root's CA bundle so subsequent traffic is verified (Requirement 2.2).
-    let bootstrap = pw_authclient::Client::new(&req.root_proxy_addr, None, None)
-        .map_err(ApiError)?;
+    let bootstrap =
+        pw_authclient::Client::new(&req.root_proxy_addr, None, None).map_err(ApiError)?;
     let resp = bootstrap
         .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
         .await
@@ -1741,13 +2025,16 @@ pub async fn federation_create_trusted(
     let root_ca: CaCertsResp = serde_json::from_slice(&resp.into_result().map_err(ApiError)?)
         .map_err(|e| ApiError(Error::internal(format!("root ca decode: {e}"))))?;
     if root_ca.certs.is_empty() {
-        return Err(ApiError(Error::unavailable("root returned no CA certificates")));
+        return Err(ApiError(Error::unavailable(
+            "root returned no CA certificates",
+        )));
     }
     let root_ca_pem = root_ca.certs.join("\n");
 
     // 2. Post the leaf's host CA + token to the root, verifying the root against its fetched CA.
-    let client = pw_authclient::Client::new(&req.root_proxy_addr, None, Some(root_ca_pem.as_bytes()))
-        .map_err(ApiError)?;
+    let client =
+        pw_authclient::Client::new(&req.root_proxy_addr, None, Some(root_ca_pem.as_bytes()))
+            .map_err(ApiError)?;
     let leaf_host_ca_pems = state.ca.ca_certs(CaType::Tls).await.map_err(ApiError)?;
     let join_req = pw_federation::JoinRequest {
         leaf_name: state.cluster.clone(),
@@ -1842,8 +2129,13 @@ pub async fn delete_trusted_cluster(
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
-    pw_adminops::federation::delete_trusted(&state.trust, &state.audit, &admin.identity.username, &name)
-        .await?;
+    pw_adminops::federation::delete_trusted(
+        &state.trust,
+        &state.audit,
+        &admin.identity.username,
+        &name,
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -1854,8 +2146,13 @@ pub async fn delete_remote_cluster(
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
-    pw_adminops::federation::delete_remote(&state.trust, &state.audit, &admin.identity.username, &name)
-        .await?;
+    pw_adminops::federation::delete_remote(
+        &state.trust,
+        &state.audit,
+        &admin.identity.username,
+        &name,
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -1943,37 +2240,41 @@ fn scim_user_key(name: &str) -> String {
 }
 
 /// Merge roles a user gains from group membership into `base_roles` (Requirement 19.3).
-async fn merge_group_roles(state: &AuthState, username: &str, base_roles: Vec<String>) -> Vec<String> {
-    let items = match state
+async fn merge_group_roles(
+    state: &AuthState,
+    username: &str,
+    base_roles: Vec<String>,
+) -> Result<Vec<String>, ApiError> {
+    let items = state
         .backend
         .get_range("/usergroups/default/", "/usergroups/default0", 0)
         .await
-    {
-        Ok(items) => items,
-        Err(_) => return base_roles,
-    };
+        .map_err(ApiError)?;
     let groups: Vec<pw_scim::UserGroup> = items
         .iter()
-        .filter_map(|i| serde_json::from_slice(&i.value).ok())
-        .collect();
+        .map(|item| {
+            serde_json::from_slice(&item.value)
+                .map_err(|error| ApiError(Error::internal(format!("usergroup decode: {error}"))))
+        })
+        .collect::<Result<_, _>>()?;
     // Static config bindings, overlaid with any runtime bindings the admin console has persisted at
     // `/group_bindings/<group>`, so console edits take effect live (specs/admin-console-completion R10).
     let mut bindings = state.group_role_bindings.clone();
-    if let Ok(binding_items) = state
+    let binding_items = state
         .backend
         .get_range("/group_bindings/", "/group_bindings0", 0)
         .await
-    {
-        for item in binding_items {
-            if let Some(group) = item.key.strip_prefix("/group_bindings/") {
-                if let Ok(roles) = serde_json::from_slice::<Vec<String>>(&item.value) {
-                    bindings.insert(group.to_string(), roles);
-                }
-            }
+        .map_err(ApiError)?;
+    for item in binding_items {
+        if let Some(group) = item.key.strip_prefix("/group_bindings/") {
+            let roles = serde_json::from_slice::<Vec<String>>(&item.value).map_err(|error| {
+                ApiError(Error::internal(format!("group binding decode: {error}")))
+            })?;
+            bindings.insert(group.to_string(), roles);
         }
     }
     let group_roles = pw_scim::resolve_group_roles(&groups, username, &bindings);
-    pw_scim::merge_roles(&base_roles, &group_roles)
+    Ok(pw_scim::merge_roles(&base_roles, &group_roles))
 }
 
 pub async fn scim_create_user(
@@ -2002,9 +2303,9 @@ pub async fn scim_list_users(
         .await?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if let Ok(u) = serde_json::from_slice::<pw_scim::ScimUser>(&item.value) {
-            out.push(u);
-        }
+        let user = serde_json::from_slice::<pw_scim::ScimUser>(&item.value)
+            .map_err(|error| ApiError(Error::internal(format!("scim user decode: {error}"))))?;
+        out.push(user);
     }
     Ok(Json(out))
 }
@@ -2052,9 +2353,9 @@ pub async fn scim_list_groups(
         .await?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if let Ok(g) = serde_json::from_slice::<pw_scim::UserGroup>(&item.value) {
-            out.push(g);
-        }
+        let group = serde_json::from_slice::<pw_scim::UserGroup>(&item.value)
+            .map_err(|error| ApiError(Error::internal(format!("usergroup decode: {error}"))))?;
+        out.push(group);
     }
     Ok(Json(out))
 }

@@ -17,4 +17,5 @@ serde_json = { workspace = true }
 ciborium = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }

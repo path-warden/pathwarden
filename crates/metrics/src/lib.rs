@@ -132,34 +132,84 @@ impl MetricsSnapshot {
     pub fn to_prometheus(&self) -> String {
         let mut out = String::new();
         let gauge = |out: &mut String, name: &str, help: &str, val: u64| {
-            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}\n"));
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {val}\n"
+            ));
         };
         let counter = |out: &mut String, name: &str, help: &str, val: u64| {
-            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {val}\n"));
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {val}\n"
+            ));
         };
-        gauge(&mut out, "pathwarden_relays_connected", "Connected relays", self.relays_connected as u64);
-        gauge(&mut out, "pathwarden_hosts_connected", "Connected host agents", self.hosts_connected as u64);
-        gauge(&mut out, "pathwarden_host_capacity_in_use", "Reserved host slots", self.host_capacity_in_use as u64);
-        gauge(&mut out, "pathwarden_host_capacity_total", "Total bounded host slots", self.host_capacity_total as u64);
-        gauge(&mut out, "pathwarden_connectors_configured", "Configured SSO connectors", self.connectors_configured as u64);
+        gauge(
+            &mut out,
+            "pathwarden_relays_connected",
+            "Connected relays",
+            self.relays_connected as u64,
+        );
+        gauge(
+            &mut out,
+            "pathwarden_hosts_connected",
+            "Connected host agents",
+            self.hosts_connected as u64,
+        );
+        gauge(
+            &mut out,
+            "pathwarden_host_capacity_in_use",
+            "Reserved host slots",
+            self.host_capacity_in_use as u64,
+        );
+        gauge(
+            &mut out,
+            "pathwarden_host_capacity_total",
+            "Total bounded host slots",
+            self.host_capacity_total as u64,
+        );
+        gauge(
+            &mut out,
+            "pathwarden_connectors_configured",
+            "Configured SSO connectors",
+            self.connectors_configured as u64,
+        );
         // Per-status Pathway gauges with a label.
         out.push_str("# HELP pathwarden_pathways Live Pathways by status\n# TYPE pathwarden_pathways gauge\n");
         for (status, count) in &self.pathways_by_status {
-            out.push_str(&format!("pathwarden_pathways{{status=\"{status}\"}} {count}\n"));
+            out.push_str(&format!(
+                "pathwarden_pathways{{status=\"{status}\"}} {count}\n"
+            ));
         }
         // Per-backend Pathway gauges.
         out.push_str("# HELP pathwarden_pathways_backend Live Pathways by backend\n# TYPE pathwarden_pathways_backend gauge\n");
         for (backend, count) in &self.pathways_by_backend {
-            out.push_str(&format!("pathwarden_pathways_backend{{backend=\"{backend}\"}} {count}\n"));
+            out.push_str(&format!(
+                "pathwarden_pathways_backend{{backend=\"{backend}\"}} {count}\n"
+            ));
         }
         // Per-kind relay gauges.
-        out.push_str("# HELP pathwarden_relays Connected relays by kind\n# TYPE pathwarden_relays gauge\n");
+        out.push_str(
+            "# HELP pathwarden_relays Connected relays by kind\n# TYPE pathwarden_relays gauge\n",
+        );
         for (kind, count) in &self.relays_by_kind {
             out.push_str(&format!("pathwarden_relays{{kind=\"{kind}\"}} {count}\n"));
         }
-        counter(&mut out, "pathwarden_auth_certs_issued", "Certificates issued", self.auth_certs_issued);
-        counter(&mut out, "pathwarden_auth_failures", "Authentication failures", self.auth_failures);
-        counter(&mut out, "pathwarden_pathways_created", "Pathways created", self.pathways_created);
+        counter(
+            &mut out,
+            "pathwarden_auth_certs_issued",
+            "Certificates issued",
+            self.auth_certs_issued,
+        );
+        counter(
+            &mut out,
+            "pathwarden_auth_failures",
+            "Authentication failures",
+            self.auth_failures,
+        );
+        counter(
+            &mut out,
+            "pathwarden_pathways_created",
+            "Pathways created",
+            self.pathways_created,
+        );
         out
     }
 }
@@ -173,7 +223,6 @@ pub trait MetricsSource: Send + Sync {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -202,15 +251,25 @@ mod tests {
         let m = Metrics::new();
         m.incr_cert_issued();
         let hosts = [
-            HostUtil { in_use: 1, capacity: 4 },
-            HostUtil { in_use: 2, capacity: 0 }, // unbounded contributes 0 to total
+            HostUtil {
+                in_use: 1,
+                capacity: 4,
+            },
+            HostUtil {
+                in_use: 2,
+                capacity: 0,
+            }, // unbounded contributes 0 to total
         ];
         let relays = vec![
             "cluster_node".to_string(),
             "cluster_node".to_string(),
             "pathway".to_string(),
         ];
-        let pathways = vec![pw("ready", "mock"), pw("ready", "firecracker"), pw("pending", "mock")];
+        let pathways = vec![
+            pw("ready", "mock"),
+            pw("ready", "firecracker"),
+            pw("pending", "mock"),
+        ];
         let snap = MetricsSnapshot::assemble(&m, &relays, &hosts, &pathways, 2);
 
         assert_eq!(snap.relays_connected, 3);
@@ -238,7 +297,10 @@ mod tests {
 
     #[test]
     fn prometheus_text_includes_metrics() {
-        let hosts = [HostUtil { in_use: 1, capacity: 4 }];
+        let hosts = [HostUtil {
+            in_use: 1,
+            capacity: 4,
+        }];
         let relays = vec!["cluster_node".to_string(); 5];
         let pathways = vec![pw("ready", "mock")];
         let snap = MetricsSnapshot::assemble(&Metrics::new(), &relays, &hosts, &pathways, 1);

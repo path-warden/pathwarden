@@ -33,7 +33,11 @@ pub struct EgressInterceptor {
 }
 
 impl EgressInterceptor {
-    pub fn new(policy: EgressPolicy, internal_apps: BTreeSet<String>, dialer: Arc<dyn Dialer>) -> Self {
+    pub fn new(
+        policy: EgressPolicy,
+        internal_apps: BTreeSet<String>,
+        dialer: Arc<dyn Dialer>,
+    ) -> Self {
         EgressInterceptor {
             policy,
             internal_apps,
@@ -107,46 +111,38 @@ impl PacketSource for MockPacketSource {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use pw_errs::{Error, Result};
+    use pw_test_support::TestResult;
+    use tokio::io::DuplexStream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
 
-    async fn echo_server() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    loop {
-                        match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if sock.write_all(&buf[..n]).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
+    fn echo_server() -> (DuplexStream, tokio::task::JoinHandle<TestResult>) {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let n = server.read(&mut buf).await?;
+            if n > 0 {
+                server.write_all(&buf[..n]).await?;
             }
+            Ok(())
         });
-        addr
+        (client, task)
     }
 
     struct StubDialer {
-        addr: std::net::SocketAddr,
+        upstream: tokio::sync::Mutex<Option<DuplexStream>>,
     }
     #[async_trait]
     impl Dialer for StubDialer {
         async fn dial_internal_app(&self, _name: &str) -> Result<Box<dyn Upstream>> {
-            let s = TcpStream::connect(self.addr)
+            self.upstream
+                .lock()
                 .await
-                .map_err(|e| Error::unavailable(format!("dial: {e}")))?;
-            Ok(Box::new(s))
+                .take()
+                .map(|stream| Box::new(stream) as Box<dyn Upstream>)
+                .ok_or_else(|| Error::unavailable("stub upstream already consumed"))
         }
         async fn dial_external(&self, _host: &str) -> Result<Box<dyn Upstream>> {
             self.dial_internal_app("").await
@@ -158,33 +154,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_app_flow_is_forwarded() {
-        let addr = echo_server().await;
+    async fn internal_app_flow_is_forwarded() -> TestResult {
+        let (upstream, server_task) = echo_server();
         let interceptor = EgressInterceptor::new(
             EgressPolicy::restricted(vec![]),
             apps(&["grafana"]),
-            Arc::new(StubDialer { addr }),
+            Arc::new(StubDialer {
+                upstream: tokio::sync::Mutex::new(Some(upstream)),
+            }),
         );
         let (mut client, server) = tokio::io::duplex(4096);
         let flow = Flow {
             dest: "grafana".into(),
             guest: Box::new(server),
         };
-        tokio::spawn(async move { interceptor.handle(flow).await });
+        let interceptor_task = tokio::spawn(async move { interceptor.handle(flow).await });
 
-        client.write_all(b"abc").await.unwrap();
+        client.write_all(b"abc").await?;
         let mut buf = [0u8; 3];
-        client.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"abc", "internal app flow must round-trip through the app tunnel");
+        client.read_exact(&mut buf).await?;
+        assert_eq!(
+            &buf, b"abc",
+            "internal app flow must round-trip through the app tunnel"
+        );
+        drop(client);
+        interceptor_task.await?;
+        server_task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn off_list_flow_is_dropped() {
-        let addr = echo_server().await;
+    async fn off_list_flow_is_dropped() -> TestResult {
         let interceptor = EgressInterceptor::new(
             EgressPolicy::restricted(vec!["allowed.com".into()]),
             apps(&[]),
-            Arc::new(StubDialer { addr }),
+            Arc::new(StubDialer {
+                upstream: tokio::sync::Mutex::new(None),
+            }),
         );
         let (mut client, server) = tokio::io::duplex(4096);
         let flow = Flow {
@@ -194,30 +200,39 @@ mod tests {
         interceptor.handle(flow).await; // returns immediately; guest dropped
 
         // The guest side sees EOF (no echo) because the flow was dropped fail-closed.
-        client.write_all(b"abc").await.ok();
+        match client.write_all(b"abc").await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(error) => return Err(error.into()),
+        }
         let mut buf = [0u8; 8];
-        let n = client.read(&mut buf).await.unwrap_or(0);
+        let n = client.read(&mut buf).await?;
         assert_eq!(n, 0, "dropped flow must not forward any bytes");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_drains_a_mock_source() {
-        let addr = echo_server().await;
+    async fn run_drains_a_mock_source() -> TestResult {
+        let (upstream, server_task) = echo_server();
         let interceptor = EgressInterceptor::new(
             EgressPolicy::unrestricted(),
             apps(&[]),
-            Arc::new(StubDialer { addr }),
+            Arc::new(StubDialer {
+                upstream: tokio::sync::Mutex::new(Some(upstream)),
+            }),
         );
         let mut source = MockPacketSource::new();
         let (mut client, server) = tokio::io::duplex(4096);
         source.push("anywhere.test", Box::new(server));
 
         let h = tokio::spawn(async move { interceptor.run(source).await });
-        client.write_all(b"x").await.unwrap();
+        client.write_all(b"x").await?;
         let mut buf = [0u8; 1];
-        client.read_exact(&mut buf).await.unwrap();
+        client.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"x");
         drop(client);
-        let _ = h.await;
+        h.await?;
+        server_task.await??;
+        Ok(())
     }
 }

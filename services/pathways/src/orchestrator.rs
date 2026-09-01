@@ -178,18 +178,21 @@ impl Orchestrator {
         if is_admin(caller) {
             return Ok(());
         }
-        self.rbac
-            .check_access(&rbac_identity(caller), ResourceKind::Pathway, action, &p.rbac_labels())
+        self.rbac.check_access(
+            &rbac_identity(caller),
+            ResourceKind::Pathway,
+            action,
+            &p.rbac_labels(),
+        )
     }
 
     /// Create a Pathway, returning only once it is `Ready` (or after a fail-closed error).
     pub async fn create(&self, owner: &CertIdentity, req: CreateReq) -> Result<Pathway> {
         let mut spec = req.spec;
         if spec.backend.is_empty() {
-            spec.backend = self
-                .default_backend
-                .clone()
-                .ok_or_else(|| Error::bad_parameter("no backend specified and no default configured"))?;
+            spec.backend = self.default_backend.clone().ok_or_else(|| {
+                Error::bad_parameter("no backend specified and no default configured")
+            })?;
         }
         let owner_name = owner.identity.username.clone();
 
@@ -202,15 +205,27 @@ impl Orchestrator {
             Action::Create,
             &create_labels,
         ) {
-            self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "rbac")
-                .await;
+            self.emit(
+                events::PATHWAY_DENIED,
+                "",
+                &owner_name,
+                &spec.backend,
+                "rbac",
+            )
+            .await;
             return Err(e);
         }
 
         // 2. A locked owner cannot create.
         if let Err(e) = self.locks.check(&owner_name).await {
-            self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "locked")
-                .await;
+            self.emit(
+                events::PATHWAY_DENIED,
+                "",
+                &owner_name,
+                &spec.backend,
+                "locked",
+            )
+            .await;
             return Err(e);
         }
 
@@ -218,23 +233,41 @@ impl Orchestrator {
         let policy = self.live_policy()?;
         let limits = policy.effective(&owner.identity.roles);
         if let Err(e) = limits.check_spec(&spec) {
-            self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "policy")
-                .await;
+            self.emit(
+                events::PATHWAY_DENIED,
+                "",
+                &owner_name,
+                &spec.backend,
+                "policy",
+            )
+            .await;
             return Err(e);
         }
 
         // 4. Quota (per-owner and cluster-wide).
         if let Some(max) = limits.max_per_owner {
             if self.store.count_owner_live(&owner_name).await? >= max as usize {
-                self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "owner_quota")
-                    .await;
+                self.emit(
+                    events::PATHWAY_DENIED,
+                    "",
+                    &owner_name,
+                    &spec.backend,
+                    "owner_quota",
+                )
+                .await;
                 return Err(Error::access_denied("per-owner Pathway quota reached"));
             }
         }
         if let Some(max) = policy.max_total() {
             if self.store.count_live().await? >= max as usize {
-                self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "cluster_quota")
-                    .await;
+                self.emit(
+                    events::PATHWAY_DENIED,
+                    "",
+                    &owner_name,
+                    &spec.backend,
+                    "cluster_quota",
+                )
+                .await;
                 return Err(Error::unavailable("cluster Pathway quota reached"));
             }
         }
@@ -243,14 +276,26 @@ impl Orchestrator {
         let be = match self.backends.get(&spec.backend) {
             Ok(b) => b,
             Err(e) => {
-                self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "unknown_backend")
-                    .await;
+                self.emit(
+                    events::PATHWAY_DENIED,
+                    "",
+                    &owner_name,
+                    &spec.backend,
+                    "unknown_backend",
+                )
+                .await;
                 return Err(e);
             }
         };
         if let Err(e) = spec.validate_against(&be.capabilities()) {
-            self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "capability")
-                .await;
+            self.emit(
+                events::PATHWAY_DENIED,
+                "",
+                &owner_name,
+                &spec.backend,
+                "capability",
+            )
+            .await;
             return Err(e);
         }
 
@@ -258,8 +303,14 @@ impl Orchestrator {
         let owned: HashSet<&String> = owner.identity.roles.iter().collect();
         for r in &req.roles {
             if !owned.contains(r) || !limits.delegatable.contains(r) {
-                self.emit(events::PATHWAY_DENIED, "", &owner_name, &spec.backend, "delegation")
-                    .await;
+                self.emit(
+                    events::PATHWAY_DENIED,
+                    "",
+                    &owner_name,
+                    &spec.backend,
+                    "delegation",
+                )
+                .await;
                 return Err(Error::access_denied(format!(
                     "role '{r}' is not delegatable by this owner"
                 )));
@@ -298,11 +349,18 @@ impl Orchestrator {
             expires_at: now + ttl,
         };
         self.store.put(&record).await?;
-        self.emit(events::PATHWAY_CREATED, &id, &owner_name, &record.backend, "pending")
-            .await;
+        self.emit(
+            events::PATHWAY_CREATED,
+            &id,
+            &owner_name,
+            &record.backend,
+            "pending",
+        )
+        .await;
 
         // 9. Provision.
-        self.set_status(&mut record, ComputeStatus::Provisioning).await?;
+        self.set_status(&mut record, ComputeStatus::Provisioning)
+            .await?;
         let handle = match be.provision(&spec).await {
             Ok(h) => h,
             Err(e) => {
@@ -327,8 +385,14 @@ impl Orchestrator {
             tunnel_key: record.tunnel_key(),
         });
         self.set_status(&mut record, ComputeStatus::Ready).await?;
-        self.emit(events::PATHWAY_READY, &id, &owner_name, &record.backend, "ready")
-            .await;
+        self.emit(
+            events::PATHWAY_READY,
+            &id,
+            &owner_name,
+            &record.backend,
+            "ready",
+        )
+        .await;
         Ok(record)
     }
 
@@ -391,14 +455,26 @@ impl Orchestrator {
         if let Some(handle) = p.handle.clone() {
             if let Err(e) = be.destroy(&handle).await {
                 let _ = self.set_status(&mut p, ComputeStatus::Failed).await;
-                self.emit(events::PATHWAY_FAILED, &p.id, &p.owner, &p.backend, "teardown")
-                    .await;
+                self.emit(
+                    events::PATHWAY_FAILED,
+                    &p.id,
+                    &p.owner,
+                    &p.backend,
+                    "teardown",
+                )
+                .await;
                 return Err(e);
             }
         }
         self.delete_record(id).await?;
-        self.emit(events::PATHWAY_TERMINATED, id, &p.owner, &p.backend, "deleted")
-            .await;
+        self.emit(
+            events::PATHWAY_TERMINATED,
+            id,
+            &p.owner,
+            &p.backend,
+            "deleted",
+        )
+        .await;
         Ok(())
     }
 
@@ -437,14 +513,26 @@ impl Orchestrator {
         if let Some(handle) = p.handle.clone() {
             if let Err(e) = be.destroy(&handle).await {
                 let _ = self.set_status(p, ComputeStatus::Failed).await;
-                self.emit(events::PATHWAY_FAILED, &p.id, &p.owner, &p.backend, "teardown")
-                    .await;
+                self.emit(
+                    events::PATHWAY_FAILED,
+                    &p.id,
+                    &p.owner,
+                    &p.backend,
+                    "teardown",
+                )
+                .await;
                 return Err(e);
             }
         }
         self.delete_record(&p.id).await?;
-        self.emit(events::PATHWAY_TERMINATED, &p.id, &p.owner, &p.backend, reason)
-            .await;
+        self.emit(
+            events::PATHWAY_TERMINATED,
+            &p.id,
+            &p.owner,
+            &p.backend,
+            reason,
+        )
+        .await;
         Ok(())
     }
 

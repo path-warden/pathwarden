@@ -66,7 +66,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "use": "sig", "alg": "ES256", "kid": KID,
     });
     let jwks = serde_json::json!({ "keys": [jwk] });
-    std::fs::write(format!("{out_dir}/jwks.json"), serde_json::to_vec_pretty(&jwks)?)?;
+    std::fs::write(
+        format!("{out_dir}/jwks.json"),
+        serde_json::to_vec_pretty(&jwks)?,
+    )?;
 
     // The private key as PKCS#8 PEM, which jsonwebtoken's ES256 encoder accepts.
     let private_pem = format!(

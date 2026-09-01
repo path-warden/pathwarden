@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_proxy;
+pub mod database;
 pub mod web;
 
 use arc_swap::ArcSwap;
@@ -107,11 +108,13 @@ fn build_open_cfg(
     server_key: &PrivateKeyDer<'static>,
     ca_ders: &[CertificateDer<'static>],
 ) -> Result<ServerConfig> {
-    let open_verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots_from_ders(ca_ders)?), provider.clone())
-            .allow_unauthenticated()
-            .build()
-            .map_err(|e| Error::internal(format!("open verifier: {e}")))?;
+    let open_verifier = WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots_from_ders(ca_ders)?),
+        provider.clone(),
+    )
+    .allow_unauthenticated()
+    .build()
+    .map_err(|e| Error::internal(format!("open verifier: {e}")))?;
     let mut cfg = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::internal(format!("tls versions: {e}")))?
@@ -217,7 +220,12 @@ impl Ingress {
                 "proxy: active cluster CA set is empty; refusing to serve unverified",
             ));
         }
-        let open = build_open_cfg(&self.provider, &self.server_chain, &self.server_key, &cluster_ca_ders)?;
+        let open = build_open_cfg(
+            &self.provider,
+            &self.server_chain,
+            &self.server_key,
+            &cluster_ca_ders,
+        )?;
         let mut all = cluster_ca_ders.clone();
         all.extend(self.extra_ca_ders.load().as_ref().clone());
         let tunnel = build_tunnel_cfg(&self.provider, &self.server_chain, &self.server_key, &all)?;
@@ -237,7 +245,13 @@ impl Ingress {
     pub async fn accept(&self, tcp: TcpStream) -> Result<Accepted> {
         // Capture the real peer address before the TLS layer consumes the socket; this is the
         // trusted source IP (Requirement 2.1), never a client-supplied header.
-        let peer_addr = tcp.peer_addr().ok();
+        let peer_addr = match tcp.peer_addr() {
+            Ok(addr) => Some(addr),
+            Err(error) => {
+                tracing::debug!(%error, "peer address unavailable for accepted connection");
+                None
+            }
+        };
         let acceptor = LazyConfigAcceptor::new(Acceptor::default(), tcp);
         let start = acceptor
             .await
@@ -315,7 +329,9 @@ pub struct Enforcement {
 impl Enforcement {
     async fn audit(&self, ev: pw_audit::AuditEvent) {
         if let Some(a) = &self.audit {
-            let _ = a.emit(ev).await;
+            if let Err(error) = a.emit(ev).await {
+                tracing::warn!(%error, "proxy audit event emission failed");
+            }
         }
     }
 }
@@ -397,13 +413,22 @@ async fn dispatch(
                 tracing::warn!("tunnel registration failed: {e}");
             }
         }
-        Some(route @ (pw_mux::Route::ProxyApp | pw_mux::Route::ProxySsh | pw_mux::Route::ProxyKube)) => {
+        Some(
+            route @ (pw_mux::Route::ProxyApp | pw_mux::Route::ProxySsh | pw_mux::Route::ProxyKube),
+        ) => {
             // App, SSH, and Kube proxying all bridge through a relay/pathway channel. The proxy is the
             // single mandatory control-plane gate: it authorizes per-app roles + locks before bridging
             // (the relay's cert re-verification is defense-in-depth only, Requirement 14.7-14.8).
             if let Err(e) = route_relay(accepted, pool, route, enforcement).await {
                 tracing::debug!("relay routing failed: {e}");
             }
+        }
+        Some(pw_mux::Route::ProxyDatabase) => {
+            // Database traffic must never share the generic relay path: the database coordinator
+            // verifies the database route, admission record, credential provider, and recording
+            // policy before it can open a relay channel. Until that dedicated coordinator is wired,
+            // fail closed by dropping the accepted connection.
+            tracing::warn!("database proxy rejected: coordinator unavailable");
         }
         Some(pw_mux::Route::Web) => {
             // Bridge the browser connection into the unified Axum web app (login/portal always; the
@@ -435,8 +460,8 @@ async fn register_tunnel(
 
     // Host agent: hand its control tunnel to the host registry.
     if cert.identity.roles.iter().any(|r| r == "pathways-host") {
-        let registry = hosts
-            .ok_or_else(|| Error::unavailable("pathways host registry not configured"))?;
+        let registry =
+            hosts.ok_or_else(|| Error::unavailable("pathways host registry not configured"))?;
         if cn.is_empty() {
             return Err(Error::access_denied("host certificate has no CN"));
         }
@@ -467,7 +492,9 @@ async fn register_tunnel(
         // Reactive eviction (Requirement 2.1): prune the tunnel from the pool when it closes.
         let (evict_pool, evict_id) = (pool.clone(), relay_id);
         tokio::spawn(async move {
-            let _ = ps.closed.await;
+            if let Err(error) = ps.closed.await {
+                tracing::debug!(%error, "leaf tunnel task failed while closing");
+            }
             evict_pool.remove(&evict_id);
             tracing::info!(relay = %evict_id, "leaf tunnel closed; evicted");
         });
@@ -487,7 +514,9 @@ async fn register_tunnel(
         pool.register(relay_id.clone(), std::sync::Arc::new(ps.handle));
         let (evict_pool, evict_id) = (pool.clone(), relay_id);
         tokio::spawn(async move {
-            let _ = ps.closed.await;
+            if let Err(error) = ps.closed.await {
+                tracing::debug!(%error, "kube relay tunnel task failed while closing");
+            }
             evict_pool.remove(&evict_id);
             tracing::info!(relay = %evict_id, "kube relay tunnel closed; evicted");
         });
@@ -522,7 +551,9 @@ async fn register_tunnel(
     // crashed relay is never selected by `relay_for_target`.
     let (evict_pool, evict_id) = (pool.clone(), relay_id);
     tokio::spawn(async move {
-        let _ = ps.closed.await;
+        if let Err(error) = ps.closed.await {
+            tracing::debug!(%error, "relay tunnel task failed while closing");
+        }
         evict_pool.remove(&evict_id);
         tracing::info!(relay = %evict_id, "relay tunnel closed; evicted");
     });
@@ -665,7 +696,12 @@ async fn resolve_app_target(
 /// Fails **closed**: an unresolvable app definition or a role that is not permitted denies access. When
 /// no resolver is configured the per-app RBAC check is skipped (deployment opt-in); the lock check
 /// still runs if a lock store is configured.
-async fn enforce_access(e: &Enforcement, username: &str, app: &str, roles: &[String]) -> Result<()> {
+async fn enforce_access(
+    e: &Enforcement,
+    username: &str,
+    app: &str,
+    roles: &[String],
+) -> Result<()> {
     if let Some(resolver) = &e.resolver {
         match resolver.required_roles_for(app).await {
             None => {
@@ -752,7 +788,6 @@ async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod enforcement_tests {
     use super::*;
 
@@ -817,10 +852,8 @@ mod enforcement_tests {
         // The control plane denies before any relay is contacted — a relay that would accept the
         // channel is irrelevant (Requirement 14.7-14.8).
         let e = enf(Some(vec!["db-admin".into()]), false);
-        let err = enforce_access(&e, "alice", "db", &["viewer".to_string()])
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::AccessDenied(_)));
+        let result = enforce_access(&e, "alice", "db", &["viewer".to_string()]).await;
+        assert!(matches!(result, Err(Error::AccessDenied(_))));
     }
 
     #[tokio::test]
@@ -883,19 +916,26 @@ mod enforcement_tests {
 
     #[tokio::test]
     async fn cert_route_wins_over_sni() {
-        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps { apps: vec!["web".into()] }));
+        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps {
+            apps: vec!["web".into()],
+        }));
         assert_eq!(
-            resolve_app_target(&r, Some("db"), Some("web")).await.as_deref(),
+            resolve_app_target(&r, Some("db"), Some("web"))
+                .await
+                .as_deref(),
             Some("db")
         );
     }
 
     #[tokio::test]
     async fn sni_naming_a_known_app_is_the_target() {
-        let r: Option<Arc<dyn TargetResolver>> =
-            Some(Arc::new(KnownApps { apps: vec!["web.cluster".into()] }));
+        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps {
+            apps: vec!["web.cluster".into()],
+        }));
         assert_eq!(
-            resolve_app_target(&r, None, Some("web.cluster")).await.as_deref(),
+            resolve_app_target(&r, None, Some("web.cluster"))
+                .await
+                .as_deref(),
             Some("web.cluster")
         );
     }
@@ -903,8 +943,13 @@ mod enforcement_tests {
     #[tokio::test]
     async fn unknown_sni_is_not_a_target() {
         // e.g. the proxy's own hostname on a bare SSH/Kube connection — bare access is unaffected.
-        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps { apps: vec!["web".into()] }));
-        assert_eq!(resolve_app_target(&r, None, Some("proxy.cluster")).await, None);
+        let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps {
+            apps: vec!["web".into()],
+        }));
+        assert_eq!(
+            resolve_app_target(&r, None, Some("proxy.cluster")).await,
+            None
+        );
     }
 
     #[tokio::test]
@@ -914,9 +959,9 @@ mod enforcement_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -939,10 +984,10 @@ mod tests {
             &self,
             cn: &str,
             route_name: &str,
-        ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        ) -> TestResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
             use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
-            let key = KeyPair::generate().unwrap();
-            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            let key = KeyPair::generate()?;
+            let mut params = CertificateParams::new(Vec::new())?;
             let mut dn = DistinguishedName::new();
             dn.push(DnType::CommonName, cn);
             params.distinguished_name = dn;
@@ -954,112 +999,121 @@ mod tests {
             };
             let oid: Vec<u64> = pw_identity::OID_ROUTE_TO_APP
                 .split('.')
-                .filter_map(|p| p.parse().ok())
-                .collect();
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                &oid,
-                serde_json::to_vec(&route).unwrap(),
-            ));
-            let cert = params.signed_by(&key, &self.ca_cert, &self.ca_key).unwrap();
-            (
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid,
+                    serde_json::to_vec(&route)?,
+                ));
+            let cert = params.signed_by(&key, &self.ca_cert, &self.ca_key)?;
+            Ok((
                 vec![CertificateDer::from(cert.der().to_vec())],
-                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-            )
+                PrivateKeyDer::try_from(key.serialize_der())?,
+            ))
         }
     }
 
-    fn make_pki() -> Pki {
+    fn make_pki() -> TestResult<Pki> {
         use rcgen::{
             BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
         };
-        let ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        let ca_key = KeyPair::generate()?;
+        let mut ca_params = CertificateParams::new(Vec::new())?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "test CA");
         ca_params.distinguished_name = dn;
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key)?;
 
-        let server_key = KeyPair::generate().unwrap();
-        let server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-        let server_cert = server_params
-            .signed_by(&server_key, &ca_cert, &ca_key)
-            .unwrap();
+        let server_key = KeyPair::generate()?;
+        let server_params = CertificateParams::new(vec!["localhost".to_string()])?;
+        let server_cert = server_params.signed_by(&server_key, &ca_cert, &ca_key)?;
 
-        let client_key = KeyPair::generate().unwrap();
-        let mut client_params = CertificateParams::new(Vec::new()).unwrap();
+        let client_key = KeyPair::generate()?;
+        let mut client_params = CertificateParams::new(Vec::new())?;
         let mut cdn = DistinguishedName::new();
         cdn.push(DnType::CommonName, "test-cluster/relay-1");
         client_params.distinguished_name = cdn;
-        let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
-            .unwrap();
+        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key)?;
 
-        Pki {
+        Ok(Pki {
             ca_der: CertificateDer::from(ca_cert.der().to_vec()),
             server_chain: vec![CertificateDer::from(server_cert.der().to_vec())],
-            server_key: PrivateKeyDer::try_from(server_key.serialize_der()).unwrap(),
+            server_key: PrivateKeyDer::try_from(server_key.serialize_der())?,
             client_chain: vec![CertificateDer::from(client_cert.der().to_vec())],
-            client_key: PrivateKeyDer::try_from(client_key.serialize_der()).unwrap(),
+            client_key: PrivateKeyDer::try_from(client_key.serialize_der())?,
             ca_cert,
             ca_key,
-        }
+        })
     }
 
-    fn cluster_roots(ca: &CertificateDer<'static>) -> RootCertStore {
+    fn cluster_roots(ca: &CertificateDer<'static>) -> TestResult<RootCertStore> {
         let mut roots = RootCertStore::empty();
-        roots.add(ca.clone()).unwrap();
-        roots
+        roots.add(ca.clone())?;
+        Ok(roots)
     }
 
     fn client_config(
         ca: &CertificateDer<'static>,
         alpn: &[u8],
         client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
-    ) -> rustls::ClientConfig {
+    ) -> TestResult<rustls::ClientConfig> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots = cluster_roots(ca);
+        let roots = cluster_roots(ca)?;
         let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots);
         let mut config = match client_auth {
-            Some((chain, key)) => builder.with_client_auth_cert(chain, key).unwrap(),
+            Some((chain, key)) => builder.with_client_auth_cert(chain, key)?,
             None => builder.with_no_client_auth(),
         };
         config.alpn_protocols = vec![alpn.to_vec()];
-        config
+        Ok(config)
     }
 
-    async fn spawn_ingress(pki: &Pki) -> (std::net::SocketAddr, Arc<Ingress>) {
-        let ingress = Arc::new(
-            Ingress::new(
-                pki.server_chain.clone(),
-                pki.server_key.clone_key(),
-                vec![pki.ca_der.clone()],
-            )
-            .unwrap(),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn spawn_ingress(pki: &Pki) -> TestResult<(std::net::SocketAddr, Arc<Ingress>)> {
+        let ingress = Arc::new(Ingress::new(
+            pki.server_chain.clone(),
+            pki.server_key.clone_key(),
+            vec![pki.ca_der.clone()],
+        )?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let ing = ingress.clone();
         tokio::spawn(async move {
             loop {
-                if let Ok((tcp, _)) = listener.accept().await {
-                    let ing = ing.clone();
-                    tokio::spawn(async move {
-                        // On a successful accept, send one sentinel byte. A rejected client
-                        // (e.g. tunnel mTLS without a cert) never sees it — the byte is the
-                        // unambiguous signal of success, independent of TLS 1.2 vs 1.3 timing.
-                        if let Ok(mut accepted) = ing.accept(tcp).await {
-                            let _ = accepted.stream.write_all(&[1u8]).await;
-                            let _ = accepted.stream.shutdown().await;
-                        }
-                    });
+                match listener.accept().await {
+                    Ok((tcp, _)) => {
+                        let ing = ing.clone();
+                        tokio::spawn(async move {
+                            // On a successful accept, send one sentinel byte. A rejected client
+                            // (e.g. tunnel mTLS without a cert) never sees it — the byte is the
+                            // unambiguous signal of success, independent of TLS 1.2 vs 1.3 timing.
+                            match ing.accept(tcp).await {
+                                Ok(mut accepted) => {
+                                    if let Err(error) = accepted.stream.write_all(&[1u8]).await {
+                                        tracing::debug!(%error, "failed to write ingress sentinel");
+                                    }
+                                    if let Err(error) = accepted.stream.shutdown().await {
+                                        tracing::debug!(%error, "failed to shut down ingress sentinel stream");
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "test ingress rejected connection")
+                                }
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "test ingress listener stopped");
+                        return;
+                    }
                 }
             }
         });
-        (addr, ingress)
+        Ok((addr, ingress))
     }
 
     /// Connect, then attempt to read the success sentinel. Returns `Ok(Some(1))` on a fully
@@ -1081,71 +1135,77 @@ mod tests {
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let connector = TlsConnector::from(Arc::new(config));
         let tcp = TcpStream::connect(addr).await?;
-        let name = ServerName::try_from("localhost").unwrap();
+        let name = ServerName::try_from("localhost")
+            .map_err(|e| std::io::Error::other(format!("server name: {e}")))?;
         connector.connect(name, tcp).await
     }
 
     #[test]
-    fn empty_cluster_ca_is_rejected() {
-        let pki = make_pki();
+    fn empty_cluster_ca_is_rejected() -> TestResult {
+        let pki = make_pki()?;
         let result = Ingress::new(pki.server_chain, pki.server_key, vec![]);
         assert!(matches!(result, Err(Error::BadParameter(_))));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn tunnel_alpn_without_client_cert_is_rejected() {
-        let pki = make_pki();
-        let (addr, _ing) = spawn_ingress(&pki).await;
+    async fn tunnel_alpn_without_client_cert_is_rejected() -> TestResult {
+        let pki = make_pki()?;
+        let (addr, _ing) = spawn_ingress(&pki).await?;
         // Tunnel ALPN but no client cert -> mTLS must reject; the client never sees the sentinel.
-        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_TUNNEL_TLS, None);
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_TUNNEL_TLS, None)?;
         let got = handshake_read_byte(addr, cfg).await;
         assert!(
             !matches!(got, Ok(Some(1))),
             "certless tunnel client must be rejected, got {got:?}"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn tunnel_alpn_with_valid_client_cert_succeeds() {
-        let pki = make_pki();
-        let (addr, _ing) = spawn_ingress(&pki).await;
+    async fn tunnel_alpn_with_valid_client_cert_succeeds() -> TestResult {
+        let pki = make_pki()?;
+        let (addr, _ing) = spawn_ingress(&pki).await?;
         let cfg = client_config(
             &pki.ca_der,
             pw_mux::ALPN_TUNNEL_TLS,
             Some((pki.client_chain.clone(), pki.client_key.clone_key())),
-        );
-        let got = handshake_read_byte(addr, cfg).await;
+        )?;
+        let got = handshake_read_byte(addr, cfg).await?;
         assert_eq!(
-            got.ok().flatten(),
+            got,
             Some(1),
             "valid-cert tunnel client must complete the session"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dynamic_tunnel_roots_gate_leaf_certs() {
-        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
-        let pki = make_pki();
-        let (addr, ingress) = spawn_ingress(&pki).await;
+    async fn dynamic_tunnel_roots_gate_leaf_certs() -> TestResult {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        };
+        let pki = make_pki()?;
+        let (addr, ingress) = spawn_ingress(&pki).await?;
 
         // A separate "leaf" CA (NOT the cluster CA) and a client cert signed by it.
-        let leaf_ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        let leaf_ca_key = KeyPair::generate()?;
+        let mut ca_params = CertificateParams::new(Vec::new())?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "leaf CA");
         ca_params.distinguished_name = dn;
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let leaf_ca = ca_params.self_signed(&leaf_ca_key).unwrap();
+        let leaf_ca = ca_params.self_signed(&leaf_ca_key)?;
         let leaf_ca_der = CertificateDer::from(leaf_ca.der().to_vec());
 
-        let leaf_key = KeyPair::generate().unwrap();
-        let mut lp = CertificateParams::new(Vec::new()).unwrap();
+        let leaf_key = KeyPair::generate()?;
+        let mut lp = CertificateParams::new(Vec::new())?;
         let mut ldn = DistinguishedName::new();
         ldn.push(DnType::CommonName, "leaf-east");
         lp.distinguished_name = ldn;
-        let leaf_cert = lp.signed_by(&leaf_key, &leaf_ca, &leaf_ca_key).unwrap();
+        let leaf_cert = lp.signed_by(&leaf_key, &leaf_ca, &leaf_ca_key)?;
         let leaf_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
-        let leaf_client_key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
+        let leaf_client_key = PrivateKeyDer::try_from(leaf_key.serialize_der())?;
 
         // Client trusts the cluster CA for the server cert; presents the leaf cert as client auth.
         let mk_cfg = || {
@@ -1158,50 +1218,53 @@ mod tests {
 
         // Before reload: the leaf CA is not trusted on the tunnel listener -> rejected.
         assert!(
-            !matches!(handshake_read_byte(addr, mk_cfg()).await, Ok(Some(1))),
+            !matches!(handshake_read_byte(addr, mk_cfg()?).await, Ok(Some(1))),
             "leaf cert must be rejected before its CA is added"
         );
 
         // Add the leaf host CA -> accepted.
-        ingress.reload_tunnel_roots(vec![leaf_ca_der.clone()]).unwrap();
+        ingress.reload_tunnel_roots(vec![leaf_ca_der.clone()])?;
         assert_eq!(
-            handshake_read_byte(addr, mk_cfg()).await.ok().flatten(),
+            handshake_read_byte(addr, mk_cfg()?).await?,
             Some(1),
             "leaf cert must be accepted once its CA is trusted"
         );
 
         // Remove it again (leaf disabled/revoked) -> rejected.
-        ingress.reload_tunnel_roots(vec![]).unwrap();
+        ingress.reload_tunnel_roots(vec![])?;
         assert!(
-            !matches!(handshake_read_byte(addr, mk_cfg()).await, Ok(Some(1))),
+            !matches!(handshake_read_byte(addr, mk_cfg()?).await, Ok(Some(1))),
             "leaf cert must be rejected after its CA is removed"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn open_cfg_trusts_client_cert_from_rotated_ca_after_reload() {
-        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
-        let pki = make_pki();
-        let (addr, ingress) = spawn_ingress(&pki).await;
+    async fn open_cfg_trusts_client_cert_from_rotated_ca_after_reload() -> TestResult {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        };
+        let pki = make_pki()?;
+        let (addr, ingress) = spawn_ingress(&pki).await?;
 
         // Simulate CA rotation: a newly-active cluster CA key (CA2) and a client cert signed by it.
-        let ca2_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        let ca2_key = KeyPair::generate()?;
+        let mut ca_params = CertificateParams::new(Vec::new())?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "rotated CA");
         ca_params.distinguished_name = dn;
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca2 = ca_params.self_signed(&ca2_key).unwrap();
+        let ca2 = ca_params.self_signed(&ca2_key)?;
         let ca2_der = CertificateDer::from(ca2.der().to_vec());
 
-        let c_key = KeyPair::generate().unwrap();
-        let mut cp = CertificateParams::new(Vec::new()).unwrap();
+        let c_key = KeyPair::generate()?;
+        let mut cp = CertificateParams::new(Vec::new())?;
         let mut cdn = DistinguishedName::new();
         cdn.push(DnType::CommonName, "alice");
         cp.distinguished_name = cdn;
-        let c_cert = cp.signed_by(&c_key, &ca2, &ca2_key).unwrap();
+        let c_cert = cp.signed_by(&c_key, &ca2, &ca2_key)?;
         let c_chain = vec![CertificateDer::from(c_cert.der().to_vec())];
-        let c_client_key = PrivateKeyDer::try_from(c_key.serialize_der()).unwrap();
+        let c_client_key = PrivateKeyDer::try_from(c_key.serialize_der())?;
 
         // Open ALPN, presenting the CA2-signed client cert (server cert still trusted via cluster CA1).
         let mk_cfg = || {
@@ -1214,31 +1277,30 @@ mod tests {
 
         // Before rotation reload: CA2 is not a trusted client root on open_cfg -> rejected.
         assert!(
-            !matches!(handshake_read_byte(addr, mk_cfg()).await, Ok(Some(1))),
+            !matches!(handshake_read_byte(addr, mk_cfg()?).await, Ok(Some(1))),
             "client cert from the rotated CA must be rejected before the reload"
         );
 
         // Reload the active cluster CA set (old + newly-rotated) -> the new cert verifies.
-        ingress
-            .reload_ca_roots(vec![pki.ca_der.clone(), ca2_der.clone()])
-            .unwrap();
+        ingress.reload_ca_roots(vec![pki.ca_der.clone(), ca2_der.clone()])?;
         assert_eq!(
-            handshake_read_byte(addr, mk_cfg()).await.ok().flatten(),
+            handshake_read_byte(addr, mk_cfg()?).await?,
             Some(1),
             "client cert from the rotated CA must be accepted after the active-CA reload"
         );
 
         // Fail closed: an empty active-CA set is refused (never serve unverified).
         assert!(ingress.reload_ca_roots(vec![]).is_err());
+        Ok(())
     }
 
     /// A mock auth upstream that resolves identity from the request using the REAL
     /// `pw_identity::identity_from_trusted_header`, then replies `200 <username>` or `401`. This lets
     /// the end-to-end guardrail assert the composed proxy TLS → forwarder → identity path
     /// (Requirement 9.3): forged headers are stripped and only the proxy-vouched cert yields identity.
-    async fn spawn_identity_echo_auth() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn spawn_identity_echo_auth() -> TestResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -1248,7 +1310,13 @@ mod tests {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 1024];
                     loop {
-                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(n) => n,
+                            Err(error) => {
+                                tracing::debug!(%error, "identity echo read failed");
+                                return;
+                            }
+                        };
                         if n == 0 {
                             break;
                         }
@@ -1264,8 +1332,13 @@ mod tests {
                         // base64 value verbatim.
                         if let Some((name, val)) = line.split_once(": ") {
                             if name.eq_ignore_ascii_case("x-pathward-verified-cert") {
-                                if let Ok(val) = val.trim().parse() {
-                                    hm.insert(pw_identity::HEADER_VERIFIED_CERT, val);
+                                match val.trim().parse() {
+                                    Ok(value) => {
+                                        hm.insert(pw_identity::HEADER_VERIFIED_CERT, value);
+                                    }
+                                    Err(error) => {
+                                        tracing::debug!(%error, "identity fixture rejected malformed header");
+                                    }
                                 }
                             }
                         }
@@ -1278,64 +1351,84 @@ mod tests {
                         "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.shutdown().await;
+                    if let Err(error) = sock.write_all(resp.as_bytes()).await {
+                        tracing::debug!(%error, "identity echo write failed");
+                        return;
+                    }
+                    if let Err(error) = sock.shutdown().await {
+                        tracing::debug!(%error, "identity echo shutdown failed");
+                    }
                 });
             }
         });
-        format!("127.0.0.1:{}", addr.port())
+        Ok(format!("127.0.0.1:{}", addr.port()))
     }
 
     async fn auth_path_request(
         proxy_addr: std::net::SocketAddr,
         cfg: rustls::ClientConfig,
         forged_header: bool,
-    ) -> (u16, String) {
-        let mut tls = connect(proxy_addr, cfg).await.unwrap();
+    ) -> TestResult<(u16, String)> {
+        let mut tls = connect(proxy_addr, cfg).await?;
         let mut req = String::from("GET /auth/v1/whoami HTTP/1.1\r\nHost: cluster\r\n");
         if forged_header {
             // The client forges the trusted header; the forwarder must strip it before injecting.
             req.push_str("x-pathward-verified-cert: FORGED-CERT\r\n");
         }
         req.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
-        tls.write_all(req.as_bytes()).await.unwrap();
+        tls.write_all(req.as_bytes()).await?;
         let mut resp = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut resp))
-            .await
-            .expect("auth path response timed out")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tls.read_to_end(&mut resp),
+        )
+        .await??;
         let text = String::from_utf8_lossy(&resp);
         let status = text
             .split_whitespace()
             .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        let body = text.rsplit("\r\n\r\n").next().unwrap_or("").to_string();
-        (status, body)
+            .ok_or_else(|| std::io::Error::other("response omitted HTTP status"))?
+            .parse::<u16>()?;
+        let body = text
+            .rsplit("\r\n\r\n")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Ok((status, body))
     }
 
     #[tokio::test]
-    async fn auth_path_injects_verified_identity_and_strips_forged_header() {
-        let pki = make_pki();
-        let ingress = Arc::new(
-            Ingress::new(
-                pki.server_chain.clone(),
-                pki.server_key.clone_key(),
-                vec![pki.ca_der.clone()],
-            )
-            .unwrap(),
-        );
-        let auth_addr = spawn_identity_echo_auth().await;
+    async fn auth_path_injects_verified_identity_and_strips_forged_header() -> TestResult {
+        let pki = make_pki()?;
+        let ingress = Arc::new(Ingress::new(
+            pki.server_chain.clone(),
+            pki.server_key.clone_key(),
+            vec![pki.ca_der.clone()],
+        )?);
+        let auth_addr = spawn_identity_echo_auth().await?;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = listener.local_addr()?;
         drop(listener);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let sd = shutdown.clone();
         let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
         tokio::spawn(async move {
-            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, None, Enforcement::default(), sd).await;
+            if let Err(error) = serve(
+                ing,
+                &proxy_addr.to_string(),
+                auth_addr,
+                pool,
+                None,
+                None,
+                Enforcement::default(),
+                sd,
+            )
+            .await
+            {
+                tracing::debug!(%error, "auth-path test proxy stopped");
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -1348,8 +1441,11 @@ mod tests {
                 Some((pki.client_chain.clone(), pki.client_key.clone_key())),
             )
         };
-        let (status, body) = auth_path_request(proxy_addr, with_cert(), true).await;
-        assert_eq!(status, 200, "verified client must authenticate (body: {body})");
+        let (status, body) = auth_path_request(proxy_addr, with_cert()?, true).await?;
+        assert_eq!(
+            status, 200,
+            "verified client must authenticate (body: {body})"
+        );
         assert_eq!(
             body, "test-cluster/relay-1",
             "identity must come from the proxy-verified cert, not the forged header"
@@ -1358,39 +1454,56 @@ mod tests {
         // (b) No client cert + a forged header: the forwarder strips it and injects nothing, so the
         //     real auth path sees no identity and returns 401 — a self-asserted header grants nothing.
         let no_cert = || client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None);
-        let (status, _body) = auth_path_request(proxy_addr, no_cert(), true).await;
-        assert_eq!(status, 401, "a forged verified-cert header must not authenticate");
+        let (status, _body) = auth_path_request(proxy_addr, no_cert()?, true).await?;
+        assert_eq!(
+            status, 401,
+            "a forged verified-cert header must not authenticate"
+        );
 
         shutdown.cancel();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn open_alpn_without_client_cert_succeeds() {
-        let pki = make_pki();
-        let (addr, _ing) = spawn_ingress(&pki).await;
+    async fn open_alpn_without_client_cert_succeeds() -> TestResult {
+        let pki = make_pki()?;
+        let (addr, _ing) = spawn_ingress(&pki).await?;
         // Browser-style: http/1.1 ALPN (the open listener no longer advertises h2), no client cert
         // -> must succeed.
-        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_HTTP11, None);
-        let got = handshake_read_byte(addr, cfg).await;
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_HTTP11, None)?;
+        let got = handshake_read_byte(addr, cfg).await?;
         assert_eq!(
-            got.ok().flatten(),
+            got,
             Some(1),
             "optional-cert client must complete the session"
         );
+        Ok(())
     }
 
-    async fn echo_server() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn echo_server() -> TestResult<std::net::SocketAddr> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "echo test listener stopped");
+                        return;
+                    }
+                };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     loop {
                         match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => break,
+                            Err(error) => {
+                                tracing::debug!(%error, "echo test read failed");
+                                break;
+                            }
                             Ok(n) => {
-                                if sock.write_all(&buf[..n]).await.is_err() {
+                                if let Err(error) = sock.write_all(&buf[..n]).await {
+                                    tracing::debug!(%error, "echo test write failed");
                                     break;
                                 }
                             }
@@ -1399,7 +1512,7 @@ mod tests {
                 });
             }
         });
-        addr
+        Ok(addr)
     }
 
     struct AcceptAny;
@@ -1435,28 +1548,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_relay_path_user_through_proxy_to_upstream() {
-        let pki = make_pki();
-        let ingress = Arc::new(
-            Ingress::new(
-                pki.server_chain.clone(),
-                pki.server_key.clone_key(),
-                vec![pki.ca_der.clone()],
-            )
-            .unwrap(),
-        );
+    async fn full_relay_path_user_through_proxy_to_upstream() -> TestResult {
+        let pki = make_pki()?;
+        let ingress = Arc::new(Ingress::new(
+            pki.server_chain.clone(),
+            pki.server_key.clone_key(),
+            vec![pki.ca_der.clone()],
+        )?);
         let pool = Arc::new(pw_tunnel::RelayPool::new());
-        let echo = echo_server().await;
+        let echo = echo_server().await?;
 
         // Start the proxy.
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = l.local_addr().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = l.local_addr()?;
         drop(l);
         let shutdown = tokio_util::sync::CancellationToken::new();
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, Enforcement::default(), sd).await;
+                if let Err(error) = serve(
+                    ing,
+                    &proxy_addr.to_string(),
+                    "127.0.0.1:1".into(),
+                    p,
+                    None,
+                    None,
+                    Enforcement::default(),
+                    sd,
+                )
+                .await
+                {
+                    tracing::debug!(%error, "relay-path test proxy stopped");
+                }
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1467,17 +1590,24 @@ mod tests {
             let chain = pki.client_chain.clone();
             let key = pki.client_key.clone_key();
             tokio::spawn(async move {
-                let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)));
-                let connector = TlsConnector::from(Arc::new(cfg));
-                let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-                let name = ServerName::try_from("localhost").unwrap();
-                let tls = connector.connect(name, tcp).await.unwrap();
-                let relay_cfg = Arc::new(pw_tunnel::RelayConfig {
-                    verifier: Arc::new(AcceptAny),
-                    bridge: Arc::new(EchoBridge { addr: echo }),
-                });
-                let host_key = pw_tunnel::generate_host_key().unwrap();
-                let _ = pw_tunnel::serve_relay(tls, host_key, relay_cfg).await;
+                let result: TestResult = async {
+                    let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
+                    let connector = TlsConnector::from(Arc::new(cfg));
+                    let tcp = TcpStream::connect(proxy_addr).await?;
+                    let name = ServerName::try_from("localhost")?;
+                    let tls = connector.connect(name, tcp).await?;
+                    let relay_cfg = Arc::new(pw_tunnel::RelayConfig {
+                        verifier: Arc::new(AcceptAny),
+                        bridge: Arc::new(EchoBridge { addr: echo }),
+                    });
+                    let host_key = pw_tunnel::generate_host_key()?;
+                    pw_tunnel::serve_relay(tls, host_key, relay_cfg).await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::debug!(%error, "relay-path fixture stopped");
+                }
             });
         }
         // Wait for the relay to register in the pool.
@@ -1487,28 +1617,30 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
-        assert!(!pool.is_empty(), "relay must register via pathward-tunnel-tls");
+        assert!(
+            !pool.is_empty(),
+            "relay must register via pathward-tunnel-tls"
+        );
 
         // User connects via pathward-proxy-app and exchanges data end-to-end.
         let cfg = client_config(
             &pki.ca_der,
             pw_mux::ALPN_PROXY_APP,
             Some((pki.client_chain.clone(), pki.client_key.clone_key())),
-        );
+        )?;
         let connector = TlsConnector::from(Arc::new(cfg));
-        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut tls = connector.connect(name, tcp).await.unwrap();
-        tls.write_all(b"hello through relay").await.unwrap();
-        tls.flush().await.unwrap();
+        let tcp = TcpStream::connect(proxy_addr).await?;
+        let name = ServerName::try_from("localhost")?;
+        let mut tls = connector.connect(name, tcp).await?;
+        tls.write_all(b"hello through relay").await?;
+        tls.flush().await?;
 
         let mut buf = [0u8; 64];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf))
-            .await
-            .expect("read timed out")
-            .unwrap();
+        let n =
+            tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf)).await??;
         assert_eq!(&buf[..n], b"hello through relay");
         shutdown.cancel();
+        Ok(())
     }
 
     /// A generic [`pw_tunnel::ChannelHandler`] that echoes raw channel bytes — stands in for the
@@ -1536,26 +1668,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_ssh_routes_to_specific_pathway_tunnel() {
-        let pki = make_pki();
-        let ingress = Arc::new(
-            Ingress::new(
-                pki.server_chain.clone(),
-                pki.server_key.clone_key(),
-                vec![pki.ca_der.clone()],
-            )
-            .unwrap(),
-        );
+    async fn proxy_ssh_routes_to_specific_pathway_tunnel() -> TestResult {
+        let pki = make_pki()?;
+        let ingress = Arc::new(Ingress::new(
+            pki.server_chain.clone(),
+            pki.server_key.clone_key(),
+            vec![pki.ca_der.clone()],
+        )?);
         let pool = Arc::new(pw_tunnel::RelayPool::new());
 
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = l.local_addr().unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = l.local_addr()?;
         drop(l);
         let shutdown = tokio_util::sync::CancellationToken::new();
         {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                let _ = serve(ing, &proxy_addr.to_string(), "127.0.0.1:1".into(), p, None, None, Enforcement::default(), sd).await;
+                if let Err(error) = serve(
+                    ing,
+                    &proxy_addr.to_string(),
+                    "127.0.0.1:1".into(),
+                    p,
+                    None,
+                    None,
+                    Enforcement::default(),
+                    sd,
+                )
+                .await
+                {
+                    tracing::debug!(%error, "proxy-ssh test proxy stopped");
+                }
             });
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1563,16 +1705,23 @@ mod tests {
         // In-VM agent for pathway "pw-1": dial via tunnel-tls with a cert routed to pathway/pw-1, and
         // serve raw channels. The proxy keys it in the pool under "pathway/pw-1".
         {
-            let (chain, key) = pki.cert_with_route("alice", "pathway/pw-1");
+            let (chain, key) = pki.cert_with_route("alice", "pathway/pw-1")?;
             let ca = pki.ca_der.clone();
             tokio::spawn(async move {
-                let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)));
-                let connector = TlsConnector::from(Arc::new(cfg));
-                let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-                let name = ServerName::try_from("localhost").unwrap();
-                let tls = connector.connect(name, tcp).await.unwrap();
-                let host_key = pw_tunnel::generate_host_key().unwrap();
-                let _ = pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await;
+                let result: TestResult = async {
+                    let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
+                    let connector = TlsConnector::from(Arc::new(cfg));
+                    let tcp = TcpStream::connect(proxy_addr).await?;
+                    let name = ServerName::try_from("localhost")?;
+                    let tls = connector.connect(name, tcp).await?;
+                    let host_key = pw_tunnel::generate_host_key()?;
+                    pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::debug!(%error, "pw-1 relay fixture stopped");
+                }
             });
         }
         for _ in 0..50 {
@@ -1581,21 +1730,30 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
-        assert!(pool.contains("pathway/pw-1"), "in-VM agent must register as pathway/pw-1");
+        assert!(
+            pool.contains("pathway/pw-1"),
+            "in-VM agent must register as pathway/pw-1"
+        );
 
         // A second, unrelated pathway tunnel exists too — the proxy must route to the RIGHT one.
         {
-            let (chain, key) = pki.cert_with_route("bob", "pathway/pw-2");
+            let (chain, key) = pki.cert_with_route("bob", "pathway/pw-2")?;
             let ca = pki.ca_der.clone();
             tokio::spawn(async move {
-                let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)));
-                let connector = TlsConnector::from(Arc::new(cfg));
-                let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-                let name = ServerName::try_from("localhost").unwrap();
-                let tls = connector.connect(name, tcp).await.unwrap();
-                let host_key = pw_tunnel::generate_host_key().unwrap();
-                // pw-2 prefixes a tag so we can detect mis-routing.
-                let _ = pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await;
+                let result: TestResult = async {
+                    let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
+                    let connector = TlsConnector::from(Arc::new(cfg));
+                    let tcp = TcpStream::connect(proxy_addr).await?;
+                    let name = ServerName::try_from("localhost")?;
+                    let tls = connector.connect(name, tcp).await?;
+                    let host_key = pw_tunnel::generate_host_key()?;
+                    pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::debug!(%error, "pw-2 relay fixture stopped");
+                }
             });
         }
         for _ in 0..50 {
@@ -1606,81 +1764,103 @@ mod tests {
         }
 
         // User connects via proxy-ssh with a cert routed to pathway/pw-1; bytes echo through it.
-        let (uchain, ukey) = pki.cert_with_route("alice", "pathway/pw-1");
-        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_PROXY_SSH, Some((uchain, ukey)));
+        let (uchain, ukey) = pki.cert_with_route("alice", "pathway/pw-1")?;
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_PROXY_SSH, Some((uchain, ukey)))?;
         let connector = TlsConnector::from(Arc::new(cfg));
-        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut tls = connector.connect(name, tcp).await.unwrap();
-        tls.write_all(b"ssh-bytes-to-pw1").await.unwrap();
-        tls.flush().await.unwrap();
+        let tcp = TcpStream::connect(proxy_addr).await?;
+        let name = ServerName::try_from("localhost")?;
+        let mut tls = connector.connect(name, tcp).await?;
+        tls.write_all(b"ssh-bytes-to-pw1").await?;
+        tls.flush().await?;
         let mut buf = [0u8; 32];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf))
-            .await
-            .expect("read timed out")
-            .unwrap();
+        let n =
+            tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf)).await??;
         assert_eq!(&buf[..n], b"ssh-bytes-to-pw1");
         shutdown.cancel();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn serve_routes_pathward_auth_to_upstream() {
-        let pki = make_pki();
-        let ingress = Arc::new(
-            Ingress::new(
-                pki.server_chain.clone(),
-                pki.server_key.clone_key(),
-                vec![pki.ca_der.clone()],
-            )
-            .unwrap(),
-        );
+    async fn serve_routes_pathward_auth_to_upstream() -> TestResult {
+        let pki = make_pki()?;
+        let ingress = Arc::new(Ingress::new(
+            pki.server_chain.clone(),
+            pki.server_key.clone_key(),
+            vec![pki.ca_der.clone()],
+        )?);
 
         // Stub auth upstream: read the request, reply with a canned HTTP response.
-        let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let auth_addr = format!("127.0.0.1:{}", auth.local_addr().unwrap().port());
+        let auth = TcpListener::bind("127.0.0.1:0").await?;
+        let auth_addr = format!("127.0.0.1:{}", auth.local_addr()?.port());
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = auth.accept().await {
+            let result: TestResult = async {
+                let (mut sock, _) = auth.accept().await?;
                 let mut buf = [0u8; 256];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").await;
-                let _ = sock.shutdown().await;
+                let bytes_read = sock.read(&mut buf).await?;
+                if bytes_read == 0 {
+                    return Err(
+                        std::io::Error::other("auth fixture received EOF before request").into(),
+                    );
+                }
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                    .await?;
+                sock.shutdown().await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "auth upstream fixture stopped");
             }
         });
 
         // Start the proxy.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = listener.local_addr()?;
         drop(listener); // free the port for serve() to bind
         let shutdown = tokio_util::sync::CancellationToken::new();
         let sd = shutdown.clone();
         let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
         tokio::spawn(async move {
-            let _ = serve(ing, &proxy_addr.to_string(), auth_addr, pool, None, None, Enforcement::default(), sd).await;
+            if let Err(error) = serve(
+                ing,
+                &proxy_addr.to_string(),
+                auth_addr,
+                pool,
+                None,
+                None,
+                Enforcement::default(),
+                sd,
+            )
+            .await
+            {
+                tracing::debug!(%error, "auth-routing test proxy stopped");
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         // Connect through the proxy with ALPN pathward-auth and send a request.
-        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None);
+        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None)?;
         let connector = TlsConnector::from(Arc::new(cfg));
-        let tcp = TcpStream::connect(proxy_addr).await.unwrap();
-        let name = ServerName::try_from("localhost").unwrap();
-        let mut tls = connector.connect(name, tcp).await.unwrap();
+        let tcp = TcpStream::connect(proxy_addr).await?;
+        let name = ServerName::try_from("localhost")?;
+        let mut tls = connector.connect(name, tcp).await?;
         // Real auth clients send `Connection: close`; the HTTP-aware forwarder honors it and closes
         // after the response so `read_to_end` observes EOF (a keep-alive request would hang).
         tls.write_all(b"GET /auth/v1/ca/certs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
+            .await?;
         let mut resp = Vec::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut resp))
-            .await
-            .expect("proxy auth-forward response timed out")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tls.read_to_end(&mut resp),
+        )
+        .await??;
         assert!(
             resp.starts_with(b"HTTP/1.1 200 OK"),
             "proxy must forward pathward-auth to the upstream"
         );
         assert!(resp.ends_with(b"hi"));
         shutdown.cancel();
+        Ok(())
     }
 }

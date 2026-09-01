@@ -113,10 +113,10 @@ impl Registry for BackendRegistry {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::{Event, MemoryBackend};
+    use pw_test_support::TestResult;
 
     fn node(name: &str) -> Resource {
         let mut r = Resource::new("node", name);
@@ -126,60 +126,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_and_list() {
+    async fn register_and_list() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
-        reg.register(node("n2"), Duration::from_secs(600)).await.unwrap();
-        let nodes = reg.list("node").await.unwrap();
+        reg.register(node("n1"), Duration::from_secs(600)).await?;
+        reg.register(node("n2"), Duration::from_secs(600)).await?;
+        let nodes = reg.list("node").await?;
         assert_eq!(nodes.len(), 2);
         assert!(nodes.iter().any(|n| n.name == "n1" && n.addr == "n1:3022"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_is_scoped_by_kind() {
+    async fn list_is_scoped_by_kind() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
+        reg.register(node("n1"), Duration::from_secs(600)).await?;
         reg.register(Resource::new("app", "web"), Duration::from_secs(600))
-            .await
-            .unwrap();
-        assert_eq!(reg.list("node").await.unwrap().len(), 1);
-        assert_eq!(reg.list("app").await.unwrap().len(), 1);
-        assert_eq!(reg.list("kube_cluster").await.unwrap().len(), 0);
+            .await?;
+        assert_eq!(reg.list("node").await?.len(), 1);
+        assert_eq!(reg.list("app").await?.len(), 1);
+        assert_eq!(reg.list("kube_cluster").await?.len(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn deregister_removes_resource() {
+    async fn deregister_removes_resource() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
-        reg.deregister("node", "n1").await.unwrap();
-        assert_eq!(reg.list("node").await.unwrap().len(), 0);
+        reg.register(node("n1"), Duration::from_secs(600)).await?;
+        reg.deregister("node", "n1").await?;
+        assert_eq!(reg.list("node").await?.len(), 0);
         // Deregistering a missing resource is not an error (idempotent).
         assert!(reg.deregister("node", "ghost").await.is_ok());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ttl_expiry_removes_presence() {
+    async fn ttl_expiry_removes_presence() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
         reg.register(node("ephemeral"), Duration::from_millis(50))
-            .await
-            .unwrap();
-        assert_eq!(reg.list("node").await.unwrap().len(), 1);
+            .await?;
+        assert_eq!(reg.list("node").await?.len(), 1);
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            reg.list("node").await.unwrap().len(),
-            0,
-            "expired presence is gone"
-        );
+        assert_eq!(reg.list("node").await?.len(), 0, "expired presence is gone");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn watch_sees_registration() {
+    async fn watch_sees_registration() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        let mut w = reg.watch("node").await.unwrap();
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
+        let mut w = reg.watch("node").await?;
+        reg.register(node("n1"), Duration::from_secs(600)).await?;
         let ev = tokio::time::timeout(Duration::from_secs(2), w.next())
             .await
-            .unwrap();
+            .map_err(|error| format!("inventory watch timed out: {error}"))?;
         assert!(matches!(ev, Some(Event::Put(_))));
+        Ok(())
     }
 }

@@ -94,8 +94,15 @@ impl NodeTokenStore {
 
         if let Some(exp) = record.expires_at_unix {
             if unix_secs(now) >= exp {
-                // Expired: best-effort cleanup, then deny.
-                let _ = self.backend.delete(&key).await;
+                // Expired: clean up before denying; a storage failure remains observable.
+                match self.backend.delete(&key).await {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(error) => {
+                        return Err(Error::unavailable(format!(
+                            "expired token cleanup: {error}"
+                        )))
+                    }
+                }
                 return Err(Error::access_denied("token_expired"));
             }
         }
@@ -126,10 +133,10 @@ impl NodeTokenStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::TestResult;
     use std::time::Duration;
 
     fn rec(roles: &[&str]) -> NodeTokenRecord {
@@ -145,135 +152,134 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_use_token_allows_repeated_consume_until_expiry() {
+    async fn multi_use_token_allows_repeated_consume_until_expiry() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
         let mut r = rec(&["node"]);
         r.multi_use = true;
-        store.mint("shared", r).await.unwrap();
+        store.mint("shared", r).await?;
         // Repeated registrations with the same token both succeed (Requirement 13.4).
-        assert!(store.consume("shared", None, None, SystemTime::now()).await.is_ok());
-        assert!(store.consume("shared", None, None, SystemTime::now()).await.is_ok());
+        assert!(store
+            .consume("shared", None, None, SystemTime::now())
+            .await
+            .is_ok());
+        assert!(store
+            .consume("shared", None, None, SystemTime::now())
+            .await
+            .is_ok());
 
         // An expired multi-use token is still denied.
         let mut r2 = rec(&["node"]);
         r2.multi_use = true;
         r2.expires_at_unix = Some(unix_secs(SystemTime::now() - Duration::from_secs(5)));
-        store.mint("expired-multi", r2).await.unwrap();
+        store.mint("expired-multi", r2).await?;
         assert!(store
             .consume("expired-multi", None, None, SystemTime::now())
             .await
             .is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mint_then_consume_returns_record() {
+    async fn mint_then_consume_returns_record() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
-        store.mint("s3cret", rec(&["node", "app"])).await.unwrap();
+        store.mint("s3cret", rec(&["node", "app"])).await?;
         let got = store
             .consume("s3cret", None, None, SystemTime::now())
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(got.roles, vec!["node", "app"]);
         assert_eq!(got.kind, TokenKind::Node);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn single_use_second_consume_denied() {
+    async fn single_use_second_consume_denied() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
-        store.mint("once", rec(&["node"])).await.unwrap();
-        store
-            .consume("once", None, None, SystemTime::now())
-            .await
-            .unwrap();
-        let err = store
-            .consume("once", None, None, SystemTime::now())
-            .await
-            .unwrap_err();
+        store.mint("once", rec(&["node"])).await?;
+        store.consume("once", None, None, SystemTime::now()).await?;
+        let result = store.consume("once", None, None, SystemTime::now()).await;
         // Second consume sees the record gone (treated as unknown token).
-        assert!(matches!(err, Error::AccessDenied(_)));
+        assert!(matches!(result, Err(Error::AccessDenied(_))));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn unknown_token_denied() {
+    async fn unknown_token_denied() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
-        let err = store
-            .consume("nope", None, None, SystemTime::now())
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: invalid join token");
+        let result = store.consume("nope", None, None, SystemTime::now()).await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: invalid join token")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn expired_token_denied() {
+    async fn expired_token_denied() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
         let mut r = rec(&["node"]);
         r.expires_at_unix = Some(unix_secs(SystemTime::now() - Duration::from_secs(10)));
-        store.mint("old", r).await.unwrap();
-        let err = store
-            .consume("old", None, None, SystemTime::now())
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: token_expired");
+        store.mint("old", r).await?;
+        let result = store.consume("old", None, None, SystemTime::now()).await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: token_expired")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn node_name_mismatch_does_not_burn_token() {
+    async fn node_name_mismatch_does_not_burn_token() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
         let mut r = rec(&["node"]);
         r.allowed_node_names = vec!["relay-1".into()];
-        store.mint("bound", r).await.unwrap();
+        store.mint("bound", r).await?;
 
         // Wrong name is rejected...
-        let err = store
+        let result = store
             .consume("bound", Some("relay-2"), None, SystemTime::now())
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: node_name_not_allowed");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: node_name_not_allowed")
+        );
         // ...and the token is still usable with the correct name (it was not consumed).
         let got = store
             .consume("bound", Some("relay-1"), None, SystemTime::now())
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(got.allowed_node_names, vec!["relay-1"]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn consumed_token_stays_consumed_across_restart() {
+    async fn consumed_token_stays_consumed_across_restart() -> TestResult {
         // The consumed marker is the absence of the record in the backend, so a fresh store over the
         // same backend still rejects the reused token.
         let backend = MemoryBackend::new();
         let s1 = NodeTokenStore::new(backend.clone());
-        s1.mint("once", rec(&["node"])).await.unwrap();
-        s1.consume("once", None, None, SystemTime::now())
-            .await
-            .unwrap();
+        s1.mint("once", rec(&["node"])).await?;
+        s1.consume("once", None, None, SystemTime::now()).await?;
         let s2 = NodeTokenStore::new(backend);
-        let err = s2
-            .consume("once", None, None, SystemTime::now())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::AccessDenied(_)));
+        let result = s2.consume("once", None, None, SystemTime::now()).await;
+        assert!(matches!(result, Err(Error::AccessDenied(_))));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn secret_plaintext_is_never_stored() {
+    async fn secret_plaintext_is_never_stored() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend.clone());
         let secret = "super-secret-value";
-        store.mint(secret, rec(&["node"])).await.unwrap();
+        store.mint(secret, rec(&["node"])).await?;
         // The key is the hash (not the secret), and the stored value carries no plaintext.
         let items = backend
             .get_range(NODE_TOKEN_PREFIX, "/node_join_tokens0", 0)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(items.len(), 1);
         assert!(!items[0].key.contains(secret));
         assert!(!String::from_utf8_lossy(&items[0].value).contains(secret));
+        Ok(())
     }
 }

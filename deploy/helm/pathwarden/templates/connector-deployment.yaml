@@ -18,6 +18,9 @@ spec:
       annotations:
         # Roll the pods when the mounted config changes.
         checksum/config: {{ include (print $.Template.BasePath "/connector-configmap.yaml") . | sha256sum }}
+        {{- if .Values.mock.initiator.enabled }}
+        pathwarden.dev/integration-correlation: {{ .Values.mock.initiator.correlation | quote }}
+        {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -67,6 +70,40 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.connector.resources | nindent 12 }}
+        {{- if .Values.mock.initiator.enabled }}
+        - name: traffic-generator
+          image: "{{ .Values.image.prefix }}/pathward-mock:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "http-initiate"
+            - "--target"
+            - {{ printf "127.0.0.1:%v" (first .Values.connector.forwards).port | quote }}
+            - "--correlation"
+            - {{ .Values.mock.initiator.correlation | quote }}
+            - "--body"
+            - {{ .Values.mock.initiator.body | quote }}
+            - "--connect-timeout-ms"
+            - {{ .Values.mock.initiator.connectTimeoutMs | quote }}
+            - "--response-timeout-ms"
+            - {{ .Values.mock.initiator.responseTimeoutMs | quote }}
+            - "--control"
+            - {{ printf "0.0.0.0:%v" .Values.mock.initiator.healthPort | quote }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.mock.initiator.healthPort }}
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 1
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.mock.initiator.resources | nindent 12 }}
+        {{- end }}
       volumes:
         - name: config
           configMap:

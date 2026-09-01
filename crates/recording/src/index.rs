@@ -162,9 +162,9 @@ impl ListFilter {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn meta() -> SessionMeta {
         SessionMeta::new("sess-1", SessionKind::SshPty, "alice", "node-7").with_geometry(120, 40)
@@ -204,13 +204,14 @@ mod tests {
     }
 
     #[test]
-    fn active_record_roundtrips() {
+    fn active_record_roundtrips() -> TestResult {
         let idx = RecordingIndex::active(&meta(), 1751856000000);
         assert_eq!(idx.state, RecordingState::Active);
         assert_eq!(idx.cols, 120);
         assert_eq!(idx.key(), index_key(1751856000000, "sess-1"));
-        let bytes = idx.to_bytes().unwrap();
-        assert_eq!(RecordingIndex::from_bytes(&bytes).unwrap(), idx);
+        let bytes = idx.to_bytes()?;
+        assert_eq!(RecordingIndex::from_bytes(&bytes)?, idx);
+        Ok(())
     }
 
     #[test]

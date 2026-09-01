@@ -43,7 +43,11 @@ impl OidcConnector {
     }
 
     /// Exchange `code`, verify the ID token (and its `nonce`), and resolve `(username, roles)`.
-    pub async fn handle_callback(&self, code: &str, expected_nonce: &str) -> Result<(String, Vec<String>)> {
+    pub async fn handle_callback(
+        &self,
+        code: &str,
+        expected_nonce: &str,
+    ) -> Result<(String, Vec<String>)> {
         let id_token = oidc::exchange_code(
             &self.endpoints.token_endpoint,
             &self.client_id,
@@ -111,17 +115,25 @@ pub async fn build_connectors(
             },
             _ => {
                 // Bound discovery so an unreachable/slow IdP can't stall startup.
-                let discovery =
-                    tokio::time::timeout(Duration::from_secs(5), oidc::discover_endpoints(&c.issuer))
-                        .await;
+                let discovery = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    oidc::discover_endpoints(&c.issuer),
+                )
+                .await;
                 match discovery {
                     Ok(Ok(e)) => e,
                     Ok(Err(e)) => {
-                        tracing::warn!("sso connector '{}' endpoint discovery failed: {e}; skipping", c.name);
+                        tracing::warn!(
+                            "sso connector '{}' endpoint discovery failed: {e}; skipping",
+                            c.name
+                        );
                         continue;
                     }
                     Err(_) => {
-                        tracing::warn!("sso connector '{}' endpoint discovery timed out; skipping", c.name);
+                        tracing::warn!(
+                            "sso connector '{}' endpoint discovery timed out; skipping",
+                            c.name
+                        );
                         continue;
                     }
                 }
@@ -205,7 +217,7 @@ impl LoginStateStore {
             Err(Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let _ = self.backend.delete(&key).await;
+        self.backend.delete(&key).await?;
         let record: LoginState = serde_json::from_slice(&item.value)
             .map_err(|e| Error::internal(format!("login state decode: {e}")))?;
         Ok(Some((record.nonce, record.connector)))
@@ -213,10 +225,10 @@ impl LoginStateStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::{required, TestResult};
 
     fn cfg() -> pw_config::SsoConfig {
         pw_config::SsoConfig {
@@ -239,48 +251,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_connectors_resolves_explicit_endpoints_without_secret() {
+    async fn build_connectors_resolves_explicit_endpoints_without_secret() -> TestResult {
         let (connectors, infos) = build_connectors(&cfg()).await;
         assert_eq!(connectors.len(), 1);
-        assert_eq!(connectors[0].endpoints.token_endpoint, "https://okta.example.com/token");
+        assert_eq!(
+            connectors[0].endpoints.token_endpoint,
+            "https://okta.example.com/token"
+        );
         // The view info never carries the secret.
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].name, "okta");
         assert_eq!(infos[0].login_path, "/web/sso/oidc/okta/login");
-        let json = serde_json::to_string(&infos).unwrap();
+        let json = serde_json::to_string(&infos)?;
         assert!(!json.contains("shhh"));
         assert!(!json.contains("client_secret"));
+        Ok(())
     }
 
-    #[test]
-    fn login_redirect_builds_authorization_url() {
+    #[tokio::test]
+    async fn login_redirect_builds_authorization_url() -> TestResult {
         let cfg = cfg();
-        let conn = &futures_block(build_connectors(&cfg)).0[0];
+        let (connectors, _) = build_connectors(&cfg).await;
+        let conn = required(connectors.first(), "configured SSO connector")?;
         let url = conn.login_redirect("st", "no");
         assert!(url.contains("client_id=client-1"));
         assert!(url.contains("state=st"));
         assert!(url.contains("nonce=no"));
-    }
-
-    // Minimal block-on for the sync test above (avoids pulling a runtime macro just here).
-    fn futures_block<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(f)
+        Ok(())
     }
 
     #[tokio::test]
-    async fn login_state_is_single_use_and_rejects_unknown() {
+    async fn login_state_is_single_use_and_rejects_unknown() -> TestResult {
         let store = LoginStateStore::new(MemoryBackend::new(), Duration::from_secs(300));
-        let (state, nonce) = store.create("okta").await.unwrap();
+        let (state, nonce) = store.create("okta").await?;
         // First consume returns the pair...
-        let (got_nonce, connector) = store.consume(&state).await.unwrap().unwrap();
+        let (got_nonce, connector) =
+            required(store.consume(&state).await?, "consumed login state")?;
         assert_eq!(got_nonce, nonce);
         assert_eq!(connector, "okta");
         // ...replay is rejected (single-use).
-        assert!(store.consume(&state).await.unwrap().is_none());
+        assert!(store.consume(&state).await?.is_none());
         // An unknown state is rejected.
-        assert!(store.consume("bogus").await.unwrap().is_none());
+        assert!(store.consume("bogus").await?.is_none());
+        Ok(())
     }
 }

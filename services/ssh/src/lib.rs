@@ -85,21 +85,20 @@ pub async fn run_command(login: &str, command: &str) -> Result<(Vec<u8>, i32)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use ssh_key::certificate::Builder;
-    use ssh_key::rand_core::OsRng;
     use ssh_key::{Algorithm, PrivateKey};
 
     struct Ca {
         key: PrivateKey,
     }
     impl Ca {
-        fn new() -> Self {
-            Ca {
-                key: PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap(),
-            }
+        fn new() -> TestResult<Self> {
+            Ok(Ca {
+                key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?,
+            })
         }
         fn pubkey(&self) -> PublicKey {
             self.key.public_key().clone()
@@ -111,101 +110,145 @@ mod tests {
             valid_after: u64,
             valid_before: u64,
             source_address: Option<&str>,
-        ) -> Certificate {
-            let subject = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        ) -> TestResult<Certificate> {
+            let subject = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
             let mut b = Builder::new_with_random_nonce(
-                &mut OsRng,
+                &mut rand::rng(),
                 subject.public_key(),
                 valid_after,
                 valid_before,
-            )
-            .unwrap();
-            b.cert_type(cert_type).unwrap();
-            b.key_id("test").unwrap();
+            )?;
+            b.cert_type(cert_type)?;
+            b.key_id("test")?;
             for p in principals {
-                b.valid_principal(*p).unwrap();
+                b.valid_principal(*p)?;
             }
             if let Some(addr) = source_address {
-                b.critical_option("source-address", addr).unwrap();
+                b.critical_option("source-address", addr)?;
             }
-            b.sign(&self.key).unwrap()
+            Ok(b.sign(&self.key)?)
+        }
+    }
+
+    fn error_text<T>(result: Result<T>) -> TestResult<String> {
+        match result {
+            Err(error) => Ok(error.to_string()),
+            Ok(_) => Err(std::io::Error::other("operation unexpectedly succeeded").into()),
         }
     }
 
     const NOW: u64 = 1_900_000_000;
 
     #[test]
-    fn valid_cert_for_listed_login_passes() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["alice", "root"], CertType::User, NOW - 60, NOW + 3600, None);
+    fn valid_cert_for_listed_login_passes() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(
+            &["alice", "root"],
+            CertType::User,
+            NOW - 60,
+            NOW + 3600,
+            None,
+        )?;
         assert!(validate_user_cert(&cert, &[ca.pubkey()], "alice", NOW).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn login_not_in_principals_is_denied() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, None);
-        let err = validate_user_cert(&cert, &[ca.pubkey()], "root", NOW).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: login_not_permitted");
+    fn login_not_in_principals_is_denied() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, None)?;
+        assert_eq!(
+            error_text(validate_user_cert(&cert, &[ca.pubkey()], "root", NOW))?,
+            "access denied: login_not_permitted"
+        );
+        Ok(())
     }
 
     #[test]
-    fn cert_from_untrusted_ca_is_denied() {
-        let ca = Ca::new();
-        let other = Ca::new();
-        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, None);
-        let err = validate_user_cert(&cert, &[other.pubkey()], "alice", NOW).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: cert_untrusted_or_expired");
+    fn cert_from_untrusted_ca_is_denied() -> TestResult {
+        let ca = Ca::new()?;
+        let other = Ca::new()?;
+        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, None)?;
+        assert_eq!(
+            error_text(validate_user_cert(&cert, &[other.pubkey()], "alice", NOW))?,
+            "access denied: cert_untrusted_or_expired"
+        );
+        Ok(())
     }
 
     #[test]
-    fn expired_cert_is_denied() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["alice"], CertType::User, NOW - 7200, NOW - 3600, None);
-        let err = validate_user_cert(&cert, &[ca.pubkey()], "alice", NOW).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: cert_untrusted_or_expired");
+    fn expired_cert_is_denied() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(&["alice"], CertType::User, NOW - 7200, NOW - 3600, None)?;
+        assert_eq!(
+            error_text(validate_user_cert(&cert, &[ca.pubkey()], "alice", NOW))?,
+            "access denied: cert_untrusted_or_expired"
+        );
+        Ok(())
     }
 
     #[test]
-    fn host_cert_rejected_as_user_cert() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["node1"], CertType::Host, NOW - 60, NOW + 3600, None);
-        let err = validate_user_cert(&cert, &[ca.pubkey()], "node1", NOW).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: not_a_user_cert");
+    fn host_cert_rejected_as_user_cert() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(&["node1"], CertType::Host, NOW - 60, NOW + 3600, None)?;
+        assert_eq!(
+            error_text(validate_user_cert(&cert, &[ca.pubkey()], "node1", NOW))?,
+            "access denied: not_a_user_cert"
+        );
+        Ok(())
     }
 
     #[test]
-    fn ip_pin_allows_matching_source() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, Some("10.0.0.5"));
+    fn ip_pin_allows_matching_source() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(
+            &["alice"],
+            CertType::User,
+            NOW - 60,
+            NOW + 3600,
+            Some("10.0.0.5"),
+        )?;
         assert!(check_ip_pin(&cert, "10.0.0.5").is_ok());
+        Ok(())
     }
 
     #[test]
-    fn ip_pin_rejects_mismatched_source() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, Some("10.0.0.5"));
-        let err = check_ip_pin(&cert, "10.0.0.9").unwrap_err();
-        assert_eq!(err.to_string(), "access denied: ip_pinning_mismatch");
+    fn ip_pin_rejects_mismatched_source() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(
+            &["alice"],
+            CertType::User,
+            NOW - 60,
+            NOW + 3600,
+            Some("10.0.0.5"),
+        )?;
+        assert_eq!(
+            error_text(check_ip_pin(&cert, "10.0.0.9"))?,
+            "access denied: ip_pinning_mismatch"
+        );
+        Ok(())
     }
 
     #[test]
-    fn no_pin_allows_any_source() {
-        let ca = Ca::new();
-        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, None);
+    fn no_pin_allows_any_source() -> TestResult {
+        let ca = Ca::new()?;
+        let cert = ca.issue(&["alice"], CertType::User, NOW - 60, NOW + 3600, None)?;
         assert!(check_ip_pin(&cert, "203.0.113.7").is_ok());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_command_captures_stdout_and_exit() {
-        let (out, code) = run_command("alice", "echo hello pathwarden").await.unwrap();
+    async fn run_command_captures_stdout_and_exit() -> TestResult {
+        let (out, code) = run_command("alice", "echo hello pathwarden").await?;
         assert_eq!(out, b"hello pathwarden\n");
         assert_eq!(code, 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn run_command_reports_nonzero_exit() {
-        let (_out, code) = run_command("alice", "exit 3").await.unwrap();
+    async fn run_command_reports_nonzero_exit() -> TestResult {
+        let (_out, code) = run_command("alice", "exit 3").await?;
         assert_eq!(code, 3);
+        Ok(())
     }
 }

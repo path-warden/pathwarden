@@ -12,19 +12,20 @@
 //! resizes are recorded, and the recording is finalized when the session ends. With the default
 //! [`NoopRecorder`] the behavior is byte-for-byte the same as before recording existed (REQ-013).
 //!
-//! NOTE: the end-to-end russh client↔server cert-auth round-trip test is `#[ignore]`d — in this
-//! russh version the auth-request signature verification rejects before `auth_openssh_certificate`
-//! is reached even for a valid cert with a matching subject key; the CA-trust decision implemented
-//! here is exercised directly by the `validate_user_cert` tests, and the recording capture logic is
-//! exercised directly by the `record_and_exec`/`tee_output` tests below.
+//! The end-to-end certificate-auth tests use russh's external-signer certificate path. This avoids
+//! the pinned client's broken inline certificate-signature path while still exercising the complete
+//! SSH wire exchange and the server's signature, CA, validity, and principal checks.
 
 use crate::{run_command, validate_user_cert};
+// Only the test-module `Recorder` stand-ins need `#[async_trait]` now that the russh Handler impls
+// use native async fn (russh 0.62).
+#[cfg(test)]
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
 use pw_locks::LockStore;
 use pw_session::{CloseReason, NoopRecorder, Recorder, SessionKind, SessionMeta};
 use russh::server::{Auth, Config, Handler, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec, Disconnect};
+use russh::{Channel, ChannelId, Disconnect};
 use ssh_key::{Certificate, PrivateKey, PublicKey};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -67,10 +68,13 @@ struct ShellSession {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(error) => {
+            tracing::error!(%error, "system clock is before Unix epoch");
+            0
+        }
+    }
 }
 
 /// A fresh, cluster-unique recording/session id.
@@ -101,22 +105,33 @@ async fn record_and_exec(
     target: &str,
     command: &str,
 ) -> Option<(Vec<u8>, i32)> {
-    let meta = SessionMeta::new(session_id, SessionKind::SshExec, login, target)
-        .with_command(command);
+    let meta =
+        SessionMeta::new(session_id, SessionKind::SshExec, login, target).with_command(command);
     if recorder.start(&meta).await.is_err() {
         // Strict policy: recording could not start, so no user I/O flows.
         return None;
     }
-    let (output, code) = run_command(login, command)
-        .await
-        .unwrap_or((b"exec error\n".to_vec(), 1));
+    let (output, code) = match run_command(login, command).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            tracing::warn!(%error, "SSH command execution failed");
+            (b"exec error\n".to_vec(), 1)
+        }
+    };
     if recorder.write(session_id, &output).await.is_err() {
         // Strict policy: the command already ran, but recording its output failed. Finalize the
         // partial recording as interrupted and still return the output to the client.
-        let _ = recorder.close_with(session_id, CloseReason::Interrupted).await;
+        if let Err(error) = recorder
+            .close_with(session_id, CloseReason::Interrupted)
+            .await
+        {
+            tracing::warn!(%error, "failed to finalize interrupted SSH recording");
+        }
         return Some((output, code));
     }
-    let _ = recorder.close_with(session_id, CloseReason::Normal).await;
+    if let Err(error) = recorder.close_with(session_id, CloseReason::Normal).await {
+        tracing::warn!(%error, "failed to finalize SSH recording");
+    }
     Some((output, code))
 }
 
@@ -167,7 +182,11 @@ impl SshAccessHandler {
 
     /// Enable recording of this connection's sessions through `recorder`, tagging recordings with
     /// `target` (the node identifier).
-    pub fn with_recording(mut self, recorder: Arc<dyn Recorder>, target: impl Into<String>) -> Self {
+    pub fn with_recording(
+        mut self,
+        recorder: Arc<dyn Recorder>,
+        target: impl Into<String>,
+    ) -> Self {
         self.recorder = recorder;
         self.target = target.into();
         self
@@ -224,31 +243,30 @@ impl SshAccessHandler {
                         if !tee_output(&recorder, &session_id, &buf[..n]).await {
                             break CloseReason::Interrupted;
                         }
-                        if handle
-                            .data(channel, CryptoVec::from(buf[..n].to_vec()))
-                            .await
-                            .is_err()
-                        {
+                        if handle.data(channel, buf[..n].to_vec()).await.is_err() {
                             break CloseReason::Normal;
                         }
                     }
                 }
             };
-            let _ = handle.eof(channel).await;
-            let _ = handle.close(channel).await;
-            let _ = recorder.close_with(&session_id, reason).await;
+            if handle.eof(channel).await.is_err() {
+                tracing::debug!("failed to send SSH channel EOF");
+            }
+            if handle.close(channel).await.is_err() {
+                tracing::debug!("failed to close SSH channel");
+            }
+            if let Err(error) = recorder.close_with(&session_id, reason).await {
+                tracing::warn!(%error, "failed to finalize SSH PTY recording");
+            }
         });
         Ok(())
     }
 }
 
 fn reject() -> Auth {
-    Auth::Reject {
-        proceed_with_methods: None,
-    }
+    Auth::reject()
 }
 
-#[async_trait]
 impl Handler for SshAccessHandler {
     type Error = russh::Error;
 
@@ -296,9 +314,11 @@ impl Handler for SshAccessHandler {
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: russh::server::ChannelOpenHandle,
         _session: &mut Session,
-    ) -> std::result::Result<bool, Self::Error> {
-        Ok(true)
+    ) -> std::result::Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn exec_request(
@@ -313,25 +333,31 @@ impl Handler for SshAccessHandler {
         // event loop, or a mid-exec lock could not tear the connection down (Requirement 11.5). On
         // cancellation we drop the command future (ending the child) and close the channel so the
         // client returns promptly; `serve_ssh_session` then sends the disconnect.
-        let exec = record_and_exec(&self.recorder, &session_id, &self.login, &self.target, &command);
+        let exec = record_and_exec(
+            &self.recorder,
+            &session_id,
+            &self.login,
+            &self.target,
+            &command,
+        );
         tokio::select! {
             outcome = exec => match outcome {
                 Some((output, code)) => {
                     session.channel_success(channel)?;
-                    session.data(channel, CryptoVec::from(output))?;
-                    let _ = session.exit_status_request(channel, code.max(0) as u32);
-                    let _ = session.eof(channel);
-                    let _ = session.close(channel);
+                    session.data(channel, output)?;
+                    session.exit_status_request(channel, code.max(0) as u32)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
                 }
                 None => {
                     // Strict recording refusal: reject the session before any output flows.
                     session.channel_failure(channel)?;
-                    let _ = session.close(channel);
+                    session.close(channel)?;
                 }
             },
             _ = self.cancel.cancelled() => {
-                let _ = session.eof(channel);
-                let _ = session.close(channel);
+                session.eof(channel)?;
+                session.close(channel)?;
             }
         }
         Ok(())
@@ -351,7 +377,10 @@ impl Handler for SshAccessHandler {
     ) -> std::result::Result<(), Self::Error> {
         self.pty_geom.insert(
             channel,
-            (col_width.min(u16::MAX as u32) as u16, row_height.min(u16::MAX as u32) as u16),
+            (
+                col_width.min(u16::MAX as u32) as u16,
+                row_height.min(u16::MAX as u32) as u16,
+            ),
         );
         session.channel_success(channel)?;
         Ok(())
@@ -370,7 +399,7 @@ impl Handler for SshAccessHandler {
         if self.recorder.start(&meta).await.is_err() {
             // Strict recording refusal: refuse the shell before any I/O (REQ-022).
             session.channel_failure(channel)?;
-            let _ = session.close(channel);
+            session.close(channel)?;
             return Ok(());
         }
         self.session_ids.insert(channel, session_id.clone());
@@ -379,7 +408,13 @@ impl Handler for SshAccessHandler {
             Err(e) => {
                 tracing::warn!("shell spawn failed: {e}");
                 // The recording was opened but the shell never started; finalize it interrupted.
-                let _ = self.recorder.close_with(&session_id, CloseReason::Interrupted).await;
+                if let Err(error) = self
+                    .recorder
+                    .close_with(&session_id, CloseReason::Interrupted)
+                    .await
+                {
+                    tracing::warn!(%error, "failed to finalize recording after shell spawn failure");
+                }
                 self.session_ids.remove(&channel);
                 session.channel_failure(channel)?;
             }
@@ -395,7 +430,10 @@ impl Handler for SshAccessHandler {
         _session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
         if let Some(shell) = self.shells.get_mut(&channel) {
-            let _ = shell.writer.write_all(data).await;
+            if let Err(error) = shell.writer.write_all(data).await {
+                tracing::warn!(%error, "failed to write SSH client data to PTY");
+                self.cancel.cancel();
+            }
         }
         Ok(())
     }
@@ -412,7 +450,10 @@ impl Handler for SshAccessHandler {
         if let Some(session_id) = self.session_ids.get(&channel) {
             let cols = col_width.min(u16::MAX as u32) as u16;
             let rows = row_height.min(u16::MAX as u32) as u16;
-            let _ = self.recorder.resize(session_id, cols, rows).await;
+            if let Err(error) = self.recorder.resize(session_id, cols, rows).await {
+                tracing::warn!(%error, "failed to record SSH PTY resize");
+                self.cancel.cancel();
+            }
         }
         Ok(())
     }
@@ -491,9 +532,12 @@ where
         r = running => r.map_err(|e| Error::unavailable(format!("ssh session: {e}")))?,
         _ = cancel.cancelled() => {
             tracing::info!("ssh session terminated by lock");
-            let _ = handle
+            if let Err(error) = handle
                 .disconnect(Disconnect::ByApplication, "session locked".into(), String::new())
-                .await;
+                .await
+            {
+                tracing::warn!(%error, "failed to disconnect locked SSH session");
+            }
         }
     }
     Ok(())
@@ -521,16 +565,18 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, SshUserReq};
+    use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, SshHostReq, SshUserReq};
     use pw_session::{BufferEvent, BufferRecorder};
+    use pw_test_support::{required, TestResult};
+    use russh::keys::agent::AgentIdentity;
     use russh::ChannelMsg;
+    use signature::Signer as _;
+    use ssh_encoding::Encode as _;
     use std::time::Duration;
 
     struct ClientHandler;
-    #[async_trait]
     impl russh::client::Handler for ClientHandler {
         type Error = russh::Error;
         async fn check_server_key(
@@ -541,12 +587,97 @@ mod tests {
         }
     }
 
+    /// In-process equivalent of an SSH agent for russh's external-signer certificate flow.
+    ///
+    /// russh 0.62's inline `authenticate_openssh_cert` path does not produce a signature that its
+    /// server accepts. Its `FutureCertificate` path is the supported compatibility route and is
+    /// also what a real OpenSSH agent-backed client exercises.
+    struct PrivateKeySigner {
+        key: PrivateKey,
+    }
+
+    #[derive(Debug)]
+    struct PrivateKeySignerError(String);
+
+    impl std::fmt::Display for PrivateKeySignerError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for PrivateKeySignerError {}
+
+    impl From<russh::SendError> for PrivateKeySignerError {
+        fn from(error: russh::SendError) -> Self {
+            Self(error.to_string())
+        }
+    }
+
+    impl russh::Signer for PrivateKeySigner {
+        type Error = PrivateKeySignerError;
+
+        async fn auth_sign(
+            &mut self,
+            _identity: &AgentIdentity,
+            _hash_alg: Option<ssh_key::HashAlg>,
+            mut to_sign: Vec<u8>,
+        ) -> std::result::Result<Vec<u8>, Self::Error> {
+            let signature = self
+                .key
+                .try_sign(&to_sign)
+                .map_err(|error| PrivateKeySignerError(error.to_string()))?;
+            let mut encoded = Vec::new();
+            signature
+                .encode(&mut encoded)
+                .map_err(|error| PrivateKeySignerError(error.to_string()))?;
+            let encoded_len = u32::try_from(encoded.len())
+                .map_err(|error| PrivateKeySignerError(error.to_string()))?;
+            to_sign.extend_from_slice(&encoded_len.to_be_bytes());
+            to_sign.extend_from_slice(&encoded);
+            Ok(to_sign)
+        }
+    }
+
+    async fn authenticate_wire(
+        login: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        ca_pubkeys: Vec<PublicKey>,
+    ) -> TestResult<bool> {
+        let cert = Certificate::from_openssh(cert_pem)?;
+        let subject_key = PrivateKey::from_openssh(key_pem)?;
+        let host_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
+        let (server_io, client_io) = tokio::io::duplex(1 << 18);
+        let server_task =
+            tokio::spawn(async move { serve_ssh(server_io, host_key, ca_pubkeys).await });
+
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect_stream(config, client_io, ClientHandler).await?;
+        let mut signer = PrivateKeySigner { key: subject_key };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.authenticate_certificate_with(login, cert, None, &mut signer),
+        )
+        .await??;
+        handle
+            .disconnect(Disconnect::ByApplication, "test complete", "")
+            .await?;
+        drop(handle);
+        match server_task.await? {
+            Ok(()) => {}
+            Err(Error::Unavailable(message)) if message.contains("early eof") => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(result.success())
+    }
+
     #[tokio::test]
-    async fn parse_ssh_ca_pubkeys_roundtrip() {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
-        let pems = ca.ca_certs(CaType::Ssh).await.unwrap();
-        let keys = parse_ssh_ca_pubkeys(&pems).unwrap();
+    async fn parse_ssh_ca_pubkeys_roundtrip() -> TestResult {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+        let pems = ca.ca_certs(CaType::Ssh).await?;
+        let keys = parse_ssh_ca_pubkeys(&pems)?;
         assert_eq!(keys.len(), 1);
+        Ok(())
     }
 
     /// A recorder whose `start` fails on demand (a stand-in for a strict policy's start refusal).
@@ -577,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_and_exec_captures_command_and_output() {
+    async fn record_and_exec_captures_command_and_output() -> TestResult {
         // REQ-011: the command line is recorded (in metadata) and the command's output is captured.
         let recorder = Arc::new(BufferRecorder::new());
         let rec: Arc<dyn Recorder> = recorder.clone();
@@ -585,18 +716,22 @@ mod tests {
         assert_eq!(got, Some((b"hello-rec\n".to_vec(), 0)));
         assert_eq!(recorder.recorded("s1"), b"hello-rec\n");
         let events = recorder.events("s1");
-        let started = events
-            .iter()
-            .find_map(|e| match e {
+        let started = required(
+            events.iter().find_map(|e| match e {
                 BufferEvent::Started(m) => Some(m.clone()),
                 _ => None,
-            })
-            .unwrap();
+            }),
+            "recording started event",
+        )?;
         assert_eq!(started.kind, SessionKind::SshExec);
         assert_eq!(started.user, "alice");
         assert_eq!(started.target, "node-7");
         assert_eq!(started.command.as_deref(), Some("echo hello-rec"));
-        assert!(matches!(events.last(), Some(BufferEvent::Closed(CloseReason::Normal))));
+        assert!(matches!(
+            events.last(),
+            Some(BufferEvent::Closed(CloseReason::Normal))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -634,91 +769,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_lock_cancels_when_a_lock_appears() {
+    async fn watch_lock_cancels_when_a_lock_appears() -> TestResult {
         // Requirement 11.5: a lock created mid-session cancels the connection's token.
-        let locks: Arc<dyn LockStore> =
-            Arc::new(pw_locks::BackendLockStore::new(pw_backend::MemoryBackend::new()));
+        let locks: Arc<dyn LockStore> = Arc::new(pw_locks::BackendLockStore::new(
+            pw_backend::MemoryBackend::new(),
+        ));
         let cancel = CancellationToken::new();
         let (ls, c2) = (locks.clone(), cancel.clone());
-        tokio::spawn(async move { watch_lock(ls, "alice".into(), c2).await });
+        let watcher = tokio::spawn(async move { watch_lock(ls, "alice".into(), c2).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!cancel.is_cancelled(), "no lock yet");
-        locks.create(pw_locks::Lock::new("alice", "incident")).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), cancel.cancelled())
-            .await
-            .unwrap();
+        locks
+            .create(pw_locks::Lock::new("alice", "incident"))
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), cancel.cancelled()).await?;
         assert!(cancel.is_cancelled());
+        watcher.await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn watch_lock_cancels_immediately_if_already_locked() {
-        let locks: Arc<dyn LockStore> =
-            Arc::new(pw_locks::BackendLockStore::new(pw_backend::MemoryBackend::new()));
-        locks.create(pw_locks::Lock::new("bob", "x")).await.unwrap();
+    async fn watch_lock_cancels_immediately_if_already_locked() -> TestResult {
+        let locks: Arc<dyn LockStore> = Arc::new(pw_locks::BackendLockStore::new(
+            pw_backend::MemoryBackend::new(),
+        ));
+        locks.create(pw_locks::Lock::new("bob", "x")).await?;
         let cancel = CancellationToken::new();
         watch_lock(locks, "bob".into(), cancel.clone()).await;
-        assert!(cancel.is_cancelled(), "an already-locked principal cancels at once");
+        assert!(
+            cancel.is_cancelled(),
+            "an already-locked principal cancels at once"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn serve_ssh_session_serves_and_rejects_auth_none() {
+    async fn serve_ssh_session_serves_and_rejects_auth_none() -> TestResult {
         // The `:3022` per-connection entry serves SSH: a client completes the transport handshake and
         // `auth none` is rejected (only OpenSSH certificates are accepted).
-        let host_key = PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+        let host_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
         let (server_io, client_io) = tokio::io::duplex(1 << 16);
-        tokio::spawn(async move {
-            let _ =
-                serve_ssh_session(server_io, host_key, Vec::new(), Arc::new(NoopRecorder), "node-1", None)
-                    .await;
+        let server_task = tokio::spawn(async move {
+            serve_ssh_session(
+                server_io,
+                host_key,
+                Vec::new(),
+                Arc::new(NoopRecorder),
+                "node-1",
+                None,
+            )
+            .await
         });
         let config = Arc::new(russh::client::Config::default());
-        let mut session = russh::client::connect_stream(config, client_io, ClientHandler)
-            .await
-            .unwrap();
-        let accepted = session
-            .authenticate_none("user")
-            .await
-            .unwrap();
-        assert!(!accepted, "auth none must be rejected by the SSH access server");
+        let mut session = russh::client::connect_stream(config, client_io, ClientHandler).await?;
+        let accepted = session.authenticate_none("user").await?;
+        assert!(
+            !accepted.success(),
+            "auth none must be rejected by the SSH access server"
+        );
+        drop(session);
+        match server_task.await? {
+            Ok(()) => {}
+            Err(Error::Unavailable(message)) if message.contains("early eof") => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
-    // See module note: russh cert-auth signature round-trip rejects before our handler in this
-    // version. The CA-trust decision is covered by the `validate_user_cert` tests in `crate`.
-    #[ignore = "russh cert-auth signature round-trip; CA decision tested via validate_user_cert"]
     #[tokio::test]
-    async fn ssh_exec_with_valid_cert() {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
+    async fn ssh_exec_with_valid_cert() -> TestResult {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
         let user = ca
             .issue_ssh_user(SshUserReq {
                 username: "alice".into(),
                 principals: vec!["alice".into()],
                 ttl: Duration::from_secs(3600),
             })
-            .await
-            .unwrap();
-        let cert = Certificate::from_openssh(&user.cert_pem).unwrap();
-        let subject_key = PrivateKey::from_openssh(&user.key_pem).unwrap();
-        let ca_pubkeys = parse_ssh_ca_pubkeys(&ca.ca_certs(CaType::Ssh).await.unwrap()).unwrap();
-        let host_key =
-            PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
+            .await?;
+        let cert = Certificate::from_openssh(&user.cert_pem)?;
+        let subject_key = PrivateKey::from_openssh(&user.key_pem)?;
+        let ca_pubkeys = parse_ssh_ca_pubkeys(&ca.ca_certs(CaType::Ssh).await?)?;
+        let host_key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519)?;
 
         let (server_io, client_io) = tokio::io::duplex(1 << 18);
-        tokio::spawn(async move {
-            let _ = serve_ssh(server_io, host_key, ca_pubkeys).await;
-        });
+        let server_task =
+            tokio::spawn(async move { serve_ssh(server_io, host_key, ca_pubkeys).await });
 
         let config = Arc::new(russh::client::Config::default());
-        let mut handle = russh::client::connect_stream(config, client_io, ClientHandler)
-            .await
-            .unwrap();
+        let mut handle = russh::client::connect_stream(config, client_io, ClientHandler).await?;
+        let mut signer = PrivateKeySigner { key: subject_key };
         let authed = handle
-            .authenticate_openssh_cert("alice", Arc::new(subject_key), cert)
-            .await
-            .unwrap();
-        assert!(authed);
+            .authenticate_certificate_with("alice", cert, None, &mut signer)
+            .await?;
+        assert!(authed.success());
 
-        let mut channel = handle.channel_open_session().await.unwrap();
-        channel.exec(true, "echo hello-ssh").await.unwrap();
+        let mut channel = handle.channel_open_session().await?;
+        channel.exec(true, "echo hello-ssh").await?;
         let mut got = Vec::new();
         loop {
             match tokio::time::timeout(Duration::from_secs(3), channel.wait()).await {
@@ -728,5 +874,92 @@ mod tests {
             }
         }
         assert_eq!(String::from_utf8_lossy(&got).trim(), "hello-ssh");
+        handle
+            .disconnect(Disconnect::ByApplication, "test complete", "")
+            .await?;
+        drop(handle);
+        server_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_wire_rejects_untrusted_principal_expired_and_host_identities() -> TestResult {
+        let trusted_ca = CertAuthority::new("trusted", Encryptor::from_master(b"trusted")?)?;
+        let trusted_pubkeys = parse_ssh_ca_pubkeys(&trusted_ca.ca_certs(CaType::Ssh).await?)?;
+
+        let untrusted_ca = CertAuthority::new("other", Encryptor::from_master(b"other")?)?;
+        let untrusted = untrusted_ca
+            .issue_ssh_user(SshUserReq {
+                username: "alice".into(),
+                principals: vec!["alice".into()],
+                ttl: Duration::from_secs(3600),
+            })
+            .await?;
+        assert!(
+            !authenticate_wire(
+                "alice",
+                &untrusted.cert_pem,
+                &untrusted.key_pem,
+                trusted_pubkeys.clone(),
+            )
+            .await?,
+            "a certificate from an untrusted CA must be rejected"
+        );
+
+        let wrong_principal = trusted_ca
+            .issue_ssh_user(SshUserReq {
+                username: "bob".into(),
+                principals: vec!["bob".into()],
+                ttl: Duration::from_secs(3600),
+            })
+            .await?;
+        assert!(
+            !authenticate_wire(
+                "alice",
+                &wrong_principal.cert_pem,
+                &wrong_principal.key_pem,
+                trusted_pubkeys.clone(),
+            )
+            .await?,
+            "the login must be derived from a permitted certificate principal"
+        );
+
+        let expired = trusted_ca
+            .issue_ssh_user(SshUserReq {
+                username: "alice".into(),
+                principals: vec!["alice".into()],
+                ttl: Duration::from_secs(1),
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !authenticate_wire(
+                "alice",
+                &expired.cert_pem,
+                &expired.key_pem,
+                trusted_pubkeys.clone(),
+            )
+            .await?,
+            "an expired certificate must be rejected"
+        );
+
+        let host_identity = trusted_ca
+            .issue_ssh_host(SshHostReq {
+                node_name: "node-1".into(),
+                principals: vec!["node-1".into()],
+                ttl: Duration::from_secs(3600),
+            })
+            .await?;
+        assert!(
+            !authenticate_wire(
+                "node-1",
+                &host_identity.cert_pem,
+                &host_identity.key_pem,
+                trusted_pubkeys,
+            )
+            .await?,
+            "a host identity must not be accepted as a user identity"
+        );
+        Ok(())
     }
 }
