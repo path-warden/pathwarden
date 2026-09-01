@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 pw-errs = { path = "../errs" }
 pw-backend = { path = "../backend" }
+pw-database = { path = "../database" }
 pw-join = { path = "../join" }
 pw-rbac = { path = "../rbac" }
 pw-locks = { path = "../locks" }
@@ -22,5 +23,6 @@ hex = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }
 pw-ca = { path = "../ca" }

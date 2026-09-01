@@ -155,7 +155,10 @@ impl Validator for TokenValidator {
         // Run bcrypt against every token with no early break; record the last match.
         let mut matched: Option<&AllowedToken> = None;
         for t in &self.tokens {
-            if bcrypt::verify(&ctx.token, &t.value_hash).unwrap_or(false) {
+            let verified = bcrypt::verify(&ctx.token, &t.value_hash).map_err(|error| {
+                Error::internal(format!("join token hash verification: {error}"))
+            })?;
+            if verified {
                 matched = Some(t);
             }
         }
@@ -222,65 +225,71 @@ impl Validator for TokenValidator {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::TestResult;
     use std::time::Duration;
 
     const COST: u32 = 4; // fast for tests; production uses 12
 
-    fn tok(secret: &str) -> AllowedToken {
-        AllowedToken::from_plaintext(secret, vec!["node".into()], COST).unwrap()
+    fn tok(secret: &str) -> TestResult<AllowedToken> {
+        Ok(AllowedToken::from_plaintext(
+            secret,
+            vec!["node".into()],
+            COST,
+        )?)
     }
 
     #[tokio::test]
-    async fn valid_token_grants_roles() {
+    async fn valid_token_grants_roles() -> TestResult {
         let backend = MemoryBackend::new();
-        let v = TokenValidator::new(vec![tok("s3cret")], backend);
+        let v = TokenValidator::new(vec![tok("s3cret")?], backend);
         let g = v
             .validate(JoinCtx {
                 token: "s3cret".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(g.roles, vec!["node"]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn wrong_token_is_denied() {
+    async fn wrong_token_is_denied() -> TestResult {
         let backend = MemoryBackend::new();
-        let v = TokenValidator::new(vec![tok("right")], backend);
-        let err = v
+        let v = TokenValidator::new(vec![tok("right")?], backend);
+        let result = v
             .validate(JoinCtx {
                 token: "wrong".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::AccessDenied(_)));
+            .await;
+        assert!(matches!(result, Err(Error::AccessDenied(_))));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn expired_token_is_denied() {
+    async fn expired_token_is_denied() -> TestResult {
         let backend = MemoryBackend::new();
-        let token = tok("s").expires_at(SystemTime::now() - Duration::from_secs(1));
+        let token = tok("s")?.expires_at(SystemTime::now() - Duration::from_secs(1));
         let v = TokenValidator::new(vec![token], backend);
-        let err = v
+        let result = v
             .validate(JoinCtx {
                 token: "s".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: token_expired");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: token_expired")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn node_name_allowlist_enforced() {
+    async fn node_name_allowlist_enforced() -> TestResult {
         let backend = MemoryBackend::new();
-        let token = tok("s").allowed_node_names(vec!["node-1".into()]);
+        let token = tok("s")?.allowed_node_names(vec!["node-1".into()]);
         let v = TokenValidator::new(vec![token], backend);
         assert!(v
             .validate(JoinCtx {
@@ -290,21 +299,23 @@ mod tests {
             })
             .await
             .is_ok());
-        let err = v
+        let result = v
             .validate(JoinCtx {
                 token: "s".into(),
                 node_name: Some("node-2".into()),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: node_name_not_allowed");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: node_name_not_allowed")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn single_use_token_rejected_on_reuse() {
+    async fn single_use_token_rejected_on_reuse() -> TestResult {
         let backend = MemoryBackend::new();
-        let token = tok("once").single_use(true);
+        let token = tok("once")?.single_use(true);
         let v = TokenValidator::new(vec![token], backend);
         assert!(v
             .validate(JoinCtx {
@@ -313,59 +324,61 @@ mod tests {
             })
             .await
             .is_ok());
-        let err = v
+        let result = v
             .validate(JoinCtx {
                 token: "once".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: token_already_used");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: token_already_used")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn single_use_survives_validator_restart() {
+    async fn single_use_survives_validator_restart() -> TestResult {
         // The consumed marker lives in the backend, so a fresh validator (simulating a process
         // restart over the same backend) still rejects the reused token.
         let backend = MemoryBackend::new();
-        let v1 = TokenValidator::new(vec![tok("once").single_use(true)], backend.clone());
+        let v1 = TokenValidator::new(vec![tok("once")?.single_use(true)], backend.clone());
         v1.validate(JoinCtx {
             token: "once".into(),
             ..Default::default()
         })
-        .await
-        .unwrap();
+        .await?;
 
-        let v2 = TokenValidator::new(vec![tok("once").single_use(true)], backend);
-        let err = v2
+        let v2 = TokenValidator::new(vec![tok("once")?.single_use(true)], backend);
+        let result = v2
             .validate(JoinCtx {
                 token: "once".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: token_already_used");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: token_already_used")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn token_kind_defaults_to_node_and_propagates() {
+    async fn token_kind_defaults_to_node_and_propagates() -> TestResult {
         let backend = MemoryBackend::new();
-        let v = TokenValidator::new(vec![tok("n")], backend);
+        let v = TokenValidator::new(vec![tok("n")?], backend);
         let g = v
             .validate(JoinCtx {
                 token: "n".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(g.kind, TokenKind::Node, "default token kind is Node");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn trusted_cluster_token_kind_propagates() {
+    async fn trusted_cluster_token_kind_propagates() -> TestResult {
         let backend = MemoryBackend::new();
-        let token = AllowedToken::from_plaintext("tc", vec![], COST)
-            .unwrap()
+        let token = AllowedToken::from_plaintext("tc", vec![], COST)?
             .with_kind(TokenKind::TrustedCluster)
             .single_use(true);
         let v = TokenValidator::new(vec![token], backend);
@@ -374,20 +387,19 @@ mod tests {
                 token: "tc".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(
             g.kind,
             TokenKind::TrustedCluster,
             "trusted-cluster token surfaces its kind so the handler can gate on it"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn impersonate_roles_are_returned() {
+    async fn impersonate_roles_are_returned() -> TestResult {
         let backend = MemoryBackend::new();
-        let token = AllowedToken::from_plaintext("b", vec!["bot".into()], COST)
-            .unwrap()
+        let token = AllowedToken::from_plaintext("b", vec!["bot".into()], COST)?
             .with_impersonate(vec!["viewer".into()]);
         let v = TokenValidator::new(vec![token], backend);
         let g = v
@@ -396,10 +408,10 @@ mod tests {
                 bot_name: Some("bot-1".into()),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(g.impersonate_roles, vec!["viewer"]);
         assert_eq!(g.bot_name.as_deref(), Some("bot-1"));
+        Ok(())
     }
 
     fn node_rec(roles: &[&str]) -> NodeTokenRecord {
@@ -415,13 +427,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dynamic_token_validates_and_grants_roles() {
+    async fn dynamic_token_validates_and_grants_roles() -> TestResult {
         let backend = MemoryBackend::new();
         // No static tokens; the token lives only in the dynamic store.
         NodeTokenStore::new(backend.clone())
             .mint("dyn-secret", node_rec(&["node", "app", "proxy"]))
-            .await
-            .unwrap();
+            .await?;
         let v = TokenValidator::new(Vec::new(), backend).with_dynamic(true);
         let g = v
             .validate(JoinCtx {
@@ -429,63 +440,65 @@ mod tests {
                 node_name: Some("relay-1".into()),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(g.roles, vec!["node", "app", "proxy"]);
         assert_eq!(g.kind, TokenKind::Node);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dynamic_token_node_name_allowlist_enforced() {
+    async fn dynamic_token_node_name_allowlist_enforced() -> TestResult {
         let backend = MemoryBackend::new();
         let mut r = node_rec(&["node"]);
         r.allowed_node_names = vec!["relay-1".into()];
         NodeTokenStore::new(backend.clone())
             .mint("bound", r)
-            .await
-            .unwrap();
+            .await?;
         let v = TokenValidator::new(Vec::new(), backend).with_dynamic(true);
-        let err = v
+        let result = v
             .validate(JoinCtx {
                 token: "bound".into(),
                 node_name: Some("relay-2".into()),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: node_name_not_allowed");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: node_name_not_allowed")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dynamic_disabled_does_not_consult_store() {
+    async fn dynamic_disabled_does_not_consult_store() -> TestResult {
         let backend = MemoryBackend::new();
         NodeTokenStore::new(backend.clone())
             .mint("dyn-secret", node_rec(&["node"]))
-            .await
-            .unwrap();
+            .await?;
         // dynamic defaults to false → the dynamic token must NOT validate.
         let v = TokenValidator::new(Vec::new(), backend);
-        let err = v
+        let result = v
             .validate(JoinCtx {
                 token: "dyn-secret".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), "access denied: invalid join token");
+            .await;
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: invalid join token")
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn static_token_still_wins_when_dynamic_enabled() {
+    async fn static_token_still_wins_when_dynamic_enabled() -> TestResult {
         let backend = MemoryBackend::new();
-        let v = TokenValidator::new(vec![tok("static-secret")], backend).with_dynamic(true);
+        let v = TokenValidator::new(vec![tok("static-secret")?], backend).with_dynamic(true);
         let g = v
             .validate(JoinCtx {
                 token: "static-secret".into(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(g.roles, vec!["node"]);
+        Ok(())
     }
 }

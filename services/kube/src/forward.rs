@@ -55,10 +55,14 @@ impl KubeAuditCtx {
             KubeOpKind::Exec => events::KUBE_EXEC,
             KubeOpKind::PortForward => events::KUBE_PORTFORWARD,
         };
-        let _ = self.log.emit(self.event(kind, op)).await;
+        if let Err(error) = self.log.emit(self.event(kind, op)).await {
+            tracing::warn!(%error, "failed to emit kube operation start audit event");
+        }
     }
     async fn emit_end(&self, op: &KubeOp) {
-        let _ = self.log.emit(self.event(events::KUBE_EXEC_END, op)).await;
+        if let Err(error) = self.log.emit(self.event(events::KUBE_EXEC_END, op)).await {
+            tracing::warn!(%error, "failed to emit kube operation end audit event");
+        }
     }
 }
 
@@ -125,7 +129,7 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>> {
 
 /// Read the Content-Length-framed body described by `head` from `r`.
 async fn read_body<R: AsyncRead + Unpin>(r: &mut R, head: &[u8]) -> Result<Vec<u8>> {
-    let len = content_length(head);
+    let len = content_length(head)?;
     let mut body = vec![0u8; len];
     if len > 0 {
         r.read_exact(&mut body)
@@ -158,29 +162,37 @@ fn header_value(head: &[u8], name: &str) -> Option<String> {
 }
 
 /// Parse the `Content-Length` header value (case-insensitive); 0 if absent or unparseable.
-fn content_length(head: &[u8]) -> usize {
-    header_value(head, "content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
+fn content_length(head: &[u8]) -> Result<usize> {
+    match header_value(head, "content-length") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|error| Error::bad_parameter(format!("invalid content-length: {error}"))),
+        None => Ok(0),
+    }
 }
 
 /// True if `head` negotiates an HTTP Upgrade (the exec/port-forward SPDY or websocket handshake),
 /// i.e. its `Connection:` header lists an `upgrade` token (case-insensitive).
 fn is_upgrade(head: &[u8]) -> bool {
     header_value(head, "connection")
-        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+        .map(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        })
         .unwrap_or(false)
 }
 
 /// Parse the numeric status code from a response head (`HTTP/1.1 <code> ...`). `None` if malformed.
 fn status_code(head: &[u8]) -> Option<u16> {
-    String::from_utf8_lossy(head)
-        .lines()
-        .next()?
-        .split_whitespace()
-        .nth(1)?
-        .parse::<u16>()
-        .ok()
+    let text = String::from_utf8_lossy(head);
+    let value = text.lines().next()?.split_whitespace().nth(1)?;
+    match value.parse::<u16>() {
+        Ok(status) => Some(status),
+        Err(error) => {
+            tracing::debug!(%error, %value, "malformed upstream HTTP status");
+            None
+        }
+    }
 }
 
 /// Remove any inbound `Impersonate-*` header (case-insensitive) from `head`, so a client cannot
@@ -191,7 +203,11 @@ fn strip_impersonation(head: &[u8]) -> Vec<u8> {
     for line in text.split_inclusive("\r\n") {
         let is_impersonate = line
             .split_once(':')
-            .map(|(name, _)| name.trim().to_ascii_lowercase().starts_with(IMPERSONATE_PREFIX))
+            .map(|(name, _)| {
+                name.trim()
+                    .to_ascii_lowercase()
+                    .starts_with(IMPERSONATE_PREFIX)
+            })
             .unwrap_or(false);
         if !is_impersonate {
             out.push_str(line);
@@ -340,19 +356,34 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use tokio::net::TcpListener;
 
     /// An upstream that echoes the received request headers in its response body.
-    async fn header_echo_upstream() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    async fn header_echo_upstream() -> TestResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "kube header-echo listener stopped");
+                        return;
+                    }
+                };
                 tokio::spawn(async move {
-                    while let Ok(Some((head, _body))) = read_message(&mut sock).await {
+                    loop {
+                        let (head, _body) = match read_message(&mut sock).await {
+                            Ok(Some(message)) => message,
+                            Ok(None) => return,
+                            Err(error) => {
+                                tracing::debug!(%error, "kube header-echo read failed");
+                                return;
+                            }
+                        };
                         let body = head;
                         let resp =
                             format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
@@ -365,19 +396,28 @@ mod tests {
                 });
             }
         });
-        addr
+        Ok(addr)
     }
 
     /// An upstream that grants an HTTP Upgrade: it reads the request head, replies `101`, echoes the
     /// received request head (so a test can inspect the injected headers), then mirrors every
     /// subsequent byte back — modelling the bidirectional exec/port-forward stream.
-    async fn upgrade_echo_upstream() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    async fn upgrade_echo_upstream() -> TestResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "kube upgrade-echo listener stopped");
+                        return;
+                    }
+                };
                 tokio::spawn(async move {
-                    let Ok(Some(head)) = read_head(&mut sock).await else { return };
+                    let Ok(Some(head)) = read_head(&mut sock).await else {
+                        return;
+                    };
                     let resp = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n";
                     if sock.write_all(resp).await.is_err() || sock.write_all(&head).await.is_err() {
                         return;
@@ -396,17 +436,32 @@ mod tests {
                 });
             }
         });
-        addr
+        Ok(addr)
     }
 
     /// An upstream that refuses every upgrade with a framed `403` (no protocol switch).
-    async fn forbidden_upstream() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    async fn forbidden_upstream() -> TestResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "kube forbidden listener stopped");
+                        return;
+                    }
+                };
                 tokio::spawn(async move {
-                    while let Ok(Some(_)) = read_message(&mut sock).await {
+                    loop {
+                        match read_message(&mut sock).await {
+                            Ok(Some(_)) => {}
+                            Ok(None) => return,
+                            Err(error) => {
+                                tracing::debug!(%error, "kube forbidden request read failed");
+                                return;
+                            }
+                        }
                         let resp = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied";
                         if sock.write_all(resp).await.is_err() {
                             break;
@@ -415,7 +470,7 @@ mod tests {
                 });
             }
         });
-        addr
+        Ok(addr)
     }
 
     fn headers() -> Vec<(String, String)> {
@@ -427,40 +482,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injects_impersonation_headers_on_each_request() {
-        let upstream = header_echo_upstream().await;
+    async fn injects_impersonation_headers_on_each_request() -> TestResult {
+        let upstream = header_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), None).await;
-        });
+        let proxy =
+            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
 
         let mut client = client_side;
         for _ in 0..2 {
             client
                 .write_all(b"GET /api HTTP/1.1\r\nHost: kube\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            let (head, body) = read_message(&mut client).await.unwrap().unwrap();
+                .await?;
+            let (head, body) = read_message(&mut client)
+                .await?
+                .ok_or_else(|| std::io::Error::other("kube response ended early"))?;
             assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200 OK"));
             let echoed = String::from_utf8_lossy(&body).to_lowercase();
-            assert!(echoed.contains("impersonate-user: alice"), "user injected: {echoed}");
-            assert_eq!(echoed.matches("impersonate-group:").count(), 2, "both groups: {echoed}");
+            assert!(
+                echoed.contains("impersonate-user: alice"),
+                "user injected: {echoed}"
+            );
+            assert_eq!(
+                echoed.matches("impersonate-group:").count(),
+                2,
+                "both groups: {echoed}"
+            );
         }
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn strips_client_supplied_impersonation() {
+    async fn strips_client_supplied_impersonation() -> TestResult {
         // Requirement 12.1: a caller forging Impersonate-* must not reach the API server; the service
         // strips inbound copies and injects only its own trusted, RBAC-derived values.
-        let upstream = header_echo_upstream().await;
+        let upstream = header_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), None).await;
-        });
+        let proxy =
+            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
 
         let mut client = client_side;
         client
@@ -470,44 +532,60 @@ mod tests {
                   Impersonate-Group: system:masters\r\n\
                   Content-Length: 0\r\n\r\n",
             )
-            .await
-            .unwrap();
-        let (_head, body) = read_message(&mut client).await.unwrap().unwrap();
+            .await?;
+        let (_head, body) = read_message(&mut client)
+            .await?
+            .ok_or_else(|| std::io::Error::other("kube response ended early"))?;
         let echoed = String::from_utf8_lossy(&body).to_lowercase();
 
-        assert!(!echoed.contains("cluster-admin"), "forged user stripped: {echoed}");
-        assert!(!echoed.contains("system:masters"), "forged group stripped: {echoed}");
-        assert!(echoed.contains("impersonate-user: alice"), "trusted user injected: {echoed}");
-        assert_eq!(echoed.matches("impersonate-user:").count(), 1, "exactly one user header");
+        assert!(
+            !echoed.contains("cluster-admin"),
+            "forged user stripped: {echoed}"
+        );
+        assert!(
+            !echoed.contains("system:masters"),
+            "forged group stripped: {echoed}"
+        );
+        assert!(
+            echoed.contains("impersonate-user: alice"),
+            "trusted user injected: {echoed}"
+        );
+        assert_eq!(
+            echoed.matches("impersonate-user:").count(),
+            1,
+            "exactly one user header"
+        );
 
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
+        Ok(())
     }
 
     #[test]
-    fn strip_impersonation_preserves_other_headers() {
+    fn strip_impersonation_preserves_other_headers() -> TestResult {
         let head = b"GET / HTTP/1.1\r\nHost: x\r\nImpersonate-User: bob\r\nAccept: */*\r\n\r\n";
-        let out = String::from_utf8(strip_impersonation(head)).unwrap();
+        let out = String::from_utf8(strip_impersonation(head))?;
         assert!(out.contains("Host: x"));
         assert!(out.contains("Accept: */*"));
         assert!(!out.contains("Impersonate-User"));
+        Ok(())
     }
 
     #[test]
-    fn classifies_exec_and_portforward_paths() {
-        let exec = classify_kube_request(
-            "/api/v1/namespaces/prod/pods/web-0/exec?command=sh&stdin=true",
-        )
-        .unwrap();
+    fn classifies_exec_and_portforward_paths() -> TestResult {
+        let exec =
+            classify_kube_request("/api/v1/namespaces/prod/pods/web-0/exec?command=sh&stdin=true")
+                .ok_or_else(|| std::io::Error::other("exec request was not classified"))?;
         assert_eq!(exec.kind, KubeOpKind::Exec);
         assert_eq!(exec.namespace, "prod");
         assert_eq!(exec.pod, "web-0");
 
         let pf = classify_kube_request("/api/v1/namespaces/kube-system/pods/dns-1/portforward")
-            .unwrap();
+            .ok_or_else(|| std::io::Error::other("port-forward request was not classified"))?;
         assert_eq!(pf.kind, KubeOpKind::PortForward);
         assert_eq!(pf.namespace, "kube-system");
         assert_eq!(pf.pod, "dns-1");
+        Ok(())
     }
 
     #[test]
@@ -520,14 +598,17 @@ mod tests {
 
     #[test]
     fn request_path_extracts_target() {
-        assert_eq!(request_path(b"POST /api/v1/x HTTP/1.1\r\nHost: k\r\n\r\n"), "/api/v1/x");
+        assert_eq!(
+            request_path(b"POST /api/v1/x HTTP/1.1\r\nHost: k\r\n\r\n"),
+            "/api/v1/x"
+        );
         assert_eq!(request_path(b"garbage"), "");
     }
 
     #[tokio::test]
-    async fn exec_request_emits_start_and_end_audit_events() {
+    async fn exec_request_emits_start_and_end_audit_events() -> TestResult {
         // Requirement 12.4: a forwarded exec emits kube.exec then kube.exec.end, carrying identity.
-        let upstream = header_echo_upstream().await;
+        let upstream = header_echo_upstream().await?;
         let log = Arc::new(pw_audit::BufferLog::new(16));
         let ctx = KubeAuditCtx {
             log: log.clone(),
@@ -536,9 +617,10 @@ mod tests {
         };
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await;
-        });
+        let proxy =
+            tokio::spawn(
+                async move { serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await },
+            );
 
         let mut client = client_side;
         client
@@ -546,24 +628,33 @@ mod tests {
                 b"POST /api/v1/namespaces/prod/pods/web-0/exec?command=sh HTTP/1.1\r\n\
                   Host: kube\r\nContent-Length: 0\r\n\r\n",
             )
-            .await
-            .unwrap();
-        let _ = read_message(&mut client).await.unwrap();
+            .await?;
+        let _response = read_message(&mut client).await?;
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
 
-        let start = log.search(Some("kube.exec".into()), 0).await.unwrap();
+        let start = log.search(Some("kube.exec".into()), 0).await?;
         assert_eq!(start.len(), 1, "one kube.exec start event");
-        assert_eq!(start[0].fields.get("user").map(String::as_str), Some("alice"));
-        assert_eq!(start[0].fields.get("pod").map(String::as_str), Some("web-0"));
-        assert_eq!(start[0].fields.get("namespace").map(String::as_str), Some("prod"));
-        let end = log.search(Some("kube.exec.end".into()), 0).await.unwrap();
+        assert_eq!(
+            start[0].fields.get("user").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            start[0].fields.get("pod").map(String::as_str),
+            Some("web-0")
+        );
+        assert_eq!(
+            start[0].fields.get("namespace").map(String::as_str),
+            Some("prod")
+        );
+        let end = log.search(Some("kube.exec.end".into()), 0).await?;
         assert_eq!(end.len(), 1, "one kube.exec.end event");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ordinary_request_emits_no_audit_event() {
-        let upstream = header_echo_upstream().await;
+    async fn ordinary_request_emits_no_audit_event() -> TestResult {
+        let upstream = header_echo_upstream().await?;
         let log = Arc::new(pw_audit::BufferLog::new(16));
         let ctx = KubeAuditCtx {
             log: log.clone(),
@@ -572,44 +663,56 @@ mod tests {
         };
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await;
-        });
+        let proxy =
+            tokio::spawn(
+                async move { serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await },
+            );
         let mut client = client_side;
         client
             .write_all(b"GET /api/v1/namespaces/prod/pods HTTP/1.1\r\nHost: k\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        let _ = read_message(&mut client).await.unwrap();
+            .await?;
+        let _response = read_message(&mut client).await?;
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
 
-        assert!(log.search(None, 0).await.unwrap().is_empty(), "no audit events for a plain list");
+        assert!(
+            log.search(None, 0).await?.is_empty(),
+            "no audit events for a plain list"
+        );
+        Ok(())
     }
 
     #[test]
     fn detects_upgrade_and_status_code() {
-        assert!(is_upgrade(b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n"));
+        assert!(is_upgrade(
+            b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n"
+        ));
         // Token match tolerates a comma-list and case.
-        assert!(is_upgrade(b"GET / HTTP/1.1\r\nConnection: keep-alive, upgrade\r\n\r\n"));
-        assert!(!is_upgrade(b"GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n"));
+        assert!(is_upgrade(
+            b"GET / HTTP/1.1\r\nConnection: keep-alive, upgrade\r\n\r\n"
+        ));
+        assert!(!is_upgrade(
+            b"GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n"
+        ));
         assert!(!is_upgrade(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
 
-        assert_eq!(status_code(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"), Some(101));
+        assert_eq!(
+            status_code(b"HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+            Some(101)
+        );
         assert_eq!(status_code(b"HTTP/1.1 403 Forbidden\r\n\r\n"), Some(403));
         assert_eq!(status_code(b"garbage\r\n\r\n"), None);
     }
 
     #[tokio::test]
-    async fn upgrade_request_switches_to_bidirectional_stream() {
+    async fn upgrade_request_switches_to_bidirectional_stream() -> TestResult {
         // Requirement 12: an exec Upgrade that the API server accepts (101) becomes a raw two-way
         // stream. The injected impersonation headers must still reach the upstream on the request.
-        let upstream = upgrade_echo_upstream().await;
+        let upstream = upgrade_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), None).await;
-        });
+        let proxy =
+            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
 
         let mut client = client_side;
         client
@@ -618,41 +721,56 @@ mod tests {
                   Host: kube\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\
                   Impersonate-User: cluster-admin\r\nContent-Length: 0\r\n\r\n",
             )
-            .await
-            .unwrap();
+            .await?;
 
         // The 101 is relayed back verbatim.
-        let resp_head = read_head(&mut client).await.unwrap().unwrap();
+        let resp_head = read_head(&mut client)
+            .await?
+            .ok_or_else(|| std::io::Error::other("upgrade response ended early"))?;
         assert_eq!(status_code(&resp_head), Some(101), "protocol switched");
 
         // The upstream echoes the request head it received: trusted identity injected, forgery stripped.
-        let echoed_req = read_head(&mut client).await.unwrap().unwrap();
+        let echoed_req = read_head(&mut client)
+            .await?
+            .ok_or_else(|| std::io::Error::other("echoed upgrade request ended early"))?;
         let echoed = String::from_utf8_lossy(&echoed_req).to_lowercase();
-        assert!(echoed.contains("impersonate-user: alice"), "trusted user injected: {echoed}");
-        assert!(!echoed.contains("cluster-admin"), "forged user stripped: {echoed}");
+        assert!(
+            echoed.contains("impersonate-user: alice"),
+            "trusted user injected: {echoed}"
+        );
+        assert!(
+            !echoed.contains("cluster-admin"),
+            "forged user stripped: {echoed}"
+        );
 
         // Post-upgrade bytes stream both ways.
-        client.write_all(b"hello stream").await.unwrap();
+        client.write_all(b"hello stream").await?;
         let mut back = [0u8; 12];
-        client.read_exact(&mut back).await.unwrap();
+        client.read_exact(&mut back).await?;
         assert_eq!(&back, b"hello stream", "raw frames echoed after upgrade");
 
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn exec_upgrade_emits_start_and_end_audit_events() {
+    async fn exec_upgrade_emits_start_and_end_audit_events() -> TestResult {
         // Requirement 12.4: a streamed exec still emits kube.exec on start and kube.exec.end when the
         // interactive session closes.
-        let upstream = upgrade_echo_upstream().await;
+        let upstream = upgrade_echo_upstream().await?;
         let log = Arc::new(pw_audit::BufferLog::new(16));
-        let ctx = KubeAuditCtx { log: log.clone(), user: "alice".into(), cluster: "kube-1".into() };
+        let ctx = KubeAuditCtx {
+            log: log.clone(),
+            user: "alice".into(),
+            cluster: "kube-1".into(),
+        };
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await;
-        });
+        let proxy =
+            tokio::spawn(
+                async move { serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await },
+            );
 
         let mut client = client_side;
         client
@@ -660,31 +778,33 @@ mod tests {
                 b"POST /api/v1/namespaces/prod/pods/web-0/exec?command=sh HTTP/1.1\r\n\
                   Host: kube\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nContent-Length: 0\r\n\r\n",
             )
-            .await
-            .unwrap();
+            .await?;
         // Drain the 101 and echoed head, then close to end the session.
-        let _ = read_head(&mut client).await.unwrap();
-        let _ = read_head(&mut client).await.unwrap();
+        let _response = read_head(&mut client).await?;
+        let _echoed = read_head(&mut client).await?;
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
 
-        let start = log.search(Some("kube.exec".into()), 0).await.unwrap();
+        let start = log.search(Some("kube.exec".into()), 0).await?;
         assert_eq!(start.len(), 1, "one kube.exec start event");
-        assert_eq!(start[0].fields.get("pod").map(String::as_str), Some("web-0"));
-        let end = log.search(Some("kube.exec.end".into()), 0).await.unwrap();
+        assert_eq!(
+            start[0].fields.get("pod").map(String::as_str),
+            Some("web-0")
+        );
+        let end = log.search(Some("kube.exec.end".into()), 0).await?;
         assert_eq!(end.len(), 1, "one kube.exec.end after the stream closed");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn refused_upgrade_is_relayed_as_framed_response() {
+    async fn refused_upgrade_is_relayed_as_framed_response() -> TestResult {
         // A non-101 upgrade response (e.g. RBAC 403) is forwarded as an ordinary framed response and
         // the request/response loop continues to serve further requests.
-        let upstream = forbidden_upstream().await;
+        let upstream = forbidden_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy = tokio::spawn(async move {
-            let _ = serve_kube_http(server_side, &up, &headers(), None).await;
-        });
+        let proxy =
+            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
 
         let mut client = client_side;
         for _ in 0..2 {
@@ -693,13 +813,15 @@ mod tests {
                     b"POST /api/v1/namespaces/prod/pods/web-0/exec HTTP/1.1\r\n\
                       Host: kube\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nContent-Length: 0\r\n\r\n",
                 )
-                .await
-                .unwrap();
-            let (head, body) = read_message(&mut client).await.unwrap().unwrap();
+                .await?;
+            let (head, body) = read_message(&mut client)
+                .await?
+                .ok_or_else(|| std::io::Error::other("refused upgrade response ended early"))?;
             assert_eq!(status_code(&head), Some(403), "refusal relayed");
             assert_eq!(&body, b"denied", "refusal body relayed");
         }
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
+        Ok(())
     }
 }

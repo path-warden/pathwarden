@@ -221,9 +221,10 @@ impl SessionManager for Manager {
         // Step 1: verify the JWT signature/claims (cheap, no I/O).
         let claims = self.verify(token)?;
         // Step 2: the backend record is authoritative — absence means revoked/expired.
-        let session = self.get_by_id(&claims.jti).await.map_err(|_| {
-            Error::unauthenticated("session revoked or expired")
-        })?;
+        let session = self
+            .get_by_id(&claims.jti)
+            .await
+            .map_err(|_| Error::unauthenticated("session revoked or expired"))?;
 
         let now = SystemTime::now();
         if now >= session.expires_at {
@@ -288,10 +289,10 @@ impl SessionManager for Manager {
             .get_range("/web_sessions/", "/web_sessions0", 0)
             .await?;
         for item in items {
-            if let Ok(session) = serde_json::from_slice::<Session>(&item.value) {
-                if session.username == username {
-                    let _ = self.backend.delete(&item.key).await;
-                }
+            let session: Session = serde_json::from_slice(&item.value)
+                .map_err(|error| Error::internal(format!("ws decode: {error}")))?;
+            if session.username == username {
+                self.backend.delete(&item.key).await?;
             }
         }
         Ok(())
@@ -299,28 +300,32 @@ impl SessionManager for Manager {
 
     async fn get_by_id(&self, session_id: &str) -> Result<Session> {
         let item = self.backend.get(&session_key(session_id)).await?;
-        serde_json::from_slice(&item.value)
-            .map_err(|e| Error::internal(format!("ws decode: {e}")))
+        serde_json::from_slice(&item.value).map_err(|e| Error::internal(format!("ws decode: {e}")))
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::TestResult;
 
-    fn jwt_keys() -> (Vec<u8>, Vec<u8>) {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        (
+    fn jwt_keys() -> TestResult<(Vec<u8>, Vec<u8>)> {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        Ok((
             key.serialize_pem().into_bytes(),
             key.public_key_pem().into_bytes(),
-        )
+        ))
     }
 
-    fn manager() -> Manager {
-        let (priv_pem, pub_pem) = jwt_keys();
-        Manager::new(MemoryBackend::new(), &priv_pem, &[pub_pem], "test-cluster").unwrap()
+    fn manager() -> TestResult<Manager> {
+        let (priv_pem, pub_pem) = jwt_keys()?;
+        Ok(Manager::new(
+            MemoryBackend::new(),
+            &priv_pem,
+            &[pub_pem],
+            "test-cluster",
+        )?)
     }
 
     fn traits() -> Traits {
@@ -330,68 +335,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_then_validate_returns_session() {
-        let m = manager();
+    async fn issue_then_validate_returns_session() -> TestResult {
+        let m = manager()?;
         let (token, session) = m
-            .issue("alice", vec!["viewer".into()], traits(), Duration::from_secs(3600), "")
-            .await
-            .unwrap();
-        let res = m.validate(&token).await.unwrap();
+            .issue(
+                "alice",
+                vec!["viewer".into()],
+                traits(),
+                Duration::from_secs(3600),
+                "",
+            )
+            .await?;
+        let res = m.validate(&token).await?;
         assert_eq!(res.session.id, session.id);
         assert_eq!(res.session.username, "alice");
         assert_eq!(res.session.roles, vec!["viewer"]);
-        assert!(res.renewed_token.is_none(), "fresh session should not renew");
+        assert!(
+            res.renewed_token.is_none(),
+            "fresh session should not renew"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn revoked_session_fails_validation_even_with_valid_jwt() {
-        let m = manager();
+    async fn revoked_session_fails_validation_even_with_valid_jwt() -> TestResult {
+        let m = manager()?;
         let (token, session) = m
-            .issue("alice", vec![], Traits::new(), Duration::from_secs(3600), "")
-            .await
-            .unwrap();
-        m.revoke(&session.id).await.unwrap();
+            .issue(
+                "alice",
+                vec![],
+                Traits::new(),
+                Duration::from_secs(3600),
+                "",
+            )
+            .await?;
+        m.revoke(&session.id).await?;
         // JWT is still cryptographically valid, but the backend record is gone.
-        let err = m.validate(&token).await.unwrap_err();
-        assert!(matches!(err, Error::Unauthenticated(_)));
+        assert!(matches!(
+            m.validate(&token).await,
+            Err(Error::Unauthenticated(_))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn tampered_token_is_rejected() {
-        let m = manager();
+    async fn tampered_token_is_rejected() -> TestResult {
+        let m = manager()?;
         let (token, _) = m
-            .issue("alice", vec![], Traits::new(), Duration::from_secs(3600), "")
-            .await
-            .unwrap();
+            .issue(
+                "alice",
+                vec![],
+                Traits::new(),
+                Duration::from_secs(3600),
+                "",
+            )
+            .await?;
         let mut bad = token.clone();
         bad.push('x');
         assert!(matches!(
             m.validate(&bad).await,
             Err(Error::Unauthenticated(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn token_from_other_issuer_is_rejected() {
-        let m1 = manager();
-        let m2 = manager(); // different keypair + still "test-cluster", but different signing key
+    async fn token_from_other_issuer_is_rejected() -> TestResult {
+        let m1 = manager()?;
+        let m2 = manager()?; // different keypair + still "test-cluster", but different signing key
         let (token, _) = m1
-            .issue("alice", vec![], Traits::new(), Duration::from_secs(3600), "")
-            .await
-            .unwrap();
+            .issue(
+                "alice",
+                vec![],
+                Traits::new(),
+                Duration::from_secs(3600),
+                "",
+            )
+            .await?;
         // m2's decoding keys don't match m1's signature.
         assert!(m2.validate(&token).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn revoke_all_clears_user_sessions() {
-        let m = manager();
-        let (_t1, _) = m.issue("alice", vec![], Traits::new(), Duration::from_secs(3600), "").await.unwrap();
-        let (_t2, _) = m.issue("alice", vec![], Traits::new(), Duration::from_secs(3600), "").await.unwrap();
-        let (bob_token, _) = m.issue("bob", vec![], Traits::new(), Duration::from_secs(3600), "").await.unwrap();
-        m.revoke_all("alice").await.unwrap();
+    async fn revoke_all_clears_user_sessions() -> TestResult {
+        let m = manager()?;
+        let (_t1, _) = m
+            .issue(
+                "alice",
+                vec![],
+                Traits::new(),
+                Duration::from_secs(3600),
+                "",
+            )
+            .await?;
+        let (_t2, _) = m
+            .issue(
+                "alice",
+                vec![],
+                Traits::new(),
+                Duration::from_secs(3600),
+                "",
+            )
+            .await?;
+        let (bob_token, _) = m
+            .issue("bob", vec![], Traits::new(), Duration::from_secs(3600), "")
+            .await?;
+        m.revoke_all("alice").await?;
         // Bob's session survives.
         assert!(m.validate(&bob_token).await.is_ok());
+        Ok(())
     }
 
     #[test]
@@ -413,10 +466,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_auto_renews_near_expiry() {
-        let m = manager();
+    async fn validate_auto_renews_near_expiry() -> TestResult {
+        let m = manager()?;
         // 4s TTL; set issued in the past by issuing then overwriting the record's timestamps.
-        let id = m.new_session_id().unwrap();
+        let id = m.new_session_id()?;
         let now = SystemTime::now();
         let session = Session {
             id: id.clone(),
@@ -428,10 +481,14 @@ mod tests {
             renewed_at: None,
             connector_id: String::new(),
         };
-        let token = m.sign(&session).unwrap();
-        m.store(&session).await.unwrap();
-        let res = m.validate(&token).await.unwrap();
-        assert!(res.renewed_token.is_some(), "near-expiry session must auto-renew");
+        let token = m.sign(&session)?;
+        m.store(&session).await?;
+        let res = m.validate(&token).await?;
+        assert!(
+            res.renewed_token.is_some(),
+            "near-expiry session must auto-renew"
+        );
         assert!(res.session.expires_at > session.expires_at);
+        Ok(())
     }
 }

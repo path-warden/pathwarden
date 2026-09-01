@@ -132,7 +132,9 @@ fn parse_retention(s: &str) -> Result<Duration> {
     })?;
     let (num, unit) = t.split_at(split);
     let n: u64 = num.parse().map_err(|_| {
-        Error::bad_parameter(format!("recording.retention '{s}': '{num}' is not a valid number"))
+        Error::bad_parameter(format!(
+            "recording.retention '{s}': '{num}' is not a valid number"
+        ))
     })?;
     let secs = match unit {
         "s" => n,
@@ -337,7 +339,9 @@ impl Root {
             return Err(Error::bad_parameter("config: version must not be empty"));
         }
         if self.cluster_name.trim().is_empty() {
-            return Err(Error::bad_parameter("config: cluster_name must not be empty"));
+            return Err(Error::bad_parameter(
+                "config: cluster_name must not be empty",
+            ));
         }
         if let Some(recording) = &self.recording {
             recording.validate()?;
@@ -375,7 +379,16 @@ impl Root {
 /// lets a strict `--config` load succeed even when those variables are present in the environment.
 /// (Keep this in sync with the optional section fields on [`Root`].)
 const OVERRIDABLE_SECTIONS: &[&str] = &[
-    "auth", "proxy", "ssh", "kube", "app", "connector", "debug", "pathways", "sso", "recording",
+    "auth",
+    "proxy",
+    "ssh",
+    "kube",
+    "app",
+    "connector",
+    "debug",
+    "pathways",
+    "sso",
+    "recording",
 ];
 
 /// Apply `PATHWARD_<SECTION>_<KEY>` overrides onto a YAML mapping. `SECTION` is the first
@@ -403,8 +416,8 @@ where
         }
         let key = key.to_ascii_lowercase();
 
-        let scalar: Value = serde_yaml::from_str(&value)
-            .unwrap_or_else(|_| Value::String(value.clone()));
+        let scalar: Value =
+            serde_yaml::from_str(&value).unwrap_or_else(|_| Value::String(value.clone()));
 
         let map = doc
             .as_mapping_mut()
@@ -421,9 +434,9 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::{required, TestResult};
 
     const MINIMAL: &str = r#"
 version: v1
@@ -442,31 +455,47 @@ ssh:
         Vec::new()
     }
 
+    fn rejected(yaml: &str, env: Vec<(String, String)>) -> TestResult<Error> {
+        match Root::load_str_with_env(yaml, env) {
+            Err(error) => Ok(error),
+            Ok(_) => Err("configuration was unexpectedly accepted".into()),
+        }
+    }
+
     #[test]
-    fn valid_config_loads() {
-        let root = Root::load_str_with_env(MINIMAL, no_env()).unwrap();
+    fn valid_config_loads() -> TestResult {
+        let root = Root::load_str_with_env(MINIMAL, no_env())?;
         assert_eq!(root.version, "v1");
         assert_eq!(root.cluster_name, "test-cluster");
-        assert_eq!(root.proxy.as_ref().unwrap().auth_addr, "localhost:3025");
-        assert_eq!(root.ssh.as_ref().unwrap().proxy_addr, "proxy:443");
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy section missing")?.auth_addr,
+            "localhost:3025"
+        );
+        assert_eq!(
+            required(root.ssh.as_ref(), "SSH section missing")?.proxy_addr,
+            "proxy:443"
+        );
+        Ok(())
     }
 
     #[test]
-    fn unknown_top_level_field_is_rejected() {
+    fn unknown_top_level_field_is_rejected() -> TestResult {
         let yaml = format!("{MINIMAL}\nbogus_field: 1\n");
-        let err = Root::load_str_with_env(&yaml, no_env()).unwrap_err();
+        let err = rejected(&yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn admin_ui_enabled_defaults_to_false() {
+    fn admin_ui_enabled_defaults_to_false() -> TestResult {
         // The flag is absent in MINIMAL, so it must default off.
-        let root = Root::load_str_with_env(MINIMAL, no_env()).unwrap();
-        assert!(!root.proxy.as_ref().unwrap().admin_ui_enabled);
+        let root = Root::load_str_with_env(MINIMAL, no_env())?;
+        assert!(!required(root.proxy.as_ref(), "proxy section missing")?.admin_ui_enabled);
+        Ok(())
     }
 
     #[test]
-    fn admin_ui_enabled_parses_true() {
+    fn admin_ui_enabled_parses_true() -> TestResult {
         let yaml = r#"
 version: v1
 cluster_name: c
@@ -476,23 +505,25 @@ proxy:
   auth_addr: "localhost:3025"
   admin_ui_enabled: true
 "#;
-        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
-        assert!(root.proxy.as_ref().unwrap().admin_ui_enabled);
+        let root = Root::load_str_with_env(yaml, no_env())?;
+        assert!(required(root.proxy.as_ref(), "proxy section missing")?.admin_ui_enabled);
+        Ok(())
     }
 
     #[test]
-    fn admin_ui_enabled_env_override() {
+    fn admin_ui_enabled_env_override() -> TestResult {
         // PATHWARD_PROXY_ADMIN_UI_ENABLED=true flips the default-off flag, type preserved as bool.
         let env = vec![(
             "PATHWARD_PROXY_ADMIN_UI_ENABLED".to_string(),
             "true".to_string(),
         )];
-        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
-        assert!(root.proxy.as_ref().unwrap().admin_ui_enabled);
+        let root = Root::load_str_with_env(MINIMAL, env)?;
+        assert!(required(root.proxy.as_ref(), "proxy section missing")?.admin_ui_enabled);
+        Ok(())
     }
 
     #[test]
-    fn auth_addr_on_non_proxy_service_is_rejected() {
+    fn auth_addr_on_non_proxy_service_is_rejected() -> TestResult {
         // The structural rule: ssh has no auth_addr field, so deny_unknown_fields rejects it.
         let yaml = r#"
 version: v1
@@ -501,12 +532,13 @@ ssh:
   proxy_addr: "proxy:443"
   auth_addr: "localhost:3025"
 "#;
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn missing_required_field_is_rejected() {
+    fn missing_required_field_is_rejected() -> TestResult {
         // proxy requires public_addr.
         let yaml = r#"
 version: v1
@@ -515,44 +547,58 @@ proxy:
   listen_addr: "0.0.0.0:443"
   auth_addr: "localhost:3025"
 "#;
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn empty_cluster_name_fails_validation() {
+    fn empty_cluster_name_fails_validation() -> TestResult {
         let yaml = "version: v1\ncluster_name: \"\"\n";
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn env_override_replaces_scalar_value() {
+    fn env_override_replaces_scalar_value() -> TestResult {
         let env = vec![(
             "PATHWARD_AUTH_LISTEN_ADDR".to_string(),
             "0.0.0.0:9999".to_string(),
         )];
-        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
-        assert_eq!(root.auth.as_ref().unwrap().listen_addr, "0.0.0.0:9999");
+        let root = Root::load_str_with_env(MINIMAL, env)?;
+        assert_eq!(
+            required(root.auth.as_ref(), "auth section missing")?.listen_addr,
+            "0.0.0.0:9999"
+        );
         // A non-overridden field is untouched.
-        assert_eq!(root.proxy.as_ref().unwrap().listen_addr, "0.0.0.0:443");
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy section missing")?.listen_addr,
+            "0.0.0.0:443"
+        );
+        Ok(())
     }
 
     #[test]
-    fn env_override_preserves_numeric_type() {
+    fn env_override_preserves_numeric_type() -> TestResult {
         let env = vec![(
             "PATHWARD_AUTH_MAX_JOIN_ATTEMPTS_PER_IP".to_string(),
             "25".to_string(),
         )];
-        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
-        assert_eq!(root.auth.as_ref().unwrap().max_join_attempts_per_ip, Some(25));
+        let root = Root::load_str_with_env(MINIMAL, env)?;
+        assert_eq!(
+            required(root.auth.as_ref(), "auth section missing")?.max_join_attempts_per_ip,
+            Some(25)
+        );
+        Ok(())
     }
 
     #[test]
-    fn unrelated_env_vars_are_ignored() {
+    fn unrelated_env_vars_are_ignored() -> TestResult {
         let env = vec![("HOME".to_string(), "/root".to_string())];
-        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
+        let root = Root::load_str_with_env(MINIMAL, env)?;
         assert_eq!(root.cluster_name, "test-cluster");
+        Ok(())
     }
 
     const WITH_PATHWAYS: &str = r#"
@@ -576,97 +622,128 @@ pathways:
 "#;
 
     #[test]
-    fn pathways_section_parses() {
-        let root = Root::load_str_with_env(WITH_PATHWAYS, no_env()).unwrap();
-        let pw = root.pathways.as_ref().unwrap();
+    fn pathways_section_parses() -> TestResult {
+        let root = Root::load_str_with_env(WITH_PATHWAYS, no_env())?;
+        let pw = required(root.pathways.as_ref(), "pathways section missing")?;
         assert!(pw.enabled);
         assert_eq!(pw.default_backend.as_deref(), Some("mock"));
         assert_eq!(pw.readiness_timeout_secs, Some(45));
         assert_eq!(pw.max_total, Some(100));
-        assert_eq!(pw.host_select_labels.get("zone").map(String::as_str), Some("us-east-1"));
-        let limits = pw.role_limits.get("pathway-user").unwrap();
-        assert_eq!(limits.backends, vec!["mock".to_string(), "firecracker".to_string()]);
+        assert_eq!(
+            pw.host_select_labels.get("zone").map(String::as_str),
+            Some("us-east-1")
+        );
+        let limits = required(
+            pw.role_limits.get("pathway-user"),
+            "pathway-user limits missing",
+        )?;
+        assert_eq!(
+            limits.backends,
+            vec!["mock".to_string(), "firecracker".to_string()]
+        );
         assert_eq!(limits.max_vcpus, 4);
         assert_eq!(limits.max_per_owner, 3);
         assert_eq!(limits.egress_modes, vec!["restricted".to_string()]);
         assert_eq!(limits.delegatable_roles, vec!["viewer".to_string()]);
+        Ok(())
     }
 
     #[test]
-    fn pathways_env_overrides_scalar_fields() {
+    fn pathways_env_overrides_scalar_fields() -> TestResult {
         let env = vec![
-            ("PATHWARD_PATHWAYS_DEFAULT_BACKEND".to_string(), "firecracker".to_string()),
+            (
+                "PATHWARD_PATHWAYS_DEFAULT_BACKEND".to_string(),
+                "firecracker".to_string(),
+            ),
             ("PATHWARD_PATHWAYS_ENABLED".to_string(), "true".to_string()),
             ("PATHWARD_PATHWAYS_MAX_TOTAL".to_string(), "7".to_string()),
         ];
-        let root = Root::load_str_with_env(WITH_PATHWAYS, env).unwrap();
-        let pw = root.pathways.as_ref().unwrap();
+        let root = Root::load_str_with_env(WITH_PATHWAYS, env)?;
+        let pw = required(root.pathways.as_ref(), "pathways section missing")?;
         assert_eq!(pw.default_backend.as_deref(), Some("firecracker"));
         assert!(pw.enabled);
         assert_eq!(pw.max_total, Some(7)); // numeric type preserved through YAML scalar reparse
+        Ok(())
     }
 
     #[test]
-    fn pathways_unknown_field_is_rejected() {
+    fn pathways_unknown_field_is_rejected() -> TestResult {
         let yaml = "version: v1\ncluster_name: c\npathways:\n  bogus: 1\n";
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn foreign_env_vars_are_ignored_not_fatal() {
+    fn foreign_env_vars_are_ignored_not_fatal() -> TestResult {
         // Variables whose section is not a Root section (secrets/toggles the server reads directly
         // from the environment) must not break a strict --config load, while a real-section override
         // applied alongside them still takes effect.
         let env = vec![
-            ("PATHWARD_ENCRYPTION_KEY".to_string(), "deadbeef".to_string()),
+            (
+                "PATHWARD_ENCRYPTION_KEY".to_string(),
+                "deadbeef".to_string(),
+            ),
             ("PATHWARD_JOIN_TOKEN".to_string(), "secret".to_string()),
             ("PATHWARD_JOIN_ROLES".to_string(), "node,app".to_string()),
             ("PATHWARD_RBAC_ENFORCE_APP".to_string(), "true".to_string()),
-            ("PATHWARD_BOOTSTRAP_ADMIN_DIR".to_string(), "/admin".to_string()),
+            (
+                "PATHWARD_BOOTSTRAP_ADMIN_DIR".to_string(),
+                "/admin".to_string(),
+            ),
             ("PATHWARD_FEDERATION_NAME".to_string(), "root".to_string()),
             ("PATHWARD_WEB_ADMIN_PASSWORD".to_string(), "pw".to_string()),
             // A legitimate, real-section override applied at the same time:
-            ("PATHWARD_AUTH_LISTEN_ADDR".to_string(), "0.0.0.0:9999".to_string()),
+            (
+                "PATHWARD_AUTH_LISTEN_ADDR".to_string(),
+                "0.0.0.0:9999".to_string(),
+            ),
         ];
-        let root = Root::load_str_with_env(MINIMAL, env).unwrap();
+        let root = Root::load_str_with_env(MINIMAL, env)?;
         assert_eq!(root.cluster_name, "test-cluster");
-        assert_eq!(root.auth.as_ref().unwrap().listen_addr, "0.0.0.0:9999");
+        assert_eq!(
+            required(root.auth.as_ref(), "auth section missing")?.listen_addr,
+            "0.0.0.0:9999"
+        );
+        Ok(())
     }
 
     #[test]
-    fn known_section_unknown_key_override_still_rejected() {
+    fn known_section_unknown_key_override_still_rejected() -> TestResult {
         // A typo'd key under a real section is applied and then caught by deny_unknown_fields, so
         // override typos are not silently swallowed.
         let env = vec![(
             "PATHWARD_PROXY_LISTEN_ADDRX".to_string(),
             "0.0.0.0:1".to_string(),
         )];
-        let err = Root::load_str_with_env(MINIMAL, env).unwrap_err();
+        let err = rejected(MINIMAL, env)?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn recording_absent_yields_no_section() {
+    fn recording_absent_yields_no_section() -> TestResult {
         // The absent section means recording is off — behavior identical to today (REQ-037).
-        let root = Root::load_str_with_env(MINIMAL, no_env()).unwrap();
+        let root = Root::load_str_with_env(MINIMAL, no_env())?;
         assert!(root.recording.is_none());
+        Ok(())
     }
 
     #[test]
-    fn recording_defaults_when_present_but_sparse() {
+    fn recording_defaults_when_present_but_sparse() -> TestResult {
         let yaml = "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n";
-        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
-        let rec = root.recording.as_ref().unwrap();
+        let root = Root::load_str_with_env(yaml, no_env())?;
+        let rec = required(root.recording.as_ref(), "recording section missing")?;
         assert!(rec.enabled);
         assert_eq!(rec.failure_policy, FailurePolicy::BestEffort);
         assert_eq!(rec.retention, None);
-        assert_eq!(rec.retention_duration().unwrap(), None); // keep forever (REQ-035)
+        assert_eq!(rec.retention_duration()?, None); // keep forever (REQ-035)
         assert_eq!(rec.max_recording_bytes, 64 * 1024 * 1024);
+        Ok(())
     }
 
     #[test]
-    fn recording_parses_full_section() {
+    fn recording_parses_full_section() -> TestResult {
         let yaml = r#"
 version: v1
 cluster_name: c
@@ -676,78 +753,92 @@ recording:
   retention: 90d
   max_recording_bytes: 1048576
 "#;
-        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
-        let rec = root.recording.as_ref().unwrap();
+        let root = Root::load_str_with_env(yaml, no_env())?;
+        let rec = required(root.recording.as_ref(), "recording section missing")?;
         assert!(rec.enabled);
         assert_eq!(rec.failure_policy, FailurePolicy::Strict);
         assert_eq!(
-            rec.retention_duration().unwrap(),
+            rec.retention_duration()?,
             Some(Duration::from_secs(90 * 86_400))
         );
         assert_eq!(rec.max_recording_bytes, 1_048_576);
+        Ok(())
     }
 
     #[test]
-    fn recording_invalid_failure_policy_is_rejected() {
+    fn recording_invalid_failure_policy_is_rejected() -> TestResult {
         // An unknown enum value fails at decode (REQ-023).
         let yaml =
             "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n  failure_policy: paranoid\n";
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn recording_invalid_retention_names_the_field() {
+    fn recording_invalid_retention_names_the_field() -> TestResult {
         // Missing unit, bad number, and unknown unit each fail validation naming recording.retention.
         // The bare number is quoted so YAML keeps it a string and it reaches the retention parser.
         for bad in ["\"90\"", "xd", "5y"] {
             let yaml = format!(
                 "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n  retention: {bad}\n"
             );
-            let err = Root::load_str_with_env(&yaml, no_env()).unwrap_err();
+            let err = rejected(&yaml, no_env())?;
             assert!(matches!(err, Error::BadParameter(_)));
             assert!(
                 format!("{err:?}").contains("recording.retention"),
                 "error must name the field, got: {err:?}"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn recording_zero_max_bytes_is_rejected() {
+    fn recording_zero_max_bytes_is_rejected() -> TestResult {
         let yaml =
             "version: v1\ncluster_name: c\nrecording:\n  enabled: true\n  max_recording_bytes: 0\n";
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
         assert!(format!("{err:?}").contains("recording.max_recording_bytes"));
+        Ok(())
     }
 
     #[test]
-    fn recording_unknown_field_is_rejected() {
+    fn recording_unknown_field_is_rejected() -> TestResult {
         let yaml = "version: v1\ncluster_name: c\nrecording:\n  bogus: 1\n";
-        let err = Root::load_str_with_env(yaml, no_env()).unwrap_err();
+        let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
+        Ok(())
     }
 
     #[test]
-    fn recording_env_override_flips_enabled() {
+    fn recording_env_override_flips_enabled() -> TestResult {
         let yaml = "version: v1\ncluster_name: c\nrecording:\n  enabled: false\n";
         let env = vec![("PATHWARD_RECORDING_ENABLED".to_string(), "true".to_string())];
-        let root = Root::load_str_with_env(yaml, env).unwrap();
-        assert!(root.recording.as_ref().unwrap().enabled);
+        let root = Root::load_str_with_env(yaml, env)?;
+        assert!(required(root.recording.as_ref(), "recording section missing")?.enabled);
+        Ok(())
     }
 
     #[test]
-    fn pathways_require_tunnel_parses_and_overrides() {
-        let yaml = "version: v1\ncluster_name: c\npathways:\n  enabled: true\n  require_tunnel: true\n";
-        let root = Root::load_str_with_env(yaml, no_env()).unwrap();
-        assert_eq!(root.pathways.as_ref().unwrap().require_tunnel, Some(true));
+    fn pathways_require_tunnel_parses_and_overrides() -> TestResult {
+        let yaml =
+            "version: v1\ncluster_name: c\npathways:\n  enabled: true\n  require_tunnel: true\n";
+        let root = Root::load_str_with_env(yaml, no_env())?;
+        assert_eq!(
+            required(root.pathways.as_ref(), "pathways section missing")?.require_tunnel,
+            Some(true)
+        );
         // And the env override maps cleanly (section `pathways`, key `require_tunnel`).
         let env = vec![(
             "PATHWARD_PATHWAYS_REQUIRE_TUNNEL".to_string(),
             "false".to_string(),
         )];
-        let root = Root::load_str_with_env(yaml, env).unwrap();
-        assert_eq!(root.pathways.as_ref().unwrap().require_tunnel, Some(false));
+        let root = Root::load_str_with_env(yaml, env)?;
+        assert_eq!(
+            required(root.pathways.as_ref(), "pathways section missing")?.require_tunnel,
+            Some(false)
+        );
+        Ok(())
     }
 }

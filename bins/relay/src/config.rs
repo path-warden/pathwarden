@@ -106,7 +106,11 @@ pub fn resolve_relay_opts(
         .unwrap_or_else(|| DEFAULT_NODE_NAME.to_string());
 
     let apps = match (ov.app_name, ov.app_uri) {
-        (Some(name), Some(uri)) => vec![AppEntry { name, uri, tcp_ports: Vec::new() }],
+        (Some(name), Some(uri)) => vec![AppEntry {
+            name,
+            uri,
+            tcp_ports: Vec::new(),
+        }],
         (None, None) => file.apps,
         _ => {
             return Err(Error::bad_parameter(
@@ -126,16 +130,21 @@ pub fn resolve_relay_opts(
             ));
         }
     }
-    Ok(ResolvedRelay { proxy_addr, proxy_addrs, proxy_sni, node_name, apps })
+    Ok(ResolvedRelay {
+        proxy_addr,
+        proxy_addrs,
+        proxy_sni,
+        node_name,
+        apps,
+    })
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn config_parses_full_document() {
+    fn config_parses_full_document() -> Result<()> {
         let yaml = r#"
 proxy_addr: "pw-server:8443"
 proxy_sni: "pw-server"
@@ -147,10 +156,12 @@ apps:
     uri: "http://127.0.0.1:8080"
     tcp_ports: [8081, 8082]
 "#;
-        let cfg: RelayConfig = serde_yaml::from_str(yaml).unwrap();
+        let cfg: RelayConfig = serde_yaml::from_str(yaml)
+            .map_err(|error| Error::bad_parameter(format!("test config parse failed: {error}")))?;
         assert_eq!(cfg.proxy_addr.as_deref(), Some("pw-server:8443"));
         assert_eq!(cfg.apps.len(), 2);
         assert_eq!(cfg.apps[1].tcp_ports, vec![8081, 8082]);
+        Ok(())
     }
 
     #[test]
@@ -160,33 +171,45 @@ apps:
     }
 
     #[test]
-    fn resolve_uses_defaults_when_empty_but_requires_an_app() {
+    fn resolve_uses_defaults_when_empty_but_requires_an_app() -> Result<()> {
         // No file, no overrides → defaults, but an app is mandatory, so this errors.
-        let err = resolve_relay(RelayConfig::default(), RelayOverrides::default()).unwrap_err();
+        let Err(err) = resolve_relay(RelayConfig::default(), RelayOverrides::default()) else {
+            return Err(Error::internal("empty relay configuration was accepted"));
+        };
         assert!(format!("{err}").contains("at least one app"));
+        Ok(())
     }
 
     #[test]
-    fn resolve_applies_defaults_with_file_app() {
+    fn resolve_applies_defaults_with_file_app() -> Result<()> {
         let file = RelayConfig {
-            apps: vec![AppEntry { name: "echo".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            apps: vec![AppEntry {
+                name: "echo".into(),
+                uri: "tcp://x:1".into(),
+                tcp_ports: vec![],
+            }],
             ..Default::default()
         };
-        let r = resolve_relay(file, RelayOverrides::default()).unwrap();
+        let r = resolve_relay(file, RelayOverrides::default())?;
         assert_eq!(r.proxy_addr, DEFAULT_PROXY_ADDR);
         assert_eq!(r.proxy_sni, DEFAULT_PROXY_SNI);
         assert_eq!(r.node_name, DEFAULT_NODE_NAME);
         assert_eq!(r.apps.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn cli_flags_override_file() {
+    fn cli_flags_override_file() -> Result<()> {
         let file = RelayConfig {
             proxy_addr: Some("file-host:1".into()),
             proxy_addrs: Vec::new(),
             proxy_sni: Some("file-sni".into()),
             node_name: Some("file-node".into()),
-            apps: vec![AppEntry { name: "fileapp".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            apps: vec![AppEntry {
+                name: "fileapp".into(),
+                uri: "tcp://x:1".into(),
+                tcp_ports: vec![],
+            }],
         };
         let ov = RelayOverrides {
             proxy_addr: Some("flag-host:2".into()),
@@ -195,46 +218,73 @@ apps:
             app_uri: Some("tcp://y:2".into()),
             ..Default::default()
         };
-        let r = resolve_relay(file, ov).unwrap();
+        let r = resolve_relay(file, ov)?;
         assert_eq!(r.proxy_addr, "flag-host:2"); // flag wins
         assert_eq!(r.proxy_sni, "file-sni"); // file kept (no flag)
         assert_eq!(r.node_name, "flag-node");
         // The single --app-name/--app-uri replaces the file's apps.
-        assert_eq!(r.apps, vec![AppEntry { name: "flagapp".into(), uri: "tcp://y:2".into(), tcp_ports: vec![] }]);
+        assert_eq!(
+            r.apps,
+            vec![AppEntry {
+                name: "flagapp".into(),
+                uri: "tcp://y:2".into(),
+                tcp_ports: vec![]
+            }]
+        );
+        Ok(())
     }
 
     #[test]
-    fn proxy_addrs_defaults_to_the_primary_and_includes_it_when_listed() {
+    fn proxy_addrs_defaults_to_the_primary_and_includes_it_when_listed() -> Result<()> {
         // No list → just the primary address.
         let file = RelayConfig {
             proxy_addr: Some("a:1".into()),
-            apps: vec![AppEntry { name: "e".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            apps: vec![AppEntry {
+                name: "e".into(),
+                uri: "tcp://x:1".into(),
+                tcp_ports: vec![],
+            }],
             ..Default::default()
         };
-        let r = resolve_relay(file, RelayOverrides::default()).unwrap();
+        let r = resolve_relay(file, RelayOverrides::default())?;
         assert_eq!(r.proxy_addrs, vec!["a:1".to_string()]);
 
         // A static list that omits the primary still gets it prepended (so join/heartbeat is tunneled).
         let file = RelayConfig {
             proxy_addr: Some("a:1".into()),
             proxy_addrs: vec!["b:2".into(), "c:3".into()],
-            apps: vec![AppEntry { name: "e".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            apps: vec![AppEntry {
+                name: "e".into(),
+                uri: "tcp://x:1".into(),
+                tcp_ports: vec![],
+            }],
             ..Default::default()
         };
-        let r = resolve_relay(file, RelayOverrides::default()).unwrap();
-        assert_eq!(r.proxy_addrs, vec!["a:1".to_string(), "b:2".into(), "c:3".into()]);
+        let r = resolve_relay(file, RelayOverrides::default())?;
+        assert_eq!(
+            r.proxy_addrs,
+            vec!["a:1".to_string(), "b:2".into(), "c:3".into()]
+        );
+        Ok(())
     }
 
     #[test]
     fn app_name_without_uri_is_rejected() {
-        let ov = RelayOverrides { app_name: Some("x".into()), ..Default::default() };
+        let ov = RelayOverrides {
+            app_name: Some("x".into()),
+            ..Default::default()
+        };
         assert!(resolve_relay(RelayConfig::default(), ov).is_err());
     }
 
     #[test]
     fn empty_app_fields_rejected() {
         let file = RelayConfig {
-            apps: vec![AppEntry { name: "".into(), uri: "tcp://x:1".into(), tcp_ports: vec![] }],
+            apps: vec![AppEntry {
+                name: "".into(),
+                uri: "tcp://x:1".into(),
+                tcp_ports: vec![],
+            }],
             ..Default::default()
         };
         assert!(resolve_relay(file, RelayOverrides::default()).is_err());

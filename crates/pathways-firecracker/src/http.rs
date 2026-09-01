@@ -30,7 +30,12 @@ async fn request(socket: &str, method: &str, path: &str, body: Option<&[u8]>) ->
     }
 }
 
-async fn raw(socket: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(bool, Vec<u8>)> {
+async fn raw(
+    socket: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(bool, Vec<u8>)> {
     let mut stream = UnixStream::connect(socket)
         .await
         .map_err(|e| Error::unavailable(format!("firecracker socket {socket}: {e}")))?;

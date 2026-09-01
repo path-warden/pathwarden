@@ -77,7 +77,9 @@ pub struct ResolvedConnector {
 /// App/forward names are interpolated into filesystem paths (`<dest>/<app>/...`), so they must not
 /// contain path separators or `..`. Same allowlist the RBAC crate applies to role names.
 pub fn valid_app_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Parse an `app=host:port` forward spec into `(app, listen_addr)`, validating the app name.
@@ -145,7 +147,10 @@ pub fn resolve_connector(
         .dest_dir
         .or(file.destination_dir)
         .unwrap_or_else(|| DEFAULT_DEST_DIR.to_string());
-    let renew_secs = ov.renew_secs.or(file.renew_secs).unwrap_or(DEFAULT_RENEW_SECS);
+    let renew_secs = ov
+        .renew_secs
+        .or(file.renew_secs)
+        .unwrap_or(DEFAULT_RENEW_SECS);
     let bot_name = ov.bot_name.or(file.bot_name).ok_or_else(|| {
         Error::bad_parameter("connector: bot_name is required (config `bot_name` or --bot-name)")
     })?;
@@ -200,12 +205,11 @@ pub fn resolve_connector(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn config_parses_full_document() {
+    fn config_parses_full_document() -> Result<()> {
         let yaml = r#"
 proxy_addr: "pw-server:8443"
 proxy_sni: "pw-server"
@@ -219,10 +223,12 @@ forwards:
   - app: echo
     port: 9100
 "#;
-        let cfg: ConnectorConfig = serde_yaml::from_str(yaml).unwrap();
+        let cfg: ConnectorConfig = serde_yaml::from_str(yaml)
+            .map_err(|error| Error::bad_parameter(format!("test config parse failed: {error}")))?;
         assert_eq!(cfg.bot_name.as_deref(), Some("bot-1"));
         assert_eq!(cfg.apps[0].roles, vec!["app".to_string()]);
         assert_eq!(cfg.forwards[0].port, 9100);
+        Ok(())
     }
 
     #[test]
@@ -232,36 +238,56 @@ forwards:
     }
 
     #[test]
-    fn resolve_requires_bot_name() {
-        let err = resolve_connector(ConnectorConfig::default(), ConnectorOverrides::default())
-            .unwrap_err();
+    fn resolve_requires_bot_name() -> Result<()> {
+        let Err(err) =
+            resolve_connector(ConnectorConfig::default(), ConnectorOverrides::default())
+        else {
+            return Err(Error::internal("connector without bot name was accepted"));
+        };
         assert!(format!("{err}").contains("bot_name is required"));
+        Ok(())
     }
 
     #[test]
-    fn resolve_applies_defaults_and_file_forward_listen_addr() {
+    fn resolve_applies_defaults_and_file_forward_listen_addr() -> Result<()> {
         let file = ConnectorConfig {
             bot_name: Some("bot-1".into()),
-            apps: vec![AppEntry { name: "echo".into(), roles: vec!["app".into()] }],
-            forwards: vec![ForwardEntry { app: "echo".into(), port: 9100 }],
+            apps: vec![AppEntry {
+                name: "echo".into(),
+                roles: vec!["app".into()],
+            }],
+            forwards: vec![ForwardEntry {
+                app: "echo".into(),
+                port: 9100,
+            }],
             ..Default::default()
         };
-        let r = resolve_connector(file, ConnectorOverrides::default()).unwrap();
+        let r = resolve_connector(file, ConnectorOverrides::default())?;
         assert_eq!(r.proxy_addr, DEFAULT_PROXY_ADDR);
         assert_eq!(r.dest_dir, DEFAULT_DEST_DIR);
         assert_eq!(r.renew_secs, DEFAULT_RENEW_SECS);
         assert_eq!(r.apps, vec![("echo".to_string(), vec!["app".to_string()])]);
         // A structured file forward binds 0.0.0.0:<port>.
-        assert_eq!(r.forwards, vec![("echo".to_string(), "0.0.0.0:9100".to_string())]);
+        assert_eq!(
+            r.forwards,
+            vec![("echo".to_string(), "0.0.0.0:9100".to_string())]
+        );
+        Ok(())
     }
 
     #[test]
-    fn cli_flags_override_file() {
+    fn cli_flags_override_file() -> Result<()> {
         let file = ConnectorConfig {
             proxy_addr: Some("file-host:1".into()),
             bot_name: Some("file-bot".into()),
-            apps: vec![AppEntry { name: "fileapp".into(), roles: vec!["x".into()] }],
-            forwards: vec![ForwardEntry { app: "fileapp".into(), port: 1 }],
+            apps: vec![AppEntry {
+                name: "fileapp".into(),
+                roles: vec!["x".into()],
+            }],
+            forwards: vec![ForwardEntry {
+                app: "fileapp".into(),
+                port: 1,
+            }],
             ..Default::default()
         };
         let ov = ConnectorOverrides {
@@ -271,33 +297,47 @@ forwards:
             forwards: vec!["echo=0.0.0.0:9100".into()],
             ..Default::default()
         };
-        let r = resolve_connector(file, ov).unwrap();
+        let r = resolve_connector(file, ov)?;
         assert_eq!(r.proxy_addr, "flag-host:2");
         assert_eq!(r.bot_name, "flag-bot");
-        assert_eq!(r.apps, vec![("echo".to_string(), vec!["app".to_string(), "reader".to_string()])]);
-        assert_eq!(r.forwards, vec![("echo".to_string(), "0.0.0.0:9100".to_string())]);
+        assert_eq!(
+            r.apps,
+            vec![(
+                "echo".to_string(),
+                vec!["app".to_string(), "reader".to_string()]
+            )]
+        );
+        assert_eq!(
+            r.forwards,
+            vec![("echo".to_string(), "0.0.0.0:9100".to_string())]
+        );
+        Ok(())
     }
 
     #[test]
-    fn parse_forward_valid_and_invalid() {
+    fn parse_forward_valid_and_invalid() -> Result<()> {
         assert_eq!(
-            parse_forward("echo=0.0.0.0:9100").unwrap(),
+            parse_forward("echo=0.0.0.0:9100")?,
             ("echo".to_string(), "0.0.0.0:9100".to_string())
         );
-        assert_eq!(parse_forward(" db = host:5432 ").unwrap().0, "db");
+        assert_eq!(parse_forward(" db = host:5432 ")?.0, "db");
         assert!(parse_forward("no-equals").is_err());
         assert!(parse_forward("=host:9100").is_err());
         assert!(parse_forward("app=").is_err());
         // App names that could escape the credential directory are rejected.
         assert!(parse_forward("../etc=host:9100").is_err());
         assert!(parse_forward("a/b=host:9100").is_err());
+        Ok(())
     }
 
     #[test]
     fn invalid_app_name_in_file_rejected() {
         let file = ConnectorConfig {
             bot_name: Some("b".into()),
-            apps: vec![AppEntry { name: "../etc".into(), roles: vec![] }],
+            apps: vec![AppEntry {
+                name: "../etc".into(),
+                roles: vec![],
+            }],
             ..Default::default()
         };
         assert!(resolve_connector(file, ConnectorOverrides::default()).is_err());

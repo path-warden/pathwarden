@@ -99,21 +99,18 @@ impl SessionMeta {
 #[async_trait]
 pub trait Recorder: Send + Sync {
     /// Begin a recording. Called once before any [`write`](Recorder::write). Default: no-op.
-    async fn start(&self, meta: &SessionMeta) -> Result<()> {
-        let _ = meta;
+    async fn start(&self, _meta: &SessionMeta) -> Result<()> {
         Ok(())
     }
     /// Append output `chunk` to the recording for `session_id`.
     async fn write(&self, session_id: &str, chunk: &[u8]) -> Result<()>;
     /// Record a terminal resize for `session_id`. Default: no-op.
-    async fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()> {
-        let _ = (session_id, cols, rows);
+    async fn resize(&self, _session_id: &str, _cols: u16, _rows: u16) -> Result<()> {
         Ok(())
     }
     /// Finalize the recording for `session_id` with an explicit reason. Default: delegate to
     /// [`close`](Recorder::close), discarding the reason.
-    async fn close_with(&self, session_id: &str, reason: CloseReason) -> Result<()> {
-        let _ = reason;
+    async fn close_with(&self, session_id: &str, _reason: CloseReason) -> Result<()> {
         self.close(session_id).await
     }
     /// Finalize the recording for `session_id`. Equivalent to `close_with(_, CloseReason::Normal)`
@@ -213,19 +210,20 @@ impl Recorder for BufferRecorder {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[tokio::test]
-    async fn buffer_recorder_accumulates_and_closes() {
+    async fn buffer_recorder_accumulates_and_closes() -> TestResult {
         let r = BufferRecorder::new();
-        r.write("s1", b"hello ").await.unwrap();
-        r.write("s1", b"world").await.unwrap();
+        r.write("s1", b"hello ").await?;
+        r.write("s1", b"world").await?;
         assert_eq!(r.recorded("s1"), b"hello world");
         assert!(!r.was_closed("s1"));
-        r.close("s1").await.unwrap();
+        r.close("s1").await?;
         assert!(r.was_closed("s1"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -241,30 +239,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffer_recorder_captures_lifecycle_events() {
+    async fn buffer_recorder_captures_lifecycle_events() -> TestResult {
         let r = BufferRecorder::new();
-        let meta = SessionMeta::new("s1", SessionKind::SshPty, "alice", "node-7")
-            .with_geometry(120, 40);
-        r.start(&meta).await.unwrap();
-        r.write("s1", b"$ ").await.unwrap();
-        r.resize("s1", 140, 50).await.unwrap();
-        r.close_with("s1", CloseReason::LockTeardown).await.unwrap();
+        let meta =
+            SessionMeta::new("s1", SessionKind::SshPty, "alice", "node-7").with_geometry(120, 40);
+        r.start(&meta).await?;
+        r.write("s1", b"$ ").await?;
+        r.resize("s1", 140, 50).await?;
+        r.close_with("s1", CloseReason::LockTeardown).await?;
 
         let events = r.events("s1");
         assert_eq!(
             events,
             vec![
                 BufferEvent::Started(meta),
-                BufferEvent::Resized { cols: 140, rows: 50 },
+                BufferEvent::Resized {
+                    cols: 140,
+                    rows: 50
+                },
                 BufferEvent::Closed(CloseReason::LockTeardown),
             ]
         );
         assert!(r.was_closed("s1"));
         assert_eq!(r.recorded("s1"), b"$ ");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn default_close_with_delegates_to_close() {
+    async fn default_close_with_delegates_to_close() -> TestResult {
         // A recorder that only implements the required methods still finalizes via close_with,
         // because the default close_with delegates to close().
         struct MinimalRecorder {
@@ -283,31 +285,28 @@ mod tests {
         let r = MinimalRecorder {
             closed: Mutex::new(Vec::new()),
         };
-        r.close_with("s", CloseReason::Interrupted).await.unwrap();
+        r.close_with("s", CloseReason::Interrupted).await?;
         assert_eq!(*r.closed.lock(), vec!["s".to_string()]);
+        Ok(())
     }
 
     #[test]
-    fn session_kind_serializes_kebab_case() {
+    fn session_kind_serializes_kebab_case() -> TestResult {
+        assert_eq!(serde_json::to_string(&SessionKind::SshPty)?, "\"ssh-pty\"");
         assert_eq!(
-            serde_json::to_string(&SessionKind::SshPty).unwrap(),
-            "\"ssh-pty\""
-        );
-        assert_eq!(
-            serde_json::to_string(&SessionKind::SshExec).unwrap(),
+            serde_json::to_string(&SessionKind::SshExec)?,
             "\"ssh-exec\""
         );
-        assert_eq!(
-            serde_json::to_string(&SessionKind::Pathway).unwrap(),
-            "\"pathway\""
-        );
+        assert_eq!(serde_json::to_string(&SessionKind::Pathway)?, "\"pathway\"");
+        Ok(())
     }
 
     #[test]
-    fn close_reason_serializes_kebab_case() {
+    fn close_reason_serializes_kebab_case() -> TestResult {
         assert_eq!(
-            serde_json::to_string(&CloseReason::LockTeardown).unwrap(),
+            serde_json::to_string(&CloseReason::LockTeardown)?,
             "\"lock-teardown\""
         );
+        Ok(())
     }
 }

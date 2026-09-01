@@ -23,4 +23,5 @@ parking_lot = { workspace = true }
 time = "0.3"
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }

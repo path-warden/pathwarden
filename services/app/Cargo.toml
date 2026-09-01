@@ -27,3 +27,4 @@ x509-parser = { version = "0.16", features = ["verify"] }
 [dev-dependencies]
 tokio = { workspace = true }
 pw-ca = { path = "../../crates/ca" }
+pw-test-support = { path = "../../crates/test-support" }

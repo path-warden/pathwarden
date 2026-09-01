@@ -34,14 +34,19 @@ impl KubeCertVerifier {
         let (_, leaf) = X509Certificate::from_der(cert_der)
             .map_err(|e| Error::bad_parameter(format!("kube client cert parse: {e}")))?;
 
-        let signed_by_ca = self.ca_der.iter().any(|ca| {
-            X509Certificate::from_der(ca)
-                .ok()
-                .map(|(_, ca_cert)| leaf.verify_signature(Some(ca_cert.public_key())).is_ok())
-                .unwrap_or(false)
-        });
+        let mut signed_by_ca = false;
+        for ca in &self.ca_der {
+            let (_, ca_cert) = X509Certificate::from_der(ca)
+                .map_err(|error| Error::internal(format!("configured kube CA parse: {error}")))?;
+            if leaf.verify_signature(Some(ca_cert.public_key())).is_ok() {
+                signed_by_ca = true;
+                break;
+            }
+        }
         if !signed_by_ca {
-            return Err(Error::access_denied("kube client cert not signed by cluster CA"));
+            return Err(Error::access_denied(
+                "kube client cert not signed by cluster CA",
+            ));
         }
         if !leaf.validity().is_valid() {
             return Err(Error::access_denied("kube client cert expired"));
@@ -61,14 +66,14 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
+    use pw_test_support::{required, TestResult};
     use std::time::Duration;
 
-    async fn ca_and_client_cert() -> (String, Vec<u8>) {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
+    async fn ca_and_client_cert() -> TestResult<(String, Vec<u8>)> {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
         let pair = ca
             .issue_tls(TlsCertReq {
                 username: "alice".into(),
@@ -80,35 +85,43 @@ mod tests {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
+                route_to_database: None,
                 route_to_cluster: None,
                 bot_instance: None,
                 generation: None,
-            mfa_verified: false,
+                mfa_verified: false,
             })
-            .await
-            .unwrap();
-        let der = pw_ca::pem_to_der(&pair.cert_pem).unwrap();
-        let ca_pem = ca.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        (ca_pem, der)
+            .await?;
+        let der = pw_ca::pem_to_der(&pair.cert_pem)?;
+        let ca_pem = required(
+            ca.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "kube test CA certificate",
+        )?;
+        Ok((ca_pem, der))
     }
 
     #[tokio::test]
-    async fn verifies_ca_signed_cert_and_extracts_identity() {
+    async fn verifies_ca_signed_cert_and_extracts_identity() -> TestResult {
         // Requirement 12.1: identity (username + roles) comes from the verified certificate.
-        let (ca_pem, der) = ca_and_client_cert().await;
-        let verifier = KubeCertVerifier::from_pem(&[ca_pem]).unwrap();
-        let id = verifier.verify(&der).unwrap();
+        let (ca_pem, der) = ca_and_client_cert().await?;
+        let verifier = KubeCertVerifier::from_pem(&[ca_pem])?;
+        let id = verifier.verify(&der)?;
         assert_eq!(id.username, "alice");
         assert!(id.roles.contains(&"kube-dev".to_string()));
         assert!(id.roles.contains(&"viewer".to_string()));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_cert_from_another_ca() {
-        let (_ca_pem, der) = ca_and_client_cert().await;
-        let other = CertAuthority::new("other", Encryptor::from_master(b"x").unwrap()).unwrap();
-        let other_ca_pem = other.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        let verifier = KubeCertVerifier::from_pem(&[other_ca_pem]).unwrap();
+    async fn rejects_cert_from_another_ca() -> TestResult {
+        let (_ca_pem, der) = ca_and_client_cert().await?;
+        let other = CertAuthority::new("other", Encryptor::from_master(b"x")?)?;
+        let other_ca_pem = required(
+            other.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "other kube CA certificate",
+        )?;
+        let verifier = KubeCertVerifier::from_pem(&[other_ca_pem])?;
         assert!(matches!(verifier.verify(&der), Err(Error::AccessDenied(_))));
+        Ok(())
     }
 }

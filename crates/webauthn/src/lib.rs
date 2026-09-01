@@ -92,13 +92,17 @@ pub fn cose_to_sec1(cose: &[u8]) -> Result<Vec<u8>> {
     let mut x = None;
     let mut y = None;
     for (k, v) in map {
-        if let Some(label) = k.as_integer().and_then(|i| i64::try_from(i).ok()) {
-            // COSE EC2: -2 => x coordinate, -3 => y coordinate.
-            if label == -2 {
-                x = v.as_bytes().cloned();
-            } else if label == -3 {
-                y = v.as_bytes().cloned();
-            }
+        let Some(integer) = k.as_integer() else {
+            continue;
+        };
+        let Ok(label) = i64::try_from(integer) else {
+            continue;
+        };
+        // COSE EC2: -2 => x coordinate, -3 => y coordinate.
+        if label == -2 {
+            x = v.as_bytes().cloned();
+        } else if label == -3 {
+            y = v.as_bytes().cloned();
         }
     }
     let (x, y) = match (x, y) {
@@ -180,13 +184,14 @@ pub fn verify_assertion(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use std::io;
 
-    fn cose_from_sec1(point: &[u8]) -> Vec<u8> {
+    fn cose_from_sec1(point: &[u8]) -> TestResult<Vec<u8>> {
         // Build a COSE_Key (EC2/P-256) from a SEC1 uncompressed point.
         let x = point[1..33].to_vec();
         let y = point[33..65].to_vec();
@@ -213,8 +218,8 @@ mod tests {
             ),
         ]);
         let mut out = Vec::new();
-        ciborium::ser::into_writer(&value, &mut out).unwrap();
-        out
+        ciborium::ser::into_writer(&value, &mut out)?;
+        Ok(out)
     }
 
     fn der_int(bytes: &[u8]) -> Vec<u8> {
@@ -254,12 +259,9 @@ mod tests {
     }
 
     fn client_data(challenge: &[u8], origin: &str) -> Vec<u8> {
-        let challenge_b64 =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge);
-        format!(
-            r#"{{"type":"webauthn.get","challenge":"{challenge_b64}","origin":"{origin}"}}"#
-        )
-        .into_bytes()
+        let challenge_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge);
+        format!(r#"{{"type":"webauthn.get","challenge":"{challenge_b64}","origin":"{origin}"}}"#)
+            .into_bytes()
     }
 
     struct Signer {
@@ -267,111 +269,151 @@ mod tests {
         rng: SystemRandom,
         public_sec1: Vec<u8>,
     }
-    fn signer() -> Signer {
+    fn signer() -> TestResult<Signer> {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let key = EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            pkcs8.as_ref(),
-            &rng,
-        )
-        .unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| io::Error::other("failed to generate WebAuthn test key"))?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .map_err(|_| io::Error::other("failed to parse WebAuthn test key"))?;
         let public_sec1 = key.public_key().as_ref().to_vec();
-        Signer { key, rng, public_sec1 }
+        Ok(Signer {
+            key,
+            rng,
+            public_sec1,
+        })
     }
 
-    fn make_assertion(s: &Signer, rp_id: &str, challenge: &[u8], origin: &str, count: u32) -> AssertionResponse {
+    fn make_assertion(
+        s: &Signer,
+        rp_id: &str,
+        challenge: &[u8],
+        origin: &str,
+        count: u32,
+    ) -> TestResult<AssertionResponse> {
         let ad = auth_data(rp_id, count);
         let cd = client_data(challenge, origin);
         let client_hash = ring::digest::digest(&ring::digest::SHA256, &cd);
         let mut signed = ad.clone();
         signed.extend_from_slice(client_hash.as_ref());
-        let sig = s.key.sign(&s.rng, &signed).unwrap();
-        AssertionResponse {
+        let sig = s
+            .key
+            .sign(&s.rng, &signed)
+            .map_err(|_| io::Error::other("failed to sign WebAuthn test assertion"))?;
+        Ok(AssertionResponse {
             credential_id: "cred1".into(),
             authenticator_data: ad,
             client_data_json: cd,
             signature: fixed_to_der(sig.as_ref()),
-        }
+        })
     }
 
-    fn cred(s: &Signer, sign_count: u32) -> Credential {
-        Credential {
+    fn cred(s: &Signer, sign_count: u32) -> TestResult<Credential> {
+        Ok(Credential {
             id: "cred1".into(),
-            public_key_cose: cose_from_sec1(&s.public_sec1),
+            public_key_cose: cose_from_sec1(&s.public_sec1)?,
             sign_count,
             name: "yubikey".into(),
-        }
+        })
     }
 
     #[test]
     fn compute_rp_id_strips_port() {
-        assert_eq!(compute_rp_id("cluster.example.com:443"), "cluster.example.com");
+        assert_eq!(
+            compute_rp_id("cluster.example.com:443"),
+            "cluster.example.com"
+        );
         assert_eq!(compute_rp_id("cluster.example.com"), "cluster.example.com");
     }
 
     #[test]
-    fn valid_assertion_verifies_and_returns_new_count() {
-        let s = signer();
+    fn valid_assertion_verifies_and_returns_new_count() -> TestResult {
+        let s = signer()?;
         let challenge = b"random-challenge-bytes";
         let rp = "cluster.example.com";
-        let resp = make_assertion(&s, rp, challenge, &expected_origin(rp), 5);
-        let credential = cred(&s, 4);
-        let new_count = verify_assertion(&credential, challenge, rp, &resp).unwrap();
+        let resp = make_assertion(&s, rp, challenge, &expected_origin(rp), 5)?;
+        let credential = cred(&s, 4)?;
+        let new_count = verify_assertion(&credential, challenge, rp, &resp)?;
         assert_eq!(new_count, 5);
+        Ok(())
     }
 
     #[test]
-    fn wrong_origin_is_rejected() {
-        let s = signer();
+    fn wrong_origin_is_rejected() -> TestResult {
+        let s = signer()?;
         let challenge = b"c";
         let rp = "cluster.example.com";
-        let resp = make_assertion(&s, rp, challenge, "https://evil.example.com", 5);
-        let err = verify_assertion(&cred(&s, 4), challenge, rp, &resp).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: origin_mismatch");
+        let resp = make_assertion(&s, rp, challenge, "https://evil.example.com", 5)?;
+        let credential = cred(&s, 4)?;
+        let result = verify_assertion(&credential, challenge, rp, &resp);
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: origin_mismatch")
+        );
+        Ok(())
     }
 
     #[test]
-    fn wrong_challenge_is_rejected() {
-        let s = signer();
+    fn wrong_challenge_is_rejected() -> TestResult {
+        let s = signer()?;
         let rp = "cluster.example.com";
-        let resp = make_assertion(&s, rp, b"challenge-A", &expected_origin(rp), 5);
-        let err = verify_assertion(&cred(&s, 4), b"challenge-B", rp, &resp).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: challenge_mismatch");
+        let resp = make_assertion(&s, rp, b"challenge-A", &expected_origin(rp), 5)?;
+        let credential = cred(&s, 4)?;
+        let result = verify_assertion(&credential, b"challenge-B", rp, &resp);
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: challenge_mismatch")
+        );
+        Ok(())
     }
 
     #[test]
-    fn rp_id_hash_mismatch_is_rejected() {
-        let s = signer();
+    fn rp_id_hash_mismatch_is_rejected() -> TestResult {
+        let s = signer()?;
         let challenge = b"c";
         // Assertion built for a different RP id than we verify against.
-        let resp = make_assertion(&s, "other.example.com", challenge, &expected_origin("cluster.example.com"), 5);
-        let err = verify_assertion(&cred(&s, 4), challenge, "cluster.example.com", &resp).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: rpIdHash_mismatch");
+        let resp = make_assertion(
+            &s,
+            "other.example.com",
+            challenge,
+            &expected_origin("cluster.example.com"),
+            5,
+        )?;
+        let credential = cred(&s, 4)?;
+        let result = verify_assertion(&credential, challenge, "cluster.example.com", &resp);
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: rpIdHash_mismatch")
+        );
+        Ok(())
     }
 
     #[test]
-    fn non_increasing_sign_count_is_rejected() {
-        let s = signer();
+    fn non_increasing_sign_count_is_rejected() -> TestResult {
+        let s = signer()?;
         let challenge = b"c";
         let rp = "cluster.example.com";
-        let resp = make_assertion(&s, rp, challenge, &expected_origin(rp), 5);
+        let resp = make_assertion(&s, rp, challenge, &expected_origin(rp), 5)?;
         // Stored count already 5 -> new 5 is not strictly greater.
-        let err = verify_assertion(&cred(&s, 5), challenge, rp, &resp).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: sign_count_not_increasing");
+        let credential = cred(&s, 5)?;
+        let result = verify_assertion(&credential, challenge, rp, &resp);
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: sign_count_not_increasing")
+        );
+        Ok(())
     }
 
     #[test]
-    fn tampered_signature_is_rejected() {
-        let s = signer();
+    fn tampered_signature_is_rejected() -> TestResult {
+        let s = signer()?;
         let challenge = b"c";
         let rp = "cluster.example.com";
-        let mut resp = make_assertion(&s, rp, challenge, &expected_origin(rp), 5);
+        let mut resp = make_assertion(&s, rp, challenge, &expected_origin(rp), 5)?;
         // Flip a byte of the authenticator data so the signature no longer matches.
         resp.authenticator_data[34] ^= 0xff;
         // (rpIdHash still ok since byte 34 is in the counter region; signature must fail.)
-        let err = verify_assertion(&cred(&s, 0), challenge, rp, &resp).unwrap_err();
-        assert_eq!(err.to_string(), "access denied: signature_invalid");
+        let credential = cred(&s, 0)?;
+        let result = verify_assertion(&credential, challenge, rp, &resp);
+        assert!(
+            matches!(&result, Err(error) if error.to_string() == "access denied: signature_invalid")
+        );
+        Ok(())
     }
 
     #[test]

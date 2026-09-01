@@ -105,7 +105,9 @@ impl WebUserStore {
     async fn store(&self, user: &WebUser) -> Result<()> {
         let value = serde_json::to_vec(user)
             .map_err(|e| Error::internal(format!("web user encode: {e}")))?;
-        self.backend.put(Item::new(key(&user.username), value)).await?;
+        self.backend
+            .put(Item::new(key(&user.username), value))
+            .await?;
         Ok(())
     }
 
@@ -127,7 +129,7 @@ impl WebUserStore {
             }
             None => {
                 // Constant-work miss path: do equivalent bcrypt work, then deny.
-                let _ = self.hash(password);
+                self.hash(password)?;
                 Ok(None)
             }
         }
@@ -208,7 +210,8 @@ impl WebUserStore {
         }
         if self.list().await?.is_empty() {
             let password = generate_password()?;
-            self.put("admin", vec!["admin".to_string()], &password).await?;
+            self.put("admin", vec!["admin".to_string()], &password)
+                .await?;
             return Ok(Some(password));
         }
         Ok(None)
@@ -225,10 +228,10 @@ fn generate_password() -> Result<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
+    use pw_test_support::{required, TestResult};
 
     // Low bcrypt cost keeps tests fast; production uses 12.
     const TEST_COST: u32 = 4;
@@ -238,110 +241,154 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_hashes_and_verify_accepts_correct_password() {
+    async fn put_hashes_and_verify_accepts_correct_password() -> TestResult {
         let s = store();
-        s.put("alice", vec!["admin".into()], "s3cret").await.unwrap();
+        s.put("alice", vec!["admin".into()], "s3cret").await?;
 
         // The stored value is a bcrypt hash, never the plaintext.
-        let raw = s.backend.get(&key("alice")).await.unwrap();
-        let stored: WebUser = serde_json::from_slice(&raw.value).unwrap();
+        let raw = s.backend.get(&key("alice")).await?;
+        let stored: WebUser = serde_json::from_slice(&raw.value)?;
         assert!(stored.password_hash.starts_with("$2"));
         assert_ne!(stored.password_hash, "s3cret");
         assert!(!stored.password_hash.contains("s3cret"));
 
         // Correct password yields the roles; wrong password and unknown user yield None.
-        assert_eq!(s.verify("alice", "s3cret").await.unwrap(), Some(vec!["admin".to_string()]));
-        assert_eq!(s.verify("alice", "wrong").await.unwrap(), None);
-        assert_eq!(s.verify("ghost", "s3cret").await.unwrap(), None);
+        assert_eq!(
+            s.verify("alice", "s3cret").await?,
+            Some(vec!["admin".to_string()])
+        );
+        assert_eq!(s.verify("alice", "wrong").await?, None);
+        assert_eq!(s.verify("ghost", "s3cret").await?, None);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_never_exposes_hashes() {
+    async fn list_never_exposes_hashes() -> TestResult {
         let s = store();
-        s.put("alice", vec!["admin".into()], "p1").await.unwrap();
-        s.put("bob", vec!["viewer".into()], "p2").await.unwrap();
-        let users = s.list().await.unwrap();
+        s.put("alice", vec!["admin".into()], "p1").await?;
+        s.put("bob", vec!["viewer".into()], "p2").await?;
+        let users = s.list().await?;
         assert_eq!(users.len(), 2);
         // WebUserView has no password field; serializing it must not contain a hash.
-        let json = serde_json::to_string(&users).unwrap();
+        let json = serde_json::to_string(&users)?;
         assert!(!json.contains("$2"));
         assert!(!json.contains("password"));
         assert_eq!(users[0].username, "alice");
         assert_eq!(users[0].roles, vec!["admin".to_string()]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn set_password_and_set_roles_roundtrip() {
+    async fn set_password_and_set_roles_roundtrip() -> TestResult {
         let s = store();
-        s.put("alice", vec!["viewer".into()], "old").await.unwrap();
+        s.put("alice", vec!["viewer".into()], "old").await?;
 
-        s.set_password("alice", "new").await.unwrap();
-        assert_eq!(s.verify("alice", "old").await.unwrap(), None);
-        assert_eq!(s.verify("alice", "new").await.unwrap(), Some(vec!["viewer".to_string()]));
-
-        s.set_roles("alice", vec!["admin".into(), "viewer".into()]).await.unwrap();
+        s.set_password("alice", "new").await?;
+        assert_eq!(s.verify("alice", "old").await?, None);
         assert_eq!(
-            s.verify("alice", "new").await.unwrap(),
+            s.verify("alice", "new").await?,
+            Some(vec!["viewer".to_string()])
+        );
+
+        s.set_roles("alice", vec!["admin".into(), "viewer".into()])
+            .await?;
+        assert_eq!(
+            s.verify("alice", "new").await?,
             Some(vec!["admin".to_string(), "viewer".to_string()])
         );
 
         // Mutations on a missing user are NotFound.
-        assert!(matches!(s.set_password("ghost", "x").await, Err(Error::NotFound(_))));
-        assert!(matches!(s.set_roles("ghost", vec![]).await, Err(Error::NotFound(_))));
+        assert!(matches!(
+            s.set_password("ghost", "x").await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            s.set_roles("ghost", vec![]).await,
+            Err(Error::NotFound(_))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn delete_removes_login() {
+    async fn delete_removes_login() -> TestResult {
         let s = store();
-        s.put("alice", vec!["admin".into()], "p").await.unwrap();
-        assert!(s.exists("alice").await.unwrap());
-        s.delete("alice").await.unwrap();
-        assert!(!s.exists("alice").await.unwrap());
-        assert_eq!(s.verify("alice", "p").await.unwrap(), None);
+        s.put("alice", vec!["admin".into()], "p").await?;
+        assert!(s.exists("alice").await?);
+        s.delete("alice").await?;
+        assert!(!s.exists("alice").await?);
+        assert_eq!(s.verify("alice", "p").await?, None);
         assert!(matches!(s.delete("ghost").await, Err(Error::NotFound(_))));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn invalid_username_or_password_rejected_with_no_write() {
+    async fn invalid_username_or_password_rejected_with_no_write() -> TestResult {
         let s = store();
-        assert!(matches!(s.put("", vec![], "p").await, Err(Error::BadParameter(_))));
-        assert!(matches!(s.put("../etc", vec![], "p").await, Err(Error::BadParameter(_))));
-        assert!(matches!(s.put("alice", vec![], "").await, Err(Error::BadParameter(_))));
+        assert!(matches!(
+            s.put("", vec![], "p").await,
+            Err(Error::BadParameter(_))
+        ));
+        assert!(matches!(
+            s.put("../etc", vec![], "p").await,
+            Err(Error::BadParameter(_))
+        ));
+        assert!(matches!(
+            s.put("alice", vec![], "").await,
+            Err(Error::BadParameter(_))
+        ));
         // bcrypt truncates beyond 72 bytes; an over-long password is rejected, not silently shortened.
         let too_long = "x".repeat(73);
-        assert!(matches!(s.put("alice", vec![], &too_long).await, Err(Error::BadParameter(_))));
+        assert!(matches!(
+            s.put("alice", vec![], &too_long).await,
+            Err(Error::BadParameter(_))
+        ));
         assert!(s.put("alice", vec![], &"x".repeat(72)).await.is_ok());
-        assert!(s.list().await.unwrap().len() == 1);
+        assert!(s.list().await?.len() == 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bootstrap_env_admin_upserts() {
+    async fn bootstrap_env_admin_upserts() -> TestResult {
         let s = store();
         let generated = s
             .ensure_admin_bootstrap(Some(("root".into(), "envpass".into())))
-            .await
-            .unwrap();
-        assert!(generated.is_none(), "env path returns no generated password");
-        assert_eq!(s.verify("root", "envpass").await.unwrap(), Some(vec!["admin".to_string()]));
+            .await?;
+        assert!(
+            generated.is_none(),
+            "env path returns no generated password"
+        );
+        assert_eq!(
+            s.verify("root", "envpass").await?,
+            Some(vec!["admin".to_string()])
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bootstrap_generates_admin_when_empty() {
+    async fn bootstrap_generates_admin_when_empty() -> TestResult {
         let s = store();
-        let generated = s.ensure_admin_bootstrap(None).await.unwrap();
-        let pw = generated.expect("empty store generates a password");
+        let generated = s.ensure_admin_bootstrap(None).await?;
+        let pw = required(generated, "empty store did not generate a password")?;
         assert_eq!(pw.len(), 36);
-        assert_eq!(s.verify("admin", &pw).await.unwrap(), Some(vec!["admin".to_string()]));
+        assert_eq!(
+            s.verify("admin", &pw).await?,
+            Some(vec!["admin".to_string()])
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bootstrap_noop_when_users_exist_and_no_env() {
+    async fn bootstrap_noop_when_users_exist_and_no_env() -> TestResult {
         let s = store();
-        s.put("alice", vec!["viewer".into()], "p").await.unwrap();
-        let generated = s.ensure_admin_bootstrap(None).await.unwrap();
+        s.put("alice", vec!["viewer".into()], "p").await?;
+        let generated = s.ensure_admin_bootstrap(None).await?;
         assert!(generated.is_none(), "non-empty store + no env → no-op");
         // The existing user is untouched and no admin was created.
-        assert!(!s.exists("admin").await.unwrap());
-        assert_eq!(s.verify("alice", "p").await.unwrap(), Some(vec!["viewer".to_string()]));
+        assert!(!s.exists("admin").await?);
+        assert_eq!(
+            s.verify("alice", "p").await?,
+            Some(vec!["viewer".to_string()])
+        );
+        Ok(())
     }
 }

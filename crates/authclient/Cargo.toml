@@ -13,7 +13,10 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 arc-swap = { workspace = true }
 http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }
 rcgen = { workspace = true }

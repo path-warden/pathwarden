@@ -70,8 +70,8 @@ impl PathwayStore {
 
     /// Upsert a record.
     pub async fn put(&self, p: &Pathway) -> Result<()> {
-        let value = serde_json::to_vec(p)
-            .map_err(|e| Error::internal(format!("pathway encode: {e}")))?;
+        let value =
+            serde_json::to_vec(p).map_err(|e| Error::internal(format!("pathway encode: {e}")))?;
         self.backend.put(Item::new(p.key(), value)).await?;
         Ok(())
     }
@@ -190,9 +190,18 @@ mod tests {
     #[tokio::test]
     async fn owner_scoping_and_live_counts() {
         let store = PathwayStore::new(MemoryBackend::new());
-        store.put(&pathway("p1", "alice", ComputeStatus::Ready)).await.unwrap();
-        store.put(&pathway("p2", "alice", ComputeStatus::Terminated)).await.unwrap();
-        store.put(&pathway("p3", "bob", ComputeStatus::Ready)).await.unwrap();
+        store
+            .put(&pathway("p1", "alice", ComputeStatus::Ready))
+            .await
+            .unwrap();
+        store
+            .put(&pathway("p2", "alice", ComputeStatus::Terminated))
+            .await
+            .unwrap();
+        store
+            .put(&pathway("p3", "bob", ComputeStatus::Ready))
+            .await
+            .unwrap();
 
         assert_eq!(store.list().await.unwrap().len(), 3);
         assert_eq!(store.list_owned("alice").await.unwrap().len(), 2);
@@ -204,7 +213,10 @@ mod tests {
     #[test]
     fn rbac_labels_include_owner() {
         let p = pathway("p1", "alice", ComputeStatus::Ready);
-        assert_eq!(p.rbac_labels().get("owner").map(String::as_str), Some("alice"));
+        assert_eq!(
+            p.rbac_labels().get("owner").map(String::as_str),
+            Some("alice")
+        );
         assert_eq!(p.tunnel_key(), "pathway/p1");
     }
 }

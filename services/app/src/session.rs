@@ -39,7 +39,9 @@ impl AppSessionTracker {
     pub async fn start(&self, session: &AppSession) -> Result<()> {
         let value = serde_json::to_vec(session)
             .map_err(|e| Error::internal(format!("session encode: {e}")))?;
-        self.backend.put(Item::new(session_key(&session.id), value)).await?;
+        self.backend
+            .put(Item::new(session_key(&session.id), value))
+            .await?;
         Ok(())
     }
 
@@ -55,10 +57,13 @@ impl AppSessionTracker {
             .backend
             .get_range("/sessions/app/", "/sessions/app0", 0)
             .await?;
-        Ok(items
+        items
             .iter()
-            .filter_map(|i| serde_json::from_slice(&i.value).ok())
-            .collect())
+            .map(|item| {
+                serde_json::from_slice(&item.value)
+                    .map_err(|error| Error::internal(format!("session decode: {error}")))
+            })
+            .collect()
     }
 }
 
@@ -76,7 +81,11 @@ pub async fn monitor_lock(
     }
     let mut watcher = match lock_store.watch(&principal).await {
         Ok(w) => w,
-        Err(_) => return,
+        Err(error) => {
+            tracing::warn!(%error, %principal, "lock watcher unavailable; cancelling app session");
+            cancel.cancel();
+            return;
+        }
     };
     loop {
         tokio::select! {
@@ -95,15 +104,15 @@ pub async fn monitor_lock(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use pw_backend::MemoryBackend;
     use pw_locks::{BackendLockStore, Lock};
+    use pw_test_support::TestResult;
     use std::time::Duration;
 
     #[tokio::test]
-    async fn session_tracker_start_list_end() {
+    async fn session_tracker_start_list_end() -> TestResult {
         let tracker = AppSessionTracker::new(MemoryBackend::new());
         let s = AppSession {
             id: "s1".into(),
@@ -111,14 +120,15 @@ mod tests {
             app_name: "web".into(),
             started_at: SystemTime::now(),
         };
-        tracker.start(&s).await.unwrap();
-        assert_eq!(tracker.list().await.unwrap().len(), 1);
-        tracker.end("s1").await.unwrap();
-        assert_eq!(tracker.list().await.unwrap().len(), 0);
+        tracker.start(&s).await?;
+        assert_eq!(tracker.list().await?.len(), 1);
+        tracker.end("s1").await?;
+        assert_eq!(tracker.list().await?.len(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn lock_cancels_live_session() {
+    async fn lock_cancels_live_session() -> TestResult {
         let backend = MemoryBackend::new();
         let store: Arc<dyn LockStore> = Arc::new(BackendLockStore::new(backend));
         let cancel = CancellationToken::new();
@@ -129,21 +139,21 @@ mod tests {
         assert!(!cancel.is_cancelled());
 
         // Operator locks alice -> the session is torn down.
-        store.create(Lock::new("alice", "incident")).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
-            .await
-            .expect("lock must cancel the session");
+        store.create(Lock::new("alice", "incident")).await?;
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled()).await?;
         assert!(cancel.is_cancelled());
-        let _ = monitor.await;
+        monitor.await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn already_locked_user_is_cancelled_immediately() {
+    async fn already_locked_user_is_cancelled_immediately() -> TestResult {
         let backend = MemoryBackend::new();
         let store: Arc<dyn LockStore> = Arc::new(BackendLockStore::new(backend));
-        store.create(Lock::new("bob", "x")).await.unwrap();
+        store.create(Lock::new("bob", "x")).await?;
         let cancel = CancellationToken::new();
         monitor_lock(store, "bob".into(), cancel.clone()).await;
         assert!(cancel.is_cancelled());
+        Ok(())
     }
 }

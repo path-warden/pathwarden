@@ -44,7 +44,11 @@ async fn spa_fallback(uri: Uri) -> Response {
         // Unknown path under the SPA → serve the entry document (client-side routing).
         None => match Assets::get("index.html") {
             Some(idx) => asset_response("index.html", idx.data.into_owned(), true),
-            None => (StatusCode::INTERNAL_SERVER_ERROR, "console assets not built").into_response(),
+            None => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "console assets not built",
+            )
+                .into_response(),
         },
     }
 }
@@ -60,10 +64,7 @@ fn asset_response(path: &str, data: Vec<u8>, no_cache: bool) -> Response {
     };
     (
         StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, cache),
-        ],
+        [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache)],
         Body::from(data),
     )
         .into_response()
@@ -88,66 +89,79 @@ fn mime_for(path: &str) -> &'static str {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use axum::body::to_bytes;
     use http::Request;
+    use pw_test_support::{required, TestResult};
     use tower::ServiceExt;
 
     #[test]
     fn embedded_assets_contain_index() {
         // The build→embed contract: if this fails, run `npm --prefix ui ci && npm --prefix ui run build`.
-        assert!(Assets::get("index.html").is_some(), "ui/build/index.html must be embedded");
+        assert!(
+            Assets::get("index.html").is_some(),
+            "ui/build/index.html must be embedded"
+        );
     }
 
-    async fn fetch(uri: &str) -> (StatusCode, String, String, String) {
+    async fn fetch(uri: &str) -> TestResult<(StatusCode, String, String, String)> {
         let resp = console_router()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+            .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+            .await?;
         let status = resp.status();
-        let ctype = resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let cache = resp
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        (status, ctype, cache, String::from_utf8_lossy(&bytes).to_string())
+        let ctype = required(
+            resp.headers().get(header::CONTENT_TYPE),
+            "asset content type",
+        )?
+        .to_str()?
+        .to_string();
+        let cache = required(
+            resp.headers().get(header::CACHE_CONTROL),
+            "asset cache control",
+        )?
+        .to_str()?
+        .to_string();
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await?;
+        Ok((
+            status,
+            ctype,
+            cache,
+            String::from_utf8_lossy(&bytes).to_string(),
+        ))
     }
 
     #[tokio::test]
-    async fn serves_index_at_web_root() {
-        let (status, ctype, cache, body) = fetch("/web").await;
+    async fn serves_index_at_web_root() -> TestResult {
+        let (status, ctype, cache, body) = fetch("/web").await?;
         assert_eq!(status, StatusCode::OK);
         assert!(ctype.starts_with("text/html"));
         assert!(body.to_lowercase().contains("<!doctype html>"));
         assert_eq!(cache, "no-cache");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn unknown_client_route_falls_back_to_index() {
+    async fn unknown_client_route_falls_back_to_index() -> TestResult {
         // Both a console deep link and the login route resolve to the SPA entry document.
         for route in ["/web/admin/roles", "/web/login"] {
-            let (status, ctype, _, body) = fetch(route).await;
+            let (status, ctype, _, body) = fetch(route).await?;
             assert_eq!(status, StatusCode::OK, "route {route}");
             assert!(ctype.starts_with("text/html"), "route {route}");
-            assert!(body.to_lowercase().contains("<!doctype html>"), "route {route}");
+            assert!(
+                body.to_lowercase().contains("<!doctype html>"),
+                "route {route}"
+            );
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn serves_immutable_asset_with_long_cache() {
+    async fn serves_immutable_asset_with_long_cache() -> TestResult {
         // The SvelteKit version manifest is a stable embedded asset served as JSON.
-        let (status, ctype, _, _) = fetch("/web/_app/version.json").await;
+        let (status, ctype, _, _) = fetch("/web/_app/version.json").await?;
         assert_eq!(status, StatusCode::OK);
         assert!(ctype.starts_with("application/json"));
+        Ok(())
     }
 }

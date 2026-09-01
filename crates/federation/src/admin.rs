@@ -66,7 +66,6 @@ pub fn authorize_root_admin(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::RoleMap;

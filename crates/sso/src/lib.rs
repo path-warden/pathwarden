@@ -58,9 +58,9 @@ pub fn map_roles(rules: &[ClaimMapping], traits: &Traits, groups_claim: &str) ->
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn traits(pairs: &[(&str, &[&str])]) -> Traits {
         pairs
@@ -142,12 +142,13 @@ mod tests {
     }
 
     #[test]
-    fn rules_deserialize_from_yaml_shape() {
+    fn rules_deserialize_from_yaml_shape() -> TestResult {
         let json = serde_json::json!({
             "claim": "groups", "value": "engineering", "roles": ["viewer", "dev"]
         });
-        let parsed: ClaimMapping = serde_json::from_value(json).unwrap();
+        let parsed: ClaimMapping = serde_json::from_value(json)?;
         assert_eq!(parsed.claim, "groups");
         assert_eq!(parsed.roles, vec!["viewer", "dev"]);
+        Ok(())
     }
 }

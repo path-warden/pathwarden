@@ -47,6 +47,8 @@ pub enum ResourceKind {
     /// underlying resource or by the ability to create sessions — an operator must grant it via a
     /// role rule (`Recording` + `Read`/`List`).
     Recording,
+    /// A reviewed database resource. Access is distinct from database session recording.
+    Database,
 }
 
 /// Operations an identity may attempt on a resource.
@@ -60,6 +62,8 @@ pub enum Action {
     Delete,
     Ssh,
     Exec,
+    /// Establish a protocol session to a resource. Default-deny unless explicitly granted.
+    Connect,
 }
 
 /// A label selector. An empty selector matches every resource of the rule's kind. The special
@@ -203,7 +207,10 @@ pub trait Checker: Send + Sync {
         Self: Sized,
     {
         rs.iter()
-            .filter(|r| self.check_access(id, kind, Action::Read, r.labels()).is_ok())
+            .filter(|r| {
+                self.check_access(id, kind, Action::Read, r.labels())
+                    .is_ok()
+            })
             .collect()
     }
 }
@@ -345,15 +352,15 @@ pub fn builtin_roles() -> Vec<Role> {
             labels: LabelSelector::default(),
         }],
         deny: Vec::new(),
-    session_ttl: None,
-    require_mfa: false,
+        session_ttl: None,
+        require_mfa: false,
     };
     let empty = |name: &str| Role {
         name: name.to_string(),
         allow: Vec::new(),
         deny: Vec::new(),
-    session_ttl: None,
-    require_mfa: false,
+        session_ttl: None,
+        require_mfa: false,
     };
     vec![bot, empty("app"), empty("proxy"), empty("node")]
 }
@@ -610,9 +617,11 @@ impl RoleStore for BackendRoleStore {
                 role.name
             )));
         }
-        let value = serde_json::to_vec(&role)
-            .map_err(|e| Error::internal(format!("role encode: {e}")))?;
-        self.backend.put(Item::new(role_key(&role.name), value)).await?;
+        let value =
+            serde_json::to_vec(&role).map_err(|e| Error::internal(format!("role encode: {e}")))?;
+        self.backend
+            .put(Item::new(role_key(&role.name), value))
+            .await?;
         self.refresh().await
     }
 
@@ -629,9 +638,9 @@ impl RoleStore for BackendRoleStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::{required, TestResult};
     use std::time::Duration;
 
     fn ident(roles: &[&str]) -> Identity {
@@ -659,8 +668,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         }
     }
 
@@ -668,17 +677,27 @@ mod tests {
     fn allow_rule_grants_access() {
         let c = RoleChecker::new(vec![viewer()]);
         assert!(c
-            .check_access(&ident(&["viewer"]), ResourceKind::App, Action::Read, &Labels::new())
+            .check_access(
+                &ident(&["viewer"]),
+                ResourceKind::App,
+                Action::Read,
+                &Labels::new()
+            )
             .is_ok());
     }
 
     #[test]
     fn deny_by_default_when_no_rule() {
         let c = RoleChecker::new(vec![viewer()]);
-        let err = c
-            .check_access(&ident(&["viewer"]), ResourceKind::Node, Action::Ssh, &Labels::new())
-            .unwrap_err();
-        assert!(matches!(err, Error::AccessDenied(_)));
+        assert!(matches!(
+            c.check_access(
+                &ident(&["viewer"]),
+                ResourceKind::Node,
+                Action::Ssh,
+                &Labels::new()
+            ),
+            Err(Error::AccessDenied(_))
+        ));
     }
 
     #[test]
@@ -696,10 +715,20 @@ mod tests {
         let c = RoleChecker::new(vec![role]);
         // Allowed in general, but denied for env=prod specifically.
         assert!(c
-            .check_access(&ident(&["viewer"]), ResourceKind::App, Action::Read, &labels(&[("env", "dev")]))
+            .check_access(
+                &ident(&["viewer"]),
+                ResourceKind::App,
+                Action::Read,
+                &labels(&[("env", "dev")])
+            )
             .is_ok());
         assert!(matches!(
-            c.check_access(&ident(&["viewer"]), ResourceKind::App, Action::Read, &labels(&[("env", "prod")])),
+            c.check_access(
+                &ident(&["viewer"]),
+                ResourceKind::App,
+                Action::Read,
+                &labels(&[("env", "prod")])
+            ),
             Err(Error::AccessDenied(_))
         ));
     }
@@ -718,16 +747,26 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let id = ident(&["prod-only"]);
         assert!(c
-            .check_access(&id, ResourceKind::App, Action::Read, &labels(&[("env", "prod")]))
+            .check_access(
+                &id,
+                ResourceKind::App,
+                Action::Read,
+                &labels(&[("env", "prod")])
+            )
             .is_ok());
         assert!(c
-            .check_access(&id, ResourceKind::App, Action::Read, &labels(&[("env", "dev")]))
+            .check_access(
+                &id,
+                ResourceKind::App,
+                Action::Read,
+                &labels(&[("env", "dev")])
+            )
             .is_err());
     }
 
@@ -745,17 +784,28 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let mut id = ident(&["team"]);
-        id.traits.insert("teams".into(), vec!["payments".into(), "infra".into()]);
+        id.traits
+            .insert("teams".into(), vec!["payments".into(), "infra".into()]);
         assert!(c
-            .check_access(&id, ResourceKind::App, Action::Read, &labels(&[("team", "payments")]))
+            .check_access(
+                &id,
+                ResourceKind::App,
+                Action::Read,
+                &labels(&[("team", "payments")])
+            )
             .is_ok());
         assert!(c
-            .check_access(&id, ResourceKind::App, Action::Read, &labels(&[("team", "marketing")]))
+            .check_access(
+                &id,
+                ResourceKind::App,
+                Action::Read,
+                &labels(&[("team", "marketing")])
+            )
             .is_err());
     }
 
@@ -764,7 +814,12 @@ mod tests {
         let c = RoleChecker::new(builtin_roles());
         let bot = ident(&["bot"]);
         assert!(c
-            .check_access(&bot, ResourceKind::CertAuthority, Action::Read, &Labels::new())
+            .check_access(
+                &bot,
+                ResourceKind::CertAuthority,
+                Action::Read,
+                &Labels::new()
+            )
             .is_ok());
         assert!(c
             .check_access(&bot, ResourceKind::App, Action::Read, &Labels::new())
@@ -781,8 +836,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let mut id = ident(&["ssh"]);
@@ -806,15 +861,16 @@ mod tests {
     }
 
     #[test]
-    fn resource_kind_serializes_snake_case() {
-        let json = serde_json::to_string(&ResourceKind::KubeCluster).unwrap();
+    fn resource_kind_serializes_snake_case() -> TestResult {
+        let json = serde_json::to_string(&ResourceKind::KubeCluster)?;
         assert_eq!(json, "\"kube_cluster\"");
-        let ca = serde_json::to_string(&ResourceKind::CertAuthority).unwrap();
+        let ca = serde_json::to_string(&ResourceKind::CertAuthority)?;
         assert_eq!(ca, "\"cert_authority\"");
-        let pw = serde_json::to_string(&ResourceKind::Pathway).unwrap();
+        let pw = serde_json::to_string(&ResourceKind::Pathway)?;
         assert_eq!(pw, "\"pathway\"");
-        let rec = serde_json::to_string(&ResourceKind::Recording).unwrap();
+        let rec = serde_json::to_string(&ResourceKind::Recording)?;
         assert_eq!(rec, "\"recording\"");
+        Ok(())
     }
 
     /// Recording read is denied by default when no role grants it (REQ-032).
@@ -822,11 +878,21 @@ mod tests {
     fn recording_access_denied_by_default() {
         let c = RoleChecker::new(vec![viewer()]);
         assert!(matches!(
-            c.check_access(&ident(&["viewer"]), ResourceKind::Recording, Action::List, &Labels::new()),
+            c.check_access(
+                &ident(&["viewer"]),
+                ResourceKind::Recording,
+                Action::List,
+                &Labels::new()
+            ),
             Err(Error::AccessDenied(_))
         ));
         assert!(matches!(
-            c.check_access(&ident(&["viewer"]), ResourceKind::Recording, Action::Read, &Labels::new()),
+            c.check_access(
+                &ident(&["viewer"]),
+                ResourceKind::Recording,
+                Action::Read,
+                &Labels::new()
+            ),
             Err(Error::AccessDenied(_))
         ));
     }
@@ -844,8 +910,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let c = RoleChecker::new(vec![ssh_role]);
         let id = ident(&["ssh"]);
@@ -874,8 +940,8 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let c = RoleChecker::new(vec![auditor]);
         let id = ident(&["auditor"]);
@@ -889,6 +955,88 @@ mod tests {
         assert!(c
             .check_access(&id, ResourceKind::Node, Action::Ssh, &Labels::new())
             .is_err());
+    }
+
+    #[test]
+    fn database_connect_requires_explicit_grant_and_honors_deny() {
+        let mut operator = Role {
+            name: "database-operator".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Database],
+                actions: vec![Action::Connect],
+                labels: LabelSelector::default(),
+            }],
+            deny: vec![Rule {
+                resources: vec![ResourceKind::Database],
+                actions: vec![Action::Connect],
+                labels: LabelSelector(labels(&[("environment", "production")])),
+            }],
+            session_ttl: None,
+            require_mfa: false,
+        };
+        let checker = RoleChecker::new(vec![operator.clone()]);
+        let identity = ident(&["database-operator"]);
+        assert!(checker
+            .check_access(
+                &identity,
+                ResourceKind::Database,
+                Action::Connect,
+                &Labels::new()
+            )
+            .is_ok());
+        assert!(matches!(
+            checker.check_access(
+                &identity,
+                ResourceKind::Database,
+                Action::Connect,
+                &labels(&[("environment", "production")]),
+            ),
+            Err(Error::AccessDenied(_))
+        ));
+        operator.allow.clear();
+        let checker = RoleChecker::new(vec![operator]);
+        assert!(checker
+            .check_access(
+                &identity,
+                ResourceKind::Database,
+                Action::Connect,
+                &Labels::new()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn database_connect_honors_per_session_mfa() {
+        let checker = RoleChecker::new(vec![Role {
+            name: "database-mfa".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::Database],
+                actions: vec![Action::Connect],
+                labels: LabelSelector::default(),
+            }],
+            deny: vec![],
+            session_ttl: None,
+            require_mfa: true,
+        }]);
+        let mut identity = ident(&["database-mfa"]);
+        assert!(matches!(
+            checker.check_access(
+                &identity,
+                ResourceKind::Database,
+                Action::Connect,
+                &Labels::new()
+            ),
+            Err(Error::MfaRequired(_))
+        ));
+        identity.mfa_verified = true;
+        assert!(checker
+            .check_access(
+                &identity,
+                ResourceKind::Database,
+                Action::Connect,
+                &Labels::new()
+            )
+            .is_ok());
     }
 
     /// A role granting Pathway create/delete scoped to `owner: {{internal.username}}` lets an owner
@@ -907,8 +1055,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
         let mut id = ident(&["pathway-user"]);
@@ -916,11 +1064,21 @@ mod tests {
 
         // Alice may act on a Pathway she owns...
         assert!(c
-            .check_access(&id, ResourceKind::Pathway, Action::Read, &labels(&[("owner", "alice")]))
+            .check_access(
+                &id,
+                ResourceKind::Pathway,
+                Action::Read,
+                &labels(&[("owner", "alice")])
+            )
             .is_ok());
         // ...but not on one owned by someone else.
         assert!(matches!(
-            c.check_access(&id, ResourceKind::Pathway, Action::Delete, &labels(&[("owner", "bob")])),
+            c.check_access(
+                &id,
+                ResourceKind::Pathway,
+                Action::Delete,
+                &labels(&[("owner", "bob")])
+            ),
             Err(Error::AccessDenied(_))
         ));
     }
@@ -930,7 +1088,12 @@ mod tests {
     fn pathway_create_denied_by_default() {
         let c = RoleChecker::new(vec![viewer()]);
         assert!(matches!(
-            c.check_access(&ident(&["viewer"]), ResourceKind::Pathway, Action::Create, &Labels::new()),
+            c.check_access(
+                &ident(&["viewer"]),
+                ResourceKind::Pathway,
+                Action::Create,
+                &Labels::new()
+            ),
             Err(Error::AccessDenied(_))
         ));
     }
@@ -955,12 +1118,24 @@ mod tests {
         let stat = RoleChecker::new(roles.clone());
         let dync = DynamicChecker::new(roles);
 
-        let ids = [ident(&["viewer"]), pathway_user_ident("alice"), ident(&["nobody"])];
+        let ids = [
+            ident(&["viewer"]),
+            pathway_user_ident("alice"),
+            ident(&["nobody"]),
+        ];
         let cases = [
             (ResourceKind::App, Action::Read, labels(&[("env", "dev")])),
             (ResourceKind::App, Action::Read, labels(&[("env", "prod")])),
-            (ResourceKind::Pathway, Action::Create, labels(&[("owner", "alice")])),
-            (ResourceKind::Pathway, Action::Delete, labels(&[("owner", "bob")])),
+            (
+                ResourceKind::Pathway,
+                Action::Create,
+                labels(&[("owner", "alice")]),
+            ),
+            (
+                ResourceKind::Pathway,
+                Action::Delete,
+                labels(&[("owner", "bob")]),
+            ),
             (ResourceKind::Node, Action::Ssh, Labels::new()),
         ];
         for id in &ids {
@@ -984,17 +1159,32 @@ mod tests {
         let id = pathway_user_ident("alice");
         // Empty catalog: denied by default.
         assert!(dync
-            .check_access(&id, ResourceKind::Pathway, Action::Create, &labels(&[("owner", "alice")]))
+            .check_access(
+                &id,
+                ResourceKind::Pathway,
+                Action::Create,
+                &labels(&[("owner", "alice")])
+            )
             .is_err());
         // After replacing the catalog with a granting role, the very next decision allows it.
         dync.replace(vec![pathway_user()]);
         assert!(dync
-            .check_access(&id, ResourceKind::Pathway, Action::Create, &labels(&[("owner", "alice")]))
+            .check_access(
+                &id,
+                ResourceKind::Pathway,
+                Action::Create,
+                &labels(&[("owner", "alice")])
+            )
             .is_ok());
         // Removing it again denies.
         dync.replace(vec![]);
         assert!(dync
-            .check_access(&id, ResourceKind::Pathway, Action::Create, &labels(&[("owner", "alice")]))
+            .check_access(
+                &id,
+                ResourceKind::Pathway,
+                Action::Create,
+                &labels(&[("owner", "alice")])
+            )
             .is_err());
     }
 
@@ -1011,8 +1201,8 @@ mod tests {
                 }),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         }
     }
 
@@ -1038,16 +1228,16 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         }
     }
 
     #[tokio::test]
-    async fn store_seeds_builtin_and_config_roles() {
+    async fn store_seeds_builtin_and_config_roles() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![viewer()]).await.unwrap();
-        let listed = store.list().await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![viewer()]).await?;
+        let listed = store.list().await?;
         let by_name: BTreeMap<_, _> = listed
             .iter()
             .map(|s| (s.role.name.as_str(), s.origin))
@@ -1056,12 +1246,13 @@ mod tests {
         assert_eq!(by_name.get("viewer"), Some(&RoleOrigin::Config));
         // The seeded checker already knows the config role.
         assert!(store.checker().role_names().iter().any(|n| n == "viewer"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn store_put_get_delete_roundtrip_and_live_effect() {
+    async fn store_put_get_delete_roundtrip_and_live_effect() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![]).await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![]).await?;
         let checker = store.checker();
         let id = Identity {
             username: "u".into(),
@@ -1075,28 +1266,29 @@ mod tests {
             .check_access(&id, ResourceKind::App, Action::Read, &Labels::new())
             .is_err());
 
-        store.put(editable_role("readers")).await.unwrap();
+        store.put(editable_role("readers")).await?;
         // The new role takes effect on the shared checker immediately.
         assert!(checker
             .check_access(&id, ResourceKind::App, Action::Read, &Labels::new())
             .is_ok());
 
-        let got = store.get("readers").await.unwrap().unwrap();
+        let got = required(store.get("readers").await?, "readers role missing")?;
         assert_eq!(got.origin, RoleOrigin::Editable);
         assert_eq!(got.role.allow.len(), 1);
 
-        store.delete("readers").await.unwrap();
-        assert!(store.get("readers").await.unwrap().is_none());
+        store.delete("readers").await?;
+        assert!(store.get("readers").await?.is_none());
         // Deletion also takes effect live.
         assert!(checker
             .check_access(&id, ResourceKind::App, Action::Read, &Labels::new())
             .is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn store_rejects_shadowing_immutable() {
+    async fn store_rejects_shadowing_immutable() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![viewer()]).await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![viewer()]).await?;
         // Cannot create an editable role named after a built-in or config role.
         assert!(matches!(
             store.put(editable_role("bot")).await,
@@ -1106,12 +1298,13 @@ mod tests {
             store.put(editable_role("viewer")).await,
             Err(Error::AlreadyExists(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn store_rejects_deleting_immutable() {
+    async fn store_rejects_deleting_immutable() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![viewer()]).await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![viewer()]).await?;
         assert!(matches!(
             store.delete("bot").await,
             Err(Error::BadParameter(_))
@@ -1120,12 +1313,13 @@ mod tests {
             store.delete("viewer").await,
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn store_rejects_malformed_name_with_no_write() {
+    async fn store_rejects_malformed_name_with_no_write() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![]).await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![]).await?;
         assert!(matches!(
             store.put(editable_role("")).await,
             Err(Error::BadParameter(_))
@@ -1136,27 +1330,40 @@ mod tests {
             Err(Error::BadParameter(_))
         ));
         // Nothing was persisted.
-        assert!(store.get("../etc").await.unwrap().is_none());
+        assert!(store.get("../etc").await?.is_none());
         assert_eq!(
-            store.list().await.unwrap().iter().filter(|s| s.origin == RoleOrigin::Editable).count(),
+            store
+                .list()
+                .await?
+                .iter()
+                .filter(|s| s.origin == RoleOrigin::Editable)
+                .count(),
             0
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn store_delete_missing_editable_is_not_found() {
+    async fn store_delete_missing_editable_is_not_found() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![]).await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![]).await?;
         assert!(matches!(
             store.delete("ghost").await,
             Err(Error::NotFound(_))
         ));
+        Ok(())
     }
 
     // --- per-session MFA + per-role session TTL (specs/per-session-mfa-and-ttl) -----------------
 
     fn role_with(name: &str, session_ttl: Option<u64>, require_mfa: bool) -> Role {
-        Role { name: name.into(), allow: Vec::new(), deny: Vec::new(), session_ttl, require_mfa }
+        Role {
+            name: name.into(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            session_ttl,
+            require_mfa,
+        }
     }
 
     #[test]
@@ -1169,67 +1376,69 @@ mod tests {
     }
 
     #[test]
-    fn role_new_fields_serde_roundtrip_and_defaults() {
+    fn role_new_fields_serde_roundtrip_and_defaults() -> TestResult {
         // REQ-125/145: present values round-trip; absent stays absent/false.
         let r = role_with("admin", Some(900), true);
-        let json = serde_json::to_string(&r).unwrap();
-        assert_eq!(serde_json::from_str::<Role>(&json).unwrap(), r);
+        let json = serde_json::to_string(&r)?;
+        assert_eq!(serde_json::from_str::<Role>(&json)?, r);
         // REQ-124/141: a pre-feature doc without the fields parses with None/false.
-        let legacy: Role = serde_json::from_str(r#"{"name":"old","allow":[],"deny":[]}"#).unwrap();
+        let legacy: Role = serde_json::from_str(r#"{"name":"old","allow":[],"deny":[]}"#)?;
         assert_eq!(legacy.session_ttl, None);
         assert!(!legacy.require_mfa);
         // The defaults are omitted from the serialized form (skip_serializing_if).
-        let plain = serde_json::to_string(&role_with("p", None, false)).unwrap();
+        let plain = serde_json::to_string(&role_with("p", None, false))?;
         assert!(!plain.contains("session_ttl"), "None omitted: {plain}");
         assert!(!plain.contains("require_mfa"), "false omitted: {plain}");
+        Ok(())
     }
 
-    async fn store_with(roles: Vec<Role>) -> Arc<BackendRoleStore> {
+    async fn store_with(roles: Vec<Role>) -> TestResult<Arc<BackendRoleStore>> {
         let backend = pw_backend::MemoryBackend::new();
-        let store = BackendRoleStore::new(backend, vec![]).await.unwrap();
+        let store = BackendRoleStore::new(backend, vec![]).await?;
         for r in roles {
-            store.put(r).await.unwrap();
+            store.put(r).await?;
         }
-        store
+        Ok(store)
     }
 
     #[tokio::test]
-    async fn effective_cap_is_global_when_no_role_declares_one() {
+    async fn effective_cap_is_global_when_no_role_declares_one() -> TestResult {
         // REQ-129: roles without session_ttl leave the global cap unchanged.
-        let store = store_with(vec![role_with("dev", None, false)]).await;
+        let store = store_with(vec![role_with("dev", None, false)]).await?;
         let cap = effective_session_cap(&["dev".into()], store.as_ref(), Duration::from_secs(3600))
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(cap, Duration::from_secs(3600));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn effective_cap_is_min_across_roles_below_global() {
+    async fn effective_cap_is_min_across_roles_below_global() -> TestResult {
         // REQ-127/128: smallest declared session_ttl wins, floored by the global cap.
         let store = store_with(vec![
             role_with("a", Some(1800), false),
             role_with("b", Some(300), false),
             role_with("c", None, false),
         ])
-        .await;
+        .await?;
         let cap = effective_session_cap(
             &["a".into(), "b".into(), "c".into()],
             store.as_ref(),
             Duration::from_secs(3600),
         )
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(cap, Duration::from_secs(300), "most restrictive role wins");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn effective_cap_never_exceeds_global_even_if_role_is_larger() {
+    async fn effective_cap_never_exceeds_global_even_if_role_is_larger() -> TestResult {
         // A role asking for longer than the global cap cannot loosen it.
-        let store = store_with(vec![role_with("long", Some(99999), false)]).await;
-        let cap = effective_session_cap(&["long".into()], store.as_ref(), Duration::from_secs(3600))
-            .await
-            .unwrap();
+        let store = store_with(vec![role_with("long", Some(99999), false)]).await?;
+        let cap =
+            effective_session_cap(&["long".into()], store.as_ref(), Duration::from_secs(3600))
+                .await?;
         assert_eq!(cap, Duration::from_secs(3600));
+        Ok(())
     }
 
     /// A RoleStore whose `get` always errors, to exercise the fail-closed path (REQ-132).
@@ -1253,7 +1462,8 @@ mod tests {
     #[tokio::test]
     async fn effective_cap_fails_closed_on_store_error() {
         // REQ-132: an unreadable store denies issuance rather than silently ignoring caps.
-        let r = effective_session_cap(&["x".into()], &FailingStore, Duration::from_secs(3600)).await;
+        let r =
+            effective_session_cap(&["x".into()], &FailingStore, Duration::from_secs(3600)).await;
         assert!(r.is_err(), "store error must propagate");
     }
 
@@ -1276,10 +1486,10 @@ mod tests {
         // REQ-142/143: holder without the MFAVerified claim is denied with MfaRequired (not AccessDenied).
         let mut unverified = ident(&["prod-admin"]);
         unverified.mfa_verified = false;
-        let err = checker
-            .check_access(&unverified, ResourceKind::Node, Action::Ssh, &node_labels)
-            .unwrap_err();
-        assert!(matches!(err, Error::MfaRequired(_)), "got {err:?}");
+        assert!(matches!(
+            checker.check_access(&unverified, ResourceKind::Node, Action::Ssh, &node_labels),
+            Err(Error::MfaRequired(_))
+        ));
 
         // With the claim, the same request is allowed by the role's rule.
         let mut verified = ident(&["prod-admin"]);

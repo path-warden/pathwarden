@@ -140,56 +140,60 @@ impl LockStore for BackendLockStore {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_backend::{Event, MemoryBackend};
+    use pw_test_support::TestResult;
     use std::time::Duration;
 
     #[tokio::test]
-    async fn unlocked_principal_passes() {
+    async fn unlocked_principal_passes() -> TestResult {
         let store = BackendLockStore::new(MemoryBackend::new());
         assert!(store.check("alice").await.is_ok());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn locked_principal_is_denied() {
+    async fn locked_principal_is_denied() -> TestResult {
         let store = BackendLockStore::new(MemoryBackend::new());
-        store.create(Lock::new("alice", "incident")).await.unwrap();
+        store.create(Lock::new("alice", "incident")).await?;
         assert!(matches!(
             store.check("alice").await,
             Err(Error::AccessDenied(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn deleting_lock_restores_access() {
+    async fn deleting_lock_restores_access() -> TestResult {
         let store = BackendLockStore::new(MemoryBackend::new());
-        store.create(Lock::new("bob", "x")).await.unwrap();
-        store.delete("bob").await.unwrap();
+        store.create(Lock::new("bob", "x")).await?;
+        store.delete("bob").await?;
         assert!(store.check("bob").await.is_ok());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_returns_active_locks() {
+    async fn list_returns_active_locks() -> TestResult {
         let store = BackendLockStore::new(MemoryBackend::new());
-        assert!(store.list().await.unwrap().is_empty());
-        store.create(Lock::new("alice", "incident")).await.unwrap();
-        store.create(Lock::new("bob", "review")).await.unwrap();
-        let locks = store.list().await.unwrap();
+        assert!(store.list().await?.is_empty());
+        store.create(Lock::new("alice", "incident")).await?;
+        store.create(Lock::new("bob", "review")).await?;
+        let locks = store.list().await?;
         assert_eq!(locks.len(), 2);
         let targets: std::collections::BTreeSet<_> =
             locks.iter().map(|l| l.target.as_str()).collect();
         assert!(targets.contains("alice") && targets.contains("bob"));
         // Deleting removes it from the listing.
-        store.delete("alice").await.unwrap();
-        let locks = store.list().await.unwrap();
+        store.delete("alice").await?;
+        let locks = store.list().await?;
         assert_eq!(locks.len(), 1);
         assert_eq!(locks[0].target, "bob");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn expired_lock_is_inactive() {
+    async fn expired_lock_is_inactive() -> TestResult {
         let store = BackendLockStore::new(MemoryBackend::new());
         let lock = Lock {
             target: "carol".into(),
@@ -198,24 +202,25 @@ mod tests {
             expires_at: Some(SystemTime::now() - Duration::from_secs(1)),
         };
         // Put directly (create would set backend TTL and the record might vanish); assert inactive.
-        let value = serde_json::to_vec(&lock).unwrap();
-        store
-            .backend
-            .put(Item::new("/locks/carol", value))
-            .await
-            .unwrap();
-        assert!(store.check("carol").await.is_ok(), "expired lock is inactive");
+        let value = serde_json::to_vec(&lock)?;
+        store.backend.put(Item::new("/locks/carol", value)).await?;
+        assert!(
+            store.check("carol").await.is_ok(),
+            "expired lock is inactive"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn watch_sees_lock_creation() {
+    async fn watch_sees_lock_creation() -> TestResult {
         let store = BackendLockStore::new(MemoryBackend::new());
-        let mut w = store.watch("dave").await.unwrap();
-        store.create(Lock::new("dave", "y")).await.unwrap();
+        let mut w = store.watch("dave").await?;
+        store.create(Lock::new("dave", "y")).await?;
         let ev = tokio::time::timeout(Duration::from_secs(2), w.next())
             .await
-            .unwrap();
+            .map_err(|error| format!("lock watch timed out: {error}"))?;
         assert!(matches!(ev, Some(Event::Put(_))));
+        Ok(())
     }
 
     // A backend whose `get` always fails, to prove fail-closed behavior.
@@ -253,12 +258,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_outage_fails_closed_with_503() {
+    async fn store_outage_fails_closed_with_503() -> TestResult {
         let store = BackendLockStore::new(Arc::new(FailingBackend));
-        let err = store.check("anyone").await.unwrap_err();
         assert!(
-            matches!(err, Error::Unavailable(_)),
+            matches!(store.check("anyone").await, Err(Error::Unavailable(_))),
             "store outage must deny, not allow"
         );
+        Ok(())
     }
 }

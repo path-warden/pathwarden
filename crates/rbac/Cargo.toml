@@ -15,4 +15,5 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }

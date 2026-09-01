@@ -134,7 +134,10 @@ mod tests {
         // an ordinary authorization failure (REQ-147).
         assert!(matches!(Error::mfa_required("x"), Error::MfaRequired(_)));
         assert!(!matches!(Error::mfa_required("x"), Error::AccessDenied(_)));
-        assert_eq!(Error::mfa_required("step up").to_string(), "mfa required: step up");
+        assert_eq!(
+            Error::mfa_required("step up").to_string(),
+            "mfa required: step up"
+        );
     }
 
     #[test]
@@ -148,8 +151,10 @@ mod tests {
     #[test]
     fn constructors_accept_display_types() {
         // &str, String, and a wrapped error all flow through the same constructor.
-        let _ = Error::bad_parameter("literal");
-        let _ = Error::bad_parameter(String::from("owned"));
+        let literal = Error::bad_parameter("literal");
+        let owned = Error::bad_parameter(String::from("owned"));
+        assert_eq!(literal.to_string(), "bad parameter: literal");
+        assert_eq!(owned.to_string(), "bad parameter: owned");
         let inner = Error::not_found("inner");
         assert_eq!(
             Error::internal(inner).to_string(),

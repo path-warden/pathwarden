@@ -121,7 +121,12 @@ fn inject_headers(head: &[u8], extra: &[(&str, &str)]) -> Vec<u8> {
 
 /// Proxy a single request/response with JWT injection. Returns `false` on clean EOF (no more
 /// requests), `true` after a request was proxied.
-async fn proxy_once<D>(downstream: &mut D, upstream_addr: &str, jwt: &str, host: &str) -> Result<bool>
+async fn proxy_once<D>(
+    downstream: &mut D,
+    upstream_addr: &str,
+    jwt: &str,
+    host: &str,
+) -> Result<bool>
 where
     D: AsyncRead + AsyncWrite + Unpin,
 {
@@ -175,7 +180,12 @@ where
 
 /// Serve an HTTP reverse proxy on `downstream`, injecting `jwt` on every request and forwarding to
 /// `upstream_addr` (host:port), until the downstream connection closes.
-pub async fn serve_http<D>(mut downstream: D, upstream_addr: &str, jwt: &str, host: &str) -> Result<()>
+pub async fn serve_http<D>(
+    mut downstream: D,
+    upstream_addr: &str,
+    jwt: &str,
+    host: &str,
+) -> Result<()>
 where
     D: AsyncRead + AsyncWrite + Unpin,
 {
@@ -189,43 +199,59 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use tokio::net::TcpListener;
 
     /// An upstream that echoes the received request headers in its response body.
-    async fn header_echo_upstream() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    async fn header_echo_upstream() -> TestResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "HTTP echo listener stopped");
+                        return;
+                    }
+                };
                 tokio::spawn(async move {
-                    while let Ok(Some((head, _body))) = read_message(&mut sock).await {
+                    loop {
+                        let (head, _body) = match read_message(&mut sock).await {
+                            Ok(Some(message)) => message,
+                            Ok(None) => return,
+                            Err(error) => {
+                                tracing::debug!(%error, "HTTP echo request read failed");
+                                return;
+                            }
+                        };
                         let body = head; // echo the request head as the body
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-                            body.len()
-                        );
-                        if sock.write_all(resp.as_bytes()).await.is_err()
-                            || sock.write_all(&body).await.is_err()
-                        {
-                            break;
+                        let resp =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                        if let Err(error) = sock.write_all(resp.as_bytes()).await {
+                            tracing::debug!(%error, "HTTP echo response head write failed");
+                            return;
+                        }
+                        if let Err(error) = sock.write_all(&body).await {
+                            tracing::debug!(%error, "HTTP echo response body write failed");
+                            return;
                         }
                     }
                 });
             }
         });
-        addr
+        Ok(addr)
     }
 
     #[tokio::test]
-    async fn injects_jwt_header_on_each_request() {
-        let upstream = header_echo_upstream().await;
+    async fn injects_jwt_header_on_each_request() -> TestResult {
+        let upstream = header_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy = tokio::spawn(async move {
-            let _ = serve_http(server_side, &up, "the-jwt-token", "app.example.com").await;
+            serve_http(server_side, &up, "the-jwt-token", "app.example.com").await
         });
 
         let mut client = client_side;
@@ -233,9 +259,10 @@ mod tests {
         for _ in 0..2 {
             client
                 .write_all(b"GET /x HTTP/1.1\r\nHost: app\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            let (head, body) = read_message(&mut client).await.unwrap().unwrap();
+                .await?;
+            let (head, body) = read_message(&mut client)
+                .await?
+                .ok_or_else(|| std::io::Error::other("proxy response ended early"))?;
             assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200 OK"));
             let echoed = String::from_utf8_lossy(&body).to_lowercase();
             assert!(
@@ -246,18 +273,19 @@ mod tests {
             assert!(echoed.contains("x-forwarded-host: app"));
         }
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn strips_forged_reserved_headers() {
+    async fn strips_forged_reserved_headers() -> TestResult {
         // Guardrail (Requirement 9.1 / 5.3): a client forging the JWT and forwarding headers must not
         // reach the upstream — the relay strips them and injects its own trusted values.
-        let upstream = header_echo_upstream().await;
+        let upstream = header_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy = tokio::spawn(async move {
-            let _ = serve_http(server_side, &up, "real-token", "fallback.example").await;
+            serve_http(server_side, &up, "real-token", "fallback.example").await
         });
 
         let mut client = client_side;
@@ -269,36 +297,58 @@ mod tests {
                   X-Forwarded-For: 6.6.6.6\r\n\
                   Content-Length: 0\r\n\r\n",
             )
-            .await
-            .unwrap();
-        let (_head, body) = read_message(&mut client).await.unwrap().unwrap();
+            .await?;
+        let (_head, body) = read_message(&mut client)
+            .await?
+            .ok_or_else(|| std::io::Error::other("proxy response ended early"))?;
         let echoed = String::from_utf8_lossy(&body).to_lowercase();
 
         // Exactly one JWT header, and it is the injected token — not the forged one.
-        assert_eq!(echoed.matches("pathward-jwt-assertion:").count(), 1, "one JWT header: {echoed}");
+        assert_eq!(
+            echoed.matches("pathward-jwt-assertion:").count(),
+            1,
+            "one JWT header: {echoed}"
+        );
         assert!(echoed.contains("pathward-jwt-assertion: real-token"));
-        assert!(!echoed.contains("forged"), "forged JWT must be stripped: {echoed}");
+        assert!(
+            !echoed.contains("forged"),
+            "forged JWT must be stripped: {echoed}"
+        );
         // Forwarded host is the request's real Host, and the forged forwarding headers are gone.
         assert!(echoed.contains("x-forwarded-host: app.internal"));
-        assert!(!echoed.contains("evil.example"), "forged X-Forwarded-Host stripped: {echoed}");
-        assert!(!echoed.contains("6.6.6.6"), "forged X-Forwarded-For stripped: {echoed}");
+        assert!(
+            !echoed.contains("evil.example"),
+            "forged X-Forwarded-Host stripped: {echoed}"
+        );
+        assert!(
+            !echoed.contains("6.6.6.6"),
+            "forged X-Forwarded-For stripped: {echoed}"
+        );
 
         drop(client);
-        let _ = proxy.await;
+        proxy.await??;
+        Ok(())
     }
 
     #[test]
     fn content_length_parsing() {
-        assert_eq!(content_length(b"GET / HTTP/1.1\r\nContent-Length: 42\r\n\r\n"), 42);
-        assert_eq!(content_length(b"GET / HTTP/1.1\r\ncontent-length: 7\r\n\r\n"), 7);
+        assert_eq!(
+            content_length(b"GET / HTTP/1.1\r\nContent-Length: 42\r\n\r\n"),
+            42
+        );
+        assert_eq!(
+            content_length(b"GET / HTTP/1.1\r\ncontent-length: 7\r\n\r\n"),
+            7
+        );
         assert_eq!(content_length(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), 0);
     }
 
     #[test]
-    fn header_injection_preserves_structure() {
+    fn header_injection_preserves_structure() -> TestResult {
         let head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
         let out = inject_headers(head, &[("A", "1")]);
-        let s = String::from_utf8(out).unwrap();
+        let s = String::from_utf8(out)?;
         assert_eq!(s, "GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\n\r\n");
+        Ok(())
     }
 }

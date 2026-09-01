@@ -8,7 +8,8 @@ semantics in the Postgres dialect (`$N` placeholders, `BYTEA`, `BIGINT` millisec
 adapters cannot: revisions come from a shared sequence (globally-unique CAS), a `LISTEN`/`NOTIFY`
 consumer fans watch events across instances, and the TTL sweep is leader-elected via a session
 advisory lock. The adapter passes `pw_backend::backendtest::run_conformance`, and its cross-instance
-two-handle guarantees are tested, gated behind a live database via the `PG_TEST_URL` env var.
+two-handle guarantees are tested, gated behind a live database via the
+`PATHWARD_TEST_PG_URL` environment variable.
 
 ## Public API
 
@@ -128,9 +129,10 @@ duplicate is benign as watchers act idempotently.
 
 ## Testing
 `#[tokio::test] pg_backend_passes_conformance_when_available` is **gated on a live database**: it
-reads `PG_TEST_URL` (e.g.
-`PG_TEST_URL=postgres://localhost/pathwarden_test cargo test -p pw-backend-pg`) and, if unset,
-prints a skip notice and returns — so the default `cargo test` pass does not require Postgres. When a
+reads `PATHWARD_TEST_PG_URL` (e.g.
+`PATHWARD_TEST_PG_URL=postgres://localhost/pathwarden_test cargo test -p pw-backend-pg -- --ignored`).
+The tests are explicitly ignored in the default job, so the default `cargo test` pass does not
+require Postgres. When a
 URL is present it connects, clears the table with `delete_range("", "\u{10ffff}")` to start from a
 clean slate, then runs the full `pw_backend::backendtest::run_conformance` suite (CRUD, atomic
 create, not-found, range queries, delete-range, CAS, ordered watch, TTL including the ~450 ms sweep

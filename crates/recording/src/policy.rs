@@ -79,7 +79,13 @@ impl PolicyRecorder {
         }
         self.emit_failed(session_id, &err.to_string()).await;
         // Finalize the partial recording as interrupted (best-effort; ignore a secondary error).
-        let _ = self.inner.close_with(session_id, CloseReason::Interrupted).await;
+        if let Err(close_error) = self
+            .inner
+            .close_with(session_id, CloseReason::Interrupted)
+            .await
+        {
+            tracing::warn!("failed to finalize interrupted recording {session_id}: {close_error}");
+        }
         match self.policy {
             FailurePolicy::BestEffort => Ok(()),
             FailurePolicy::Strict => {
@@ -156,13 +162,13 @@ impl Recorder for PolicyRecorder {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use parking_lot::Mutex;
     use pw_audit::BufferLog;
     use pw_errs::Error;
     use pw_session::SessionKind;
+    use pw_test_support::TestResult;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A recorder whose `write` fails when armed, recording every `close_with` reason it sees.
@@ -204,32 +210,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn best_effort_degrades_inert_and_marks_interrupted() {
+    async fn best_effort_degrades_inert_and_marks_interrupted() -> TestResult {
         let inner = Arc::new(FlakyRecorder::default());
         inner.fail_write.store(true, Ordering::SeqCst);
         let audit = Arc::new(BufferLog::new(32));
         let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::BestEffort);
 
-        pol.start(&meta("s")).await.unwrap();
+        pol.start(&meta("s")).await?;
         // The failing write does not error the session.
         assert!(pol.write("s", b"x").await.is_ok());
         // Subsequent writes are skipped (inner not called again).
         assert!(pol.write("s", b"y").await.is_ok());
-        assert_eq!(*inner.writes.lock(), 1, "inner.write called only once, then inert");
+        assert_eq!(
+            *inner.writes.lock(),
+            1,
+            "inner.write called only once, then inert"
+        );
         // Exactly one failure audit event.
         assert_eq!(
-            audit.search(Some(events::RECORDING_FAILED.into()), 0).await.unwrap().len(),
+            audit
+                .search(Some(events::RECORDING_FAILED.into()), 0)
+                .await?
+                .len(),
             1
         );
         // The recording was finalized as interrupted.
         assert_eq!(*inner.closes.lock(), vec![CloseReason::Interrupted]);
         // A later explicit close is a no-op (already finalized).
-        pol.close("s").await.unwrap();
+        pol.close("s").await?;
         assert_eq!(inner.closes.lock().len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn strict_invokes_teardown_and_surfaces_error() {
+    async fn strict_invokes_teardown_and_surfaces_error() -> TestResult {
         let inner = Arc::new(FlakyRecorder::default());
         inner.fail_write.store(true, Ordering::SeqCst);
         let audit = Arc::new(BufferLog::new(32));
@@ -239,19 +253,27 @@ mod tests {
         let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::Strict)
             .with_teardown(hook);
 
-        pol.start(&meta("s")).await.unwrap();
-        let err = pol.write("s", b"x").await.unwrap_err();
-        assert!(matches!(err, Error::Unavailable(_)));
-        assert_eq!(*torn.lock(), vec!["s".to_string()], "teardown hook invoked with the session id");
+        pol.start(&meta("s")).await?;
+        let result = pol.write("s", b"x").await;
+        assert!(matches!(result, Err(Error::Unavailable(_))));
         assert_eq!(
-            audit.search(Some(events::RECORDING_FAILED.into()), 0).await.unwrap().len(),
+            *torn.lock(),
+            vec!["s".to_string()],
+            "teardown hook invoked with the session id"
+        );
+        assert_eq!(
+            audit
+                .search(Some(events::RECORDING_FAILED.into()), 0)
+                .await?
+                .len(),
             1
         );
         assert_eq!(*inner.closes.lock(), vec![CloseReason::Interrupted]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn strict_start_failure_refuses_session() {
+    async fn strict_start_failure_refuses_session() -> TestResult {
         // REQ-022: if the recording can't even start under strict, start() errors so the service
         // refuses the session before any I/O. Teardown is not invoked (no session exists yet).
         let inner = Arc::new(FlakyRecorder::default());
@@ -260,18 +282,23 @@ mod tests {
         let torn = Arc::new(Mutex::new(Vec::<String>::new()));
         let torn2 = torn.clone();
         let hook: TeardownHook = Arc::new(move |id: &str| torn2.lock().push(id.to_string()));
-        let pol = PolicyRecorder::new(inner, audit.clone(), FailurePolicy::Strict).with_teardown(hook);
+        let pol =
+            PolicyRecorder::new(inner, audit.clone(), FailurePolicy::Strict).with_teardown(hook);
 
         assert!(pol.start(&meta("s")).await.is_err());
         assert!(torn.lock().is_empty(), "no teardown on start failure");
         assert_eq!(
-            audit.search(Some(events::RECORDING_FAILED.into()), 0).await.unwrap().len(),
+            audit
+                .search(Some(events::RECORDING_FAILED.into()), 0)
+                .await?
+                .len(),
             1
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn best_effort_start_failure_proceeds_unrecorded() {
+    async fn best_effort_start_failure_proceeds_unrecorded() -> TestResult {
         let inner = Arc::new(FlakyRecorder::default());
         inner.fail_start.store(true, Ordering::SeqCst);
         let audit = Arc::new(BufferLog::new(32));
@@ -280,27 +307,39 @@ mod tests {
         // Start failure is swallowed; the session proceeds with recording inert.
         assert!(pol.start(&meta("s")).await.is_ok());
         assert!(pol.write("s", b"x").await.is_ok());
-        assert_eq!(*inner.writes.lock(), 0, "inert after start failure — inner.write never called");
         assert_eq!(
-            audit.search(Some(events::RECORDING_FAILED.into()), 0).await.unwrap().len(),
+            *inner.writes.lock(),
+            0,
+            "inert after start failure — inner.write never called"
+        );
+        assert_eq!(
+            audit
+                .search(Some(events::RECORDING_FAILED.into()), 0)
+                .await?
+                .len(),
             1
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn happy_path_delegates_cleanly() {
+    async fn happy_path_delegates_cleanly() -> TestResult {
         let inner = Arc::new(FlakyRecorder::default()); // not armed
         let audit = Arc::new(BufferLog::new(32));
         let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::Strict);
-        pol.start(&meta("s")).await.unwrap();
-        pol.write("s", b"hello").await.unwrap();
-        pol.close_with("s", CloseReason::LockTeardown).await.unwrap();
+        pol.start(&meta("s")).await?;
+        pol.write("s", b"hello").await?;
+        pol.close_with("s", CloseReason::LockTeardown).await?;
         assert_eq!(*inner.writes.lock(), 1);
         assert_eq!(*inner.closes.lock(), vec![CloseReason::LockTeardown]);
         assert_eq!(
-            audit.search(Some(events::RECORDING_FAILED.into()), 0).await.unwrap().len(),
+            audit
+                .search(Some(events::RECORDING_FAILED.into()), 0)
+                .await?
+                .len(),
             0,
             "no failure audit on the happy path"
         );
+        Ok(())
     }
 }

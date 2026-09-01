@@ -136,7 +136,14 @@ async fn serve_loop(
     // The shared reconnect primitive drives dial+backoff+shutdown (the `&str`s are borrowed for this
     // call; only the backend `Arc` is cloned per attempt).
     pw_tunnel::run_reconnecting(shutdown, pw_tunnel::Backoff::default(), || {
-        dial_and_serve(proxy_addr, proxy_sni, cert_pem, key_pem, ca_pems, backend.clone())
+        dial_and_serve(
+            proxy_addr,
+            proxy_sni,
+            cert_pem,
+            key_pem,
+            ca_pems,
+            backend.clone(),
+        )
     })
     .await;
     Ok(())
@@ -168,7 +175,11 @@ async fn dial_and_serve(
 /// Build the mTLS client config that authenticates the host agent to the proxy's tunnel listener.
 fn tunnel_client_config(cert_pem: &str, key_pem: &str, ca_pems: &[String]) -> Result<ClientConfig> {
     // The shared client-config builder (fail-closed on empty roots / missing key).
-    pw_tls::client_config(ca_pems, Some((cert_pem, key_pem)), &[pw_mux::ALPN_TUNNEL_TLS])
+    pw_tls::client_config(
+        ca_pems,
+        Some((cert_pem, key_pem)),
+        &[pw_mux::ALPN_TUNNEL_TLS],
+    )
 }
 
 fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {
@@ -181,7 +192,11 @@ fn string_field(v: &serde_json::Value, key: &str) -> Result<String> {
 fn string_array(v: &serde_json::Value, key: &str) -> Result<Vec<String>> {
     v.get(key)
         .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
         .ok_or_else(|| Error::internal(format!("missing array: {key}")))
 }
 

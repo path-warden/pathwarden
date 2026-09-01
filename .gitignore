@@ -1,6 +1,8 @@
 .DS_Store
 
-specs/
+specs/*
+!specs/clippy-error-handling-hardening/
+!specs/clippy-error-handling-hardening/**
 target/
 
 services/webadmin/ui/build/

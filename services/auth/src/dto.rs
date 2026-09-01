@@ -175,6 +175,17 @@ pub struct IssueAppReq {
     pub ttl_secs: u64,
 }
 
+/// Request a short-lived certificate scoped to one reviewed database resource.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueDatabaseReq {
+    pub resource: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct WebSessionReq {
     pub username: String,
@@ -302,6 +313,36 @@ pub struct RelayProvisionReq {
 pub struct RelayProvisionResp {
     pub token: String,
     pub yaml: String,
+}
+
+/// Database-resource mutation body. The opaque revision is required for every update/delete so a
+/// stale administrator cannot overwrite a concurrently reviewed security policy.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseResourceUpdateReq {
+    pub revision: String,
+    pub resource: pw_database::DatabaseResource,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseResourceDeleteReq {
+    pub revision: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DatabaseResourceResp {
+    pub resource: pw_database::DatabaseResource,
+    pub revision: String,
+}
+
+impl From<pw_database::StoredDatabaseResource> for DatabaseResourceResp {
+    fn from(stored: pw_database::StoredDatabaseResource) -> Self {
+        Self {
+            resource: stored.resource,
+            revision: stored.revision,
+        }
+    }
 }
 
 /// Leaf-admin request to establish trust with a root (the leaf side of the handshake).

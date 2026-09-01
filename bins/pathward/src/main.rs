@@ -161,7 +161,10 @@ async fn run() -> Result<String> {
             write_file(&keys_dir.join("tls-cert.pem"), &cert, 0o644)?;
             write_file(&keys_dir.join("tls-key.pem"), &key, 0o600)?;
             write_file(&keys_dir.join("tls-ca-cert.pem"), &ca, 0o644)?;
-            Ok(format!("logged in; credentials written to {}", keys_dir.display()))
+            Ok(format!(
+                "logged in; credentials written to {}",
+                keys_dir.display()
+            ))
         }
         Command::Whoami => {
             let pem = read_cert(&keys_dir)?;
@@ -211,11 +214,21 @@ async fn run() -> Result<String> {
                 cert_path.display()
             ))
         }
-        Command::Kube { proxy, listen, proxy_sni } => {
+        Command::Kube {
+            proxy,
+            listen,
+            proxy_sni,
+        } => {
             if proxy {
                 // Local proxy path: tunnel kubectl through pathward-proxy-kube to a remote relay.
-                return run_kube_local_proxy(&cli.proxy_addr, &proxy_sni, &listen, &keys_dir, &cli.cluster)
-                    .await;
+                return run_kube_local_proxy(
+                    &cli.proxy_addr,
+                    &proxy_sni,
+                    &listen,
+                    &keys_dir,
+                    &cli.cluster,
+                )
+                .await;
             }
             let client = user_client(&cli.proxy_addr, &keys_dir)?;
             let body = authed_json(
@@ -241,11 +254,25 @@ async fn run() -> Result<String> {
             if let Some(a) = &app {
                 body["app"] = serde_json::json!(a);
             }
-            let b = authed_json(&client, Method::POST, "/auth/v1/issue/tls/cluster", Some(body)).await?;
+            let b = authed_json(
+                &client,
+                Method::POST,
+                "/auth/v1/issue/tls/cluster",
+                Some(body),
+            )
+            .await?;
             let cert = field(&b, "cert_pem")?;
             let key = field(&b, "key_pem")?;
-            write_file(&keys_dir.join(format!("cluster-{cluster}-cert.pem")), &cert, 0o644)?;
-            write_file(&keys_dir.join(format!("cluster-{cluster}-key.pem")), &key, 0o600)?;
+            write_file(
+                &keys_dir.join(format!("cluster-{cluster}-cert.pem")),
+                &cert,
+                0o644,
+            )?;
+            write_file(
+                &keys_dir.join(format!("cluster-{cluster}-key.pem")),
+                &key,
+                0o600,
+            )?;
             Ok(format!(
                 "cross-cluster certificate for {cluster} written to {}",
                 keys_dir.display()
@@ -373,29 +400,69 @@ async fn authed_json(
 /// Browser login: create a login token, point the user at the web login page, then poll until the
 /// proxy fulfills it with a certificate (Requirement 17).
 async fn browser_login(client: &Client, keys_dir: &std::path::Path) -> Result<String> {
-    let created = authed_json(client, Method::POST, "/auth/v1/login_tokens", None).await?;
+    browser_login_with(
+        keys_dir,
+        150,
+        || authed_json(client, Method::POST, "/auth/v1/login_tokens", None),
+        |token_id| async move {
+            authed_json(
+                client,
+                Method::GET,
+                &format!("/auth/v1/login_tokens/{token_id}"),
+                None,
+            )
+            .await
+        },
+        || tokio::time::sleep(std::time::Duration::from_secs(2)),
+    )
+    .await
+}
+
+async fn browser_login_with<Create, CreateFuture, Poll, PollFuture, Wait, WaitFuture>(
+    keys_dir: &std::path::Path,
+    max_polls: usize,
+    mut create: Create,
+    mut poll: Poll,
+    mut wait: Wait,
+) -> Result<String>
+where
+    Create: FnMut() -> CreateFuture,
+    CreateFuture: std::future::Future<Output = Result<serde_json::Value>>,
+    Poll: FnMut(String) -> PollFuture,
+    PollFuture: std::future::Future<Output = Result<serde_json::Value>>,
+    Wait: FnMut() -> WaitFuture,
+    WaitFuture: std::future::Future<Output = ()>,
+{
+    let created = create().await?;
     let token_id = field(&created, "token_id")?;
     println!("Open this URL in your browser to sign in:\n  https://<proxy>/web/login?login_token={token_id}");
 
-    // Poll every 2s for up to 5 minutes.
-    for _ in 0..150 {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        match authed_json(
-            client,
-            Method::GET,
-            &format!("/auth/v1/login_tokens/{token_id}"),
-            None,
-        )
-        .await
-        {
+    for _ in 0..max_polls {
+        wait().await;
+        match poll(token_id.clone()).await {
             Ok(token) => {
                 if token.get("status").and_then(|s| s.as_str()) == Some("fulfilled") {
                     std::fs::create_dir_all(keys_dir)
                         .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
-                    write_file(&keys_dir.join("tls-cert.pem"), &field(&token, "cert_pem")?, 0o644)?;
-                    write_file(&keys_dir.join("tls-key.pem"), &field(&token, "key_pem")?, 0o600)?;
-                    write_file(&keys_dir.join("tls-ca-cert.pem"), &field(&token, "ca_cert_pem")?, 0o644)?;
-                    return Ok(format!("logged in; credentials written to {}", keys_dir.display()));
+                    write_file(
+                        &keys_dir.join("tls-cert.pem"),
+                        &field(&token, "cert_pem")?,
+                        0o644,
+                    )?;
+                    write_file(
+                        &keys_dir.join("tls-key.pem"),
+                        &field(&token, "key_pem")?,
+                        0o600,
+                    )?;
+                    write_file(
+                        &keys_dir.join("tls-ca-cert.pem"),
+                        &field(&token, "ca_cert_pem")?,
+                        0o644,
+                    )?;
+                    return Ok(format!(
+                        "logged in; credentials written to {}",
+                        keys_dir.display()
+                    ));
                 }
             }
             Err(Error::NotFound(_)) => return Err(Error::not_found("login token expired")),
@@ -427,7 +494,8 @@ fn read_cert(keys_dir: &std::path::Path) -> Result<String> {
 }
 
 fn write_file(path: &std::path::Path, content: &str, _mode: u32) -> Result<()> {
-    std::fs::write(path, content).map_err(|e| Error::internal(format!("write {}: {e}", path.display())))?;
+    std::fs::write(path, content)
+        .map_err(|e| Error::internal(format!("write {}: {e}", path.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -483,8 +551,7 @@ async fn run_kube_local_proxy(
     let key = read("tls-key.pem")?;
     let ca = read("tls-ca-cert.pem")?;
 
-    let client_cfg =
-        pw_tls::client_config(&[ca], Some((&cert, &key)), &[pw_mux::ALPN_PROXY_KUBE])?;
+    let client_cfg = pw_tls::client_config(&[ca], Some((&cert, &key)), &[pw_mux::ALPN_PROXY_KUBE])?;
     let connector = TlsConnector::from(Arc::new(client_cfg));
     let server_name = ServerName::try_from(proxy_sni.to_string())
         .map_err(|e| Error::bad_parameter(format!("proxy sni {proxy_sni}: {e}")))?;
@@ -525,7 +592,9 @@ async fn run_kube_local_proxy(
                     return;
                 }
             };
-            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut tls).await;
+            if let Err(error) = tokio::io::copy_bidirectional(&mut inbound, &mut tls).await {
+                tracing_err(format!("kube tunnel bridge failed: {error}"));
+            }
         });
     }
 }
@@ -533,4 +602,204 @@ async fn run_kube_local_proxy(
 /// Print a proxy-side error to stderr (the CLI has no tracing subscriber).
 fn tracing_err(msg: String) {
     eprintln!("kube proxy: {msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pw_test_support::TestResult;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_dir(name: &str) -> PathBuf {
+        let id = TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("pathward-{name}-{}-{id}", std::process::id()))
+    }
+
+    fn fulfilled_login() -> serde_json::Value {
+        serde_json::json!({
+            "status": "fulfilled",
+            "cert_pem": "certificate",
+            "key_pem": "private-key",
+            "ca_cert_pem": "ca-certificate"
+        })
+    }
+
+    #[test]
+    fn command_parser_covers_login_ssh_and_kube_proxy() -> TestResult {
+        let login = Cli::try_parse_from([
+            "pathward",
+            "--proxy-addr",
+            "proxy.example.com:443",
+            "login",
+            "--browser",
+        ])?;
+        assert_eq!(login.proxy_addr, "proxy.example.com:443");
+        assert!(matches!(
+            login.command,
+            Command::Login { browser: true, .. }
+        ));
+
+        let ssh = Cli::try_parse_from(["pathward", "ssh", "alice@node-1"])?;
+        assert!(matches!(
+            ssh.command,
+            Command::Ssh { target } if target == "alice@node-1"
+        ));
+
+        let kube = Cli::try_parse_from([
+            "pathward",
+            "kube",
+            "--proxy",
+            "--listen",
+            "127.0.0.1:9443",
+        ])?;
+        assert!(matches!(
+            kube.command,
+            Command::Kube {
+                proxy: true,
+                listen,
+                ..
+            } if listen == "127.0.0.1:9443"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn required_response_fields_fail_explicitly() {
+        let response = serde_json::json!({"status": "fulfilled"});
+        let error = field(&response, "cert_pem").err();
+        assert!(matches!(error, Some(Error::Internal(message)) if message.contains("cert_pem")));
+    }
+
+    #[test]
+    fn local_kubeconfig_contains_selected_endpoint_and_context() {
+        let rendered = render_local_kubeconfig("dev-cluster", "127.0.0.1:9443");
+        assert!(rendered.contains("server: http://127.0.0.1:9443"));
+        assert!(rendered.contains("current-context: dev-cluster"));
+        assert!(rendered.contains("name: dev-cluster"));
+    }
+
+    #[test]
+    fn credential_file_write_preserves_content_and_mode() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "pathward-client-file-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("tls-key.pem");
+        write_file(&path, "private-key", 0o600)?;
+        assert_eq!(std::fs::read_to_string(&path)?, "private-key");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_login_polls_until_success_and_writes_credentials() -> TestResult {
+        let dir = test_dir("browser-success");
+        let mut responses = VecDeque::from([
+            Ok(serde_json::json!({"status": "pending"})),
+            Ok(fulfilled_login()),
+        ]);
+        let polls = AtomicUsize::new(0);
+        let waits = AtomicUsize::new(0);
+        let result = browser_login_with(
+            &dir,
+            3,
+            || std::future::ready(Ok(serde_json::json!({"token_id": "token-1"}))),
+            |token_id| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(token_id, "token-1");
+                std::future::ready(responses.pop_front().unwrap_or_else(|| {
+                    Err(Error::internal("test poll response queue exhausted"))
+                }))
+            },
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(())
+            },
+        )
+        .await?;
+
+        assert!(result.contains(dir.to_string_lossy().as_ref()));
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(waits.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read_to_string(dir.join("tls-cert.pem"))?, "certificate");
+        assert_eq!(std::fs::read_to_string(dir.join("tls-key.pem"))?, "private-key");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("tls-ca-cert.pem"))?,
+            "ca-certificate"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("tls-key.pem"))?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_login_reports_expired_token() -> TestResult {
+        let dir = test_dir("browser-expired");
+        let result = browser_login_with(
+            &dir,
+            1,
+            || std::future::ready(Ok(serde_json::json!({"token_id": "expired"}))),
+            |_| std::future::ready(Err(Error::not_found("gone"))),
+            || std::future::ready(()),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::NotFound(message)) if message.contains("expired")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_login_propagates_poll_response_failure() -> TestResult {
+        let dir = test_dir("browser-failure");
+        let result = browser_login_with(
+            &dir,
+            1,
+            || std::future::ready(Ok(serde_json::json!({"token_id": "token-2"}))),
+            |_| std::future::ready(Err(Error::unavailable("proxy response failed"))),
+            || std::future::ready(()),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("response failed")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_login_times_out_after_configured_poll_limit() -> TestResult {
+        let dir = test_dir("browser-timeout");
+        let polls = AtomicUsize::new(0);
+        let result = browser_login_with(
+            &dir,
+            2,
+            || std::future::ready(Ok(serde_json::json!({"token_id": "pending"}))),
+            |_| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Ok(serde_json::json!({"status": "pending"})))
+            },
+            || std::future::ready(()),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("timed out")));
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
 }

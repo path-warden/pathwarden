@@ -284,8 +284,11 @@ impl Dialer {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None, bot_instance: None, generation: None,
-            mfa_verified: false,
+                route_to_database: None,
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
+                mfa_verified: false,
             })
             .await?;
 
@@ -404,8 +407,11 @@ impl ChannelHandler for LeafChannelHandler {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: cert.route_to_app.clone(),
-                route_to_cluster: None, bot_instance: None, generation: None,
-            mfa_verified: false,
+                route_to_database: None,
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
+                mfa_verified: false,
             })
             .await?;
         let local_der = pem_to_der(&reissued.cert_pem)?;
@@ -455,14 +461,19 @@ fn split_host_port(addr: &str) -> (&str, Option<&str>) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn split_host_port_parses() {
-        assert_eq!(split_host_port("root.example.com:443"), ("root.example.com", Some("443")));
-        assert_eq!(split_host_port("root.example.com"), ("root.example.com", None));
+        assert_eq!(
+            split_host_port("root.example.com:443"),
+            ("root.example.com", Some("443"))
+        );
+        assert_eq!(
+            split_host_port("root.example.com"),
+            ("root.example.com", None)
+        );
     }
 
     #[test]
@@ -470,7 +481,10 @@ mod tests {
         let rm = parse_role_map("admin=readonly,auditor;dev=viewer");
         assert_eq!(rm.0.len(), 2);
         assert_eq!(rm.0[0].remote, "admin");
-        assert_eq!(rm.0[0].local, vec!["readonly".to_string(), "auditor".to_string()]);
+        assert_eq!(
+            rm.0[0].local,
+            vec!["readonly".to_string(), "auditor".to_string()]
+        );
         assert_eq!(rm.0[1].remote, "dev");
         assert_eq!(rm.0[1].local, vec!["viewer".to_string()]);
         // Empty input yields an empty map; malformed entries are skipped.

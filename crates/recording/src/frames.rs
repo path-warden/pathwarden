@@ -24,17 +24,27 @@ pub enum RecordingFrame {
     Start(SessionMeta),
     /// Output bytes, base64-encoded (same rationale as the stored form: byte-exact regardless of
     /// UTF-8 validity).
-    Write { session_id: String, b64: String },
-    Resize { session_id: String, cols: u16, rows: u16 },
-    Close { session_id: String, reason: CloseReason },
+    Write {
+        session_id: String,
+        b64: String,
+    },
+    Resize {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Close {
+        session_id: String,
+        reason: CloseReason,
+    },
 }
 
 /// Write one length-prefixed JSON frame.
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &RecordingFrame) -> Result<()> {
     let bytes = serde_json::to_vec(frame)
         .map_err(|e| Error::internal(format!("recording frame encode: {e}")))?;
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| Error::internal("recording frame too large"))?;
+    let len =
+        u32::try_from(bytes.len()).map_err(|_| Error::internal("recording frame too large"))?;
     w.write_u32(len)
         .await
         .map_err(|e| Error::unavailable(format!("recording frame write: {e}")))?;
@@ -144,16 +154,16 @@ pub async fn replay_frames<R: AsyncRead + Unpin>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::{format, BackendRecorder, RecordingStore};
     use pw_audit::BufferLog;
     use pw_backend::{Backend, MemoryBackend};
     use pw_session::{SessionKind, SessionMeta};
+    use pw_test_support::TestResult;
 
     #[tokio::test]
-    async fn frame_roundtrips_through_the_codec() {
+    async fn frame_roundtrips_through_the_codec() -> TestResult {
         let frames = vec![
             RecordingFrame::Start(
                 SessionMeta::new("s", SessionKind::Pathway, "alice", "pw-1").with_geometry(100, 30),
@@ -174,18 +184,19 @@ mod tests {
         ];
         let (mut client, mut server) = tokio::io::duplex(1 << 16);
         for f in &frames {
-            write_frame(&mut client, f).await.unwrap();
+            write_frame(&mut client, f).await?;
         }
         drop(client); // EOF
         let mut got = Vec::new();
-        while let Some(f) = read_frame(&mut server).await.unwrap() {
+        while let Some(f) = read_frame(&mut server).await? {
             got.push(f);
         }
         assert_eq!(got, frames);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn agent_forwarding_replays_into_a_durable_recording() {
+    async fn agent_forwarding_replays_into_a_durable_recording() -> TestResult {
         // End-to-end pathway pipeline in-process: the agent's ForwardingRecorder frames a session over
         // a pipe; the proxy-side replay_frames decodes it into a BackendRecorder; the store reads the
         // transcript back byte-exact. This exercises REQ-014 without the live tunnel channel.
@@ -206,22 +217,23 @@ mod tests {
             let fwd = ForwardingRecorder::new(client);
             let meta = SessionMeta::new("pw-sess", SessionKind::Pathway, "alice", "pw-7")
                 .with_geometry(80, 24);
-            fwd.start(&meta).await.unwrap();
-            fwd.resize("pw-sess", 132, 43).await.unwrap();
+            fwd.start(&meta).await?;
+            fwd.resize("pw-sess", 132, 43).await?;
             for piece in payload.chunks(37) {
-                fwd.write("pw-sess", piece).await.unwrap();
+                fwd.write("pw-sess", piece).await?;
             }
-            fwd.close("pw-sess").await.unwrap();
+            fwd.close("pw-sess").await?;
             // Dropping fwd closes the write half → EOF for the replay loop.
         }
-        replay.await.unwrap().unwrap();
+        replay.await??;
 
         let store = RecordingStore::new(backend.clone());
-        let idx = store.get("pw-sess").await.unwrap();
+        let idx = store.get("pw-sess").await?;
         assert_eq!(idx.kind, SessionKind::Pathway);
         assert_eq!(idx.user, "alice");
         assert_eq!(idx.size_bytes, payload.len() as u64);
-        let events = store.stream_events("pw-sess", 0).await.unwrap();
-        assert_eq!(format::reassemble_output(&events).unwrap(), payload);
+        let events = store.stream_events("pw-sess", 0).await?;
+        assert_eq!(format::reassemble_output(&events)?, payload);
+        Ok(())
     }
 }

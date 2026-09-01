@@ -134,7 +134,10 @@ impl VmBackend for MockBackend {
         if inner.states.contains_key(handle.as_str()) {
             Ok(())
         } else {
-            Err(Error::not_found(format!("mock: unknown handle {}", handle.0)))
+            Err(Error::not_found(format!(
+                "mock: unknown handle {}",
+                handle.0
+            )))
         }
     }
 
@@ -170,7 +173,10 @@ impl VmBackend for MockBackend {
                 tunnel_key: format!("pathway/{}", handle.0),
             })
         } else {
-            Err(Error::not_found(format!("mock: unknown handle {}", handle.0)))
+            Err(Error::not_found(format!(
+                "mock: unknown handle {}",
+                handle.0
+            )))
         }
     }
 
@@ -189,7 +195,9 @@ impl VmBackend for MockBackend {
         }
         let inner = self.lock()?;
         if let Some(sender) = inner.states.get(handle.as_str()) {
-            let _ = sender.send(ComputeStatus::Terminated);
+            if sender.send(ComputeStatus::Terminated).is_err() {
+                // No status observers remain. Destruction is still complete and idempotent.
+            }
         }
         // Idempotent: an unknown handle is a no-op success.
         Ok(())
@@ -197,10 +205,10 @@ impl VmBackend for MockBackend {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::spec::{EgressPolicy, ImageSource};
+    use pw_test_support::{required, TestResult};
     use std::collections::BTreeMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -223,20 +231,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provision_reaches_ready_and_endpoint_echoes() {
+    async fn provision_reaches_ready_and_endpoint_echoes() -> TestResult {
         let be = MockBackend::new("mock");
-        let h = be.provision(&spec()).await.unwrap();
-        be.start(&h).await.unwrap();
+        let h = be.provision(&spec()).await?;
+        be.start(&h).await?;
         be.wait_ready(&h, Instant::now() + Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(be.status(&h).await.unwrap(), ComputeStatus::Ready);
+            .await?;
+        assert_eq!(be.status(&h).await?, ComputeStatus::Ready);
 
-        let mut ep = be.take_endpoint(&h).expect("endpoint");
-        ep.write_all(b"ping").await.unwrap();
+        let mut ep = required(be.take_endpoint(&h), "mock endpoint")?;
+        ep.write_all(b"ping").await?;
         let mut buf = [0u8; 4];
-        ep.read_exact(&mut buf).await.unwrap();
+        ep.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"ping");
+        Ok(())
     }
 
     #[tokio::test]
@@ -252,7 +260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_delay_forces_wait_ready_timeout() {
+    async fn ready_delay_forces_wait_ready_timeout() -> TestResult {
         let be = MockBackend::with_controls(
             "mock",
             MockControls {
@@ -260,26 +268,28 @@ mod tests {
                 ..Default::default()
             },
         );
-        let h = be.provision(&spec()).await.unwrap();
+        let h = be.provision(&spec()).await?;
         let r = be
             .wait_ready(&h, Instant::now() + Duration::from_millis(50))
             .await;
         assert!(r.is_err(), "should time out before the 30s ready delay");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn mock_passes_conformance_suite() {
+    async fn mock_passes_conformance_suite() -> TestResult {
         let be = MockBackend::new("mock");
-        crate::conformance::run_conformance(&be).await.unwrap();
+        crate::conformance::run_conformance(&be).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn destroy_is_idempotent_and_can_fail() {
+    async fn destroy_is_idempotent_and_can_fail() -> TestResult {
         let be = MockBackend::new("mock");
-        let h = be.provision(&spec()).await.unwrap();
-        be.destroy(&h).await.unwrap();
-        be.destroy(&h).await.unwrap(); // second destroy is a no-op success
-        be.destroy(&VmHandle::new("never")).await.unwrap(); // unknown handle: success
+        let h = be.provision(&spec()).await?;
+        be.destroy(&h).await?;
+        be.destroy(&h).await?; // second destroy is a no-op success
+        be.destroy(&VmHandle::new("never")).await?; // unknown handle: success
 
         let be = MockBackend::with_controls(
             "mock",
@@ -288,7 +298,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let h = be.provision(&spec()).await.unwrap();
+        let h = be.provision(&spec()).await?;
         assert!(be.destroy(&h).await.is_err());
+        Ok(())
     }
 }

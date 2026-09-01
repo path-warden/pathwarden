@@ -20,6 +20,9 @@ RUN npm run build
 
 # Digest-pinned (multi-arch index) for reproducible builds.
 FROM --platform=$BUILDPLATFORM rust:1.96-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc AS builder
+# The repository's `stable` override is intentionally developer-facing and can advance beyond this
+# digest-pinned image. Keep release builds on the toolchain shipped by the builder image.
+ENV RUSTUP_TOOLCHAIN=1.96.0
 ARG BUILDARCH
 ARG TARGETARCH
 # Native-arch builds only. musl-tools provides musl-gcc for the BUILDER's architecture, so forcing a
@@ -50,9 +53,8 @@ COPY --from=frontend /ui/build services/webadmin/ui/build
 # RUN to make them part of the image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=pathwarden-cargo-target-rust-1.96-${TARGETARCH},target=/src/target \
     TRIPLE="$(cat /triple)" \
- && export CARGO_TARGET_"$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')"_LINKER=musl-gcc \
  && export CC_"$(echo "$TRIPLE" | tr '-' '_')"=musl-gcc \
  && cargo build --release --target "$TRIPLE" \
       -p pathward-server -p pw-relay-bin -p pw-connector-bin -p pw-mock-bin -p pathwardctl \

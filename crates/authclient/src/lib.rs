@@ -49,6 +49,14 @@ impl Response {
 
 type ClientAuth = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
+/// Short-lived certificate material issued for a reviewed database session.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseCert {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
 /// The shared auth API client.
 pub struct Client {
     proxy_addr: String,
@@ -164,6 +172,28 @@ impl Client {
             .map_err(|e| Error::unavailable(format!("read response: {e}")))?;
         parse_response(&raw)
     }
+
+    /// Issue a database-scoped certificate. The server resolves all resource and identity policy.
+    pub async fn issue_database(
+        &self,
+        resource: &str,
+        session_id: Option<&str>,
+        ttl_secs: u64,
+    ) -> Result<DatabaseCert> {
+        let body = serde_json::json!({
+            "resource": resource,
+            "session_id": session_id.unwrap_or_default(),
+            "ttl_secs": ttl_secs,
+        });
+        let body = serde_json::to_vec(&body)
+            .map_err(|e| Error::internal(format!("database issuance encode: {e}")))?;
+        let response = self
+            .do_req(http::Method::POST, "/auth/v1/issue/database", &body)
+            .await?
+            .into_result()?;
+        serde_json::from_slice(&response)
+            .map_err(|e| Error::internal(format!("database issuance response: {e}")))
+    }
 }
 
 fn build_config(ca_pem: Option<&[u8]>, client_auth: &Option<ClientAuth>) -> Result<ClientConfig> {
@@ -193,8 +223,7 @@ fn build_config(ca_pem: Option<&[u8]>, client_auth: &Option<ClientAuth>) -> Resu
 
     let mut config = match client_auth {
         Some((chain, key)) => {
-            let key = key
-                .clone_key();
+            let key = key.clone_key();
             verified
                 .with_client_auth_cert(chain.clone(), key)
                 .map_err(|e| Error::internal(format!("client auth cert: {e}")))?
@@ -220,170 +249,192 @@ fn parse_response(raw: &[u8]) -> Result<Response> {
         .ok_or_else(|| Error::internal("empty HTTP response"))?;
     let line = String::from_utf8_lossy(first_line);
     // "HTTP/1.1 200 OK"
-    let status = line
+    let status_text = line
         .split_whitespace()
         .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| Error::internal(format!("bad status line: {line}")))?;
+    let status = status_text
+        .parse::<u16>()
+        .map_err(|error| Error::internal(format!("bad status line {line}: {error}")))?;
     Ok(Response { status, body })
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
+    use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
     use tokio_rustls::TlsAcceptor;
 
-    fn server_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    fn server_cert() -> TestResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String)> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
         let cert_pem = cert.cert.pem();
         let der = CertificateDer::from(cert.cert.der().to_vec());
-        let key = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-        (vec![der], key, cert_pem)
+        let key =
+            PrivateKeyDer::try_from(cert.key_pair.serialize_der()).map_err(io::Error::other)?;
+        Ok((vec![der], key, cert_pem))
     }
 
     async fn start_server(
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
-    ) -> std::net::SocketAddr {
+    ) -> TestResult<(std::net::SocketAddr, JoinHandle<TestResult>)> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .unwrap()
+            .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
             .with_no_client_auth()
             .with_single_cert(chain, key)
-            .unwrap();
+            .map_err(|error| io::Error::other(format!("TLS server certificate: {error}")))?;
         config.alpn_protocols = vec![ALPN_AUTH.to_vec()];
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((tcp, _)) = listener.accept().await {
-                if let Ok(mut tls) = acceptor.accept(tcp).await {
-                    let mut buf = [0u8; 1024];
-                    let _ = tls.read(&mut buf).await;
-                    let body = b"{\"ok\":true}";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = tls.write_all(resp.as_bytes()).await;
-                    let _ = tls.write_all(body).await;
-                    let _ = tls.shutdown().await;
-                }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut tls = acceptor.accept(tcp).await?;
+            let mut buf = [0u8; 1024];
+            let bytes_read = tls.read(&mut buf).await?;
+            if bytes_read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "client closed before sending a request",
+                )
+                .into());
             }
+            let body = b"{\"ok\":true}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).await?;
+            tls.write_all(body).await?;
+            tls.shutdown().await?;
+            Ok(())
         });
-        addr
+        Ok((addr, task))
     }
 
     #[tokio::test]
-    async fn client_dials_alpn_and_reads_response() {
-        let (chain, key, ca_pem) = server_cert();
-        let addr = start_server(chain, key).await;
+    async fn client_dials_alpn_and_reads_response() -> TestResult {
+        let (chain, key, ca_pem) = server_cert()?;
+        let (addr, server_task) = start_server(chain, key).await?;
         // proxy_addr host "localhost" resolves to 127.0.0.1 and matches the cert SAN + SNI.
-        let client =
-            Client::new(format!("localhost:{}", addr.port()), None, Some(ca_pem.as_bytes()))
-                .unwrap();
+        let client = Client::new(
+            format!("localhost:{}", addr.port()),
+            None,
+            Some(ca_pem.as_bytes()),
+        )?;
         let resp = client
             .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
-            .await
-            .unwrap();
+            .await?;
+        server_task.await??;
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"{\"ok\":true}");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bootstrap_mode_connects_without_known_ca() {
-        let (chain, key, _ca_pem) = server_cert();
-        let addr = start_server(chain, key).await;
+    async fn bootstrap_mode_connects_without_known_ca() -> TestResult {
+        let (chain, key, _ca_pem) = server_cert()?;
+        let (addr, server_task) = start_server(chain, key).await?;
         // ca_pem = None: bootstrap verifier accepts the unknown self-signed server cert.
-        let client = Client::new(format!("localhost:{}", addr.port()), None, None).unwrap();
+        let client = Client::new(format!("localhost:{}", addr.port()), None, None)?;
         let resp = client
             .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
-            .await
-            .unwrap();
+            .await?;
+        server_task.await??;
         assert_eq!(resp.status, 200);
+        Ok(())
     }
 
     #[test]
-    fn parse_response_extracts_status_and_body() {
+    fn parse_response_extracts_status_and_body() -> TestResult {
         let raw = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nlocked";
-        let resp = parse_response(raw).unwrap();
+        let resp = parse_response(raw)?;
         assert_eq!(resp.status, 403);
         assert_eq!(resp.body, b"locked");
-        assert!(matches!(
-            resp.into_result(),
-            Err(Error::AccessDenied(_))
-        ));
+        assert!(matches!(resp.into_result(), Err(Error::AccessDenied(_))));
+        Ok(())
     }
 
     #[test]
-    fn set_ca_upgrades_config() {
-        let (_chain, _key, ca_pem) = server_cert();
-        let client = Client::new("localhost:443", None, None).unwrap();
+    fn set_ca_upgrades_config() -> TestResult {
+        let (_chain, _key, ca_pem) = server_cert()?;
+        let client = Client::new("localhost:443", None, None)?;
         assert!(client.set_ca(ca_pem.as_bytes()).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn with_identity_builds_mtls_client_from_pems() {
-        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()]).unwrap();
+    fn with_identity_builds_mtls_client_from_pems() -> TestResult {
+        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()])?;
         let cert_pem = ck.cert.pem();
         let key_pem = ck.key_pair.serialize_pem();
-        let (_c, _k, ca_pem) = server_cert();
+        let (_c, _k, ca_pem) = server_cert()?;
         assert!(
             Client::with_identity("localhost:443", &cert_pem, &key_pem, ca_pem.as_bytes()).is_ok()
         );
+        Ok(())
     }
 
     #[test]
-    fn with_identity_rejects_empty_cert() {
-        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()]).unwrap();
+    fn with_identity_rejects_empty_cert() -> TestResult {
+        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()])?;
         let key_pem = ck.key_pair.serialize_pem();
-        let (_c, _k, ca_pem) = server_cert();
+        let (_c, _k, ca_pem) = server_cert()?;
         assert!(matches!(
             Client::with_identity("localhost:443", "", &key_pem, ca_pem.as_bytes()),
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     /// Build a CA and a server cert signed by it, returning `(ca_pem, chain, key)`.
-    fn ca_signed_server(sans: Vec<String>) -> (String, Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-        use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
-        let ca_key = KeyPair::generate().unwrap();
-        let mut cap = CertificateParams::new(Vec::new()).unwrap();
+    fn ca_signed_server(
+        sans: Vec<String>,
+    ) -> TestResult<(String, Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        };
+        let ca_key = KeyPair::generate()?;
+        let mut cap = CertificateParams::new(Vec::new())?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "test CA");
         cap.distinguished_name = dn;
         cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = cap.self_signed(&ca_key).unwrap();
-        let srv_key = KeyPair::generate().unwrap();
-        let srv = CertificateParams::new(sans).unwrap().signed_by(&srv_key, &ca, &ca_key).unwrap();
-        (
+        let ca = cap.self_signed(&ca_key)?;
+        let srv_key = KeyPair::generate()?;
+        let srv = CertificateParams::new(sans)?.signed_by(&srv_key, &ca, &ca_key)?;
+        Ok((
             ca.pem(),
             vec![CertificateDer::from(srv.der().to_vec())],
-            PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap(),
-        )
+            PrivateKeyDer::try_from(srv_key.serialize_der()).map_err(io::Error::other)?,
+        ))
     }
 
     #[tokio::test]
-    async fn set_ca_pins_every_cert_in_a_bundle_for_rotation_grace() {
+    async fn set_ca_pins_every_cert_in_a_bundle_for_rotation_grace() -> TestResult {
         // Rotation grace: two active CAs. The server presents a cert signed by the *second*. A client
         // that pins the concatenated bundle must still trust it — the regression guard for the
         // first-cert-only pinning bug the agents had (Requirement 10.2).
-        let (ca_old_pem, _c, _k) = ca_signed_server(vec!["old".to_string()]);
-        let (ca_new_pem, chain, key) = ca_signed_server(vec!["localhost".to_string()]);
-        let addr = start_server(chain, key).await;
-        let client = Client::new(format!("localhost:{}", addr.port()), None, None).unwrap();
+        let (ca_old_pem, _c, _k) = ca_signed_server(vec!["old".to_string()])?;
+        let (ca_new_pem, chain, key) = ca_signed_server(vec!["localhost".to_string()])?;
+        let (addr, server_task) = start_server(chain, key).await?;
+        let client = Client::new(format!("localhost:{}", addr.port()), None, None)?;
         // Pin BOTH active CAs as a newest-first bundle (as `ca_certs` returns and the agents now join).
-        client
-            .set_ca(format!("{ca_new_pem}\n{ca_old_pem}").as_bytes())
-            .unwrap();
+        client.set_ca(format!("{ca_new_pem}\n{ca_old_pem}").as_bytes())?;
         let resp = client
             .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
-            .await
-            .unwrap();
-        assert_eq!(resp.status, 200, "server cert signed by the 2nd active CA must be trusted");
+            .await?;
+        server_task.await??;
+        assert_eq!(
+            resp.status, 200,
+            "server cert signed by the 2nd active CA must be trusted"
+        );
+        Ok(())
     }
 }

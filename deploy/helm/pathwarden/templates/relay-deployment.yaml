@@ -53,6 +53,32 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.relay.resources | nindent 12 }}
+        {{- if .Values.mock.responder.enabled }}
+        - name: target-recorder
+          image: "{{ .Values.image.prefix }}/pathward-mock:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "http-respond"
+            - "--bind"
+            - {{ printf "127.0.0.1:%v" .Values.mock.responder.port | quote }}
+            - "--control"
+            - {{ printf "0.0.0.0:%v" .Values.mock.responder.healthPort | quote }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.mock.responder.healthPort }}
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 1
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.mock.responder.resources | nindent 12 }}
+        {{- end }}
       volumes:
         - name: config
           configMap:

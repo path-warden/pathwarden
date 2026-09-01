@@ -15,5 +15,6 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../../crates/test-support" }
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

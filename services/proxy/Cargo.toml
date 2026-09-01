@@ -10,10 +10,13 @@ pw-errs = { path = "../../crates/errs" }
 pw-mux = { path = "../../crates/mux" }
 pw-tunnel = { path = "../../crates/tunnel" }
 pw-identity = { path = "../../crates/identity" }
+pw-test-support = { path = "../../crates/test-support" }
 pw-locks = { path = "../../crates/locks" }
 pw-audit = { path = "../../crates/audit" }
 pw-backend = { path = "../../crates/backend" }
 pw-pathways-remote = { path = "../../crates/pathways-remote" }
+pw-database = { path = "../../crates/database" }
+pw-rbac = { path = "../../crates/rbac" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }

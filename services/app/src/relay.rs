@@ -48,12 +48,15 @@ impl ChannelVerifier for AppCertVerifier {
 
         // Must be signed by one of the cluster CAs (defense-in-depth: the cert already traveled
         // inside the proxy's verified mTLS tunnel).
-        let signed_by_ca = self.ca_der.iter().any(|ca| {
-            X509Certificate::from_der(ca)
-                .ok()
-                .map(|(_, ca_cert)| leaf.verify_signature(Some(ca_cert.public_key())).is_ok())
-                .unwrap_or(false)
-        });
+        let mut signed_by_ca = false;
+        for ca in &self.ca_der {
+            let (_, ca_cert) = X509Certificate::from_der(ca)
+                .map_err(|error| Error::internal(format!("configured app CA parse: {error}")))?;
+            if leaf.verify_signature(Some(ca_cert.public_key())).is_ok() {
+                signed_by_ca = true;
+                break;
+            }
+        }
         if !signed_by_ca {
             return Err(Error::access_denied("app cert not signed by cluster CA"));
         }
@@ -138,7 +141,11 @@ fn tunnel_client_config(
     ca_pems: &[String],
 ) -> Result<ClientConfig> {
     // The shared client-config builder (fail-closed on empty roots / missing key).
-    pw_tls::client_config(ca_pems, Some((relay_cert_pem, relay_key_pem)), &[ALPN_TUNNEL_TLS])
+    pw_tls::client_config(
+        ca_pems,
+        Some((relay_cert_pem, relay_key_pem)),
+        &[ALPN_TUNNEL_TLS],
+    )
 }
 
 /// Dial the proxy once and serve the relay's SSH transport until the tunnel closes.
@@ -198,18 +205,16 @@ pub async fn run_relay(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
+    use pw_test_support::{required, TestResult};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn ca_and_app_cert(
-        route_port: u16,
-    ) -> (CertAuthority, String, Vec<u8>) {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
+    async fn ca_and_app_cert(route_port: u16) -> TestResult<(CertAuthority, String, Vec<u8>)> {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
         let pair = ca
             .issue_tls(TlsCertReq {
                 username: "alice".into(),
@@ -226,35 +231,45 @@ mod tests {
                     target_port: route_port,
                     cluster: "test".into(),
                 }),
-                route_to_cluster: None, bot_instance: None, generation: None,
-            mfa_verified: false,
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
+                mfa_verified: false,
+                route_to_database: None,
             })
-            .await
-            .unwrap();
-        let der = pw_ca::pem_to_der(&pair.cert_pem).unwrap();
-        let ca_pem = ca.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        (ca, ca_pem, der)
+            .await?;
+        let der = pw_ca::pem_to_der(&pair.cert_pem)?;
+        let ca_pem = required(
+            ca.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "test CA certificate",
+        )?;
+        Ok((ca, ca_pem, der))
     }
 
     #[tokio::test]
-    async fn verifier_accepts_ca_signed_cert_and_extracts_route() {
-        let (_ca, ca_pem, app_der) = ca_and_app_cert(0).await;
-        let verifier = AppCertVerifier::from_pem(&[ca_pem]).unwrap();
-        let route = verifier.verify(&app_der).await.unwrap();
+    async fn verifier_accepts_ca_signed_cert_and_extracts_route() -> TestResult {
+        let (_ca, ca_pem, app_der) = ca_and_app_cert(0).await?;
+        let verifier = AppCertVerifier::from_pem(&[ca_pem])?;
+        let route = verifier.verify(&app_der).await?;
         assert_eq!(route.name, "echo");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn verifier_rejects_cert_from_other_ca() {
-        let (_ca, _ca_pem, app_der) = ca_and_app_cert(0).await;
+    async fn verifier_rejects_cert_from_other_ca() -> TestResult {
+        let (_ca, _ca_pem, app_der) = ca_and_app_cert(0).await?;
         // A verifier trusting a *different* CA must reject the cert.
-        let other = CertAuthority::new("other", Encryptor::from_master(b"x").unwrap()).unwrap();
-        let other_ca_pem = other.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        let verifier = AppCertVerifier::from_pem(&[other_ca_pem]).unwrap();
+        let other = CertAuthority::new("other", Encryptor::from_master(b"x")?)?;
+        let other_ca_pem = required(
+            other.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "other CA certificate",
+        )?;
+        let verifier = AppCertVerifier::from_pem(&[other_ca_pem])?;
         assert!(matches!(
             verifier.verify(&app_der).await,
             Err(Error::AccessDenied(_))
         ));
+        Ok(())
     }
 
     fn route(name: &str) -> RouteToApp {
@@ -267,16 +282,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_tcp_app_to_upstream() {
+    async fn bridge_tcp_app_to_upstream() -> TestResult {
         // Upstream echo on a fixed port.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
+            let result: TestResult = async {
+                let (mut sock, _) = listener.accept().await?;
                 let mut buf = [0u8; 16];
-                if let Ok(n) = sock.read(&mut buf).await {
-                    let _ = sock.write_all(&buf[..n]).await;
-                }
+                let n = sock.read(&mut buf).await?;
+                sock.write_all(&buf[..n]).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "app relay echo fixture stopped");
             }
         });
 
@@ -292,23 +312,26 @@ mod tests {
 
         // The channel side is one end of a duplex; bridge the other end to the upstream.
         let (mut client, server) = tokio::io::duplex(1024);
-        let handle = tokio::spawn(async move { bridge.bridge(Box::new(server), route("echo")).await });
-        client.write_all(b"ping").await.unwrap();
+        let handle =
+            tokio::spawn(async move { bridge.bridge(Box::new(server), route("echo")).await });
+        client.write_all(b"ping").await?;
         let mut buf = [0u8; 4];
-        client.read_exact(&mut buf).await.unwrap();
+        client.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"ping");
         drop(client);
-        let _ = handle.await;
+        handle.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bridge_rejects_unknown_app() {
+    async fn bridge_rejects_unknown_app() -> TestResult {
         let bridge = AppBridge::new(BTreeMap::new());
         let (_client, server) = tokio::io::duplex(64);
         assert!(matches!(
             bridge.bridge(Box::new(server), route("nope")).await,
             Err(Error::NotFound(_))
         ));
+        Ok(())
     }
 
     #[test]

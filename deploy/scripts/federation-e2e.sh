@@ -11,13 +11,10 @@
 #   - root accepts and registers the leaf tunnel (leaf/<cluster>);
 #   - the root console lists the leaf as online.
 #
-# Usage: deploy/scripts/federation-e2e.sh [--no-build]
-# Cleanup: deploy/scripts/clean.sh (deletes the whole kind cluster).
+# Usage: deploy/scripts/federation-e2e.sh [--no-build] [--keep] [--provider k3d|kind]
 set -euo pipefail
 # shellcheck source=lib.sh disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
-
-require_tools docker kind kubectl helm curl
 
 FED_NS="${FED_NS:-pathwarden-fed}"
 ROOT_REL="root"
@@ -27,17 +24,46 @@ LEAF_KEY="${LEAF_KEY:-leaf-encryption-key-dev-only}"
 ADMIN_PW="${ADMIN_PW:-admin-dev-password}"
 PF_PORT="${PF_PORT:-18443}"
 TIMEOUT="${E2E_TIMEOUT:-180}"
-
 NO_BUILD=0
-for arg in "$@"; do
-    case "$arg" in
+KEEP=0
+CREATED_CLUSTER=0
+FED_DIR="${FED_ARTIFACT_DIR:-$REPO_ROOT/target/pathwarden-integration/federation-$$}"
+KUBECONFIG_PATH="$FED_DIR/kubeconfig"
+CLUSTER_NAME="${FED_CLUSTER_NAME:-pathwarden-federation}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --no-build) NO_BUILD=1 ;;
-        *) die "unknown argument: $arg (usage: federation-e2e.sh [--no-build])" ;;
+        --keep) KEEP=1 ;;
+        --provider)
+            [ "$#" -ge 2 ] || die "--provider requires k3d or kind"
+            PW_IT_PROVIDER="$2"
+            shift
+            ;;
+        *) die "unknown argument: $1" ;;
     esac
+    shift
 done
+export PW_IT_PROVIDER CLUSTER_NAME KUBECONFIG="$KUBECONFIG_PATH"
+provider_validate
+provider_require_tools
+require_tools curl jq
+mkdir -p "$FED_DIR"
 
-kc() { kubectl -n "$FED_NS" "$@"; }
+cleanup() {
+    if [ -n "${pf_pid:-}" ]; then
+        kill "$pf_pid" 2>/dev/null || true
+        wait "$pf_pid" 2>/dev/null || true
+    fi
+    rm -f "${jar:-}" "$FED_DIR/login.json" \
+        "$FED_DIR/root-values.yaml" "$FED_DIR/leaf-values.yaml"
+    if [ "$KEEP" -eq 0 ] && [ "$CREATED_CLUSTER" -eq 1 ]; then
+        provider_cluster_delete || true
+    fi
+}
+trap cleanup EXIT INT TERM
 
+kc() { kubectl --kubeconfig "$KUBECONFIG_PATH" -n "$FED_NS" "$@"; }
 dump_and_fail() {
     log "FEDERATION E2E FAILED: $1"
     log "----- pods -----"; kc get pods -o wide >&2 || true
@@ -70,18 +96,22 @@ else
     log "step 1/6: skipping image build (--no-build)"
 fi
 
-if kind_cluster_exists; then
-    log "step 2/6: kind cluster '$CLUSTER_NAME' exists; reusing"
+if provider_cluster_exists; then
+    log "step 2/6: $PW_IT_PROVIDER cluster '$CLUSTER_NAME' exists; validating"
+    provider_assert_matching_cluster
 else
-    log "step 2/6: creating kind cluster '$CLUSTER_NAME'"
-    kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
+    log "step 2/6: creating $PW_IT_PROVIDER cluster '$CLUSTER_NAME'"
+    provider_cluster_create
+    CREATED_CLUSTER=1
 fi
-log "loading server image into kind"
-kind load docker-image --name "$CLUSTER_NAME" "$IMG_SERVER"
+provider_write_kubeconfig "$KUBECONFIG_PATH"
+log "loading server image into $PW_IT_PROVIDER"
+provider_import_images "$IMG_SERVER"
 
 # Common Helm settings for both durable (federation-capable) servers. Relay/connector are scaled to
 # zero — this test exercises the control plane (trust + tunnel), not the data-plane relay path.
 common_args=(
+    --kubeconfig "$KUBECONFIG_PATH"
     --namespace "$FED_NS" --create-namespace
     --set "image.prefix=${IMAGE_PREFIX}" --set "image.tag=${IMAGE_TAG}"
     --set "server.dev=false"
@@ -92,27 +122,38 @@ common_args=(
     --wait --timeout 5m
 )
 
+umask 077
+cat >"$FED_DIR/root-values.yaml" <<EOF
+cluster:
+  name: root
+secrets:
+  encryptionKey: "${ROOT_KEY}"
+  webAdminPassword: "${ADMIN_PW}"
+EOF
+cat >"$FED_DIR/leaf-values.yaml" <<EOF
+cluster:
+  name: leaf
+secrets:
+  encryptionKey: "${LEAF_KEY}"
+  webAdminPassword: "${ADMIN_PW}"
+EOF
+
 # --- 2. deploy root + leaf --------------------------------------------------------------------
 log "step 3/6: deploying root server"
 helm upgrade --install "$ROOT_REL" "$CHART_DIR" "${common_args[@]}" \
-    --set "cluster.name=root" \
-    --set "secrets.encryptionKey=${ROOT_KEY}" \
-    --set "secrets.webAdminPassword=${ADMIN_PW}"
+    --values "$FED_DIR/root-values.yaml"
 
 log "step 4/6: deploying leaf server (no trust yet)"
 helm upgrade --install "$LEAF_REL" "$CHART_DIR" "${common_args[@]}" \
-    --set "cluster.name=leaf" \
-    --set "secrets.encryptionKey=${LEAF_KEY}" \
-    --set "secrets.webAdminPassword=${ADMIN_PW}"
+    --values "$FED_DIR/leaf-values.yaml"
 
 # --- 3. mint a trusted-cluster token on the root ---------------------------------------------
 log "step 5/6: minting a trusted-cluster join token on the root"
 kc port-forward "svc/${ROOT_REL}-server" "${PF_PORT}:8443" >/dev/null 2>&1 &
 pf_pid=$!
-# shellcheck disable=SC2064
-trap "kill $pf_pid 2>/dev/null || true" EXIT
 base="https://localhost:${PF_PORT}"
 jar="$(mktemp)"
+printf '{"username":"admin","password":"%s"}\n' "$ADMIN_PW" >"$FED_DIR/login.json"
 
 # Wait for the port-forward + login.
 token=""
@@ -121,7 +162,7 @@ for _ in $(seq 1 30); do
     code=$(curl -ks -o /dev/null -w "%{http_code}" \
         -c "$jar" -X POST "${base}/web/auth/login" \
         -H 'content-type: application/json' \
-        -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PW}\"}" || true)
+        --data-binary "@$FED_DIR/login.json" || true)
     [ "$code" = "204" ] || continue
     # Bootstrap the CSRF cookie, then mint.
     curl -ks -b "$jar" -c "$jar" "${base}/admin/v1/session" >/dev/null || continue
@@ -129,25 +170,27 @@ for _ in $(seq 1 30); do
     [ -n "$csrf" ] || continue
     body=$(curl -ks -b "$jar" -X POST "${base}/admin/v1/federation/tokens" \
         -H "x-csrf-token: ${csrf}" -H 'content-type: application/json' -d '{}' || true)
-    token=$(printf '%s' "$body" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    token=$(printf '%s' "$body" | jq -r '.token // empty' 2>/dev/null || true)
     [ -n "$token" ] && break
 done
 kill "$pf_pid" 2>/dev/null || true
-trap - EXIT
+wait "$pf_pid" 2>/dev/null || true
+pf_pid=""
 [ -n "$token" ] || dump_and_fail "could not mint a federation token via the root admin console"
 log "PASS: minted trusted-cluster token (${#token} chars)"
 
 # --- 4. configure the leaf to join the root, then verify -------------------------------------
 log "step 6/6: configuring the leaf to join the root and verifying the tunnel"
+cat >>"$FED_DIR/leaf-values.yaml" <<EOF
+federation:
+  name: root
+  rootAddr: ${ROOT_REL}-server:8443
+  tunnelAddr: ${ROOT_REL}-server:8443
+  roleMap: admin=readonly
+  token: "${token}"
+EOF
 helm upgrade "$LEAF_REL" "$CHART_DIR" "${common_args[@]}" \
-    --set "cluster.name=leaf" \
-    --set "secrets.encryptionKey=${LEAF_KEY}" \
-    --set "secrets.webAdminPassword=${ADMIN_PW}" \
-    --set "federation.name=root" \
-    --set "federation.rootAddr=${ROOT_REL}-server:8443" \
-    --set "federation.tunnelAddr=${ROOT_REL}-server:8443" \
-    --set "federation.roleMap=admin=readonly" \
-    --set "federation.token=${token}"
+    --values "$FED_DIR/leaf-values.yaml"
 
 # Leaf established trust and is dialing; root accepted and registered the leaf tunnel.
 wait_for_log "$LEAF_REL" "trust established via bootstrap join" "leaf established trust with the root"
@@ -155,4 +198,6 @@ wait_for_log "$LEAF_REL" "starting leaf tunnel dialer" "leaf started its tunnel 
 wait_for_log "$ROOT_REL" "leaf cluster tunnel registered" "root registered the leaf reverse tunnel"
 
 log "FEDERATION E2E PASSED: trust established, leaf tunnel registered on the root."
-log "Inspect: kubectl -n $FED_NS get pods ; kubectl -n $FED_NS logs deploy/${ROOT_REL}-server"
+if [ "$KEEP" -eq 1 ]; then
+    log "Inspect with KUBECONFIG=$KUBECONFIG_PATH kubectl -n $FED_NS get pods"
+fi

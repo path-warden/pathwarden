@@ -38,7 +38,8 @@ pub async fn handle_auth_conn<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let verified_cert = peer_cert_der.map(|der| base64::engine::general_purpose::STANDARD.encode(der));
+    let verified_cert =
+        peer_cert_der.map(|der| base64::engine::general_purpose::STANDARD.encode(der));
     let client_ip = peer_ip.map(|ip| ip.to_string());
     let auth_addr = auth_addr.to_string();
 
@@ -49,7 +50,13 @@ where
         let client_ip = client_ip.clone();
         async move {
             Ok::<_, std::convert::Infallible>(
-                forward(req, &auth_addr, verified_cert.as_deref(), client_ip.as_deref()).await,
+                forward(
+                    req,
+                    &auth_addr,
+                    verified_cert.as_deref(),
+                    client_ip.as_deref(),
+                )
+                .await,
             )
         }
     });
@@ -115,7 +122,9 @@ async fn forward_inner(
         .await
         .map_err(|e| Error::unavailable(format!("auth handshake: {e}")))?;
     tokio::spawn(async move {
-        let _ = conn.await;
+        if let Err(error) = conn.await {
+            tracing::debug!(%error, "auth upstream connection ended with an error");
+        }
     });
 
     let out_req = Request::from_parts(parts, Full::new(body_bytes));
@@ -133,61 +142,62 @@ async fn forward_inner(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// A mock auth upstream that captures the request headers it received and replies 200 with a body
     /// echoing the `x-pathward-verified-cert` and `x-pathward-client-ip` values it saw.
-    async fn mock_auth() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 1024];
-                // Read until the header terminator (requests here have no body).
-                loop {
-                    let n = sock.read(&mut tmp).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
+    async fn mock_auth() -> TestResult<(std::net::SocketAddr, tokio::task::JoinHandle<TestResult>)>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            // Read until the header terminator (requests here have no body).
+            loop {
+                let n = sock.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
                 }
-                let head = String::from_utf8_lossy(&buf).to_lowercase();
-                let seen = |name: &str| -> String {
-                    head.lines()
-                        .find_map(|l| l.strip_prefix(&format!("{name}: ")))
-                        .unwrap_or("<none>")
-                        .trim()
-                        .to_string()
-                };
-                let body = format!(
-                    "cert={}|ip={}",
-                    seen("x-pathward-verified-cert"),
-                    seen("x-pathward-client-ip")
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.shutdown().await;
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
             }
+            let head = String::from_utf8_lossy(&buf).to_lowercase();
+            let seen = |name: &str| -> String {
+                head.lines()
+                    .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                    .unwrap_or("<none>")
+                    .trim()
+                    .to_string()
+            };
+            let body = format!(
+                "cert={}|ip={}",
+                seen("x-pathward-verified-cert"),
+                seen("x-pathward-client-ip")
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await?;
+            sock.shutdown().await?;
+            Ok(())
         });
-        addr
+        Ok((addr, task))
     }
 
     #[tokio::test]
-    async fn strips_forged_headers_and_injects_verified_identity() {
-        let auth = mock_auth().await;
+    async fn strips_forged_headers_and_injects_verified_identity() -> TestResult {
+        let (auth, auth_task) = mock_auth().await?;
         let (proxy_side, mut test_side) = tokio::io::duplex(8192);
 
         let cert_der = vec![0xDE, 0xAD, 0xBE, 0xEF];
@@ -206,29 +216,41 @@ mod tests {
                    x-pathward-client-ip: 9.9.9.9\r\n\
                    Content-Length: 0\r\n\
                    Connection: close\r\n\r\n";
-        test_side.write_all(req.as_bytes()).await.unwrap();
+        test_side.write_all(req.as_bytes()).await?;
 
         let mut resp = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             test_side.read_to_end(&mut resp),
         )
-        .await
-        .expect("forwarder response timed out")
-        .unwrap();
+        .await??;
         let resp = String::from_utf8_lossy(&resp);
 
-        assert!(resp.contains(&format!("cert={expected_cert_b64}")), "must inject the verified cert, got: {resp}");
-        assert!(!resp.contains("FORGED-CERT"), "forged cert header must be stripped: {resp}");
-        assert!(resp.contains("ip=203.0.113.5"), "must inject the real client ip: {resp}");
-        assert!(!resp.contains("9.9.9.9"), "forged ip header must be stripped: {resp}");
+        assert!(
+            resp.contains(&format!("cert={expected_cert_b64}")),
+            "must inject the verified cert, got: {resp}"
+        );
+        assert!(
+            !resp.contains("FORGED-CERT"),
+            "forged cert header must be stripped: {resp}"
+        );
+        assert!(
+            resp.contains("ip=203.0.113.5"),
+            "must inject the real client ip: {resp}"
+        );
+        assert!(
+            !resp.contains("9.9.9.9"),
+            "forged ip header must be stripped: {resp}"
+        );
 
-        let _ = proxy.await;
+        proxy.await??;
+        auth_task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn no_peer_cert_injects_no_cert_header() {
-        let auth = mock_auth().await;
+    async fn no_peer_cert_injects_no_cert_header() -> TestResult {
+        let (auth, auth_task) = mock_auth().await?;
         let (proxy_side, mut test_side) = tokio::io::duplex(8192);
         let auth_addr = format!("127.0.0.1:{}", auth.port());
 
@@ -242,20 +264,26 @@ mod tests {
                    x-pathward-verified-cert: FORGED-CERT\r\n\
                    Content-Length: 0\r\n\
                    Connection: close\r\n\r\n";
-        test_side.write_all(req.as_bytes()).await.unwrap();
+        test_side.write_all(req.as_bytes()).await?;
         let mut resp = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             test_side.read_to_end(&mut resp),
         )
-        .await
-        .expect("forwarder response timed out")
-        .unwrap();
+        .await??;
         let resp = String::from_utf8_lossy(&resp);
 
-        assert!(resp.contains("cert=<none>"), "no cert must be injected when peer presented none: {resp}");
-        assert!(!resp.contains("FORGED-CERT"), "forged cert header must still be stripped: {resp}");
+        assert!(
+            resp.contains("cert=<none>"),
+            "no cert must be injected when peer presented none: {resp}"
+        );
+        assert!(
+            !resp.contains("FORGED-CERT"),
+            "forged cert header must still be stripped: {resp}"
+        );
 
-        let _ = proxy.await;
+        proxy.await??;
+        auth_task.await??;
+        Ok(())
     }
 }

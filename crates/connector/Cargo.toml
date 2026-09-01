@@ -15,3 +15,6 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }

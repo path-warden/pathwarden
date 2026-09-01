@@ -139,8 +139,8 @@ pub fn verify_id_token(
     issuer: &str,
     audiences: &[String],
 ) -> Result<serde_json::Value> {
-    let header = decode_header(token)
-        .map_err(|e| Error::bad_parameter(format!("id token header: {e}")))?;
+    let header =
+        decode_header(token).map_err(|e| Error::bad_parameter(format!("id token header: {e}")))?;
     let kid = header
         .kid
         .ok_or_else(|| Error::bad_parameter("id token has no kid"))?;
@@ -188,12 +188,13 @@ pub fn claims_to_traits(claims: &serde_json::Value) -> Traits {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use base64::Engine;
+    use pw_test_support::{required, TestResult};
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -204,11 +205,12 @@ mod tests {
     }
 
     /// Build (private_pem, jwk_json) for an ES256 key.
-    fn make_key() -> (String, serde_json::Value) {
+    fn make_key() -> TestResult<(String, serde_json::Value)> {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map_err(|_| io::Error::other("failed to generate OIDC test key"))?;
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .map_err(|_| io::Error::other("failed to parse OIDC test key"))?;
         let sec1 = key.public_key().as_ref(); // 0x04 || x || y
         let x = b64url(&sec1[1..33]);
         let y = b64url(&sec1[33..65]);
@@ -220,46 +222,53 @@ mod tests {
             "kty": "EC", "crv": "P-256", "x": x, "y": y,
             "use": "sig", "alg": "ES256", "kid": KID,
         });
-        (private_pem, jwk)
+        Ok((private_pem, jwk))
     }
 
-    fn sign_token(private_pem: &str, claims: &serde_json::Value) -> String {
+    fn sign_token(private_pem: &str, claims: &serde_json::Value) -> TestResult<String> {
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
         header.kid = Some(KID.to_string());
-        let key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes()).unwrap();
-        jsonwebtoken::encode(&header, claims, &key).unwrap()
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(private_pem.as_bytes())?;
+        Ok(jsonwebtoken::encode(&header, claims, &key)?)
     }
 
-    fn now_plus(secs: i64) -> i64 {
+    fn now_plus(secs: i64) -> TestResult<i64> {
         let now = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)?
             .as_secs() as i64;
-        now + secs
+        Ok(now + secs)
     }
 
     #[test]
-    fn verify_valid_token_and_map_claims_to_roles() {
-        let (priv_pem, jwk) = make_key();
-        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [jwk]})).unwrap();
+    fn verify_valid_token_and_map_claims_to_roles() -> TestResult {
+        let (priv_pem, jwk) = make_key()?;
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [jwk]}))?;
         let claims = serde_json::json!({
             "sub": "alice", "iss": "https://idp.example.com", "aud": "client-1",
-            "exp": now_plus(3600), "groups": ["engineering", "oncall"], "email": "alice@example.com",
+            "exp": now_plus(3600)?, "groups": ["engineering", "oncall"], "email": "alice@example.com",
         });
-        let token = sign_token(&priv_pem, &claims);
+        let token = sign_token(&priv_pem, &claims)?;
 
         let verified = verify_id_token(
             &token,
             &jwks,
             "https://idp.example.com",
             &["client-1".to_string()],
-        )
-        .unwrap();
-        assert_eq!(verified.get("sub").unwrap(), "alice");
+        )?;
+        assert_eq!(
+            required(verified.get("sub"), "verified subject claim")?,
+            "alice"
+        );
 
         let traits = claims_to_traits(&verified);
-        assert_eq!(traits.get("groups").unwrap(), &vec!["engineering", "oncall"]);
-        assert_eq!(traits.get("email").unwrap(), &vec!["alice@example.com"]);
+        assert_eq!(
+            required(traits.get("groups"), "groups trait")?,
+            &vec!["engineering", "oncall"]
+        );
+        assert_eq!(
+            required(traits.get("email"), "email trait")?,
+            &vec!["alice@example.com"]
+        );
 
         // The mapping composes with the verified claims.
         let rules = vec![crate::ClaimMapping {
@@ -268,30 +277,39 @@ mod tests {
             roles: vec!["dev".into()],
         }];
         assert_eq!(crate::map_roles(&rules, &traits, "groups"), vec!["dev"]);
+        Ok(())
     }
 
     #[test]
-    fn wrong_issuer_is_rejected() {
-        let (priv_pem, jwk) = make_key();
-        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [jwk]})).unwrap();
+    fn wrong_issuer_is_rejected() -> TestResult {
+        let (priv_pem, jwk) = make_key()?;
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [jwk]}))?;
         let claims = serde_json::json!({
-            "sub": "a", "iss": "https://evil.example.com", "aud": "client-1", "exp": now_plus(3600),
+            "sub": "a", "iss": "https://evil.example.com", "aud": "client-1", "exp": now_plus(3600)?,
         });
-        let token = sign_token(&priv_pem, &claims);
-        assert!(verify_id_token(&token, &jwks, "https://idp.example.com", &["client-1".into()]).is_err());
+        let token = sign_token(&priv_pem, &claims)?;
+        assert!(verify_id_token(
+            &token,
+            &jwks,
+            "https://idp.example.com",
+            &["client-1".into()]
+        )
+        .is_err());
+        Ok(())
     }
 
     #[test]
-    fn unknown_kid_is_rejected() {
-        let (priv_pem, _jwk) = make_key();
-        let (_p2, other_jwk) = make_key(); // a JWKS that does not contain our signing key's kid... but same KID
-        // Force a JWKS with a different kid so lookup fails.
+    fn unknown_kid_is_rejected() -> TestResult {
+        let (priv_pem, _jwk) = make_key()?;
+        let (_p2, other_jwk) = make_key()?; // a JWKS that does not contain our signing key's kid... but same KID
+                                            // Force a JWKS with a different kid so lookup fails.
         let mut other = other_jwk.clone();
         other["kid"] = serde_json::json!("different-kid");
-        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [other]})).unwrap();
-        let claims = serde_json::json!({"sub":"a","iss":"i","aud":"c","exp":now_plus(60)});
-        let token = sign_token(&priv_pem, &claims);
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [other]}))?;
+        let claims = serde_json::json!({"sub":"a","iss":"i","aud":"c","exp":now_plus(60)?});
+        let token = sign_token(&priv_pem, &claims)?;
         assert!(verify_id_token(&token, &jwks, "i", &["c".into()]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -307,70 +325,98 @@ mod tests {
         assert!(url.starts_with("https://idp.example.com/authorize?response_type=code"));
         assert!(url.contains("client_id=client-1"));
         // redirect_uri and scope are percent-encoded (`:` `/` and space).
-        assert!(url.contains("redirect_uri=https%3A%2F%2Fproxy.example.com%2Fweb%2Fsso%2Foidc%2Fdefault%2Fcallback"));
+        assert!(url.contains(
+            "redirect_uri=https%3A%2F%2Fproxy.example.com%2Fweb%2Fsso%2Foidc%2Fdefault%2Fcallback"
+        ));
         assert!(url.contains("scope=openid%20email%20groups"));
         assert!(url.contains("state=state-abc"));
         assert!(url.contains("nonce=nonce-xyz"));
     }
 
     #[tokio::test]
-    async fn exchange_code_against_mock_token_endpoint() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let body = serde_json::json!({"id_token": "header.payload.sig", "token_type": "Bearer"})
+    async fn exchange_code_against_mock_token_endpoint() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 2048];
+            let bytes_read = sock.read(&mut buf).await?;
+            if bytes_read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "OIDC client closed before sending token request",
+                )
+                .into());
+            }
+            let body =
+                serde_json::json!({"id_token": "header.payload.sig", "token_type": "Bearer"})
                     .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        let token_endpoint = format!("http://127.0.0.1:{port}/token");
+        let id_token = exchange_code(
+            &token_endpoint,
+            "client-1",
+            "secret",
+            "auth-code",
+            "https://cb",
+        )
+        .await?;
+        server_task.await??;
+        assert_eq!(id_token, "header.payload.sig");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_and_jwks_fetch_against_mock_idp() -> TestResult {
+        let (_priv, jwk) = make_key()?;
+        let jwks_body = serde_json::json!({"keys": [jwk]}).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let issuer = format!("http://127.0.0.1:{port}");
+        let disco_body =
+            serde_json::json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")}).to_string();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = [0u8; 1024];
+                let bytes_read = sock.read(&mut buf).await?;
+                if bytes_read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "OIDC client closed before sending discovery request",
+                    )
+                    .into());
+                }
+                let req = String::from_utf8_lossy(&buf[..bytes_read]);
+                let body = if req.contains("/jwks") {
+                    &jwks_body
+                } else {
+                    &disco_body
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
-                let _ = sock.write_all(resp.as_bytes()).await;
+                sock.write_all(resp.as_bytes()).await?;
             }
-        });
-        let token_endpoint = format!("http://127.0.0.1:{port}/token");
-        let id_token = exchange_code(&token_endpoint, "client-1", "secret", "auth-code", "https://cb")
-            .await
-            .unwrap();
-        assert_eq!(id_token, "header.payload.sig");
-    }
-
-    #[tokio::test]
-    async fn discovery_and_jwks_fetch_against_mock_idp() {
-        let (_priv, jwk) = make_key();
-        let jwks_body = serde_json::json!({"keys": [jwk]}).to_string();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let issuer = format!("http://127.0.0.1:{port}");
-        let disco_body =
-            serde_json::json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")}).to_string();
-
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let jwks = jwks_body.clone();
-                let disco = disco_body.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains("/jwks") { &jwks } else { &disco };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         });
 
-        let jwks_uri = discover_jwks_uri(&issuer).await.unwrap();
+        let jwks_uri = discover_jwks_uri(&issuer).await?;
         assert!(jwks_uri.ends_with("/jwks"));
-        let jwks = fetch_jwks(&jwks_uri).await.unwrap();
+        let jwks = fetch_jwks(&jwks_uri).await?;
+        server_task.await??;
         assert!(jwks.find(KID).is_some());
+        Ok(())
     }
 }

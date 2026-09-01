@@ -124,63 +124,68 @@ pub fn server_config(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
-    fn ca_and_leaf() -> (String, String, String) {
+    fn ca_and_leaf() -> TestResult<(String, String, String)> {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-        let ca_key = KeyPair::generate().unwrap();
-        let mut cap = CertificateParams::new(Vec::new()).unwrap();
+        let ca_key = KeyPair::generate()?;
+        let mut cap = CertificateParams::new(Vec::new())?;
         cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca = cap.self_signed(&ca_key).unwrap();
-        let leaf_key = KeyPair::generate().unwrap();
-        let leaf = CertificateParams::new(vec!["leaf".to_string()])
-            .unwrap()
-            .signed_by(&leaf_key, &ca, &ca_key)
-            .unwrap();
-        (ca.pem(), leaf.pem(), leaf_key.serialize_pem())
+        let ca = cap.self_signed(&ca_key)?;
+        let leaf_key = KeyPair::generate()?;
+        let leaf =
+            CertificateParams::new(vec!["leaf".to_string()])?.signed_by(&leaf_key, &ca, &ca_key)?;
+        Ok((ca.pem(), leaf.pem(), leaf_key.serialize_pem()))
     }
 
     #[test]
     fn rejects_empty_roots_fail_closed() {
-        let err = client_config(&[], None, &[b"h2"]).unwrap_err();
-        assert!(matches!(err, Error::BadParameter(_)));
+        assert!(matches!(
+            client_config(&[], None, &[b"h2"]),
+            Err(Error::BadParameter(_))
+        ));
         // Junk CA that parses to zero certs is also empty → rejected.
         assert!(client_config(&["not a pem".to_string()], None, &[]).is_err());
     }
 
     #[test]
-    fn builds_mtls_config_with_alpn() {
-        let (ca, cert, key) = ca_and_leaf();
-        let cfg = client_config(&[ca], Some((&cert, &key)), &[b"pathward-tunnel-tls"]).unwrap();
+    fn builds_mtls_config_with_alpn() -> TestResult {
+        let (ca, cert, key) = ca_and_leaf()?;
+        let cfg = client_config(&[ca], Some((&cert, &key)), &[b"pathward-tunnel-tls"])?;
         assert_eq!(cfg.alpn_protocols, vec![b"pathward-tunnel-tls".to_vec()]);
+        Ok(())
     }
 
     #[test]
-    fn rejects_client_identity_missing_key() {
-        let (ca, cert, _key) = ca_and_leaf();
+    fn rejects_client_identity_missing_key() -> TestResult {
+        let (ca, cert, _key) = ca_and_leaf()?;
         assert!(client_config(&[ca], Some((&cert, "")), &[]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn builds_mtls_server_config_with_alpn() {
-        let (ca, cert, key) = ca_and_leaf();
-        let cfg = server_config(&cert, &key, &[ca], &[b"http/1.1"]).unwrap();
+    fn builds_mtls_server_config_with_alpn() -> TestResult {
+        let (ca, cert, key) = ca_and_leaf()?;
+        let cfg = server_config(&cert, &key, &[ca], &[b"http/1.1"])?;
         assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        Ok(())
     }
 
     #[test]
-    fn server_config_rejects_empty_client_ca_roots_fail_closed() {
-        let (_ca, cert, key) = ca_and_leaf();
+    fn server_config_rejects_empty_client_ca_roots_fail_closed() -> TestResult {
+        let (_ca, cert, key) = ca_and_leaf()?;
         // No client-CA roots → mutual TLS would reject every client → refuse to build.
         assert!(server_config(&cert, &key, &[], &[b"http/1.1"]).is_err());
         assert!(server_config(&cert, &key, &["not a pem".to_string()], &[]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn server_config_rejects_missing_server_key() {
-        let (ca, cert, _key) = ca_and_leaf();
+    fn server_config_rejects_missing_server_key() -> TestResult {
+        let (ca, cert, _key) = ca_and_leaf()?;
         assert!(server_config(&cert, "", &[ca], &[]).is_err());
+        Ok(())
     }
 }

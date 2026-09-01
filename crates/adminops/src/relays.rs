@@ -231,20 +231,20 @@ pub async fn provision_relay(
     let yaml = render_relay_yaml(&def, proxy)?;
     // Audit in the core so both front doors record identical events with the `actor` field
     // (specs/resources-console; Requirement 9.3, 9.8).
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new("relay.created")
                 .with("relay", &def.node_name)
                 .with("actor", actor),
         )
-        .await;
-    let _ = audit
+        .await?;
+    audit
         .emit(
             AuditEvent::new("relay.token_minted")
                 .with("relay", &def.node_name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(ProvisionRelayOut { token, yaml })
 }
 
@@ -265,7 +265,9 @@ pub async fn reissue_relay_token(
     let item = match backend.get(&key).await {
         Ok(item) => item,
         Err(Error::NotFound(_)) => {
-            return Err(Error::not_found(format!("relay '{node_name}' is not defined")))
+            return Err(Error::not_found(format!(
+                "relay '{node_name}' is not defined"
+            )))
         }
         Err(e) => return Err(e),
     };
@@ -286,13 +288,13 @@ pub async fn reissue_relay_token(
     NodeTokenStore::new(backend.clone())
         .mint(&token, record)
         .await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new("relay.token_reissued")
                 .with("relay", node_name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(token)
 }
 
@@ -312,12 +314,12 @@ pub async fn list_relay_defs(backend: &Arc<dyn Backend>) -> Result<Vec<RelayDef>
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_audit::BufferLog;
     use pw_backend::MemoryBackend;
     use pw_join::{JoinCtx, TokenValidator, Validator};
+    use pw_test_support::{required, TestResult};
 
     fn tlog() -> Arc<dyn Log> {
         Arc::new(BufferLog::new(64))
@@ -371,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn yaml_round_trips_into_relay_schema_and_has_no_token() {
+    fn yaml_round_trips_into_relay_schema_and_has_no_token() -> TestResult {
         let def = RelayDef {
             node_name: "relay-1".into(),
             roles: vec!["node".into()],
@@ -387,8 +389,8 @@ mod tests {
             ],
             created_at_unix: 0,
         };
-        let yaml = render_relay_yaml(&def, &proxy()).unwrap();
-        let parsed: RelayConfigMirror = serde_yaml::from_str(&yaml).unwrap();
+        let yaml = render_relay_yaml(&def, &proxy())?;
+        let parsed: RelayConfigMirror = serde_yaml::from_str(&yaml)?;
         assert_eq!(parsed.proxy_addr.as_deref(), Some("pathwarden-server:8443"));
         assert_eq!(parsed.proxy_sni.as_deref(), Some("pathwarden-server"));
         assert_eq!(parsed.node_name.as_deref(), Some("relay-1"));
@@ -401,16 +403,15 @@ mod tests {
         assert_eq!(parsed.apps[1].tcp_ports, vec![8081, 8082]);
         assert!(yaml.contains("token is NOT stored here"));
         assert!(!yaml.to_lowercase().contains("token:"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provision_persists_def_mints_token_returns_yaml() {
+    async fn provision_persists_def_mints_token_returns_yaml() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let out = provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy())
-            .await
-            .unwrap();
+        let out = provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy()).await?;
         // Definition persisted.
-        let defs = list_relay_defs(&backend).await.unwrap();
+        let defs = list_relay_defs(&backend).await?;
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].node_name, "relay-1");
         assert_eq!(defs[0].apps.len(), 1);
@@ -421,91 +422,86 @@ mod tests {
         // The minted token is consumable (single-use) for that node name and grants the roles.
         let rec = NodeTokenStore::new(backend)
             .consume(&out.token, Some("relay-1"), None, SystemTime::now())
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(rec.roles, vec!["node", "app", "proxy"]);
         assert_eq!(rec.allowed_node_names, vec!["relay-1"]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn duplicate_node_name_rejected_without_orphaning() {
+    async fn duplicate_node_name_rejected_without_orphaning() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy())
-            .await
-            .unwrap();
-        let err = provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::AlreadyExists(_)));
+        provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy()).await?;
+        assert!(matches!(
+            provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy()).await,
+            Err(Error::AlreadyExists(_))
+        ));
         // No orphan token from the rejected duplicate: only the first provision's token exists.
         let tokens = backend
             .get_range("/node_join_tokens/", "/node_join_tokens0", 0)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(tokens.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn multi_use_provision_mints_a_reusable_token() {
+    async fn multi_use_provision_mints_a_reusable_token() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let mut r = req("relay-m");
         r.multi_use = true;
-        let out = provision_relay(&backend, &tlog(), "admin", r, &proxy())
-            .await
-            .unwrap();
+        let out = provision_relay(&backend, &tlog(), "admin", r, &proxy()).await?;
         let store = NodeTokenStore::new(backend);
         assert!(store
             .consume(&out.token, Some("relay-m"), None, SystemTime::now())
             .await
             .is_ok());
-        assert!(store
-            .consume(&out.token, Some("relay-m"), None, SystemTime::now())
-            .await
-            .is_ok(), "multi-use token remains valid for repeated registration");
+        assert!(
+            store
+                .consume(&out.token, Some("relay-m"), None, SystemTime::now())
+                .await
+                .is_ok(),
+            "multi-use token remains valid for repeated registration"
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reissue_mints_a_new_token_for_an_existing_relay() {
+    async fn reissue_mints_a_new_token_for_an_existing_relay() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy())
-            .await
-            .unwrap();
-        let token = reissue_relay_token(&backend, &tlog(), "admin", "relay-1", 3600, false)
-            .await
-            .unwrap();
+        provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy()).await?;
+        let token = reissue_relay_token(&backend, &tlog(), "admin", "relay-1", 3600, false).await?;
         let rec = NodeTokenStore::new(backend)
             .consume(&token, Some("relay-1"), None, SystemTime::now())
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(rec.roles, vec!["node", "app", "proxy"]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reissue_for_undefined_relay_is_not_found() {
+    async fn reissue_for_undefined_relay_is_not_found() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let err = reissue_relay_token(&backend, &tlog(), "admin", "ghost", 3600, false)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::NotFound(_)));
+        assert!(matches!(
+            reissue_relay_token(&backend, &tlog(), "admin", "ghost", 3600, false).await,
+            Err(Error::NotFound(_))
+        ));
         // Nothing was minted for an undefined relay.
         let tokens = backend
             .get_range("/node_join_tokens/", "/node_join_tokens0", 0)
-            .await
-            .unwrap();
+            .await?;
         assert!(tokens.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ttl_zero_uses_default_and_out_of_range_rejected() {
+    async fn ttl_zero_uses_default_and_out_of_range_rejected() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let mut r = req("relay-default");
         r.ttl_secs = 0;
-        let out = provision_relay(&backend, &tlog(), "admin", r, &proxy()).await.unwrap();
+        let out = provision_relay(&backend, &tlog(), "admin", r, &proxy()).await?;
         let rec = NodeTokenStore::new(backend.clone())
             .consume(&out.token, Some("relay-default"), None, SystemTime::now())
-            .await
-            .unwrap();
-        let exp = rec.expires_at_unix.unwrap();
+            .await?;
+        let exp = required(rec.expires_at_unix, "relay token has no expiry")?;
         let now = unix_secs(SystemTime::now());
         // Default TTL applied (allow a few seconds of slack).
         assert!(exp >= now + DEFAULT_TTL_SECS - 5 && exp <= now + DEFAULT_TTL_SECS + 5);
@@ -522,10 +518,11 @@ mod tests {
             provision_relay(&backend, &tlog(), "admin", too_short, &proxy()).await,
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn invalid_name_and_empty_apps_rejected() {
+    async fn invalid_name_and_empty_apps_rejected() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let mut bad_name = req("bad name!");
         bad_name.node_name = "bad name!".into();
@@ -539,37 +536,32 @@ mod tests {
             provision_relay(&backend, &tlog(), "admin", no_apps, &proxy()).await,
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provision_audits_with_actor_field() {
+    async fn provision_audits_with_actor_field() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let audit: Arc<dyn Log> = Arc::new(BufferLog::new(64));
-        provision_relay(&backend, &audit, "alice", req("relay-1"), &proxy())
-            .await
-            .unwrap();
-        let created = audit.search(Some("relay.created".into()), 10).await.unwrap();
+        provision_relay(&backend, &audit, "alice", req("relay-1"), &proxy()).await?;
+        let created = audit.search(Some("relay.created".into()), 10).await?;
         assert_eq!(created.len(), 1);
         assert_eq!(
             created[0].fields.get("actor").map(|s| s.as_str()),
             Some("alice"),
             "relay audit must carry the actor field uniformly (Requirement 9.8)"
         );
-        let minted = audit
-            .search(Some("relay.token_minted".into()), 10)
-            .await
-            .unwrap();
+        let minted = audit.search(Some("relay.token_minted".into()), 10).await?;
         assert_eq!(minted.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provisioned_token_accepted_by_dynamic_validator() {
+    async fn provisioned_token_accepted_by_dynamic_validator() -> TestResult {
         // Cross-crate (Requirement 4.6 / 2.6): the token from provision_relay validates at join time
         // through the dynamic TokenValidator over the same backend and grants the requested roles.
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let out = provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy())
-            .await
-            .unwrap();
+        let out = provision_relay(&backend, &tlog(), "admin", req("relay-1"), &proxy()).await?;
         let validator = TokenValidator::new(Vec::new(), backend).with_dynamic(true);
         let granted = validator
             .validate(JoinCtx {
@@ -577,9 +569,9 @@ mod tests {
                 node_name: Some("relay-1".into()),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(granted.roles, vec!["node", "app", "proxy"]);
         assert_eq!(granted.kind, TokenKind::Node);
+        Ok(())
     }
 }

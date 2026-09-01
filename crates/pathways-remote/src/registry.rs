@@ -161,9 +161,15 @@ impl HostRegistry {
     pub async fn release(&self, host_id: &str) {
         let hosts = self.hosts.read().await;
         if let Some(entry) = hosts.get(host_id) {
-            let _ = entry
+            if entry
                 .in_use
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    Some(v.saturating_sub(1))
+                })
+                .is_err()
+            {
+                tracing::warn!(host_id, "host reservation release update was rejected");
+            }
         }
     }
 }
@@ -172,18 +178,21 @@ impl HostRegistry {
 fn labels_match(required: &BTreeMap<String, String>, have: &BTreeMap<String, String>) -> bool {
     required
         .iter()
-        .all(|(k, v)| have.get(k).map(|hv| hv == v).unwrap_or(false))
+        .all(|(k, v)| have.get(k).is_some_and(|hv| hv == v))
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use pw_test_support::TestResult;
     use pw_tunnel::{ChannelHandler, RwStream};
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     fn caps() -> Capabilities {
@@ -208,31 +217,37 @@ mod tests {
     }
 
     /// Build a live `HostHandle` over an in-memory duplex (mirrors the tunnel crate's test setup).
-    async fn host_handle() -> Arc<HostHandle> {
+    async fn host_handle() -> TestResult<Arc<HostHandle>> {
         let (relay_io, proxy_io) = tokio::io::duplex(65_536);
-        let host_key = pw_tunnel::generate_host_key().unwrap();
+        let host_key = pw_tunnel::generate_host_key()?;
         tokio::spawn(async move {
-            let _ = pw_tunnel::serve_relay_with(relay_io, host_key, Arc::new(Noop)).await;
+            if let Err(error) =
+                pw_tunnel::serve_relay_with(relay_io, host_key, Arc::new(Noop)).await
+            {
+                tracing::debug!(%error, "test relay stopped");
+            }
         });
-        Arc::new(pw_tunnel::serve_proxy_server(proxy_io, None).await.unwrap().handle)
+        Ok(Arc::new(
+            pw_tunnel::serve_proxy_server(proxy_io, None).await?.handle,
+        ))
     }
 
     #[tokio::test]
-    async fn list_reports_capacity_and_utilization() {
+    async fn list_reports_capacity_and_utilization() -> TestResult {
         let reg = HostRegistry::new();
         reg.register(
             "host-a",
-            HostEntry::new(host_handle().await, caps(), labels(&[("zone", "a")]), 2),
+            HostEntry::new(host_handle().await?, caps(), labels(&[("zone", "a")]), 2),
         )
         .await;
         reg.register(
             "host-b",
-            HostEntry::new(host_handle().await, caps(), labels(&[]), 0),
+            HostEntry::new(host_handle().await?, caps(), labels(&[]), 0),
         )
         .await;
 
         // Reserve one slot on host-a so in_use is observable.
-        let (picked, _) = reg.select(&labels(&[("zone", "a")])).await.unwrap();
+        let (picked, _) = reg.select(&labels(&[("zone", "a")])).await?;
         assert_eq!(picked, "host-a");
 
         let listed = reg.list().await;
@@ -250,19 +265,21 @@ mod tests {
         assert_eq!(b.capacity, 0);
         assert_eq!(b.in_use, 0);
         assert!(b.unbounded, "capacity 0 must be reported as unbounded");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_omits_removed_hosts() {
+    async fn list_omits_removed_hosts() -> TestResult {
         let reg = HostRegistry::new();
         reg.register(
             "host-a",
-            HostEntry::new(host_handle().await, caps(), labels(&[]), 1),
+            HostEntry::new(host_handle().await?, caps(), labels(&[]), 1),
         )
         .await;
         assert_eq!(reg.list().await.len(), 1);
         reg.remove("host-a").await;
         assert!(reg.list().await.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -274,9 +291,18 @@ mod tests {
     #[test]
     fn label_matching_requires_superset() {
         assert!(labels_match(&labels(&[]), &labels(&[("zone", "a")])));
-        assert!(labels_match(&labels(&[("zone", "a")]), &labels(&[("zone", "a"), ("k", "v")])));
-        assert!(!labels_match(&labels(&[("zone", "b")]), &labels(&[("zone", "a")])));
-        assert!(!labels_match(&labels(&[("missing", "x")]), &labels(&[("zone", "a")])));
+        assert!(labels_match(
+            &labels(&[("zone", "a")]),
+            &labels(&[("zone", "a"), ("k", "v")])
+        ));
+        assert!(!labels_match(
+            &labels(&[("zone", "b")]),
+            &labels(&[("zone", "a")])
+        ));
+        assert!(!labels_match(
+            &labels(&[("missing", "x")]),
+            &labels(&[("zone", "a")])
+        ));
     }
 
     #[tokio::test]
@@ -295,7 +321,11 @@ mod tests {
         assert!(reserve(&in_use, 2));
         assert!(!reserve(&in_use, 2));
         // saturating release frees a slot.
-        let _ = in_use.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+        assert!(in_use
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(
+                v.saturating_sub(1)
+            ))
+            .is_ok());
         assert!(reserve(&in_use, 2));
         // capacity 0 is unbounded.
         let unbounded = AtomicU32::new(1000);

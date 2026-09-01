@@ -1032,6 +1032,7 @@ dependencies = [
  "parking_lot",
  "pw-backend",
  "pw-errs",
+ "pw-test-support",
  "tokio",
 ]
 
@@ -1042,6 +1043,10 @@ dependencies = [
  "http 1.4.2",
  "thiserror",
 ]
+
+[[package]]
+name = "pw-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "quote"

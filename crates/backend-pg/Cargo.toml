@@ -13,6 +13,8 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
+pw-test-support = { path = "../test-support" }
 tokio = { workspace = true }

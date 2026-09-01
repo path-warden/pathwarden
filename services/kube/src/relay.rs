@@ -78,8 +78,11 @@ pub async fn connect_and_serve_kube(
     ca_pems: &[String],
     cfg: Arc<KubeRelayConfig>,
 ) -> Result<()> {
-    let config =
-        pw_tls::client_config(ca_pems, Some((relay_cert_pem, relay_key_pem)), &[ALPN_TUNNEL_TLS])?;
+    let config = pw_tls::client_config(
+        ca_pems,
+        Some((relay_cert_pem, relay_key_pem)),
+        &[ALPN_TUNNEL_TLS],
+    )?;
     let connector = TlsConnector::from(Arc::new(config));
     let server_name = ServerName::try_from(proxy_sni.to_string())
         .map_err(|e| Error::bad_parameter(format!("proxy sni {proxy_sni}: {e}")))?;
@@ -123,11 +126,11 @@ pub async fn run_kube_relay(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
     use pw_rbac::{Action, LabelSelector, ResourceKind, Role, RoleChecker, Rule};
+    use pw_test_support::{required, TestResult};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -141,24 +144,35 @@ mod tests {
                 labels: LabelSelector::default(),
             }],
             deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
+            session_ttl: None,
+            require_mfa: false,
         }
     }
 
     /// An upstream that echoes the received request head in its response body (so a test can assert the
     /// injected impersonation headers reached the API server).
-    async fn header_echo_upstream() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    async fn header_echo_upstream() -> TestResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "kube echo listener stopped");
+                        return;
+                    }
+                };
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut byte = [0u8; 1];
                     loop {
                         match sock.read(&mut byte).await {
-                            Ok(0) | Err(_) => return,
+                            Ok(0) => return,
+                            Err(error) => {
+                                tracing::debug!(%error, "kube echo read failed");
+                                return;
+                            }
                             Ok(_) => head.push(byte[0]),
                         }
                         if head.ends_with(b"\r\n\r\n") {
@@ -166,15 +180,20 @@ mod tests {
                         }
                     }
                     let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", head.len());
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(&head).await;
+                    if let Err(error) = sock.write_all(resp.as_bytes()).await {
+                        tracing::debug!(%error, "kube echo response head write failed");
+                        return;
+                    }
+                    if let Err(error) = sock.write_all(&head).await {
+                        tracing::debug!(%error, "kube echo response body write failed");
+                    }
                 });
             }
         });
-        addr
+        Ok(addr)
     }
 
-    async fn user_cert(ca: &CertAuthority, roles: Vec<String>) -> Vec<u8> {
+    async fn user_cert(ca: &CertAuthority, roles: Vec<String>) -> TestResult<Vec<u8>> {
         let pair = ca
             .issue_tls(TlsCertReq {
                 username: "alice".into(),
@@ -186,21 +205,21 @@ mod tests {
                 bot_name: None,
                 pinned_ip: None,
                 route_to_app: None,
+                route_to_database: None,
                 route_to_cluster: None,
                 bot_instance: None,
                 generation: None,
-            mfa_verified: false,
+                mfa_verified: false,
             })
-            .await
-            .unwrap();
-        pw_ca::pem_to_der(&pair.cert_pem).unwrap()
+            .await?;
+        Ok(pw_ca::pem_to_der(&pair.cert_pem)?)
     }
 
-    fn cfg_for(ca_pem: String, upstream: String) -> Arc<KubeRelayConfig> {
+    fn cfg_for(ca_pem: String, upstream: String) -> TestResult<Arc<KubeRelayConfig>> {
         let mut groups = BTreeMap::new();
         groups.insert("kube-dev".to_string(), vec!["developers".to_string()]);
-        Arc::new(KubeRelayConfig {
-            verifier: Arc::new(KubeCertVerifier::from_pem(&[ca_pem]).unwrap()),
+        Ok(Arc::new(KubeRelayConfig {
+            verifier: Arc::new(KubeCertVerifier::from_pem(&[ca_pem])?),
             checker: Arc::new(RoleChecker::new(vec![kube_role()])),
             cluster: KubeCluster {
                 name: "test".into(),
@@ -209,80 +228,98 @@ mod tests {
             role_kube_groups: groups,
             upstream_addr: upstream,
             audit: None,
-        })
+        }))
     }
 
     #[tokio::test]
-    async fn handler_verifies_header_and_forwards_with_impersonation() {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
-        let der = user_cert(&ca, vec!["kube-dev".into()]).await;
-        let ca_pem = ca.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        let upstream = header_echo_upstream().await;
-        let handler = KubeChannelHandler::new(cfg_for(ca_pem, upstream));
+    async fn handler_verifies_header_and_forwards_with_impersonation() -> TestResult {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+        let der = user_cert(&ca, vec!["kube-dev".into()]).await?;
+        let ca_pem = required(
+            ca.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "kube relay CA certificate",
+        )?;
+        let upstream = header_echo_upstream().await?;
+        let handler = KubeChannelHandler::new(cfg_for(ca_pem, upstream)?);
 
         let (mut client, server) = tokio::io::duplex(8192);
         let h = tokio::spawn(async move { handler.handle(Box::new(server)).await });
 
         // The proxy writes [u32 len][cert DER] then bridges the user's kube stream.
-        client.write_all(&(der.len() as u32).to_be_bytes()).await.unwrap();
-        client.write_all(&der).await.unwrap();
+        client.write_all(&(der.len() as u32).to_be_bytes()).await?;
+        client.write_all(&der).await?;
         client
             .write_all(b"GET /api HTTP/1.1\r\nHost: k\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
+            .await?;
 
         // Read the response until the echoed head reveals the injected headers.
         let mut buf = Vec::new();
         let mut tmp = [0u8; 512];
         loop {
-            let n = client.read(&mut tmp).await.unwrap();
+            let n = client.read(&mut tmp).await?;
             if n == 0 {
                 break;
             }
             buf.extend_from_slice(&tmp[..n]);
             let text = String::from_utf8_lossy(&buf).to_lowercase();
-            if text.contains("impersonate-user: alice") && text.contains("impersonate-group: developers")
+            if text.contains("impersonate-user: alice")
+                && text.contains("impersonate-group: developers")
             {
                 break;
             }
         }
         let text = String::from_utf8_lossy(&buf).to_lowercase();
-        assert!(text.contains("impersonate-user: alice"), "user injected: {text}");
-        assert!(text.contains("impersonate-group: developers"), "group injected: {text}");
+        assert!(
+            text.contains("impersonate-user: alice"),
+            "user injected: {text}"
+        );
+        assert!(
+            text.contains("impersonate-group: developers"),
+            "group injected: {text}"
+        );
         drop(client);
-        let _ = h.await;
+        h.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn handler_rejects_cert_from_other_ca() {
+    async fn handler_rejects_cert_from_other_ca() -> TestResult {
         // A user cert signed by a different CA fails verification — the handler errors and nothing is
         // forwarded (the API server address is unroutable so a leak would also fail loudly).
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
-        let der = user_cert(&ca, vec!["kube-dev".into()]).await;
-        let other = CertAuthority::new("other", Encryptor::from_master(b"x").unwrap()).unwrap();
-        let other_ca_pem = other.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        let handler = KubeChannelHandler::new(cfg_for(other_ca_pem, "127.0.0.1:1".into()));
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+        let der = user_cert(&ca, vec!["kube-dev".into()]).await?;
+        let other = CertAuthority::new("other", Encryptor::from_master(b"x")?)?;
+        let other_ca_pem = required(
+            other.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "other kube relay CA certificate",
+        )?;
+        let handler = KubeChannelHandler::new(cfg_for(other_ca_pem, "127.0.0.1:1".into())?);
 
         let (mut client, server) = tokio::io::duplex(4096);
-        client.write_all(&(der.len() as u32).to_be_bytes()).await.unwrap();
-        client.write_all(&der).await.unwrap();
+        client.write_all(&(der.len() as u32).to_be_bytes()).await?;
+        client.write_all(&der).await?;
         assert!(handler.handle(Box::new(server)).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn handler_denies_cert_without_kube_role() {
+    async fn handler_denies_cert_without_kube_role() -> TestResult {
         // Deny-by-default: a valid cert lacking a kube-granting role is refused before any forward.
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
-        let der = user_cert(&ca, vec!["viewer".into()]).await;
-        let ca_pem = ca.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        let handler = KubeChannelHandler::new(cfg_for(ca_pem, "127.0.0.1:1".into()));
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+        let der = user_cert(&ca, vec!["viewer".into()]).await?;
+        let ca_pem = required(
+            ca.ca_certs(CaType::Tls).await?.into_iter().next(),
+            "kube relay CA certificate",
+        )?;
+        let handler = KubeChannelHandler::new(cfg_for(ca_pem, "127.0.0.1:1".into())?);
 
         let (mut client, server) = tokio::io::duplex(4096);
-        client.write_all(&(der.len() as u32).to_be_bytes()).await.unwrap();
-        client.write_all(&der).await.unwrap();
+        client.write_all(&(der.len() as u32).to_be_bytes()).await?;
+        client.write_all(&der).await?;
         assert!(matches!(
             handler.handle(Box::new(server)).await,
             Err(Error::AccessDenied(_))
         ));
+        Ok(())
     }
 }

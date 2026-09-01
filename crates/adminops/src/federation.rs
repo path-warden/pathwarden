@@ -37,9 +37,9 @@ pub async fn mint_token(
     fed_tokens
         .mint(&token, Some(SystemTime::now() + Duration::from_secs(ttl)))
         .await?;
-    let _ = audit
+    audit
         .emit(AuditEvent::new(events::FEDERATION_TOKEN_CREATED).with("actor", actor))
-        .await;
+        .await?;
     Ok(token)
 }
 
@@ -61,13 +61,13 @@ pub async fn delete_remote(
     name: &str,
 ) -> Result<()> {
     trust.delete_remote(name).await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new(events::FEDERATION_REMOTE_DELETED)
                 .with("leaf", name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }
 
@@ -79,12 +79,12 @@ pub async fn delete_trusted(
     name: &str,
 ) -> Result<()> {
     trust.delete_trusted(name).await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new(events::FEDERATION_TRUSTED_DELETED)
                 .with("root", name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }

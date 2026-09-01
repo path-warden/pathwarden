@@ -11,8 +11,10 @@
 use clap::{Parser, Subcommand};
 use pw_errs::{Error, Result};
 use pw_mock::{
-    bind_all, load_file_config, parse_target, run_initiate, serve_echo, serve_health, FileConfig,
-    InitiateConfig, Metrics, Target,
+    bind_all, bind_http_control, bind_http_responder, execute_http_initiator, load_file_config,
+    parse_target, run_initiate, serve_echo, serve_health, serve_http_responder,
+    serve_initiator_control, serve_responder_control, FileConfig, HttpInitiatorConfig,
+    InitiateConfig, InitiatorResultStore, Metrics, ObservationStore, Target,
 };
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,7 +22,10 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
-#[command(name = "pathward-mock", about = "pathwarden mock traffic service (responder / initiator)")]
+#[command(
+    name = "pathward-mock",
+    about = "pathwarden mock traffic service (responder / initiator)"
+)]
 struct Cli {
     #[command(subcommand)]
     role: Role,
@@ -39,6 +44,36 @@ enum Role {
         /// YAML config file (CLI flags override its values).
         #[arg(long)]
         config: Option<String>,
+    },
+    /// Relay side: accept one correlated HTTP request per correlation identifier.
+    HttpRespond {
+        /// Loopback address for tunneled target traffic.
+        #[arg(long, default_value = "127.0.0.1:9000")]
+        bind: String,
+        /// Loopback health and observation API address.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
+    },
+    /// Connector side: send exactly one correlated HTTP request.
+    HttpInitiate {
+        /// Connector loopback forward address.
+        #[arg(long, default_value = "127.0.0.1:9100")]
+        target: String,
+        /// Unique request and response correlation identifier.
+        #[arg(long)]
+        correlation: String,
+        /// Request body whose SHA-256 digest must be returned.
+        #[arg(long, default_value = "pathwarden-integration")]
+        body: String,
+        /// Maximum connector readiness wait.
+        #[arg(long, default_value_t = 60_000)]
+        connect_timeout_ms: u64,
+        /// Maximum wait for the response after writing once.
+        #[arg(long, default_value_t = 30_000)]
+        response_timeout_ms: u64,
+        /// Loopback health and terminal-result API address.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        control: String,
     },
     /// Connector side: open plain-TCP connections to targets and sustain echo round trips.
     Initiate {
@@ -69,12 +104,16 @@ const DEFAULT_PAYLOAD: &str = "pathwarden-mock-traffic";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let _ = tracing_subscriber::fmt()
+    if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .try_init();
+        .try_init()
+    {
+        eprintln!("pathward-mock logging initialization failed: {error}");
+        return ExitCode::FAILURE;
+    }
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -91,18 +130,82 @@ async fn run() -> Result<()> {
     let metrics = Arc::new(Metrics::default());
 
     match cli.role {
-        Role::Respond { binds, health, config } => {
+        Role::Respond {
+            binds,
+            health,
+            config,
+        } => {
             let file = load_optional(config.as_deref())?;
-            let binds = if binds.is_empty() { file.binds.clone() } else { binds };
+            let binds = if binds.is_empty() {
+                file.binds.clone()
+            } else {
+                binds
+            };
             let health = health.or(file.health_addr);
             maybe_health(health, "respond", &metrics, &shutdown);
             let listeners = bind_all(&binds).await?;
             for l in &listeners {
-                if let Ok(a) = l.local_addr() {
-                    tracing::info!(addr = %a, "responder echoing");
+                match l.local_addr() {
+                    Ok(addr) => tracing::info!(%addr, "responder echoing"),
+                    Err(error) => tracing::warn!("unable to inspect responder address: {error}"),
                 }
             }
             serve_echo(listeners, metrics.clone(), shutdown.clone()).await
+        }
+        Role::HttpRespond { bind, control } => {
+            let listener = bind_http_responder(&bind).await?;
+            let control_listener = bind_http_control(&control).await?;
+            let local_addr = listener
+                .local_addr()
+                .map_err(|error| Error::unavailable(format!("inspect HTTP responder: {error}")))?;
+            tracing::info!(%local_addr, %control, "correlated HTTP responder listening");
+            let observations = Arc::new(ObservationStore::default());
+            let control_observations = observations.clone();
+            let control_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                if let Err(error) =
+                    serve_responder_control(control_listener, control_observations, control_shutdown)
+                        .await
+                {
+                    tracing::error!("HTTP responder control endpoint failed: {error}");
+                }
+            });
+            serve_http_responder(listener, observations, shutdown.clone()).await
+        }
+        Role::HttpInitiate {
+            target,
+            correlation,
+            body,
+            connect_timeout_ms,
+            response_timeout_ms,
+            control,
+        } => {
+            let control_listener = bind_http_control(&control).await?;
+            let results = Arc::new(InitiatorResultStore::default());
+            let control_results = results.clone();
+            let control_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                if let Err(error) =
+                    serve_initiator_control(control_listener, control_results, control_shutdown)
+                        .await
+                {
+                    tracing::error!("HTTP initiator control endpoint failed: {error}");
+                }
+            });
+            let result = execute_http_initiator(&HttpInitiatorConfig {
+                target_addr: target,
+                correlation_id: correlation,
+                body: body.into_bytes(),
+                connect_timeout: Duration::from_millis(connect_timeout_ms),
+                response_timeout: Duration::from_millis(response_timeout_ms),
+            })
+            .await?;
+            let encoded = serde_json::to_string(&result)
+                .map_err(|error| Error::unavailable(format!("encode HTTP result: {error}")))?;
+            tracing::info!(result = %encoded, "HTTP initiator reached terminal state");
+            results.set_terminal(result).await?;
+            shutdown.cancelled().await;
+            Ok(())
         }
         Role::Initiate {
             targets,
@@ -118,16 +221,25 @@ async fn run() -> Result<()> {
                 .or(file.payload)
                 .unwrap_or_else(|| DEFAULT_PAYLOAD.to_string());
             let interval = Duration::from_millis(
-                interval_ms.or(file.interval_ms).unwrap_or(DEFAULT_INTERVAL_MS),
+                interval_ms
+                    .or(file.interval_ms)
+                    .unwrap_or(DEFAULT_INTERVAL_MS),
             );
             let read_timeout = Duration::from_millis(
-                read_timeout_ms.or(file.read_timeout_ms).unwrap_or(DEFAULT_READ_TIMEOUT_MS),
+                read_timeout_ms
+                    .or(file.read_timeout_ms)
+                    .unwrap_or(DEFAULT_READ_TIMEOUT_MS),
             );
             let health = health.or(file.health_addr);
             maybe_health(health, "initiate", &metrics, &shutdown);
             tracing::info!(targets = targets.len(), "initiator starting");
             run_initiate(
-                InitiateConfig { targets, payload: payload.into_bytes(), interval, read_timeout },
+                InitiateConfig {
+                    targets,
+                    payload: payload.into_bytes(),
+                    interval,
+                    read_timeout,
+                },
                 metrics.clone(),
                 shutdown.clone(),
             )
@@ -157,12 +269,20 @@ fn resolve_targets(cli_targets: Vec<String>, file: &FileConfig) -> Result<Vec<Ta
     Ok(file
         .targets
         .iter()
-        .map(|t| Target { name: t.name.clone(), addr: t.addr.clone() })
+        .map(|t| Target {
+            name: t.name.clone(),
+            addr: t.addr.clone(),
+        })
         .collect())
 }
 
 /// Spawn the health endpoint when an address is configured.
-fn maybe_health(addr: Option<String>, role: &str, metrics: &Arc<Metrics>, shutdown: &CancellationToken) {
+fn maybe_health(
+    addr: Option<String>,
+    role: &str,
+    metrics: &Arc<Metrics>,
+    shutdown: &CancellationToken,
+) {
     if let Some(addr) = addr {
         let (role, metrics, shutdown) = (role.to_string(), metrics.clone(), shutdown.clone());
         tokio::spawn(async move {
@@ -175,9 +295,7 @@ fn maybe_health(addr: Option<String>, role: &str, metrics: &Arc<Metrics>, shutdo
 
 fn spawn_signal_handler(shutdown: CancellationToken) {
     tokio::spawn(async move {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
+        let ctrl_c = tokio::signal::ctrl_c();
         // Kubernetes terminates pods with SIGTERM; handle it so the mock drains cleanly on shutdown.
         #[cfg(unix)]
         {
@@ -186,19 +304,27 @@ fn spawn_signal_handler(shutdown: CancellationToken) {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::error!("failed to install SIGTERM handler: {e}");
-                        ctrl_c.await;
+                        if let Err(error) = ctrl_c.await {
+                            tracing::error!("failed to monitor Ctrl-C signal: {error}");
+                        }
                         shutdown.cancel();
                         return;
                     }
                 };
             tokio::select! {
-                _ = ctrl_c => {}
+                result = ctrl_c => {
+                    if let Err(error) = result {
+                        tracing::error!("failed to monitor Ctrl-C signal: {error}");
+                    }
+                }
                 _ = term.recv() => {}
             }
         }
         #[cfg(not(unix))]
         {
-            ctrl_c.await;
+            if let Err(error) = ctrl_c.await {
+                tracing::error!("failed to monitor Ctrl-C signal: {error}");
+            }
         }
         tracing::info!("shutdown signal received");
         shutdown.cancel();

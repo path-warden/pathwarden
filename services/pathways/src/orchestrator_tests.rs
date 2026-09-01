@@ -20,7 +20,9 @@ use pw_pathways::{
     BackendRegistry, ComputeStatus, EgressPolicy, ImageSource, MockBackend, MockControls,
     NetworkMode, PathwaySpec,
 };
-use pw_rbac::{Action, BackendRoleStore, LabelSelector, ResourceKind, Role, RoleChecker, RoleStore, Rule};
+use pw_rbac::{
+    Action, BackendRoleStore, LabelSelector, ResourceKind, Role, RoleChecker, RoleStore, Rule,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -38,7 +40,10 @@ fn owner(name: &str, roles: &[&str]) -> CertIdentity {
         bot_name: None,
         pinned_ip: None,
         route_to_app: None,
-        route_to_cluster: None, bot_instance: None, generation: None,
+        route_to_database: None,
+        route_to_cluster: None,
+        bot_instance: None,
+        generation: None,
         not_after: SystemTime::now() + Duration::from_secs(3600),
     }
 }
@@ -57,8 +62,8 @@ fn pathway_user_role() -> Role {
             }),
         }],
         deny: Vec::new(),
-    session_ttl: None,
-    require_mfa: false,
+        session_ttl: None,
+        require_mfa: false,
     }
 }
 
@@ -131,7 +136,10 @@ fn build_with_config(cfg: Arc<pw_config::ConfigHandle>) -> Harness {
     let locks = Arc::new(BackendLockStore::new(backend.clone()));
     let audit = Arc::new(BufferLog::new(256));
     let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(MockBackend::with_controls("mock", MockControls::default())));
+    registry.register(Arc::new(MockBackend::with_controls(
+        "mock",
+        MockControls::default(),
+    )));
 
     let deps = OrchestratorDeps {
         backends: registry,
@@ -190,7 +198,10 @@ async fn create_reaches_ready_then_get_list_delete() {
     assert_eq!(pw.status, ComputeStatus::Ready);
     assert_eq!(pw.owner, "alice");
     assert!(pw.handle.is_some());
-    assert_eq!(pw.connect.as_ref().unwrap().tunnel_key, format!("pathway/{}", pw.id));
+    assert_eq!(
+        pw.connect.as_ref().unwrap().tunnel_key,
+        format!("pathway/{}", pw.id)
+    );
 
     // get + list are owner-scoped.
     assert_eq!(h.orch.get(&alice, &pw.id).await.unwrap().id, pw.id);
@@ -310,9 +321,14 @@ async fn build_with_store() -> (Harness, std::sync::Arc<BackendRoleStore>) {
     let ca = Arc::new(CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap());
     let locks = Arc::new(BackendLockStore::new(backend.clone()));
     let audit = Arc::new(BufferLog::new(256));
-    let store = BackendRoleStore::new(backend.clone(), vec![]).await.unwrap();
+    let store = BackendRoleStore::new(backend.clone(), vec![])
+        .await
+        .unwrap();
     let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(MockBackend::with_controls("mock", MockControls::default())));
+    registry.register(Arc::new(MockBackend::with_controls(
+        "mock",
+        MockControls::default(),
+    )));
 
     let mut role_limits = BTreeMap::new();
     role_limits.insert(
@@ -374,8 +390,8 @@ fn editor_role() -> Role {
             }),
         }],
         deny: Vec::new(),
-    session_ttl: None,
-    require_mfa: false,
+        session_ttl: None,
+        require_mfa: false,
     }
 }
 
@@ -596,5 +612,8 @@ async fn reconcile_tears_down_orphaned_runtime() {
     store.put(&rec).await.unwrap();
 
     h.orch.reconcile_once().await.unwrap();
-    assert!(store.get(&pw.id).await.is_err(), "orphan should be reclaimed");
+    assert!(
+        store.get(&pw.id).await.is_err(),
+        "orphan should be reclaimed"
+    );
 }

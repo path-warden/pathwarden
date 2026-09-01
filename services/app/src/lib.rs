@@ -31,7 +31,11 @@ pub struct TcpPort {
 
 impl TcpPort {
     fn contains(&self, port: u16) -> bool {
-        let end = if self.end_port == 0 { self.port } else { self.end_port };
+        let end = if self.end_port == 0 {
+            self.port
+        } else {
+            self.end_port
+        };
         port >= self.port && port <= end
     }
 }
@@ -145,9 +149,9 @@ impl ConnLimiter {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn single(uri: &str) -> AppSpec {
         AppSpec {
@@ -157,26 +161,30 @@ mod tests {
     }
 
     #[test]
-    fn single_port_zero_target_uses_uri() {
+    fn single_port_zero_target_uses_uri() -> TestResult {
         let app = single("tcp://db.internal:5432");
-        assert_eq!(pick_dial_target(&app, 0).unwrap(), "tcp://db.internal:5432");
+        assert_eq!(pick_dial_target(&app, 0)?, "tcp://db.internal:5432");
+        Ok(())
     }
 
     #[test]
-    fn single_port_matching_target_ok() {
+    fn single_port_matching_target_ok() -> TestResult {
         let app = single("tcp://db.internal:5432");
-        assert_eq!(pick_dial_target(&app, 5432).unwrap(), "tcp://db.internal:5432");
+        assert_eq!(pick_dial_target(&app, 5432)?, "tcp://db.internal:5432");
+        Ok(())
     }
 
     #[test]
     fn single_port_mismatched_target_is_bad_parameter() {
         let app = single("tcp://db.internal:5432");
-        let err = pick_dial_target(&app, 9999).unwrap_err();
-        assert!(matches!(err, Error::BadParameter(_)));
+        assert!(matches!(
+            pick_dial_target(&app, 9999),
+            Err(Error::BadParameter(_))
+        ));
     }
 
     #[test]
-    fn multi_port_target_in_range_rewrites_port() {
+    fn multi_port_target_in_range_rewrites_port() -> TestResult {
         let app = AppSpec {
             uri: "tcp://db.internal".to_string(),
             tcp_ports: vec![TcpPort {
@@ -184,10 +192,11 @@ mod tests {
                 end_port: 5439,
             }],
         };
-        assert_eq!(pick_dial_target(&app, 5435).unwrap(), "tcp://db.internal:5435");
+        assert_eq!(pick_dial_target(&app, 5435)?, "tcp://db.internal:5435");
         // Boundaries are inclusive.
-        assert_eq!(pick_dial_target(&app, 5432).unwrap(), "tcp://db.internal:5432");
-        assert_eq!(pick_dial_target(&app, 5439).unwrap(), "tcp://db.internal:5439");
+        assert_eq!(pick_dial_target(&app, 5432)?, "tcp://db.internal:5432");
+        assert_eq!(pick_dial_target(&app, 5439)?, "tcp://db.internal:5439");
+        Ok(())
     }
 
     #[test]
@@ -206,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_port_single_entry_range() {
+    fn multi_port_single_entry_range() -> TestResult {
         let app = AppSpec {
             uri: "tcp://svc".to_string(),
             tcp_ports: vec![TcpPort {
@@ -214,14 +223,16 @@ mod tests {
                 end_port: 0,
             }],
         };
-        assert_eq!(pick_dial_target(&app, 8080).unwrap(), "tcp://svc:8080");
+        assert_eq!(pick_dial_target(&app, 8080)?, "tcp://svc:8080");
         assert!(pick_dial_target(&app, 8081).is_err());
+        Ok(())
     }
 
     #[test]
-    fn http_uri_parses() {
+    fn http_uri_parses() -> TestResult {
         let app = single("http://localhost:8080");
-        assert_eq!(pick_dial_target(&app, 0).unwrap(), "http://localhost:8080");
+        assert_eq!(pick_dial_target(&app, 0)?, "http://localhost:8080");
+        Ok(())
     }
 
     #[test]

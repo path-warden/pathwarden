@@ -98,15 +98,8 @@ impl VmBackend for KataBackend {
         let id = format!("kata-{n}");
         // Pull the image, then create (but do not start) the container with the Kata runtime.
         let _ = self.ctr(&["images", "pull", &image]).await?;
-        self.ctr(&[
-            "run",
-            "--runtime",
-            &self.config.runtime,
-            "-d",
-            &image,
-            &id,
-        ])
-        .await?;
+        self.ctr(&["run", "--runtime", &self.config.runtime, "-d", &image, &id])
+            .await?;
         Ok(VmHandle::new(id))
     }
 
@@ -160,9 +153,9 @@ impl VmBackend for KataBackend {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[test]
     fn declares_oci_image_kind() {
@@ -174,12 +167,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kata_conformance_gated() {
-        if std::env::var("PATHWAYS_KATA_TEST").is_err() {
-            eprintln!("skipping kata conformance (set PATHWAYS_KATA_TEST=1)");
-            return;
-        }
+    #[ignore = "requires containerd and Kata; owned by the Task 16 runtime runner"]
+    async fn kata_conformance_gated() -> TestResult {
         let be = KataBackend::new(KataConfig::default());
-        pw_pathways::run_conformance(&be).await.unwrap();
+        pw_pathways::run_conformance(&be).await?;
+        Ok(())
     }
 }

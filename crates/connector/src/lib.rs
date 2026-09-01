@@ -80,7 +80,17 @@ impl CredentialStore {
         let cert_pem = read(&cert_path)?;
         let key_pem = read(&self.dir.join(KEY_FILE))?;
         let ca_cert_pem = read(&self.dir.join(CA_FILE))?;
-        let token_hash = read(&self.dir.join(HASH_FILE)).unwrap_or_default();
+        let hash_path = self.dir.join(HASH_FILE);
+        let token_hash = match std::fs::read_to_string(&hash_path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(Error::not_found(format!(
+                    "read {}: {error}",
+                    hash_path.display()
+                )))
+            }
+        };
         Ok(Some(Credentials {
             cert_pem,
             key_pem,
@@ -151,27 +161,35 @@ fn set_mode_0600(_path: &Path) -> Result<()> {
 }
 
 fn read(path: &Path) -> Result<String> {
-    std::fs::read_to_string(path).map_err(|e| Error::not_found(format!("read {}: {e}", path.display())))
+    std::fs::read_to_string(path)
+        .map_err(|e| Error::not_found(format!("read {}: {e}", path.display())))
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_ca::{CertAuthority, Encryptor, Issuer, TlsCertReq};
+    use pw_test_support::{required, TestResult};
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> TestResult<PathBuf> {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .map(|d| d.as_nanos())?;
         let dir = std::env::temp_dir().join(format!("pw-conn-{tag}-{nanos}"));
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    async fn issue_cert(ttl: Duration) -> (String, String) {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
+    fn cleanup(dir: &Path) -> TestResult {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn issue_cert(ttl: Duration) -> TestResult<(String, String)> {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
         let pair = ca
             .issue_tls(TlsCertReq {
                 username: "bot".into(),
@@ -183,18 +201,20 @@ mod tests {
                 bot_name: Some("bot".into()),
                 pinned_ip: None,
                 route_to_app: None,
-                route_to_cluster: None, bot_instance: None, generation: None,
-            mfa_verified: false,
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
+                mfa_verified: false,
+                route_to_database: None,
             })
-            .await
-            .unwrap();
-        (pair.cert_pem, pair.key_pem)
+            .await?;
+        Ok((pair.cert_pem, pair.key_pem))
     }
 
     #[tokio::test]
-    async fn save_and_load_roundtrip() {
-        let dir = temp_dir("roundtrip");
-        let (cert, key) = issue_cert(Duration::from_secs(3600)).await;
+    async fn save_and_load_roundtrip() -> TestResult {
+        let dir = temp_dir("roundtrip")?;
+        let (cert, key) = issue_cert(Duration::from_secs(3600)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
@@ -202,44 +222,46 @@ mod tests {
             token_hash: "abc123".into(),
         };
         let store = CredentialStore::new(&dir);
-        store.save(&creds).unwrap();
-        let loaded = store.load().unwrap().unwrap();
+        store.save(&creds)?;
+        let loaded = required(store.load()?, "saved connector credentials")?;
         assert_eq!(loaded, creds);
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn saved_files_are_mode_0600() {
+    async fn saved_files_are_mode_0600() -> TestResult {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("perms");
-        let (cert, key) = issue_cert(Duration::from_secs(3600)).await;
+        let dir = temp_dir("perms")?;
+        let (cert, key) = issue_cert(Duration::from_secs(3600)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
             ca_cert_pem: "ca".into(),
             token_hash: "h".into(),
         };
-        CredentialStore::new(&dir).save(&creds).unwrap();
-        let mode = std::fs::metadata(dir.join("tls-key.pem"))
-            .unwrap()
+        CredentialStore::new(&dir).save(&creds)?;
+        let mode = std::fs::metadata(dir.join("tls-key.pem"))?
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn load_missing_returns_none() {
-        let dir = temp_dir("missing");
-        assert!(CredentialStore::new(&dir).load().unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn load_missing_returns_none() -> TestResult {
+        let dir = temp_dir("missing")?;
+        assert!(CredentialStore::new(&dir).load()?.is_none());
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn needs_renewal_within_interval() {
-        let (cert, key) = issue_cert(Duration::from_secs(600)).await; // 10 min
+    async fn needs_renewal_within_interval() -> TestResult {
+        let (cert, key) = issue_cert(Duration::from_secs(600)).await?; // 10 min
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
@@ -248,16 +270,17 @@ mod tests {
         };
         let now = SystemTime::now();
         // 30-min interval > 10-min remaining -> needs renewal.
-        assert!(creds.needs_renewal(now, Duration::from_secs(1800)).unwrap());
+        assert!(creds.needs_renewal(now, Duration::from_secs(1800))?);
         // 1-min interval < 10-min remaining -> not yet.
-        assert!(!creds.needs_renewal(now, Duration::from_secs(60)).unwrap());
-        assert!(!creds.is_expired(now).unwrap());
+        assert!(!creds.needs_renewal(now, Duration::from_secs(60))?);
+        assert!(!creds.is_expired(now)?);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn startup_action_rejoin_on_token_change() {
-        let dir = temp_dir("rejoin");
-        let (cert, key) = issue_cert(Duration::from_secs(3600)).await;
+    async fn startup_action_rejoin_on_token_change() -> TestResult {
+        let dir = temp_dir("rejoin")?;
+        let (cert, key) = issue_cert(Duration::from_secs(3600)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
@@ -265,26 +288,24 @@ mod tests {
             token_hash: "old-hash".into(),
         };
         let store = CredentialStore::new(&dir);
-        store.save(&creds).unwrap();
+        store.save(&creds)?;
         let now = SystemTime::now();
         // Same token hash -> renew with the existing creds.
         assert!(matches!(
-            store.startup_action("old-hash", now).unwrap(),
+            store.startup_action("old-hash", now)?,
             StartupAction::Renew(_)
         ));
         // Changed token hash -> re-join.
-        assert_eq!(
-            store.startup_action("new-hash", now).unwrap(),
-            StartupAction::Join
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(store.startup_action("new-hash", now)?, StartupAction::Join);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn startup_action_rejoin_on_expired_cert() {
-        let dir = temp_dir("expired");
+    async fn startup_action_rejoin_on_expired_cert() -> TestResult {
+        let dir = temp_dir("expired")?;
         // 1-second cert; wait until it's expired.
-        let (cert, key) = issue_cert(Duration::from_secs(1)).await;
+        let (cert, key) = issue_cert(Duration::from_secs(1)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
@@ -292,13 +313,11 @@ mod tests {
             token_hash: "h".into(),
         };
         let store = CredentialStore::new(&dir);
-        store.save(&creds).unwrap();
+        store.save(&creds)?;
         // Evaluate at a time well past expiry.
         let future = SystemTime::now() + Duration::from_secs(120);
-        assert_eq!(
-            store.startup_action("h", future).unwrap(),
-            StartupAction::Join
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(store.startup_action("h", future)?, StartupAction::Join);
+        cleanup(&dir)?;
+        Ok(())
     }
 }

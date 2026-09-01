@@ -15,9 +15,9 @@ mod handlers;
 mod health;
 mod sso;
 mod state;
-mod web;
 #[cfg(test)]
 mod tests;
+mod web;
 
 pub use assets::{console_router, CONSOLE_PREFIX};
 // `console_app` is defined below and re-exported implicitly as a crate item.
@@ -45,20 +45,29 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/session", get(handlers::session))
         .route("/admin/v1/logout", post(handlers::logout))
         .route("/admin/v1/overview", get(handlers::overview))
-        .route("/admin/v1/resources/summary", get(handlers::resources_summary))
+        .route(
+            "/admin/v1/resources/summary",
+            get(handlers::resources_summary),
+        )
         .route(
             "/admin/v1/relays",
             get(handlers::relays).post(handlers::create_relay),
         )
         .route("/admin/v1/relays/defs", get(handlers::list_relay_defs))
-        .route("/admin/v1/connector_agents", get(handlers::connector_agents))
+        .route(
+            "/admin/v1/connector_agents",
+            get(handlers::connector_agents),
+        )
         .route("/admin/v1/hosts", get(handlers::hosts))
         .route(
             "/admin/v1/pathways",
             get(handlers::list_pathways).post(handlers::create_pathway),
         )
         .route("/admin/v1/pathways/:id", get(handlers::get_pathway))
-        .route("/admin/v1/pathways/:id", delete(handlers::terminate_pathway))
+        .route(
+            "/admin/v1/pathways/:id",
+            delete(handlers::terminate_pathway),
+        )
         .route("/admin/v1/connectors", get(handlers::connectors))
         .route("/admin/v1/roles", get(handlers::list_roles))
         .route("/admin/v1/roles", post(handlers::create_role))
@@ -71,7 +80,10 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/groups", get(handlers::list_groups))
         .route("/admin/v1/groups", post(handlers::create_group))
         .route("/admin/v1/groups/:name", delete(handlers::delete_group))
-        .route("/admin/v1/groups/:name/binding", put(handlers::put_group_binding))
+        .route(
+            "/admin/v1/groups/:name/binding",
+            put(handlers::put_group_binding),
+        )
         .route("/admin/v1/webusers", get(handlers::list_webusers))
         .route("/admin/v1/webusers", post(handlers::create_webuser))
         .route("/admin/v1/webusers/:name", put(handlers::update_webuser))
@@ -147,7 +159,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
             HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
         );
     }
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     resp
@@ -155,5 +170,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
 
 /// Emit an audit event tagged with the acting admin (best-effort; never fails the request).
 pub(crate) async fn audit(state: &AdminState, event: AuditEvent, actor: &str) {
-    let _ = state.audit.emit(event.with("actor", actor)).await;
+    if let Err(error) = state.audit.emit(event.with("actor", actor)).await {
+        tracing::warn!(%error, actor, "web-admin audit event emission failed");
+    }
 }

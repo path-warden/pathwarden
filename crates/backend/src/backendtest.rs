@@ -26,7 +26,10 @@ pub async fn run_conformance(b: &dyn Backend) -> Result<()> {
 async fn crud_roundtrip(b: &dyn Backend) -> Result<()> {
     let key = format!("{P}crud/a");
     let created = b.create(Item::new(&key, b"v1".to_vec())).await?;
-    assert!(!created.revision.is_empty(), "create must assign a revision");
+    assert!(
+        !created.revision.is_empty(),
+        "create must assign a revision"
+    );
 
     let fetched = b.get(&key).await?;
     assert_eq!(fetched.value, b"v1");
@@ -52,7 +55,11 @@ async fn create_is_atomic(b: &dyn Backend) -> Result<()> {
         matches!(second, Err(Error::AlreadyExists(_))),
         "second create on an existing key must conflict"
     );
-    assert_eq!(b.get(&key).await?.value, b"first", "value must be unchanged");
+    assert_eq!(
+        b.get(&key).await?.value,
+        b"first",
+        "value must be unchanged"
+    );
     Ok(())
 }
 
@@ -128,8 +135,10 @@ async fn watch_delivers_ordered_events(b: &dyn Backend) -> Result<()> {
     let prefix = format!("{P}watch/");
     let mut w = b.watch(&prefix).await?;
 
-    b.put(Item::new(format!("{prefix}a"), b"1".to_vec())).await?;
-    b.put(Item::new(format!("{prefix}b"), b"2".to_vec())).await?;
+    b.put(Item::new(format!("{prefix}a"), b"1".to_vec()))
+        .await?;
+    b.put(Item::new(format!("{prefix}b"), b"2".to_vec()))
+        .await?;
     b.delete(&format!("{prefix}a")).await?;
 
     match next_event(&mut *w).await? {
@@ -142,7 +151,11 @@ async fn watch_delivers_ordered_events(b: &dyn Backend) -> Result<()> {
     }
     match next_event(&mut *w).await? {
         Event::Delete { key } => assert_eq!(key, format!("{prefix}a")),
-        other => return Err(Error::internal(format!("expected Delete(a), got {other:?}"))),
+        other => {
+            return Err(Error::internal(format!(
+                "expected Delete(a), got {other:?}"
+            )))
+        }
     }
     Ok(())
 }
@@ -158,7 +171,8 @@ async fn ttl_expiry(b: &dyn Backend) -> Result<()> {
     // A near-future expiry disappears after the sweep interval elapses.
     let soon = format!("{P}ttl/soon");
     let at = SystemTime::now() + Duration::from_millis(50);
-    b.put(Item::new(&soon, b"v".to_vec()).with_expiry(at)).await?;
+    b.put(Item::new(&soon, b"v".to_vec()).with_expiry(at))
+        .await?;
     assert!(b.get(&soon).await.is_ok(), "not yet expired");
     tokio::time::sleep(Duration::from_millis(450)).await;
     assert!(matches!(b.get(&soon).await, Err(Error::NotFound(_))));
@@ -174,14 +188,26 @@ async fn next_event(w: &mut dyn crate::Watcher) -> Result<Event> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::MemoryBackend;
 
     #[tokio::test]
-    async fn memory_backend_passes_conformance() {
+    async fn memory_backend_passes_conformance() -> Result<()> {
         let b = MemoryBackend::new();
-        run_conformance(b.as_ref()).await.unwrap();
+        run_conformance(b.as_ref()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_watcher_delivers_ordered_events() -> Result<()> {
+        let b = MemoryBackend::new();
+        watch_delivers_ordered_events(b.as_ref()).await
+    }
+
+    #[tokio::test]
+    async fn memory_atomic_create_rejects_duplicate() -> Result<()> {
+        let b = MemoryBackend::new();
+        create_is_atomic(b.as_ref()).await
     }
 }

@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use pw_backend::{Backend, Event, Item, Watcher};
 use pw_errs::{Error, Result};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -94,33 +94,57 @@ impl SqliteBackend {
     }
 
     fn emit(&self, event: Event) {
-        let _ = self.tx.send(event);
+        broadcast(&self.tx, event);
+    }
+}
+
+fn broadcast(tx: &broadcast::Sender<Event>, event: Event) {
+    // A mutation may legitimately have no active watchers.
+    match tx.send(event) {
+        Ok(_) | Err(broadcast::error::SendError(_)) => {}
     }
 }
 
 async fn sweep_loop(pool: SqlitePool, tx: broadcast::Sender<Event>) {
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
-    loop {
+    'ticks: loop {
         ticker.tick().await;
         let now = now_unix();
-        let rows = sqlx::query("SELECT key FROM kv WHERE expires IS NOT NULL AND expires <= ?")
-            .bind(now)
-            .fetch_all(&pool)
-            .await;
-        let Ok(rows) = rows else { continue };
-        let keys: Vec<String> = rows
-            .iter()
-            .filter_map(|r| r.try_get::<String, _>("key").ok())
-            .collect();
+        let rows =
+            match sqlx::query("SELECT key FROM kv WHERE expires IS NOT NULL AND expires <= ?")
+                .bind(now)
+                .fetch_all(&pool)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::error!(%error, "sqlite TTL sweep query failed");
+                    continue;
+                }
+            };
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row.try_get::<String, _>("key") {
+                Ok(key) => keys.push(key),
+                Err(error) => {
+                    tracing::error!(%error, "sqlite TTL sweep row decode failed");
+                    continue 'ticks;
+                }
+            }
+        }
         if keys.is_empty() {
             continue;
         }
-        let _ = sqlx::query("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?")
+        if let Err(error) = sqlx::query("DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?")
             .bind(now)
             .execute(&pool)
-            .await;
+            .await
+        {
+            tracing::error!(%error, "sqlite TTL sweep delete failed");
+            continue;
+        }
         for key in keys {
-            let _ = tx.send(Event::Delete { key });
+            broadcast(&tx, Event::Delete { key });
         }
     }
 }
@@ -158,7 +182,11 @@ impl Backend for SqliteBackend {
                 self.emit(Event::Put(item.clone()));
                 Ok(item)
             }
-            Err(e) if e.as_database_error().map(|d| d.is_unique_violation()).unwrap_or(false) => {
+            Err(e)
+                if e.as_database_error()
+                    .map(|d| d.is_unique_violation())
+                    .unwrap_or(false) =>
+            {
                 Err(Error::already_exists(format!("key exists: {}", item.key)))
             }
             Err(e) => Err(map_db(e)),
@@ -233,10 +261,10 @@ impl Backend for SqliteBackend {
             .fetch_all(&self.pool)
             .await
             .map_err(map_db)?;
-        let keys: Vec<String> = rows
-            .iter()
-            .filter_map(|r| r.try_get::<String, _>("key").ok())
-            .collect();
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            keys.push(row.try_get::<String, _>("key").map_err(map_db)?);
+        }
         sqlx::query("DELETE FROM kv WHERE key >= ? AND key < ?")
             .bind(start)
             .bind(end)
@@ -348,15 +376,13 @@ impl Watcher for SqliteWatcher {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn sqlite_backend_passes_conformance() {
-        let backend = SqliteBackend::memory().await.unwrap();
-        pw_backend::backendtest::run_conformance(backend.as_ref())
-            .await
-            .unwrap();
+    async fn sqlite_backend_passes_conformance() -> Result<()> {
+        let backend = SqliteBackend::memory().await?;
+        pw_backend::backendtest::run_conformance(backend.as_ref()).await?;
+        Ok(())
     }
 }

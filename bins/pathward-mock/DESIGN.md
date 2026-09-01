@@ -2,23 +2,22 @@
 
 ## Purpose
 `pathward-mock` (crate `pw-mock-bin`, library `pw_mock`, binary `pathward-mock`) is a
-transport-agnostic mock service used to integration-test the **full pathwarden traffic path** end to
-end: a service in front of a connector → the connector's local forward → the cluster (proxy) → a
-relay → a service behind the relay. It speaks **plain TCP in both roles** and knows nothing about
-TLS, certificates, or the proxy — all cluster tunnelling and identity are the connector's and relay's
-job. The binary runs in one of two roles:
+transport-agnostic traffic service used to test the full pathwarden path end to end: a service in
+front of a connector → connector local forward → proxy → relay → upstream service. It never handles
+cluster TLS, credentials, or tunnelling; those remain the connector's and relay's responsibility.
 
-- **responder** (relay side) — binds the host:ports the relay forwards to and echoes every received
-  byte. It stands in for the real upstream service behind a relay.
-- **initiator** (connector side) — opens plain-TCP connections to the local host:ports the connector
-  listens on, sends a payload, verifies the echoed reply, and sustains that traffic until shutdown.
-  It stands in for the service in front of a connector.
+The binary supports two traffic contracts:
 
-Both roles maintain atomic traffic counters and can expose them over a tiny HTTP health endpoint so
-an integration harness can assert that traffic actually flowed.
+- `respond` / `initiate`: sustained plain-TCP echo traffic and atomic counters for soak-style tests.
+- `http-respond` / `http-initiate`: one correlated HTTP request, a SHA-256 body digest, exact response
+  validation, and stable observation/result APIs for deterministic integration tests.
+
+The Kubernetes baseline colocates `http-respond` with the relay and `http-initiate` with the
+connector. Target and forward traffic bind Pod loopback. Kubernetes probes and harness port-forwards
+reach separate control listeners.
 
 ## CLI / Configuration
-Built with `clap` (derive). The top-level `Cli` has one of two subcommands (`Role`):
+Built with `clap` derive. The top-level `Cli` exposes four subcommands.
 
 `respond` (relay side):
 
@@ -39,6 +38,32 @@ Built with `clap` (derive). The top-level `Cli` has one of two subcommands (`Rol
 | `--health <addr>` | (none) | Optional HTTP health+metrics endpoint address |
 | `--config <path>` | (none) | YAML config file (CLI flags override its values) |
 
+`http-respond` (relay-side deterministic target):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--bind <addr>` | `127.0.0.1:9000` | Loopback target listener used by the relay |
+| `--control <addr>` | `127.0.0.1:8080` | `GET /healthz` and `GET /observations/<correlation>` |
+
+It accepts `POST /integration/<correlation>` only when the
+`x-pathwarden-correlation` header matches. The first observation returns `200` with
+`x-pathwarden-target: received`; a duplicate correlation increments `observationCount` and returns
+`409`.
+
+`http-initiate` (connector-side single attempt):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--target <addr>` | `127.0.0.1:9100` | Connector loopback forward |
+| `--correlation <id>` | required | Path/header correlation identifier |
+| `--body <text>` | `pathwarden-integration` | Request body |
+| `--connect-timeout-ms <n>` | `60000` | Bounded pre-write readiness window |
+| `--response-timeout-ms <n>` | `30000` | Bounded response window after the single write |
+| `--control <addr>` | `127.0.0.1:8080` | `GET /healthz` and `GET /result` |
+
+Readiness attempts may reconnect before any request bytes are written. After the request is written,
+the initiator never retries. `/result` returns `202` while pending and `200` with the terminal result.
+
 `RUST_LOG` controls the tracing filter (default `info`). CLI flags take precedence over config-file
 fields; a config file alone (no flags) is sufficient for either role.
 
@@ -51,6 +76,11 @@ A YAML file (parsed with `#[serde(deny_unknown_fields)]`) supplying either role'
 `main()` initializes tracing, builds a shared `CancellationToken`, installs the signal handler, and
 dispatches on the role. The library (`lib.rs`) holds the I/O logic; the binary (`main.rs`) is the
 CLI/wiring layer.
+
+The correlated HTTP implementation lives in `http.rs`. It uses bounded manual HTTP/1.1 parsing:
+16 KiB headers, 64 KiB body, 512-byte path, 128-byte correlation identifier, 16 headers, and 128
+stored observations. Only `content-type`, `x-pathwarden-correlation`, and
+`x-pathwarden-scenario` are retained; authorization and cookie values are never recorded.
 
 **Metrics.** `Metrics` is five `AtomicU64` counters shared (via `Arc`) across every connection task
 and the health endpoint: `conns_accepted`, `bytes_echoed` (responder), `round_trips_ok`,
@@ -97,6 +127,12 @@ shared token unwinds every accept loop, connection task, and the health endpoint
 - **Counters + health endpoint for assertions.** Atomic counters surfaced as JSON give the harness a
   black-box signal (e.g. responder `conns_accepted >= 1`, initiator `round_trips_ok >= N`) without
   scraping logs.
+- **Correlation is the exactly-once key.** The target rejects a duplicate with `409` and preserves an
+  incremented count, allowing the harness to distinguish delivery from accidental retries.
+- **Readiness is separate from delivery.** The initiator probes TCP availability without sending,
+  then opens a new connection for the single request. Response errors cannot trigger another write.
+- **Stable control APIs.** Health, pending/terminal result, and per-correlation observation endpoints
+  avoid log parsing for traffic assertions.
 - **`deny_unknown_fields` config.** A typo'd YAML key fails loudly rather than being silently ignored.
 - **SIGTERM handling.** Because the binary is deployed in k8s, it handles SIGTERM so pod
   termination/`helm upgrade` drains it cleanly (avoiding port-forward flakes in the e2e).
@@ -105,16 +141,12 @@ shared token unwinds every accept loop, connection task, and the health endpoint
 
 ## Dependencies
 Internal: `pw-errs` (`Error`/`Result`). External: `tokio` (TCP, timeouts, signals), `tokio-util`
-(`CancellationToken`), `serde`/`serde_json` (metrics snapshot), `serde_yaml` (config file), `clap`
-(derive + env), `tracing`, `tracing-subscriber`.
+(`CancellationToken`), `serde`/`serde_json`, `serde_yaml`, `sha2`, `clap`, `tracing`, and
+`tracing-subscriber`.
 
 ## Testing
-Unit/integration tests live in `lib.rs` under `#[cfg(test)]` (test mod `#[allow(clippy::unwrap_used)]`;
-helpers spawn `serve_echo`/`run_initiate` on tasks because they block on shutdown). Coverage:
-`parse_target` named/bare/whitespace and empty-part rejection; `bind_all` empty rejection; a
-responder round-trips a payload and counts the connection + bytes; an initiator drives sustained
-round trips against a live responder (`round_trips_ok >= 3`, no failures, bytes accounted); an
-initiator records `round_trips_failed` against a closed port; the health endpoint returns parseable
-JSON reflecting the counters (connect retried in a loop to avoid a fixed-sleep race); and the config
-file parses both roles' fields. The binary is also exercised live by `deploy/scripts/mock-e2e.sh`
-(both configuration workflows) — see `deploy/README.md`.
+Rust tests cover legacy TCP parsing/traffic/health plus the correlated HTTP contract: exactly one
+successful request, wrong status/header/digest without retry, pre-write connection failure,
+duplicate-correlation `409`, body/header bounds, secret-header exclusion, pending/terminal control
+documents, and bounded shutdown. The deployment harness tests the sidecar topology and exercises the
+HTTP modes through the real connector → proxy → relay path.

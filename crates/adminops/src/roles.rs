@@ -25,13 +25,13 @@ pub async fn create(
     }
     let name = role.name.clone();
     roles.put(role).await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new("role.created")
                 .with("role", &name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }
 
@@ -47,13 +47,13 @@ pub async fn put(
 ) -> Result<()> {
     let name = role.name.clone();
     roles.put(role).await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new("role.upserted")
                 .with("role", &name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }
 
@@ -70,12 +70,12 @@ pub async fn delete(
     name: &str,
 ) -> Result<()> {
     roles.delete(name).await?;
-    let _ = audit
+    audit
         .emit(
             AuditEvent::new("role.deleted")
                 .with("role", name)
                 .with("actor", actor),
         )
-        .await;
+        .await?;
     Ok(())
 }

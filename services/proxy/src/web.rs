@@ -41,17 +41,33 @@ where
     let path = request_parts.next().unwrap_or("/").to_string();
 
     let Some(router) = web else {
-        return write_simple(&mut stream, 503, "Service Unavailable", "web app not configured").await;
+        return write_simple(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "web app not configured",
+        )
+        .await;
     };
 
     // Read the request body if present, then bridge to the axum app. The body length is bounded by a
     // hard cap so an attacker-controlled `Content-Length` cannot drive an unbounded allocation
     // (login forms and admin JSON are tiny); an over-large request is rejected without allocating.
-    let content_length = header_value(&text, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_length = match header_value(&text, "content-length") {
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| Error::bad_parameter(format!("invalid content-length: {e}")))?,
+        None => 0,
+    };
     if content_length > MAX_BODY_BYTES {
-        return write_simple(&mut stream, 413, "Payload Too Large", "request body too large").await;
+        return write_simple(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            "request body too large",
+        )
+        .await;
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
@@ -141,8 +157,11 @@ where
         if name == http::header::CONTENT_LENGTH || name == http::header::CONNECTION {
             continue;
         }
-        if let Ok(v) = value.to_str() {
-            out.push_str(&format!("{}: {}\r\n", name.as_str(), v));
+        match value.to_str() {
+            Ok(v) => out.push_str(&format!("{}: {}\r\n", name.as_str(), v)),
+            Err(error) => {
+                tracing::debug!(%error, header = %name, "omitting non-text response header")
+            }
         }
     }
     out.push_str("\r\n");
@@ -182,86 +201,82 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn bridges_request_into_router() {
+    async fn bridges_request_into_router() -> TestResult {
         let router = axum::Router::new().route(
             "/web/login",
             axum::routing::get(|| async { axum::response::Html("<h1>sign in</h1>") }),
         );
         let (client, server) = tokio::io::duplex(8192);
-        tokio::spawn(async move {
-            let _ = serve_web(server, Some(router)).await;
-        });
+        let server_task = tokio::spawn(async move { serve_web(server, Some(router)).await });
         let mut client = client;
         client
             .write_all(b"GET /web/login HTTP/1.1\r\nHost: x\r\n\r\n")
-            .await
-            .unwrap();
+            .await?;
         let mut buf = Vec::new();
-        client.read_to_end(&mut buf).await.unwrap();
+        client.read_to_end(&mut buf).await?;
         let text = String::from_utf8_lossy(&buf);
         assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
         assert!(text.contains("sign in"));
+        server_task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn posts_body_through_to_router() {
+    async fn posts_body_through_to_router() -> TestResult {
         let router = axum::Router::new().route(
             "/web/login",
             axum::routing::post(|body: String| async move { format!("got:{body}") }),
         );
         let (client, server) = tokio::io::duplex(8192);
-        tokio::spawn(async move {
-            let _ = serve_web(server, Some(router)).await;
-        });
+        let server_task = tokio::spawn(async move { serve_web(server, Some(router)).await });
         let mut client = client;
         client
             .write_all(b"POST /web/login HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nuser=root")
-            .await
-            .unwrap();
+            .await?;
         let mut buf = Vec::new();
-        client.read_to_end(&mut buf).await.unwrap();
+        client.read_to_end(&mut buf).await?;
         let text = String::from_utf8_lossy(&buf);
         assert!(text.contains("got:user=root"), "got: {text}");
+        server_task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn oversized_content_length_is_rejected_without_allocating() {
+    async fn oversized_content_length_is_rejected_without_allocating() -> TestResult {
         // A huge Content-Length must be rejected with 413 before any body allocation/read.
-        let router = axum::Router::new()
-            .route("/web/login", axum::routing::post(|| async { "ok" }));
+        let router =
+            axum::Router::new().route("/web/login", axum::routing::post(|| async { "ok" }));
         let (client, server) = tokio::io::duplex(8192);
-        tokio::spawn(async move {
-            let _ = serve_web(server, Some(router)).await;
-        });
+        let server_task = tokio::spawn(async move { serve_web(server, Some(router)).await });
         let mut client = client;
         client
             .write_all(b"POST /web/login HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000000\r\n\r\n")
-            .await
-            .unwrap();
+            .await?;
         let mut buf = Vec::new();
-        client.read_to_end(&mut buf).await.unwrap();
+        client.read_to_end(&mut buf).await?;
         assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 413"));
+        server_task.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn no_web_app_returns_503() {
+    async fn no_web_app_returns_503() -> TestResult {
         let (client, server) = tokio::io::duplex(8192);
-        tokio::spawn(async move {
-            let _ = serve_web(server, None).await;
-        });
+        let server_task = tokio::spawn(async move { serve_web(server, None).await });
         let mut client = client;
         client
             .write_all(b"GET /web/login HTTP/1.1\r\nHost: x\r\n\r\n")
-            .await
-            .unwrap();
+            .await?;
         let mut buf = Vec::new();
-        client.read_to_end(&mut buf).await.unwrap();
+        client.read_to_end(&mut buf).await?;
         assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 503"));
+        server_task.await??;
+        Ok(())
     }
 }

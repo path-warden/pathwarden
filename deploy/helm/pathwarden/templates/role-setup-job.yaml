@@ -1,7 +1,7 @@
 {{- if .Values.roleSetup.enabled }}
-# Cluster role configuration via the command-line tool. The server writes a bootstrap admin cert to
-# the admin-creds PVC; this Job runs `pathwardctl role create` against the auth API to create the
-# access role. It retries (the server may still be coming up / writing the cert) until it succeeds,
+# Cluster role configuration via the command-line tool. The server writes bootstrap admin
+# credentials to the admin-creds PVC; this Job reaches the mTLS proxy ingress to create the access
+# role. It retries (the server may still be coming up / writing the credentials) until it succeeds,
 # so a Helm `--wait` blocks until the role exists.
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -44,15 +44,46 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: relay-provision
+          image: "{{ .Values.image.prefix }}/pathwardctl:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--proxy-addr"
+            - "{{ include "pathwarden.serverName" . }}:{{ .Values.server.proxyPort }}"
+            - "--cert"
+            - "/admin/admin-cert.pem"
+            - "--key"
+            - "/admin/admin-key.pem"
+            - "relay"
+            - "create"
+            - "--node-name"
+            - {{ .Values.relay.nodeName | quote }}
+            - "--role"
+            - "app"
+            - "--app"
+            - {{ printf "%s=%s" .Values.relay.appName .Values.relay.appUri | quote }}
+          volumeMounts:
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
       containers:
         - name: pathwardctl
           image: "{{ .Values.image.prefix }}/pathwardctl:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - "--auth-addr"
-            - "{{ include "pathwarden.serverName" . }}:3025"
+            - "--proxy-addr"
+            - "{{ include "pathwarden.serverName" . }}:{{ .Values.server.proxyPort }}"
             - "--cert"
             - "/admin/admin-cert.pem"
+            - "--key"
+            - "/admin/admin-key.pem"
             - "role"
             - "create"
             - {{ .Values.roleSetup.role.name | quote }}

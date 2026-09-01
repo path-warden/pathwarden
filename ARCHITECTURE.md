@@ -69,7 +69,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 |---|---|---|
 | `pw-errs` | Single fail-closed error taxonomy (`Error`, `Result`, `http_status()`); no blanket `From` so checks can't silently downgrade. | [→](crates/errs/DESIGN.md) |
 | `pw-config` | Strict YAML loader (`deny_unknown_fields`) with `PATHWARD_<SECTION>_<KEY>` env overrides + cross-field validation. | [→](crates/config/DESIGN.md) |
-| `pw-identity` | Canonical `Identity`↔X.509 encoding; custom OIDs under `1.3.9999.1.*`; `extract_client_cert` reads identity from the cert only, never the body. | [→](crates/identity/DESIGN.md) |
+| `pw-identity` | Canonical `Identity`↔X.509 encoding; custom OIDs under pathwarden's IANA PEN arc `1.3.6.1.4.1.66208.1.*`; `extract_client_cert` reads identity from the cert only, never the body. | [→](crates/identity/DESIGN.md) |
 | `pw-mux` | ALPN constants + `Route` + `route_for` (fail-closed, zero-dependency) — the single-port demux key. | [→](crates/mux/DESIGN.md) |
 | `pw-audit` | Bounded ring-buffer audit `Log` (`emit`/`search`) with an observable `audit.buffer_overflow` marker on drop. | [→](crates/audit/DESIGN.md) |
 | `pw-adminops` | Shared admin command cores for operations exposed by both the CLI and the web console (relay provisioning, roles, locks, audit, federation) — one implementation, two thin front doors; emits its own audit so the interfaces can't drift. | [→](crates/adminops/DESIGN.md) |
@@ -93,10 +93,11 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 | Crate | Role | Design |
 |---|---|---|
 | `pw-rbac` | Deny-by-default, deny-precedence role engine; trait-interpolated label selectors (`{{internal.X}}`/`{{external.X}}`). | [→](crates/rbac/DESIGN.md) |
-| `pw-join` | Join-token validation (bcrypt over *all* static tokens, no early break) + an optional backend-keyed dynamic node-token store (`sha256(secret)`, single-use, TTL, name-bound — admin-minted per relay) + atomic single-use + per-IP fixed-window rate limiter. | [→](crates/join/DESIGN.md) |
+| `pw-join` | Join-token validation (bcrypt over *all* static tokens, no early break) + an optional backend-keyed dynamic node-token store (`sha256(secret)`, single-use, TTL, name-bound — admin-minted per relay) + atomic single-use + per-IP fixed-window rate limiter. Also the **Kubernetes ServiceAccount** delegated join: a pod's projected SA JWT is verified offline against a static JWKS (algorithm pinned to the JWK key type; fail-closed subject allowlist) — no API-server call at join time. | [→](crates/join/DESIGN.md) |
 | `pw-locks` | Immediate revocation; `check` is **fail-closed** (active lock→403, backend error→503, only NotFound/expired allows). | [→](crates/locks/DESIGN.md) |
 | `pw-inventory` | Resource registry with TTL presence; re-register = heartbeat; dead relays age out via TTL sweep. | [→](crates/inventory/DESIGN.md) |
-| `pw-session` | Pluggable session recording (`Recorder`: no-op + buffer). | [→](crates/session/DESIGN.md) |
+| `pw-session` | The pluggable `Recorder` seam (no-op + in-memory buffer implementations). | [→](crates/session/DESIGN.md) |
+| `pw-recording` | Durable session recording: backend-persisted store + index for SSH byte streams and app request logs, with web-console playback. | — |
 
 ### Browser auth & provisioning
 | Crate | Role | Design |
@@ -142,19 +143,31 @@ The CA (`pw-ca`) mints three credential classes, all short-lived:
   (ECDSA P-256). Identity is embedded as custom X.509 extensions so verifiers read it from the cert,
   not from a request body:
 
+  Extensions live on pathwarden's IANA Private-Enterprise arc `1.3.6.1.4.1.66208.1.x` (`66208` is
+  pathwarden's **registered** IANA PEN):
+
   | OID | Extension | Meaning |
   |---|---|---|
-  | `1.3.9999.1.1` | `OID_TRAITS` | identity traits (JSON map) |
-  | `1.3.9999.1.2` | `OID_PINNED_IP` | source-IP pin |
-  | `1.3.9999.1.3` | `OID_BOT_NAME` | bot identity (machine certs) |
-  | `1.3.9999.1.4` | `OID_RENEWABLE` | may this cert renew itself |
-  | `1.3.9999.1.5` | `OID_ROUTE_TO_APP` | target app routing (app certs) |
-  | `1.3.9999.1.6` | `OID_ROLES` | **authoritative** roles (JSON) — overrides best-effort `Subject.O` |
+  | `…66208.1.1` | `OID_TRAITS` | identity traits (JSON map) |
+  | `…66208.1.2` | `OID_PINNED_IP` | source-IP pin |
+  | `…66208.1.3` | `OID_BOT_NAME` | bot identity (machine certs) |
+  | `…66208.1.4` | `OID_RENEWABLE` | may this cert renew itself |
+  | `…66208.1.5` | `OID_ROUTE_TO_APP` | target app routing (app certs) |
+  | `…66208.1.6` | `OID_ROLES` | **authoritative** roles (JSON) — overrides best-effort `Subject.O` |
+  | `…66208.1.7` | `OID_ROUTE_TO_CLUSTER` | target leaf-cluster routing (federation) |
+  | `…66208.1.8` | `OID_BOT_INSTANCE` | per-join bot instance (theft-lock) |
+  | `…66208.1.9` | `OID_GENERATION` | renewal generation counter |
+  | `…66208.1.10` | `OID_MFA_VERIFIED` | **per-session MFA** — presence marks a fresh WebAuthn step-up, bound to this cert |
 
 - **SSH certificates** — user and host certs (Ed25519 CA, `ssh-key`), carrying principals + validity;
   validated host-side by `pw-ssh::validate_user_cert`.
 - **App JWTs** — ES256 tokens (`kid` = first 8 bytes of SHA-256(pubkey)) injected into HTTP upstream
   requests by the app relay (`Teleport-Jwt-Assertion`).
+
+**Per-session MFA.** A role may set `require_mfa`. A client then performs a fresh, single-use WebAuthn
+step-up and requests issuance through the MFA-gated path, which stamps `OID_MFA_VERIFIED` into the
+short-lived cert; access to a `require_mfa` resource is denied without that marker. Per-role
+`session_ttl` independently caps the issued cert's lifetime (minimum across the caller's roles).
 
 **Key protection.** CA private keys are sealed with AES-256-GCM, the key derived via HKDF-SHA256 from
 `PATHWARD_ENCRYPTION_KEY` (blob = `nonce‖ciphertext‖tag`); if the env var is unset the CA runs with an
@@ -211,6 +224,12 @@ tokens created via the admin console (Add Relay) or `pathwardctl relay create` (
 `pw-adminops::relays::provision_relay` core, which also persists a `/relay_defs/<name>` record and
 renders the relay YAML, token excluded). Connectors **re-join** on each renewal interval, refreshing
 `/bots/<name>` so the console's connector-agent online/last-seen state stays current.
+
+For Kubernetes-native deploys, a **delegated (secretless) join** is also offered: a pod presents its
+projected ServiceAccount JWT to the same `POST /auth/v1/join`, and `pw-join` verifies it offline
+against the cluster's static JWKS — the signature algorithm is pinned to the JWK key *type* (never the
+token header, defeating algorithm-confusion), and the `namespace:serviceaccount` allowlist is
+fail-closed. No shared secret and no API-server call are involved.
 
 ### 5.5 Hardened machine identity (bot → impersonate → app)
 Connectors get a **bot** cert (roles = `["bot"]` only). To act as a workload they:

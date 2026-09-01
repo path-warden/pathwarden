@@ -164,7 +164,13 @@ impl VmBackend for RemoteBackend {
             .as_millis()
             .min(u64::MAX as u128) as u64;
         match self
-            .call(&host_id, &HostCommand::WaitReady { handle: inner, timeout_ms })
+            .call(
+                &host_id,
+                &HostCommand::WaitReady {
+                    handle: inner,
+                    timeout_ms,
+                },
+            )
             .await?
         {
             HostReply::Ok => Ok(()),
@@ -174,7 +180,10 @@ impl VmBackend for RemoteBackend {
 
     async fn connect_info(&self, handle: &VmHandle) -> Result<ConnectInfo> {
         let (host_id, inner) = split_handle(handle)?;
-        match self.call(&host_id, &HostCommand::ConnectInfo(inner)).await? {
+        match self
+            .call(&host_id, &HostCommand::ConnectInfo(inner))
+            .await?
+        {
             HostReply::Info(info) => Ok(info),
             other => Err(into_err(other)),
         }

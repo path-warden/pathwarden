@@ -1,8 +1,12 @@
 {
   "mcpServers": {
-    "memphis": {
-      "command": "memphis",
-      "args": ["serve", ".", "--mcp"]
+    "pyra": {
+      "args": [
+        "serve",
+        "/home/mjolnirmkii/repo/pathwarden",
+        "--mcp"
+      ],
+      "command": "pyra"
     }
   }
 }

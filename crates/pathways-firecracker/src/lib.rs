@@ -102,7 +102,9 @@ impl VmBackend for FirecrackerBackend {
         let (kernel, rootfs) = match &spec.image {
             ImageSource::KernelRootfs { kernel, rootfs } => (kernel.clone(), rootfs.clone()),
             ImageSource::Oci(_) => {
-                return Err(Error::bad_parameter("firecracker requires a kernel+rootfs image"))
+                return Err(Error::bad_parameter(
+                    "firecracker requires a kernel+rootfs image",
+                ))
             }
         };
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
@@ -112,27 +114,35 @@ impl VmBackend for FirecrackerBackend {
 
         // Networking first so a failure tears down before we spawn anything (Requirement 8.4).
         if let Err(e) = net::create_tap(&tap, &self.config.host_cidr).await {
-            let _ = net::delete_tap(&tap).await;
+            if let Err(cleanup_error) = net::delete_tap(&tap).await {
+                tracing::warn!(%cleanup_error, tap, "failed to clean up tap after creation failure");
+            }
             return Err(e);
         }
 
         // Spawn the Firecracker process bound to a fresh API socket.
-        let _ = tokio::fs::remove_file(&socket).await;
+        remove_socket(&socket).await?;
         let child = Command::new(&self.config.binary)
             .args(["--api-sock", &socket])
             .spawn()
-            .map_err(|e| {
-                Error::unavailable(format!("spawn firecracker: {e}"))
-            })?;
-        let pid = child.id().unwrap_or(0);
+            .map_err(|e| Error::unavailable(format!("spawn firecracker: {e}")))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| Error::internal("firecracker child has no process id"))?;
         // Detach: tokio does not kill the process on drop (kill_on_drop is false), so dropping
         // the handle leaves the VM running; teardown reaps it by pid.
         drop(child);
 
         if let Err(e) = self.configure(&socket, &tap, spec, &kernel, &rootfs).await {
-            let _ = net::delete_tap(&tap).await;
-            let _ = kill_pid(pid).await;
-            let _ = tokio::fs::remove_file(&socket).await;
+            if let Err(cleanup_error) = net::delete_tap(&tap).await {
+                tracing::warn!(%cleanup_error, tap, "failed to clean up tap after configuration failure");
+            }
+            if let Err(cleanup_error) = kill_pid(pid).await {
+                tracing::warn!(%cleanup_error, pid, "failed to stop process after configuration failure");
+            }
+            if let Err(cleanup_error) = remove_socket(&socket).await {
+                tracing::warn!(%cleanup_error, socket, "failed to remove socket after configuration failure");
+            }
             return Err(e);
         }
 
@@ -147,12 +157,7 @@ impl VmBackend for FirecrackerBackend {
 
     async fn start(&self, handle: &VmHandle) -> Result<()> {
         let h = FcHandle::decode(handle)?;
-        http::put(
-            &h.socket,
-            "/actions",
-            br#"{"action_type":"InstanceStart"}"#,
-        )
-        .await
+        http::put(&h.socket, "/actions", br#"{"action_type":"InstanceStart"}"#).await
     }
 
     async fn wait_ready(&self, handle: &VmHandle, deadline: Instant) -> Result<()> {
@@ -161,7 +166,14 @@ impl VmBackend for FirecrackerBackend {
         loop {
             if pid_alive(h.pid) {
                 // The instance-info endpoint returning 2xx means the API (and thus the VM) is up.
-                if let Ok((true, _)) = http::get(&h.socket, "/").await {
+                let ready = match http::get(&h.socket, "/").await {
+                    Ok((ready, _)) => ready,
+                    Err(error) => {
+                        tracing::debug!(%error, "firecracker readiness probe failed; retrying");
+                        false
+                    }
+                };
+                if ready {
                     return Ok(());
                 }
             } else {
@@ -188,16 +200,19 @@ impl VmBackend for FirecrackerBackend {
         }
         match http::get(&h.socket, "/").await {
             Ok((true, _)) => Ok(ComputeStatus::Ready),
-            _ => Ok(ComputeStatus::Failed),
+            Ok((false, _)) | Err(_) => Ok(ComputeStatus::Failed),
         }
     }
 
     async fn destroy(&self, handle: &VmHandle) -> Result<()> {
         // Idempotent: kill the process (if any), release the tap, remove the socket.
         let h = FcHandle::decode(handle)?;
-        let _ = kill_pid(h.pid).await;
-        let _ = net::delete_tap(&h.tap).await;
-        let _ = tokio::fs::remove_file(&h.socket).await;
+        let process_result = kill_pid(h.pid).await;
+        let tap_result = net::delete_tap(&h.tap).await;
+        let socket_result = remove_socket(&h.socket).await;
+        process_result?;
+        tap_result?;
+        socket_result?;
         Ok(())
     }
 }
@@ -243,7 +258,12 @@ impl FirecrackerBackend {
             "iface_id": "eth0",
             "host_dev_name": tap,
         });
-        http::put(socket, "/network-interfaces/eth0", netif.to_string().as_bytes()).await?;
+        http::put(
+            socket,
+            "/network-interfaces/eth0",
+            netif.to_string().as_bytes(),
+        )
+        .await?;
 
         // Inject the delegated identity + agent config via MMDS (no static secret on disk).
         if let Some(identity) = &spec.identity {
@@ -268,41 +288,59 @@ fn pid_alive(pid: u32) -> bool {
         return false;
     }
     // `kill -0` probes existence without signaling.
-    std::process::Command::new("kill")
+    match std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
 }
 
 async fn kill_pid(pid: u32) -> Result<()> {
     if pid == 0 {
         return Ok(());
     }
-    let _ = Command::new("kill")
+    let status = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status()
-        .await;
-    Ok(())
+        .await
+        .map_err(|e| Error::unavailable(format!("kill process {pid}: {e}")))?;
+    if status.success() || !pid_alive(pid) {
+        Ok(())
+    } else {
+        Err(Error::unavailable(format!(
+            "kill process {pid} exited with {status}"
+        )))
+    }
+}
+
+async fn remove_socket(path: &str) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::unavailable(format!("remove socket {path}: {error}"))),
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[test]
-    fn handle_roundtrips() {
+    fn handle_roundtrips() -> TestResult {
         let h = FcHandle {
             id: "fc-1".into(),
             socket: "/run/x.sock".into(),
             tap: "fc1tap".into(),
             pid: 1234,
         };
-        let encoded = h.encode().unwrap();
-        let decoded = FcHandle::decode(&encoded).unwrap();
+        let encoded = h.encode()?;
+        let decoded = FcHandle::decode(&encoded)?;
         assert_eq!(decoded.id, "fc-1");
         assert_eq!(decoded.pid, 1234);
+        Ok(())
     }
 
     #[test]
@@ -336,12 +374,10 @@ mod tests {
     /// Env-gated live conformance (needs a real `firecracker` binary, KVM, and a kernel+rootfs).
     /// Mirrors how `backend-pg`/`backend-dynamo` gate their live suites.
     #[tokio::test]
-    async fn firecracker_conformance_gated() {
-        if std::env::var("PATHWAYS_FC_TEST").is_err() {
-            eprintln!("skipping firecracker conformance (set PATHWAYS_FC_TEST=1 to run)");
-            return;
-        }
+    #[ignore = "requires Firecracker and KVM; owned by the Task 16 runtime runner"]
+    async fn firecracker_conformance_gated() -> TestResult {
         let be = FirecrackerBackend::new(FirecrackerConfig::default());
-        pw_pathways::run_conformance(&be).await.unwrap();
+        pw_pathways::run_conformance(&be).await?;
+        Ok(())
     }
 }

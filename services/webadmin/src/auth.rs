@@ -41,7 +41,13 @@ fn deny(status: StatusCode, msg: &str) -> Response {
 
 /// Extract a cookie value from the `Cookie` header.
 fn cookie<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
-    let raw = headers.get(http::header::COOKIE)?.to_str().ok()?;
+    let raw = match headers.get(http::header::COOKIE)?.to_str() {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::debug!(%error, "admin cookie header is not valid text");
+            return None;
+        }
+    };
     raw.split(';').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         if k.trim() == name {
@@ -81,7 +87,16 @@ pub async fn require_admin(
 
     // 2. CSRF double-submit for mutating methods.
     if is_mutating(req.method()) {
-        let header_tok = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
+        let header_tok = match headers.get(CSRF_HEADER) {
+            Some(value) => match value.to_str() {
+                Ok(token) => Some(token),
+                Err(error) => {
+                    tracing::debug!(%error, "CSRF header is not valid text");
+                    None
+                }
+            },
+            None => None,
+        };
         let cookie_tok = cookie(&headers, CSRF_COOKIE);
         match (header_tok, cookie_tok) {
             (Some(h), Some(c)) if !h.is_empty() && h == c => {}

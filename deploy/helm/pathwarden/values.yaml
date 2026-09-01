@@ -1,11 +1,11 @@
-# Default values for the pathwarden integration chart. Defaults are tuned for local kind testing;
-# override secrets and replica counts for anything beyond a throwaway environment.
+# Default values for the pathwarden integration chart. Defaults are safe for rendering; the local
+# k3d harness supplies immutable run tags, run-scoped secrets, and the integration topology.
 
 image:
   # Images are referenced as <prefix>/pathward-server, <prefix>/relay, <prefix>/connector at <tag>.
   prefix: pathwarden
   tag: dev
-  # Images are loaded into kind (kind load docker-image); never pull from a registry.
+  # Local harnesses import this image into k3d or kind; registry pulls are disabled.
   pullPolicy: Never
 
 cluster:
@@ -111,10 +111,8 @@ connector:
   apps:
     - "grafana:app"
   renewSecs: 1800
-  # Local-forward listeners: each binds 0.0.0.0:<port> on the connector and bridges plain-TCP
-  # connections through the cluster (proxy-app) using app <app>'s issued cert. A Service publishes
-  # each port so other pods (e.g. a mock initiator) can reach it as <release>-connector:<port>. The
-  # referenced app must also appear in `apps` so its certificate is issued. Empty = no forwarding.
+  # Local-forward listeners. The integration generator reaches the first entry through Pod
+  # loopback; no separate generator Deployment is required.
   forwards: []
   #  - app: echo
   #    port: 9100
@@ -123,36 +121,29 @@ connector:
       cpu: 50m
       memory: 64Mi
 
-# Mock traffic service (image <prefix>/pathward-mock:<tag>) for integration-testing the full path
-# service -> connector -> cluster -> relay -> service. Both roles speak plain TCP. Disabled by
-# default; enable the responder behind the relay and the initiator in front of the connector.
+# Optional correlated HTTP integration sidecars. The target is colocated with the relay and binds
+# only Pod loopback. The generator is colocated with the connector and sends one request through its
+# first configured forward. Neither sidecar creates a Deployment, ConfigMap, or Service.
 mock:
   responder:
     enabled: false
-    replicas: 1
-    # Ports to bind and echo on; each is exposed via the mock-responder Service. Point the relay's
-    # appUri at one of these (e.g. relay.appUri = tcp://<release>-mock-responder:9000).
-    ports:
-      - 9000
-    # HTTP health+metrics port (0 disables); also used as the readiness tcpSocket probe.
+    port: 9000
     healthPort: 8080
     resources:
       requests:
-        cpu: 50m
-        memory: 32Mi
+        cpu: 25m
+        memory: 16Mi
   initiator:
     enabled: false
-    replicas: 1
-    # Targets to drive, each "name=host:port" (typically the connector forward Service), e.g.
-    #   - "echo=<release>-connector:9100"
-    targets: []
-    intervalMs: 1000
-    payload: "pathwarden-mock-traffic"
+    correlation: "disabled"
+    body: "pathwarden-integration"
+    connectTimeoutMs: 60000
+    responseTimeoutMs: 30000
     healthPort: 8080
     resources:
       requests:
-        cpu: 50m
-        memory: 32Mi
+        cpu: 25m
+        memory: 16Mi
 
 # Cluster role configuration via pathwardctl (an in-cluster Job), as an alternative to the admin
 # console / API. When enabled: the server writes a bootstrap admin cert to a PVC, its auth port is

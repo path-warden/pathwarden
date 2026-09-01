@@ -268,13 +268,13 @@ fn output_bytes_in_chunk(payload: &[u8]) -> Result<u64> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::index::{index_key, ListFilter};
     use pw_audit::BufferLog;
     use pw_backend::MemoryBackend;
     use pw_session::SessionKind;
+    use pw_test_support::{required, TestResult};
 
     fn recorder(backend: Arc<dyn Backend>, max_bytes: u64) -> (BackendRecorder, Arc<BufferLog>) {
         let audit = Arc::new(BufferLog::new(256));
@@ -287,162 +287,197 @@ mod tests {
     }
 
     /// Read every chunk of a session in order and reassemble the raw output bytes.
-    async fn read_output(backend: &Arc<dyn Backend>, session_id: &str) -> Vec<u8> {
+    async fn read_output(backend: &Arc<dyn Backend>, session_id: &str) -> TestResult<Vec<u8>> {
         let (cs, ce) = chunk_range(session_id);
-        let items = backend.get_range(&cs, &ce, 0).await.unwrap();
+        let items = backend.get_range(&cs, &ce, 0).await?;
         let mut events = Vec::new();
         for item in items {
             let text = String::from_utf8_lossy(&item.value);
             for line in text.lines() {
                 if !line.trim().is_empty() {
-                    events.push(StoredEvent::from_json_line(line).unwrap());
+                    events.push(StoredEvent::from_json_line(line)?);
                 }
             }
         }
-        format::reassemble_output(&events).unwrap()
+        Ok(format::reassemble_output(&events)?)
     }
 
-    async fn load_index(backend: &Arc<dyn Backend>, id: &str, started_hint: u64) -> RecordingIndex {
+    async fn load_index(
+        backend: &Arc<dyn Backend>,
+        id: &str,
+        started_hint: u64,
+    ) -> TestResult<RecordingIndex> {
         // The test controls timing loosely; find the single index record for this session id.
         let (s, e) = index_range();
-        let items = backend.get_range(&s, &e, 0).await.unwrap();
-        let found = items
-            .iter()
-            .map(|i| RecordingIndex::from_bytes(&i.value).unwrap())
-            .find(|idx| idx.session_id == id);
+        let items = backend.get_range(&s, &e, 0).await?;
+        let mut found = None;
+        for item in &items {
+            let idx = RecordingIndex::from_bytes(&item.value)?;
+            if idx.session_id == id {
+                found = Some(idx);
+                break;
+            }
+        }
         let _ = started_hint;
-        found.unwrap()
+        required(found, "recording index")
     }
 
     #[tokio::test]
-    async fn output_is_byte_exact_across_flush_boundaries() {
+    async fn output_is_byte_exact_across_flush_boundaries() -> TestResult {
         // A tiny flush threshold forces many chunks; reassembly must be exact and in order (REQ-007).
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, _audit) = recorder(backend.clone(), 1 << 20);
         let rec = rec.with_flush_bytes(8);
         let id = "s-exact";
-        rec.start(&pty_meta(id)).await.unwrap();
+        rec.start(&pty_meta(id)).await?;
         let expected: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
         for piece in expected.chunks(7) {
-            rec.write(id, piece).await.unwrap();
+            rec.write(id, piece).await?;
         }
-        rec.close(id).await.unwrap();
-        assert_eq!(read_output(&backend, id).await, expected);
-        let idx = load_index(&backend, id, 0).await;
+        rec.close(id).await?;
+        assert_eq!(read_output(&backend, id).await?, expected);
+        let idx = load_index(&backend, id, 0).await?;
         assert_eq!(idx.state, RecordingState::Closed);
         assert_eq!(idx.size_bytes, 1000);
-        assert!(idx.chunk_count > 1, "small flush threshold should produce many chunks");
+        assert!(
+            idx.chunk_count > 1,
+            "small flush threshold should produce many chunks"
+        );
         assert_eq!(idx.close_reason, Some(CloseReason::Normal));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn offsets_are_monotonic_millis() {
+    async fn offsets_are_monotonic_millis() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, _audit) = recorder(backend.clone(), 1 << 20);
         let rec = rec.with_flush_bytes(1); // flush each write into its own chunk
         let id = "s-off";
-        rec.start(&pty_meta(id)).await.unwrap();
-        rec.write(id, b"a").await.unwrap();
+        rec.start(&pty_meta(id)).await?;
+        rec.write(id, b"a").await?;
         tokio::time::sleep(Duration::from_millis(15)).await;
-        rec.write(id, b"b").await.unwrap();
-        rec.close(id).await.unwrap();
+        rec.write(id, b"b").await?;
+        rec.close(id).await?;
 
         let (cs, ce) = chunk_range(id);
-        let items = backend.get_range(&cs, &ce, 0).await.unwrap();
+        let items = backend.get_range(&cs, &ce, 0).await?;
         let mut offsets = Vec::new();
         for item in items {
             for line in String::from_utf8_lossy(&item.value).lines() {
                 if !line.trim().is_empty() {
-                    offsets.push(StoredEvent::from_json_line(line).unwrap().offset_ms);
+                    offsets.push(StoredEvent::from_json_line(line)?.offset_ms);
                 }
             }
         }
         assert_eq!(offsets.len(), 2);
         assert!(offsets[0] <= offsets[1], "offsets must be monotonic");
-        assert!(offsets[1] >= 15, "second write is at least 15ms in, got {}", offsets[1]);
+        assert!(
+            offsets[1] >= 15,
+            "second write is at least 15ms in, got {}",
+            offsets[1]
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn resize_and_geometry_are_recorded() {
+    async fn resize_and_geometry_are_recorded() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, _audit) = recorder(backend.clone(), 1 << 20);
         let id = "s-resize";
-        rec.start(&pty_meta(id)).await.unwrap();
-        rec.write(id, b"x").await.unwrap();
-        rec.resize(id, 140, 50).await.unwrap();
-        rec.close(id).await.unwrap();
+        rec.start(&pty_meta(id)).await?;
+        rec.write(id, b"x").await?;
+        rec.resize(id, 140, 50).await?;
+        rec.close(id).await?;
 
-        let idx = load_index(&backend, id, 0).await;
-        assert_eq!((idx.cols, idx.rows), (120, 40), "initial geometry preserved (REQ-008)");
+        let idx = load_index(&backend, id, 0).await?;
+        assert_eq!(
+            (idx.cols, idx.rows),
+            (120, 40),
+            "initial geometry preserved (REQ-008)"
+        );
 
         let (cs, ce) = chunk_range(id);
-        let items = backend.get_range(&cs, &ce, 0).await.unwrap();
+        let items = backend.get_range(&cs, &ce, 0).await?;
         let mut saw_resize = false;
         for item in items {
             for line in String::from_utf8_lossy(&item.value).lines() {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let ev = StoredEvent::from_json_line(line).unwrap();
+                let ev = StoredEvent::from_json_line(line)?;
                 if ev.code == format::EventCode::Resize {
-                    assert_eq!(ev.data().unwrap(), b"140x50");
+                    assert_eq!(ev.data()?, b"140x50");
                     saw_resize = true;
                 }
             }
         }
         assert!(saw_resize, "a resize event must be recorded");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn empty_session_still_has_index_record() {
+    async fn empty_session_still_has_index_record() -> TestResult {
         // REQ-019: a session that produced no bytes still finalizes an index record.
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, _audit) = recorder(backend.clone(), 1 << 20);
         let id = "s-empty";
-        rec.start(&SessionMeta::new(id, SessionKind::SshExec, "bob", "node-1")).await.unwrap();
-        rec.close(id).await.unwrap();
-        let idx = load_index(&backend, id, 0).await;
+        rec.start(&SessionMeta::new(id, SessionKind::SshExec, "bob", "node-1"))
+            .await?;
+        rec.close(id).await?;
+        let idx = load_index(&backend, id, 0).await?;
         assert_eq!(idx.state, RecordingState::Closed);
         assert_eq!(idx.size_bytes, 0);
         assert_eq!(idx.chunk_count, 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn size_cap_truncates_without_killing_and_audits() {
+    async fn size_cap_truncates_without_killing_and_audits() -> TestResult {
         // REQ-004: past the cap, appends stop, state is Truncated, an audit event fires, and write
         // keeps returning Ok (the live session is never terminated by the recorder).
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, audit) = recorder(backend.clone(), 10);
         let id = "s-cap";
-        rec.start(&pty_meta(id)).await.unwrap();
-        rec.write(id, b"12345").await.unwrap(); // 5 bytes, under cap
+        rec.start(&pty_meta(id)).await?;
+        rec.write(id, b"12345").await?; // 5 bytes, under cap
         assert!(rec.write(id, b"6789012").await.is_ok()); // would exceed 10 → truncates, still Ok
         assert!(rec.write(id, b"more").await.is_ok()); // further writes are no-ops, still Ok
-        rec.close(id).await.unwrap();
+        rec.close(id).await?;
 
-        let idx = load_index(&backend, id, 0).await;
-        assert_eq!(idx.state, RecordingState::Truncated, "state stays Truncated through close");
+        let idx = load_index(&backend, id, 0).await?;
+        assert_eq!(
+            idx.state,
+            RecordingState::Truncated,
+            "state stays Truncated through close"
+        );
         assert_eq!(idx.size_bytes, 5, "only the pre-cap bytes are recorded");
-        let events = audit.search(Some(events::RECORDING_TRUNCATED.into()), 0).await.unwrap();
+        let events = audit
+            .search(Some(events::RECORDING_TRUNCATED.into()), 0)
+            .await?;
         assert_eq!(events.len(), 1, "exactly one truncation audit event");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn start_emits_audit_and_persists_active_record() {
+    async fn start_emits_audit_and_persists_active_record() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, audit) = recorder(backend.clone(), 1 << 20);
         let id = "s-start";
-        rec.start(&pty_meta(id)).await.unwrap();
-        let idx = load_index(&backend, id, 0).await;
+        rec.start(&pty_meta(id)).await?;
+        let idx = load_index(&backend, id, 0).await?;
         assert_eq!(idx.state, RecordingState::Active);
         assert_eq!(
-            audit.search(Some(events::RECORDING_STARTED.into()), 0).await.unwrap().len(),
+            audit
+                .search(Some(events::RECORDING_STARTED.into()), 0)
+                .await?
+                .len(),
             1
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn drop_without_close_is_recoverable_as_interrupted() {
+    async fn drop_without_close_is_recoverable_as_interrupted() -> TestResult {
         // REQ-002: simulate a crash — write some bytes, flush a chunk, but never close. A fresh
         // process runs recovery: the partial recording is readable and re-stated as Interrupted.
         let backend: Arc<dyn Backend> = MemoryBackend::new();
@@ -450,64 +485,73 @@ mod tests {
         {
             let (rec, _audit) = recorder(backend.clone(), 1 << 20);
             let rec = rec.with_flush_bytes(1); // force the write to flush a durable chunk
-            rec.start(&pty_meta(id)).await.unwrap();
-            rec.write(id, b"partial-output").await.unwrap();
+            rec.start(&pty_meta(id)).await?;
+            rec.write(id, b"partial-output").await?;
             // No close: drop the recorder, mimicking a crash.
         }
         // Before recovery the record is still Active with the chunk present.
-        let before = load_index(&backend, id, 0).await;
+        let before = load_index(&backend, id, 0).await?;
         assert_eq!(before.state, RecordingState::Active);
-        assert_eq!(read_output(&backend, id).await, b"partial-output");
+        assert_eq!(read_output(&backend, id).await?, b"partial-output");
 
-        let n = recover_interrupted(&backend).await.unwrap();
+        let n = recover_interrupted(&backend).await?;
         assert_eq!(n, 1);
-        let after = load_index(&backend, id, 0).await;
+        let after = load_index(&backend, id, 0).await?;
         assert_eq!(after.state, RecordingState::Interrupted);
         assert_eq!(after.close_reason, Some(CloseReason::Interrupted));
         assert_eq!(after.size_bytes, "partial-output".len() as u64);
         assert!(after.chunk_count >= 1);
         // The partial transcript is still byte-exact after recovery.
-        assert_eq!(read_output(&backend, id).await, b"partial-output");
+        assert_eq!(read_output(&backend, id).await?, b"partial-output");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn concurrent_sessions_do_not_interleave() {
+    async fn concurrent_sessions_do_not_interleave() -> TestResult {
         // Two sessions recorded through one recorder keep their transcripts separate and exact.
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, _audit) = recorder(backend.clone(), 1 << 20);
         let rec = Arc::new(rec.with_flush_bytes(4));
-        rec.start(&pty_meta("a")).await.unwrap();
-        rec.start(&pty_meta("b")).await.unwrap();
+        rec.start(&pty_meta("a")).await?;
+        rec.start(&pty_meta("b")).await?;
         let r1 = rec.clone();
         let r2 = rec.clone();
-        let h1 = tokio::spawn(async move {
+        let h1: tokio::task::JoinHandle<TestResult> = tokio::spawn(async move {
             for _ in 0..50 {
-                r1.write("a", b"AAAA").await.unwrap();
+                r1.write("a", b"AAAA").await?;
             }
+            Ok(())
         });
-        let h2 = tokio::spawn(async move {
+        let h2: tokio::task::JoinHandle<TestResult> = tokio::spawn(async move {
             for _ in 0..50 {
-                r2.write("b", b"BBBB").await.unwrap();
+                r2.write("b", b"BBBB").await?;
             }
+            Ok(())
         });
-        h1.await.unwrap();
-        h2.await.unwrap();
-        rec.close("a").await.unwrap();
-        rec.close("b").await.unwrap();
-        assert_eq!(read_output(&backend, "a").await, vec![b'A'; 200]);
-        assert_eq!(read_output(&backend, "b").await, vec![b'B'; 200]);
+        h1.await??;
+        h2.await??;
+        rec.close("a").await?;
+        rec.close("b").await?;
+        assert_eq!(read_output(&backend, "a").await?, vec![b'A'; 200]);
+        assert_eq!(read_output(&backend, "b").await?, vec![b'B'; 200]);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_filter_helper_is_reusable() {
+    async fn list_filter_helper_is_reusable() -> TestResult {
         // Sanity that the index_key derived at active() matches what the recorder persisted, so the
         // store (task 6) can locate records by range.
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let (rec, _audit) = recorder(backend.clone(), 1 << 20);
-        rec.start(&pty_meta("z")).await.unwrap();
-        rec.close("z").await.unwrap();
-        let idx = load_index(&backend, "z", 0).await;
+        rec.start(&pty_meta("z")).await?;
+        rec.close("z").await?;
+        let idx = load_index(&backend, "z", 0).await?;
         assert!(backend.get(&index_key(idx.started_ms, "z")).await.is_ok());
-        assert!(ListFilter { user: Some("alice".into()), ..Default::default() }.matches(&idx));
+        assert!(ListFilter {
+            user: Some("alice".into()),
+            ..Default::default()
+        }
+        .matches(&idx));
+        Ok(())
     }
 }

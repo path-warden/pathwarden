@@ -81,9 +81,9 @@ pub fn merge_roles(base: &[String], extra: &[String]) -> Vec<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     fn group(name: &str, members: &[&str]) -> UserGroup {
         UserGroup {
@@ -138,20 +138,24 @@ mod tests {
 
     #[test]
     fn merge_roles_dedups() {
-        let merged = merge_roles(&["viewer".into(), "dev".into()], &["dev".into(), "admin".into()]);
+        let merged = merge_roles(
+            &["viewer".into(), "dev".into()],
+            &["dev".into(), "admin".into()],
+        );
         assert_eq!(merged, vec!["admin", "dev", "viewer"]);
     }
 
     #[test]
-    fn usergroup_serde_roundtrip() {
+    fn usergroup_serde_roundtrip() -> TestResult {
         let g = UserGroup {
             name: "engineering".into(),
             display_name: "Engineering".into(),
             external_id: "00g1".into(),
             members: vec!["alice".into()],
         };
-        let json = serde_json::to_string(&g).unwrap();
-        let back: UserGroup = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&g)?;
+        let back: UserGroup = serde_json::from_str(&json)?;
         assert_eq!(g, back);
+        Ok(())
     }
 }

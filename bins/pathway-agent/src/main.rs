@@ -22,9 +22,9 @@ use pw_recording::ForwardingRecorder;
 use pw_session::Recorder;
 use pw_ssh::server::{parse_ssh_ca_pubkeys, serve_ssh, serve_ssh_recording};
 use pw_tunnel::{serve_relay_with_aux, AuxChannelCb, ChannelHandler, RwStream};
+use russh::keys::PublicKey;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
-use russh::keys::PublicKey;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -35,7 +35,11 @@ use tokio_util::sync::CancellationToken;
 #[command(name = "pathway-agent", about = "pathwarden in-VM access agent")]
 struct Cli {
     /// Proxy address (host:port).
-    #[arg(long, env = "PATHWAY_AGENT_PROXY_ADDR", default_value = "127.0.0.1:443")]
+    #[arg(
+        long,
+        env = "PATHWAY_AGENT_PROXY_ADDR",
+        default_value = "127.0.0.1:443"
+    )]
     proxy_addr: String,
     /// SNI to present to the proxy.
     #[arg(long, env = "PATHWAY_AGENT_PROXY_SNI", default_value = "localhost")]
@@ -91,11 +95,24 @@ async fn run() -> Result<()> {
         None => Vec::new(),
     };
 
-    let handler = Arc::new(PathwaySshHandler::new(ssh_ca_pubkeys, cli.record, cli.id.clone())?);
+    let handler = Arc::new(PathwaySshHandler::new(
+        ssh_ca_pubkeys,
+        cli.record,
+        cli.id.clone(),
+    )?);
     let shutdown = CancellationToken::new();
     spawn_signal_handler(shutdown.clone());
 
-    serve_loop(&cli.proxy_addr, &cli.proxy_sni, &cert_pem, &key_pem, &[ca_pem], handler, shutdown).await
+    serve_loop(
+        &cli.proxy_addr,
+        &cli.proxy_sni,
+        &cert_pem,
+        &key_pem,
+        &[ca_pem],
+        handler,
+        shutdown,
+    )
+    .await
 }
 
 /// A per-channel handler that serves the user's SSH session over the bridged stream, optionally
@@ -150,8 +167,14 @@ impl ChannelHandler for PathwaySshHandler {
         let host_key = self.host_key.clone();
         match (self.record, self.current_recorder()) {
             (true, Some(recorder)) => {
-                serve_ssh_recording(stream, host_key, self.ca_pubkeys.clone(), recorder, self.target.clone())
-                    .await
+                serve_ssh_recording(
+                    stream,
+                    host_key,
+                    self.ca_pubkeys.clone(),
+                    recorder,
+                    self.target.clone(),
+                )
+                .await
             }
             // Recording desired but the channel is not up yet (or not desired): serve unrecorded.
             _ => serve_ssh(stream, host_key, self.ca_pubkeys.clone()).await,
@@ -171,7 +194,14 @@ async fn serve_loop(
     // The shared reconnect primitive drives dial+backoff+shutdown (the `&str`s are borrowed for this
     // call; only the handler `Arc` is cloned per attempt).
     pw_tunnel::run_reconnecting(shutdown, pw_tunnel::Backoff::default(), || {
-        dial_and_serve(proxy_addr, proxy_sni, cert_pem, key_pem, ca_pems, handler.clone())
+        dial_and_serve(
+            proxy_addr,
+            proxy_sni,
+            cert_pem,
+            key_pem,
+            ca_pems,
+            handler.clone(),
+        )
     })
     .await;
     Ok(())
@@ -201,7 +231,9 @@ async fn dial_and_serve(
     // recorder onto the handler so every subsequent bridged session records over it.
     let on_aux: Option<AuxChannelCb> = if handler.record {
         let h = handler.clone();
-        Some(Box::new(move |sink: Box<dyn RwStream>| h.install_recorder(sink)))
+        Some(Box::new(move |sink: Box<dyn RwStream>| {
+            h.install_recorder(sink)
+        }))
     } else {
         None
     };
@@ -210,12 +242,15 @@ async fn dial_and_serve(
 
 fn tunnel_client_config(cert_pem: &str, key_pem: &str, ca_pems: &[String]) -> Result<ClientConfig> {
     // The shared client-config builder (fail-closed on empty roots / missing key).
-    pw_tls::client_config(ca_pems, Some((cert_pem, key_pem)), &[pw_mux::ALPN_TUNNEL_TLS])
+    pw_tls::client_config(
+        ca_pems,
+        Some((cert_pem, key_pem)),
+        &[pw_mux::ALPN_TUNNEL_TLS],
+    )
 }
 
 fn read_file(path: &str) -> Result<String> {
-    std::fs::read_to_string(path)
-        .map_err(|e| Error::not_found(format!("read {path}: {e}")))
+    std::fs::read_to_string(path).map_err(|e| Error::not_found(format!("read {path}: {e}")))
 }
 
 fn spawn_signal_handler(shutdown: CancellationToken) {
@@ -232,7 +267,6 @@ mod tests {
 
     /// Minimal russh client that accepts any host key.
     struct TestClient;
-    #[async_trait]
     impl russh::client::Handler for TestClient {
         type Error = russh::Error;
         async fn check_server_key(
@@ -248,7 +282,8 @@ mod tests {
     /// rejection is returned — rather than a hang or transport failure — proves `serve_ssh` ran.
     #[tokio::test]
     async fn handler_serves_ssh_and_rejects_auth_none() {
-        let handler = Arc::new(PathwaySshHandler::new(Vec::new(), false, "pathway".into()).unwrap());
+        let handler =
+            Arc::new(PathwaySshHandler::new(Vec::new(), false, "pathway".into()).unwrap());
         let (server_io, client_io) = tokio::io::duplex(1 << 16);
 
         tokio::spawn(async move {
@@ -263,7 +298,10 @@ mod tests {
             .authenticate_none("user")
             .await
             .expect("auth exchange completes");
-        assert!(!accepted, "auth none must be rejected by the pathway SSH server");
+        assert!(
+            !accepted.success(),
+            "auth none must be rejected by the pathway SSH server"
+        );
     }
 
     /// With recording desired but no recorder installed yet, the handler still serves the session
@@ -280,8 +318,11 @@ mod tests {
         let mut session = russh::client::connect_stream(config, client_io, TestClient)
             .await
             .expect("transport completes");
-        let accepted = session.authenticate_none("user").await.expect("auth exchange completes");
-        assert!(!accepted);
+        let accepted = session
+            .authenticate_none("user")
+            .await
+            .expect("auth exchange completes");
+        assert!(!accepted.success());
     }
 
     /// Installing a recorder over a sink makes it available to sessions.

@@ -133,8 +133,12 @@ pub fn spawn_host_cert_renewal(
             match provision_host_identity(&issuer, &node_name, &principals, ttl, &dir).await {
                 Ok(id) => {
                     valid_before = id.valid_before;
-                    if let Ok(mut guard) = shared.lock() {
-                        *guard = Arc::new(id.key);
+                    match shared.lock() {
+                        Ok(mut guard) => *guard = Arc::new(id.key),
+                        Err(error) => {
+                            tracing::error!(%error, "ssh host key lock poisoned; renewal not installed");
+                            return;
+                        }
                     }
                     tracing::info!(valid_before, "ssh host certificate renewed");
                 }
@@ -151,10 +155,10 @@ pub fn spawn_host_cert_renewal(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use pw_ca::{CertAuthority, Encryptor, Issuer, SshHostReq};
+    use pw_test_support::TestResult;
     use ssh_key::certificate::CertType;
 
     /// A `HostCertIssuer` backed by a real cluster CA, so tests exercise genuine host-cert issuance.
@@ -179,9 +183,17 @@ mod tests {
         }
     }
 
-    fn ca() -> Arc<dyn HostCertIssuer> {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
-        Arc::new(CaIssuer(Arc::new(ca)))
+    fn ca() -> TestResult<Arc<dyn HostCertIssuer>> {
+        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+        Ok(Arc::new(CaIssuer(Arc::new(ca))))
+    }
+
+    fn cleanup(dir: &Path) -> TestResult {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     #[test]
@@ -202,15 +214,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provision_writes_key_and_cert_at_0600_and_returns_a_valid_host_cert() {
+    async fn provision_writes_key_and_cert_at_0600_and_returns_a_valid_host_cert() -> TestResult {
         let dir = std::env::temp_dir().join(format!("pw-ssh-host-{}", uuid::Uuid::new_v4()));
         let ttl = Duration::from_secs(24 * 3600);
-        let id = provision_host_identity(&ca(), "node-7", &["node-7".to_string()], ttl, &dir)
-            .await
-            .unwrap();
+        let id =
+            provision_host_identity(&ca()?, "node-7", &["node-7".to_string()], ttl, &dir).await?;
 
         // The certificate is a genuine host certificate for the node.
-        let cert = Certificate::from_openssh(&id.cert_pem).unwrap();
+        let cert = Certificate::from_openssh(&id.cert_pem)?;
         assert_eq!(cert.cert_type(), CertType::Host);
         assert!(cert.valid_principals().iter().any(|p| p == "node-7"));
         assert_eq!(id.valid_before, cert.valid_before());
@@ -227,34 +238,47 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600, "{name} is 0600");
             }
         }
         // The persisted key round-trips to the returned key.
-        let on_disk = std::fs::read_to_string(dir.join("ssh_host_key")).unwrap();
-        let parsed = PrivateKey::from_openssh(&on_disk).unwrap();
+        let on_disk = std::fs::read_to_string(dir.join("ssh_host_key"))?;
+        let parsed = PrivateKey::from_openssh(&on_disk)?;
         assert_eq!(parsed.public_key(), id.key.public_key());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn provision_twice_swaps_the_shared_key() {
+    async fn provision_twice_swaps_the_shared_key() -> TestResult {
         // Simulates what the renewal task does: a second provision yields a distinct key that a reader
         // sees after the swap (renewal actually rotates the served key).
         let dir = std::env::temp_dir().join(format!("pw-ssh-host-{}", uuid::Uuid::new_v4()));
-        let issuer = ca();
+        let issuer = ca()?;
         let ttl = Duration::from_secs(3600);
-        let first = provision_host_identity(&issuer, "n", &["n".into()], ttl, &dir).await.unwrap();
+        let first = provision_host_identity(&issuer, "n", &["n".into()], ttl, &dir).await?;
         let shared: SharedHostKey = Arc::new(Mutex::new(Arc::new(first.key)));
-        let before = shared.lock().unwrap().public_key().clone();
+        let before = shared
+            .lock()
+            .map_err(|_| std::io::Error::other("shared host key mutex poisoned"))?
+            .public_key()
+            .clone();
 
-        let second = provision_host_identity(&issuer, "n", &["n".into()], ttl, &dir).await.unwrap();
-        *shared.lock().unwrap() = Arc::new(second.key);
-        let after = shared.lock().unwrap().public_key().clone();
+        let second = provision_host_identity(&issuer, "n", &["n".into()], ttl, &dir).await?;
+        *shared
+            .lock()
+            .map_err(|_| std::io::Error::other("shared host key mutex poisoned"))? =
+            Arc::new(second.key);
+        let after = shared
+            .lock()
+            .map_err(|_| std::io::Error::other("shared host key mutex poisoned"))?
+            .public_key()
+            .clone();
 
         assert_ne!(before, after, "renewal rotates the served host key");
-        let _ = std::fs::remove_dir_all(&dir);
+        cleanup(&dir)?;
+        Ok(())
     }
 }

@@ -17,37 +17,38 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
-/// Custom X.509 extension OIDs, on pathwarden's IANA Private-Enterprise arc `1.3.6.1.4.1.61434.1.x`.
+/// Custom X.509 extension OIDs, on pathwarden's IANA Private-Enterprise arc `1.3.6.1.4.1.66208.1.x`.
 /// These encode pathwarden identity facts that have no standard slot.
 ///
-/// NOTE: `61434` is a placeholder PEN. It MUST be replaced by a Private Enterprise Number pathwarden
-/// actually owns before any certificate crosses systems (tracked follow-up). Every OID here derives
-/// from this one arc so the encoder (`pw-ca`) and this decoder can never drift.
-pub const OID_TRAITS: &str = "1.3.6.1.4.1.61434.1.1";
-pub const OID_PINNED_IP: &str = "1.3.6.1.4.1.61434.1.2";
-pub const OID_BOT_NAME: &str = "1.3.6.1.4.1.61434.1.3";
-pub const OID_RENEWABLE: &str = "1.3.6.1.4.1.61434.1.4";
-pub const OID_ROUTE_TO_APP: &str = "1.3.6.1.4.1.61434.1.5";
+/// `66208` is pathwarden's registered IANA Private Enterprise Number. Every OID here derives from this
+/// one arc so the encoder (`pw-ca`) and this decoder can never drift.
+pub const OID_TRAITS: &str = "1.3.6.1.4.1.66208.1.1";
+pub const OID_PINNED_IP: &str = "1.3.6.1.4.1.66208.1.2";
+pub const OID_BOT_NAME: &str = "1.3.6.1.4.1.66208.1.3";
+pub const OID_RENEWABLE: &str = "1.3.6.1.4.1.66208.1.4";
+pub const OID_ROUTE_TO_APP: &str = "1.3.6.1.4.1.66208.1.5";
 /// Authoritative role list (JSON array). Roles live here rather than in repeated `Subject.O`
 /// attributes because not every X.509 builder preserves duplicate RDNs of the same type; `O` is
 /// still populated best-effort for human readability and used as a fallback when this is absent.
-pub const OID_ROLES: &str = "1.3.6.1.4.1.61434.1.6";
+pub const OID_ROLES: &str = "1.3.6.1.4.1.66208.1.6";
 /// Target leaf cluster for a cross-cluster (trusted-clusters) request (UTF-8 cluster name). Set by
 /// the root when a user routes to a leaf; the root proxy bridges the connection over that leaf's
 /// reverse tunnel (specs/trusted-clusters; Requirement 5.1).
-pub const OID_ROUTE_TO_CLUSTER: &str = "1.3.6.1.4.1.61434.1.7";
+pub const OID_ROUTE_TO_CLUSTER: &str = "1.3.6.1.4.1.66208.1.7";
 /// Durable bot-instance id, established at join, that a renewable bot cert is bound to
 /// (teleport-parity-hardening Requirement 1.1-1.2). UTF-8.
-pub const OID_BOT_INSTANCE: &str = "1.3.6.1.4.1.61434.1.8";
+pub const OID_BOT_INSTANCE: &str = "1.3.6.1.4.1.66208.1.8";
 /// Monotonic generation counter for a renewable bot cert; compare-and-swapped on every renewal so a
 /// cloned credential is detected (teleport-parity-hardening Requirement 1.1). ASCII decimal.
-pub const OID_GENERATION: &str = "1.3.6.1.4.1.61434.1.9";
+pub const OID_GENERATION: &str = "1.3.6.1.4.1.66208.1.9";
 /// Per-session MFA marker (specs/per-session-mfa-and-ttl; REQ-138). Presence encodes that this
 /// certificate was issued through a fresh, single-use WebAuthn step-up — mirroring `OID_RENEWABLE`,
 /// the extension's presence is the truth and it carries no value. Because it is a CA-signed extension
 /// inside the holder's own certificate, the marker is bound to that identity and cannot be lifted onto
 /// another certificate (REQ-139). No predecessor arc (introduced after the `1.3.9999.x` migration).
-pub const OID_MFA_VERIFIED: &str = "1.3.6.1.4.1.61434.1.10";
+pub const OID_MFA_VERIFIED: &str = "1.3.6.1.4.1.66208.1.10";
+/// Database resource and session facts in a database-scoped client certificate.
+pub const OID_ROUTE_TO_DATABASE: &str = "1.3.6.1.4.1.66208.1.11";
 
 /// Predecessor arc (collides with Teleport's `1.3.9999.x` meanings). Accepted on **decode only**
 /// during a grace window >= the maximum certificate TTL, so certificates issued before the migration
@@ -103,6 +104,26 @@ pub struct RouteToApp {
     pub cluster: String,
 }
 
+/// Routing facts encoded in a database-scoped certificate.
+///
+/// The database user is deliberately absent: the relay resolves it from the verified identity and
+/// the reviewed resource mapping rather than trusting a client-controlled certificate claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteToDatabase {
+    pub resource: String,
+    pub protocol: String,
+    pub session_id: String,
+}
+
+impl RouteToDatabase {
+    /// Verify that a peer's signed database route is bound to the expected resource, protocol, and
+    /// session. The relay calls this before opening any upstream connection.
+    pub fn matches(&self, resource: &str, protocol: &str, session_id: &str) -> bool {
+        self.resource == resource && self.protocol == protocol && self.session_id == session_id
+    }
+}
+
 /// The full identity decoded from a client certificate, including cert-level metadata used by the
 /// issuance and impersonation guards.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +134,7 @@ pub struct CertIdentity {
     pub bot_name: Option<String>,
     pub pinned_ip: Option<IpAddr>,
     pub route_to_app: Option<RouteToApp>,
+    pub route_to_database: Option<RouteToDatabase>,
     /// Target leaf cluster for a cross-cluster request (Requirement 5.1); `None` for local requests.
     pub route_to_cluster: Option<String>,
     /// Bot-instance id (`OID_BOT_INSTANCE`) and monotonic generation (`OID_GENERATION`) carried by a
@@ -132,7 +154,11 @@ impl CertIdentity {
 /// Clamp a requested credential TTL: a zero request means "use the default"; a non-zero `max` caps
 /// the result. The cap is applied silently — callers may always request more (Requirement 6.2-3).
 pub fn cap_ttl(requested: Duration, max: Duration, default: Duration) -> Duration {
-    let ttl = if requested.is_zero() { default } else { requested };
+    let ttl = if requested.is_zero() {
+        default
+    } else {
+        requested
+    };
     if max.is_zero() {
         ttl
     } else {
@@ -177,7 +203,10 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
     for rdn in cert.subject().iter() {
         for attr in rdn.iter() {
             let oid = attr.attr_type().to_id_string();
-            let val = attr.as_str().unwrap_or_default().to_string();
+            let val = attr
+                .as_str()
+                .map_err(|error| Error::bad_parameter(format!("certificate subject: {error}")))?
+                .to_string();
             match oid.as_str() {
                 OID_CN => username = val,
                 OID_ORG => org_roles.push(val),
@@ -193,6 +222,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
     let mut bot_name = None;
     let mut pinned_ip = None;
     let mut route_to_app = None;
+    let mut route_to_database = None;
     let mut route_to_cluster = None;
     let mut bot_instance = None;
     let mut generation = None;
@@ -201,37 +231,72 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
         // Dual-read: accept the current arc and its predecessor during the grace window (Req 3.4).
         match ext.oid.to_id_string().as_str() {
             OID_TRAITS | OLD_OID_TRAITS => {
-                traits = serde_json::from_slice(ext.value).unwrap_or_default();
+                traits = serde_json::from_slice(ext.value).map_err(|error| {
+                    Error::bad_parameter(format!("invalid traits extension: {error}"))
+                })?;
             }
             OID_ROLES | OLD_OID_ROLES => {
-                // Authoritative role list overrides any best-effort `O` attributes.
-                if let Ok(parsed) = serde_json::from_slice::<Vec<String>>(ext.value) {
-                    roles = parsed;
-                }
+                roles = serde_json::from_slice(ext.value).map_err(|error| {
+                    Error::bad_parameter(format!("invalid roles extension: {error}"))
+                })?;
             }
             OID_RENEWABLE | OLD_OID_RENEWABLE => renewable = true,
             OID_BOT_NAME | OLD_OID_BOT_NAME => {
-                bot_name = std::str::from_utf8(ext.value).ok().map(str::to_string);
+                bot_name = Some(
+                    std::str::from_utf8(ext.value)
+                        .map_err(|error| {
+                            Error::bad_parameter(format!("invalid bot name extension: {error}"))
+                        })?
+                        .to_string(),
+                );
             }
             OID_PINNED_IP | OLD_OID_PINNED_IP => {
-                pinned_ip = std::str::from_utf8(ext.value)
-                    .ok()
-                    .and_then(|s| s.parse::<IpAddr>().ok());
+                let value = std::str::from_utf8(ext.value).map_err(|error| {
+                    Error::bad_parameter(format!("invalid pinned IP extension: {error}"))
+                })?;
+                pinned_ip = Some(value.parse::<IpAddr>().map_err(|error| {
+                    Error::bad_parameter(format!("invalid pinned IP extension: {error}"))
+                })?);
             }
             OID_ROUTE_TO_APP | OLD_OID_ROUTE_TO_APP => {
-                route_to_app = serde_json::from_slice(ext.value).ok();
+                route_to_app = Some(serde_json::from_slice(ext.value).map_err(|error| {
+                    Error::bad_parameter(format!("invalid application route extension: {error}"))
+                })?);
+            }
+            OID_ROUTE_TO_DATABASE => {
+                route_to_database = Some(
+                    serde_json::from_slice(ext.value)
+                        .map_err(|_| Error::bad_parameter("invalid database route extension"))?,
+                );
             }
             OID_ROUTE_TO_CLUSTER | OLD_OID_ROUTE_TO_CLUSTER => {
-                route_to_cluster = std::str::from_utf8(ext.value).ok().map(str::to_string);
+                route_to_cluster = Some(
+                    std::str::from_utf8(ext.value)
+                        .map_err(|error| {
+                            Error::bad_parameter(format!(
+                                "invalid cluster route extension: {error}"
+                            ))
+                        })?
+                        .to_string(),
+                );
             }
             // New (no predecessor arc): bot-instance id and generation counter (Req 1.1).
             OID_BOT_INSTANCE => {
-                bot_instance = std::str::from_utf8(ext.value).ok().map(str::to_string);
+                bot_instance = Some(
+                    std::str::from_utf8(ext.value)
+                        .map_err(|error| {
+                            Error::bad_parameter(format!("invalid bot instance extension: {error}"))
+                        })?
+                        .to_string(),
+                );
             }
             OID_GENERATION => {
-                generation = std::str::from_utf8(ext.value)
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok());
+                let value = std::str::from_utf8(ext.value).map_err(|error| {
+                    Error::bad_parameter(format!("invalid generation extension: {error}"))
+                })?;
+                generation = Some(value.parse::<u64>().map_err(|error| {
+                    Error::bad_parameter(format!("invalid generation extension: {error}"))
+                })?);
             }
             OID_MFA_VERIFIED => mfa_verified = true,
             _ => {}
@@ -252,6 +317,7 @@ pub fn parse_cert_der(der: &[u8]) -> Result<CertIdentity> {
         bot_name,
         pinned_ip,
         route_to_app,
+        route_to_database,
         route_to_cluster,
         bot_instance,
         generation,
@@ -268,135 +334,144 @@ fn system_time_from_timestamp(secs: i64) -> SystemTime {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use http::header::AUTHORIZATION;
+    use pw_test_support::TestResult;
 
     const SECS: u64 = 1;
     const HOUR: u64 = 3600;
 
     #[test]
-    fn cap_ttl_zero_request_uses_default() {
+    fn cap_ttl_zero_request_uses_default() -> TestResult {
         let got = cap_ttl(
             Duration::ZERO,
             Duration::from_secs(HOUR),
             Duration::from_secs(10 * SECS),
         );
         assert_eq!(got, Duration::from_secs(10));
+        Ok(())
     }
 
     #[test]
-    fn cap_ttl_caps_excess_request() {
+    fn cap_ttl_caps_excess_request() -> TestResult {
         let got = cap_ttl(
             Duration::from_secs(100 * HOUR),
             Duration::from_secs(HOUR),
             Duration::from_secs(10),
         );
         assert_eq!(got, Duration::from_secs(HOUR), "must clamp to max");
+        Ok(())
     }
 
     #[test]
-    fn cap_ttl_passes_request_below_max() {
+    fn cap_ttl_passes_request_below_max() -> TestResult {
         let got = cap_ttl(
             Duration::from_secs(30 * 60),
             Duration::from_secs(HOUR),
             Duration::from_secs(10),
         );
         assert_eq!(got, Duration::from_secs(30 * 60));
+        Ok(())
     }
 
     #[test]
-    fn cap_ttl_zero_max_means_uncapped() {
+    fn cap_ttl_zero_max_means_uncapped() -> TestResult {
         let got = cap_ttl(
             Duration::from_secs(100 * HOUR),
             Duration::ZERO,
             Duration::from_secs(10),
         );
         assert_eq!(got, Duration::from_secs(100 * HOUR));
+        Ok(())
     }
 
     #[test]
-    fn cap_ttl_boundary_equal_to_max_is_kept() {
+    fn cap_ttl_boundary_equal_to_max_is_kept() -> TestResult {
         let max = Duration::from_secs(HOUR);
         assert_eq!(cap_ttl(max, max, Duration::from_secs(1)), max);
+        Ok(())
     }
 
-    fn self_signed_der() -> Vec<u8> {
-        let ck = rcgen::generate_simple_self_signed(vec!["node.example".to_string()]).unwrap();
-        ck.cert.der().as_ref().to_vec()
+    fn self_signed_der() -> TestResult<Vec<u8>> {
+        let ck = rcgen::generate_simple_self_signed(vec!["node.example".to_string()])?;
+        Ok(ck.cert.der().as_ref().to_vec())
     }
 
-    fn trusted_header(der: &[u8]) -> HeaderMap {
+    fn trusted_header(der: &[u8]) -> TestResult<HeaderMap> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(der);
         let mut headers = HeaderMap::new();
-        headers.insert(HEADER_VERIFIED_CERT, b64.parse().unwrap());
-        headers
+        headers.insert(HEADER_VERIFIED_CERT, b64.parse()?);
+        Ok(headers)
     }
 
     #[test]
-    fn trusted_header_missing_is_unauthenticated() {
+    fn trusted_header_missing_is_unauthenticated() -> TestResult {
         let headers = HeaderMap::new();
         assert!(matches!(
             identity_from_trusted_header(&headers),
             Err(Error::Unauthenticated(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn trusted_header_bad_base64_is_bad_parameter() {
+    fn trusted_header_bad_base64_is_bad_parameter() -> TestResult {
         let mut headers = HeaderMap::new();
-        headers.insert(HEADER_VERIFIED_CERT, "!!!not-base64!!!".parse().unwrap());
+        headers.insert(HEADER_VERIFIED_CERT, "!!!not-base64!!!".parse()?);
         assert!(matches!(
             identity_from_trusted_header(&headers),
             Err(Error::BadParameter(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn trusted_header_decodes_same_as_parse_cert_der() {
-        let der = self_signed_der();
-        let from_header = identity_from_trusted_header(&trusted_header(&der)).unwrap();
-        let direct = parse_cert_der(&der).unwrap();
+    fn trusted_header_decodes_same_as_parse_cert_der() -> TestResult {
+        let der = self_signed_der()?;
+        let from_header = identity_from_trusted_header(&trusted_header(&der)?)?;
+        let direct = parse_cert_der(&der)?;
         assert_eq!(
             from_header, direct,
             "trusted-header decode must match the pure DER decoder"
         );
+        Ok(())
     }
 
     #[test]
-    fn the_authorization_bearer_header_is_not_an_identity_source() {
+    fn the_authorization_bearer_header_is_not_an_identity_source() -> TestResult {
         // A caller-supplied Authorization: Bearer header must NOT yield an identity: the only
         // accepted source is the proxy-injected verified-cert header (Requirement 1.1-1.4).
-        let der = self_signed_der();
+        let der = self_signed_der()?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, format!("Bearer {b64}").parse().unwrap());
+        headers.insert(AUTHORIZATION, format!("Bearer {b64}").parse()?);
         assert!(matches!(
             identity_from_trusted_header(&headers),
             Err(Error::Unauthenticated(_))
         ));
+        Ok(())
     }
 
     #[test]
-    fn timestamp_conversion_roundtrips() {
+    fn timestamp_conversion_roundtrips() -> TestResult {
         let t = system_time_from_timestamp(1_700_000_000);
-        let secs = t
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let secs = t.duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
         assert_eq!(secs, 1_700_000_000);
+        Ok(())
     }
 
-    fn oid_vec(s: &str) -> Vec<u64> {
-        s.split('.').filter_map(|p| p.parse().ok()).collect()
+    fn oid_vec(s: &str) -> TestResult<Vec<u64>> {
+        Ok(s.split('.')
+            .map(str::parse)
+            .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Build a self-signed cert (CN=bot-1, cluster=clusterA) carrying the given custom extensions.
-    fn cert_with_exts(exts: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    fn cert_with_exts(exts: &[(&str, Vec<u8>)]) -> TestResult<Vec<u8>> {
         use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
-        let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(Vec::new())?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "bot-1");
         dn.push(DnType::CustomDnType(vec![2, 5, 4, 9]), "clusterA");
@@ -404,13 +479,16 @@ mod tests {
         for (oid, content) in exts {
             params
                 .custom_extensions
-                .push(CustomExtension::from_oid_content(&oid_vec(oid), content.clone()));
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(oid)?,
+                    content.clone(),
+                ));
         }
-        params.self_signed(&key).unwrap().der().as_ref().to_vec()
+        Ok(params.self_signed(&key)?.der().as_ref().to_vec())
     }
 
     #[test]
-    fn new_arc_roundtrips_all_extensions() {
+    fn new_arc_roundtrips_all_extensions() -> TestResult {
         let mut traits = Traits::new();
         traits.insert("team".into(), vec!["eng".into()]);
         let route = RouteToApp {
@@ -419,59 +497,92 @@ mod tests {
             target_port: 8080,
             cluster: "clusterA".into(),
         };
+        let database_route = RouteToDatabase {
+            resource: "payments".into(),
+            protocol: "postgresql".into(),
+            session_id: "db-s1".into(),
+        };
         let der = cert_with_exts(&[
-            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()]).unwrap()),
-            (OID_TRAITS, serde_json::to_vec(&traits).unwrap()),
+            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()])?),
+            (OID_TRAITS, serde_json::to_vec(&traits)?),
             (OID_RENEWABLE, vec![1u8]),
             (OID_BOT_NAME, b"mybot".to_vec()),
             (OID_PINNED_IP, b"10.0.0.1".to_vec()),
-            (OID_ROUTE_TO_APP, serde_json::to_vec(&route).unwrap()),
+            (OID_ROUTE_TO_APP, serde_json::to_vec(&route)?),
+            (OID_ROUTE_TO_DATABASE, serde_json::to_vec(&database_route)?),
             (OID_ROUTE_TO_CLUSTER, b"leaf-east".to_vec()),
-        ]);
-        let id = parse_cert_der(&der).unwrap();
+        ])?;
+        assert!(database_route.matches("payments", "postgresql", "db-s1"));
+        assert!(!database_route.matches("payments", "mysql", "db-s1"));
+        assert!(!database_route.matches("other", "postgresql", "db-s1"));
+        assert!(!database_route.matches("payments", "postgresql", "other"));
+        let id = parse_cert_der(&der)?;
         assert_eq!(id.identity.roles, vec!["admin".to_string()]);
         assert_eq!(id.identity.traits, traits);
         assert!(id.renewable);
         assert_eq!(id.bot_name.as_deref(), Some("mybot"));
-        assert_eq!(id.pinned_ip, Some("10.0.0.1".parse().unwrap()));
+        assert_eq!(id.pinned_ip, Some("10.0.0.1".parse()?));
         assert_eq!(id.route_to_app, Some(route));
+        assert_eq!(id.route_to_database, Some(database_route));
         assert_eq!(id.route_to_cluster.as_deref(), Some("leaf-east"));
         assert_eq!(id.cluster, "clusterA");
         assert_eq!(id.identity.username, "bot-1");
+        assert!(!id.is_expired(SystemTime::now()));
+        assert!(id.is_expired(id.not_after));
+        Ok(())
     }
 
     #[test]
-    fn old_arc_still_decodes_during_grace() {
+    fn database_route_extension_rejects_unknown_fields() -> TestResult {
+        let der = cert_with_exts(&[(
+            OID_ROUTE_TO_DATABASE,
+            br#"{"resource":"payments","protocol":"postgresql","session_id":"s1","username":"reader"}"#
+                .to_vec(),
+        )])?;
+        assert!(parse_cert_der(&der).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_database_route_extension_is_rejected() -> TestResult {
+        let der = cert_with_exts(&[(OID_ROUTE_TO_DATABASE, b"not-json".to_vec())])?;
+        assert!(parse_cert_der(&der).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_arc_still_decodes_during_grace() -> TestResult {
         // A certificate issued under the predecessor arc must still parse (Req 3.4).
         let der = cert_with_exts(&[
-            (OLD_OID_ROLES, serde_json::to_vec(&vec!["ops".to_string()]).unwrap()),
+            (OLD_OID_ROLES, serde_json::to_vec(&vec!["ops".to_string()])?),
             (OLD_OID_RENEWABLE, vec![1u8]),
             (OLD_OID_BOT_NAME, b"legacybot".to_vec()),
-        ]);
-        let id = parse_cert_der(&der).unwrap();
+        ])?;
+        let id = parse_cert_der(&der)?;
         assert_eq!(id.identity.roles, vec!["ops".to_string()]);
         assert!(id.renewable);
         assert_eq!(id.bot_name.as_deref(), Some("legacybot"));
+        Ok(())
     }
 
     #[test]
-    fn mfa_verified_extension_decodes_to_true_and_absence_to_false() {
+    fn mfa_verified_extension_decodes_to_true_and_absence_to_false() -> TestResult {
         // Presence of OID_MFA_VERIFIED marks the identity MFA-verified (REQ-137/138).
         let with = cert_with_exts(&[
-            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()]).unwrap()),
+            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()])?),
             (OID_MFA_VERIFIED, vec![1u8]),
-        ]);
-        assert!(parse_cert_der(&with).unwrap().identity.mfa_verified);
+        ])?;
+        assert!(parse_cert_der(&with)?.identity.mfa_verified);
 
         // A cert without the extension (as every pre-feature cert) decodes to not-verified (REQ-150).
-        let without = cert_with_exts(&[
-            (OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()]).unwrap()),
-        ]);
-        assert!(!parse_cert_der(&without).unwrap().identity.mfa_verified);
+        let without =
+            cert_with_exts(&[(OID_ROLES, serde_json::to_vec(&vec!["admin".to_string()])?)])?;
+        assert!(!parse_cert_der(&without)?.identity.mfa_verified);
+        Ok(())
     }
 
     #[test]
-    fn extension_oids_are_on_the_pen_arc_not_teleports() {
+    fn extension_oids_are_on_the_pen_arc_not_teleports() -> TestResult {
         // Guards against regressing to the colliding arc (Req 3.1).
         for oid in [
             OID_TRAITS,
@@ -483,8 +594,15 @@ mod tests {
             OID_ROUTE_TO_CLUSTER,
             OID_MFA_VERIFIED,
         ] {
-            assert!(oid.starts_with("1.3.6.1.4.1.61434.1."), "{oid} not on PEN arc");
-            assert!(!oid.starts_with("1.3.9999."), "{oid} still on the colliding arc");
+            assert!(
+                oid.starts_with("1.3.6.1.4.1.66208.1."),
+                "{oid} not on PEN arc"
+            );
+            assert!(
+                !oid.starts_with("1.3.9999."),
+                "{oid} still on the colliding arc"
+            );
         }
+        Ok(())
     }
 }
