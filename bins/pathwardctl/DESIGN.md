@@ -50,6 +50,19 @@ Subcommands (`Command`):
   - `role ls` — `GET /roles`; prints the raw response body.
   - `role rm <name>` — `DELETE /roles/{name}`; prints `deleted role <name>`.
 
+- `okta policy` — inspect or edit the complete Okta governance ruleset:
+  `okta policy read --tenant T --integration I --expected-revision R` reads the
+  current version and catalog observation; `preview` and `apply` retain the
+  existing whole-ruleset `--file` JSON workflow.
+  Individual rule operations use a rule JSON object (`priority`, `matcher`,
+  `label`, `owners`, `requesters`, and optional `kind` of `app` or `group`):
+  `create-rule --file rule.json`, `update-rule --priority P --file rule.json`,
+  and `delete-rule --priority P`. Each requires `--expected-version V` and
+  `--catalog-version C`; add `--dry-run` to request a read-only, target-scoped
+  impact preview. The command sent to `/governance/policy` is respectively
+  `create_rule`, `update_rule`, or `delete_rule`, with the rule fields and
+  version fences in the command envelope.
+
 ## Architecture & Implementation
 `main()` runs `run().await`, printing the returned message on success or
 `error: …` to stderr on failure, mapping to `ExitCode::SUCCESS`/`FAILURE`.
