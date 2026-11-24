@@ -6,6 +6,7 @@
 //! composes this type with the backend; this crate owns the data model and the merge logic.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
+pub mod workforce_groups;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
