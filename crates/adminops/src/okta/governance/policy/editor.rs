@@ -93,7 +93,7 @@ pub(super) async fn change(
                 "okta.policy.rule.deleted",
             )
         }
-        Read | Owners { .. } => return Err(Error::internal("not a rule edit")),
+        Read | Hierarchy | SetChildren { .. } | Owners { .. } => return Err(Error::internal("not a rule edit")),
     };
     check_catalog(expected_catalog, catalog.version)?;
     if catalog.version == 0 {
@@ -107,12 +107,14 @@ pub(super) async fn change(
     let (impacts, fences) =
         super::super::impact::assess(ctx, &current.lists, &lists, catalog).await?;
     conditions.extend(fences);
-    let next = Policy {
+    let mut next = Policy {
         rules,
         lists,
         version: if preview { old_version } else { version },
         catalog_version: expected_catalog,
+        hierarchy: current.hierarchy,
     };
+    hierarchy::prune(&mut next.hierarchy,&current.lists,&next.lists);
     if preview {
         ctx.verify(checks, conditions).await?;
     } else {

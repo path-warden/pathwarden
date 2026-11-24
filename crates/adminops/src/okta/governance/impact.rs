@@ -88,7 +88,7 @@ async fn project(
             match request.status {
                 review::Status::Approved => approved += 1,
                 review::Status::Pending => pending += 1,
-                review::Status::Denied => {}
+                review::Status::Denied | review::Status::Withdrawn => {}
             }
         }
         let (edge, condition) = ctx
