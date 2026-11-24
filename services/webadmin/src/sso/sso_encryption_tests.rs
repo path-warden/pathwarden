@@ -1,0 +1,223 @@
+use super::SamlConnector;
+use opensaml::{
+    AcsEndpoint, AssertionSignaturePolicy, Attribute, AttributeValue, Attributes,
+    AuthnContextReference, AuthnRequest, BrowserInput, CertificatePem, Credentials, EntityId,
+    ForceAuthn, IdpConfig, IdpDescriptor, MetadataTrustPolicy, NameId, NameIdFormat, PrivateKeyPem,
+    ReplayPolicy, RespondSso, Saml, SamlValidationContext, SpConfig, SpDescriptor,
+    SpValidationPolicy, SsoEndpoint, Subject, XmlEncryptionPolicy, XmlPolicy,
+};
+use pw_sso::registry::{BeginLogin, CallbackInput, ProviderErrorCategory, SsoProvider};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tempfile::tempdir;
+
+use crate::tests::saml::keypair;
+
+const CLASS: &str = "urn:test:workforce";
+const OTHER: &str = "urn:test:other";
+
+#[derive(Clone, Copy, Debug)]
+enum Response {
+    Approved,
+    Plaintext,
+    UnsignedAssertion,
+    WrongClass,
+    MissingStatement,
+    PredatesLogin,
+}
+
+#[tokio::test]
+async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_test_support::TestResult {
+    let dir = tempdir()?;
+    let (idp_key, idp_cert) = keypair(dir.path(), "idp")?;
+    let (sp_key, sp_cert) = keypair(dir.path(), "sp")?;
+    let encrypted = || XmlPolicy {
+        encryption: XmlEncryptionPolicy::encrypt_assertions(),
+        ..Default::default()
+    };
+    let entity = || EntityId::try_new("https://sp.test/saml");
+    let acs = || AcsEndpoint::post("https://sp.test/acs");
+    for case in [
+        Response::Approved,
+        Response::Plaintext,
+        Response::UnsignedAssertion,
+        Response::WrongClass,
+        Response::MissingStatement,
+        Response::PredatesLogin,
+    ] {
+        let credentials = Credentials {
+            signing_key: Some(PrivateKeyPem::new(&idp_key)),
+            signing_certificate: Some(CertificatePem::new(&idp_cert)),
+            ..Default::default()
+        };
+        let idp = Saml::idp(
+            IdpConfig::builder(EntityId::try_new("https://idp.test")?)
+                .sso_endpoint(SsoEndpoint::redirect("https://idp.test/login")?)
+                .credentials(credentials)
+                .xml(if matches!(case, Response::Plaintext) {
+                    XmlPolicy::default()
+                } else {
+                    encrypted()
+                })
+                .build()?,
+        )?;
+        let credentials = Credentials {
+            decryption_key: Some(PrivateKeyPem::new(&sp_key)),
+            encryption_certificate: Some(CertificatePem::new(&sp_cert)),
+            ..Default::default()
+        };
+        let mut policy = SpValidationPolicy::recommended();
+        policy.assertions = AssertionSignaturePolicy::RequireSigned;
+        let config = SpConfig::builder(entity()?)
+            .acs_endpoint(acs()?)
+            .name_id_format(NameIdFormat::EmailAddress)
+            .credentials(credentials)
+            .validation(policy)
+            .xml(encrypted())
+            .build()?;
+        let sp = Saml::sp(config)?;
+        // The issuance descriptor controls what the IdP signs. It must not
+        // weaken the accepting SP's independently configured policy.
+        let unsigned_metadata;
+        let metadata = if matches!(case, Response::UnsignedAssertion) {
+            unsigned_metadata = sp.metadata_xml().replace(
+                "WantAssertionsSigned=\"true\"",
+                "WantAssertionsSigned=\"false\"",
+            );
+            assert_ne!(unsigned_metadata, sp.metadata_xml());
+            &unsigned_metadata
+        } else {
+            sp.metadata_xml()
+        };
+        let peer = SpDescriptor::from_metadata_xml_for(
+            entity()?,
+            metadata,
+            MetadataTrustPolicy::UnsignedForCompatibility,
+        )?;
+        // For the two unsolicited-class cases let the test IdP issue an
+        // otherwise valid response. Apply the required class at the callback
+        // independently of this IdP's own exact-request enforcement.
+        let challenge = !matches!(case, Response::WrongClass | Response::MissingStatement);
+        let mut connector = SamlConnector {
+            name: "saml".into(),
+            sp,
+            idp: IdpDescriptor::from_metadata_xml_for(
+                EntityId::try_new("https://idp.test")?,
+                idp.metadata_xml(),
+                MetadataTrustPolicy::UnsignedForCompatibility,
+            )?,
+            required_authn_context: if challenge {
+                vec![CLASS.into()]
+            } else {
+                vec![]
+            },
+            username_attribute: None,
+            require_signed_assertions: true,
+            mappings: vec![pw_sso::resource::ClaimMapping {
+                claim: "group".into(),
+                value: "operators".into(),
+                roles: vec!["reader".into()],
+            }],
+        };
+        let initiated = SystemTime::now();
+        let start = connector
+            .begin(BeginLogin {
+                state: "state".into(),
+                nonce: String::new(),
+                pkce_verifier: String::new(),
+                return_to: None,
+            })
+            .await
+            .map_err(|err| err.message)?;
+        let mut pending = start.saml_request.ok_or("missing request state")?;
+        pending.created_at_unix = Some(initiated.duration_since(UNIX_EPOCH)?.as_secs());
+        let request = idp.receive_sso(
+            &peer,
+            BrowserInput::<AuthnRequest>::redirect(start.redirect.query().ok_or("missing query")?),
+            SamlValidationContext::new(SystemTime::now(), ReplayPolicy::DisabledForCompatibility),
+        )?;
+        assert_eq!(request.message().id().as_str(), pending.in_response_to);
+        if challenge {
+            assert_eq!(request.message().force_authn(), Some(ForceAuthn::Required));
+            let context = request
+                .message()
+                .requested_authn_context()
+                .ok_or("missing requested class")?;
+            assert_eq!(
+                context.comparison(),
+                opensaml::AuthnContextComparison::Exact
+            );
+            assert_eq!(context.references()[0].uri(), CLASS);
+        } else {
+            connector.required_authn_context.push(CLASS.into());
+        }
+        let mut opts = RespondSso::post()
+            .sign_response()
+            .attributes(Attributes::new(vec![
+                Attribute::new("group", None, vec![AttributeValue::new("operators")]),
+                Attribute::new("uid", None, vec![AttributeValue::new("00u-workforce-alice")]),
+            ]));
+        if !matches!(case, Response::MissingStatement) {
+            opts = opts.apply_web_browser_sso_generation_rules().authn_context(
+                AuthnContextReference::class(if matches!(case, Response::WrongClass) {
+                    OTHER
+                } else {
+                    CLASS
+                })?,
+            );
+        }
+        if matches!(case, Response::PredatesLogin) {
+            opts = opts.authn_instant(initiated - Duration::from_secs(10));
+        }
+        let reply = idp.respond_sso(
+            &peer,
+            &request,
+            Subject::new(
+                NameId::new("alice@example.com", Some(NameIdFormat::EmailAddress)),
+                vec![],
+            ),
+            opts,
+        )?;
+        let result = connector
+            .complete(CallbackInput {
+                state: "state".into(),
+                code: Some(
+                    reply
+                        .post_form()?
+                        .value("SAMLResponse")
+                        .ok_or("missing response")?
+                        .to_owned(),
+                ),
+                error: None,
+                expected_nonce: None,
+                pkce_verifier: None,
+                saml_request: Some(pending),
+            })
+            .await;
+        match case {
+            Response::Approved => {
+                let auth = result.map_err(|err| err.message)?;
+                assert_eq!(auth.username, "alice@example.com");
+                assert_eq!(
+                    auth.auth_context.workforce_upstream_id.as_deref(),
+                    Some("00u-workforce-alice"),
+                );
+                assert_eq!(auth.roles, ["reader"]);
+                assert_eq!(auth.auth_context.methods, ["saml"]);
+            }
+            _ => {
+                let error = result.err().ok_or_else(|| format!("accepted {case:?}"))?;
+                assert_eq!(error.category, ProviderErrorCategory::Protocol, "{case:?}");
+                if matches!(
+                    case,
+                    Response::WrongClass | Response::MissingStatement | Response::PredatesLogin
+                ) {
+                    assert_eq!(
+                        error.message, "SAML authentication context proof was unavailable",
+                        "{case:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

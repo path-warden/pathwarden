@@ -52,6 +52,8 @@ supply_chain_audit() {
 }
 
 run_required frontend frontend_verify
+run_required okta-isolation python3 -IB "$root/scripts/test-okta-isolation.py"
+run_required okta-provider python3 -IB -m unittest discover -s "$root/test/okta/management" -t "$root/test/okta"
 run_required source-policy-self-test bash "$root/scripts/test-check-no-panic.sh"
 run_required source-policy-ratchet bash "$root/scripts/check-no-panic.sh" \
     --ratchet "$root/scripts/no-panic-baseline.tsv"
@@ -64,6 +66,8 @@ run_required supply-chain-audit supply_chain_audit
 
 for required_step in \
     frontend \
+    okta-isolation \
+    okta-provider \
     source-policy-self-test \
     source-policy-ratchet \
     workspace-clippy \
