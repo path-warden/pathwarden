@@ -1,0 +1,17 @@
+{{- if and .Values.connector.persistence.enabled (not .Values.connector.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ printf "%s-connector-identity" (include "pathwarden.fullname" .) | quote }}
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.connector.persistence.storageClass }}
+  storageClassName: {{ .Values.connector.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.connector.persistence.size | quote }}
+{{- end }}

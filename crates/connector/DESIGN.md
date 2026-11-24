@@ -1,17 +1,14 @@
 # pw-connector — Design
 
 ## Purpose
-`pw-connector` owns the connector's (the machine-identity agent's) credential lifecycle: persisting
-its short-lived credentials to a destination directory and deciding, at startup, whether to re-join
-the cluster or renew existing credentials. It implements the on-disk persistence and the
-renew-vs-rejoin decision; the network lifecycle (join → fetch bot roles → impersonate → app
-certs → reverse tunnel, plus the renewal loop) is composed elsewhere on top of these primitives
-using `pw-authclient` against the auth endpoints.
+`pw-connector` owns the connector's credential lifecycle: persisted startup state,
+bot renewal, independent application-credential workers, immutable credential
+publication, aggregate readiness, and owned local-forward listeners and streams.
+The binary supplies configuration, pinned trust, an `IdentityClient`, and shutdown.
 
-It also provides the connector's **local-forward** primitives (the `forward` module): building the
-`pathward-proxy-app` rustls client config and bridging one accepted plain-TCP connection through the
-cluster. The binary owns the listener/accept loop and per-connection credential reload; this crate
-owns the (pure, testable) config construction and the single-connection bridge.
+The `forward` module builds the verifying `pathward-proxy-app` rustls client
+configuration and bridges local TCP connections using the current published
+credentials. Each connection is bounded by both its bot and application source expiry.
 
 ## Public API
 
@@ -29,14 +26,14 @@ File names written under the destination directory:
 
 - `struct CredentialStore { dir: PathBuf }`
   - `pub fn new(dir: impl Into<PathBuf>) -> Self`
-  - `pub fn save(&self, creds: &Credentials) -> Result<()>` — persist all four files atomically,
-    each mode 0600.
+  - `pub fn save(&self, creds: &Credentials) -> Result<()>` — persist each of the four
+    files with fsync and atomic replacement, mode 0600.
   - `pub fn load(&self) -> Result<Option<Credentials>>` — returns `Ok(None)` if no cert file exists.
   - `pub fn startup_action(&self, current_token_hash: &str, now: SystemTime) -> Result<StartupAction>`
     — the join-vs-renew decision.
 
-- `enum StartupAction { Join, Renew(Credentials) }` — `Join` = no valid creds, re-join with the
-  token; `Renew(creds)` = valid creds exist, renew immediately and continue.
+- `enum StartupAction { Join, Renew(Credentials) }` — `Join` requires absent stored
+  credentials or an explicit token change. An invalid same-token identity returns an error.
 
 Forward module (`forward`):
 - `pub fn proxy_app_client_config(ca_pem, cert_pem, key_pem) -> Result<ClientConfig>` — build a
@@ -44,41 +41,62 @@ Forward module (`forward`):
   cluster CA (`ca_pem`), present the app cert/key (`cert_pem`/`key_pem`) as the client identity, and
   set ALPN to `pw_mux::ALPN_PROXY_APP`. Fail-closed: errors on zero CA certs, an empty client chain,
   or a missing key; it never calls `.dangerous()` / disables verification.
-- `pub async fn bridge(local: TcpStream, proxy_addr, sni, config: Arc<ClientConfig>) -> Result<()>` —
-  open a proxy-app TLS connection to `proxy_addr` (SNI `sni`) and `copy_bidirectional` the local
-  plain-TCP stream against it until either side closes.
+- `pub async fn bridge(local: TcpStream, proxy_addr, sni, config: Arc<ClientConfig>, expires_at: SystemTime) -> Result<()>` —
+  verify proxy TLS and copy bidirectionally only until `expires_at`. The listener
+  supplies the minimum bot/application source `not_after`; expiry bounds the TCP
+  dial, TLS handshake, and established stream, not just initial admission.
 
 ## Architecture & Implementation
 
 ### Credential persistence
-`CredentialStore` wraps a single destination directory. `save`:
-- `create_dir_all(dir)`, then writes each of the four files via `write_atomic`.
-- `write_atomic(path, data)` writes to `path.with_extension("tmp")`, applies mode 0600, then
-  `rename`s the temp file over the target. The rename gives atomic visibility (a reader sees either
-  the old or the new complete file, never a partial write). Note: there is no explicit `fsync`
-  before rename (durability-after-crash is not guaranteed; the module doc calls this "fsync-less").
-- `set_mode_0600` uses `std::os::unix::fs::PermissionsExt` to chmod 0600 on Unix; on non-Unix it is
-  a no-op.
+`CredentialStore::save` writes uniquely named temporary files with `create_new`
+and mode 0600, syncs each file, renames it, and syncs the parent directory.
+Replacement is atomic per file, not a multi-file generation transaction.
+The supervisor validates a complete replacement before saving and atomically
+publishing its immutable in-memory snapshot. Restored-source inspection validates
+certificate/key integrity, bot/generation binding, and source expiry without
+pretending an expired cached view is live. Before workers start, independently
+authenticated recovery must provide a current view, verify that it authorizes the
+source issuer, and acknowledge it. Neither recovery nor renewal falls back to join.
 
-`load` returns `Ok(None)` when `tls-cert.pem` is absent. Otherwise it reads cert, key, and CA files
-(each a `not_found` error if missing) and reads `token-hash` with `.unwrap_or_default()` (a missing
-hash file degrades to an empty string rather than failing, e.g. for older installs).
+`load` returns `Ok(None)` when `tls-cert.pem` is absent. Otherwise the key, CA, and
+token binding must all be readable. Missing or empty token bindings fail closed
+rather than masquerading as an operator-requested token change.
 
 ### Credential lifecycle / timing
 `Credentials` derives expiry by parsing the embedded certificate, so the renewal logic depends only
 on the cert's own `notAfter`, not on any stored metadata:
 - `not_after` → `pem_to_der(cert_pem)` → `parse_cert_der(der).not_after`.
 - `is_expired(now)` = `now >= not_after`.
-- `needs_renewal(now, interval)` = `now + interval >= not_after`. The renewal loop (implemented by
-  the caller) calls this to decide when to proactively renew before expiry.
+- Bot renewal uses the earlier configured interval or certificate-derived renewal
+  deadline. After the initial attempt, retryable failures get exactly seven delays:
+  1, 2, 4, 8, 16, 32, and 60 seconds. `Retry-After` cannot alter this bot schedule.
+- Source expiry preempts scheduled renewal, stalled Auth calls, and backoff.
+  The bot worker becomes terminal/unready; it does not invoke token bootstrap.
+- Trust recovery uses the same seven-delay bot retry schedule and stays unready
+  during dependency failures. Identity/protocol rejection is terminal. Periodic
+  refresh runs at half the earlier trust/source lifetime, capped at 60 seconds;
+  acknowledgement precedes publication and contributes its own aggregate health.
+  Aggregate health checks the held view/source deadline independently of the RPC,
+  so a stalled refresh cannot retain readiness until its network timeout.
+- Each application refreshes 30 seconds before its certificate expires, with its
+  own 2-second exponential backoff capped at 300 seconds. The refresh lead is not
+  an expiry cutoff: still-valid credentials continue serving.
+- Application expiry clears the published snapshot and makes that slot unready.
+  It does not restart an in-flight replacement issuance or shorten its retry
+  delay while the bot source remains valid. A verified expired recovery bundle
+  completes its old durable operation without installation, allowing a fresh
+  operation rather than replaying the expired result.
+- Forward admission rejects expired sources; active streams close at the earliest
+  captured bot/application expiry. Credential replacement never replays old bytes.
 
 ### Startup decision (`startup_action`)
 Maps stored state + the current join-token hash to a `StartupAction` (Requirement 7.3):
 1. `load()? == None` → `Join` (no credentials yet).
 2. Stored `token_hash != current_token_hash` → `Join` (the join token changed; a changed token
    forces a fresh join).
-3. Else evaluate `is_expired(now)`: `Ok(true)` (expired) or `Err(_)` (unparseable cert) → `Join`;
-   `Ok(false)` → `Renew(creds)`.
+3. With the same token, an expired or unparseable certificate returns an error;
+   only a valid certificate produces `Renew(creds)`.
 
 The `token_hash` field is how a changed join token forces a re-join: the connector stores a hash of
 the token it joined with, and on startup compares it against the hash of the currently configured
@@ -86,24 +104,27 @@ token.
 
 ## Key Design Decisions & Rationale
 
-- **Atomic, 0600 writes for private key material.** The TLS key and certificate are secrets; writing
-  to a temp file + rename prevents a partial/corrupt credential being read mid-write, and mode 0600
-  restricts them to the owning user. A reader concurrent with a renewal always gets a coherent set.
-- **Expiry derived from the certificate, not side metadata.** Parsing `notAfter` out of the cert
-  itself means the renewal decision can never drift from the credential's real validity, and an
-  unparseable/corrupt cert is treated as "must re-join" (fail safe).
+- **Private persistence and coherent publication.** Key files use mode 0600 and
+  per-file durable replacement. Readers of the runtime publisher get a complete
+  validated credential snapshot, not independently reloaded PEM files.
+- **Source expiry, not refresh timing.** Certificate `not_after` bounds use and
+  stream lifetime. Renewal margins provide replacement opportunities, never
+  additional lifetime or an implicit earlier safety cutoff.
 - **Token-hash gate for re-join.** Persisting the join-token hash lets the connector detect that an
   operator rotated the join token and re-join cleanly, rather than trying to renew under stale trust.
-- **Renew-by-default, join-on-doubt.** Any uncertainty (no creds, changed token, expired,
-  unparseable) collapses to `Join`; only a clearly valid, same-token, unexpired credential renews.
-- **Persistence/decision split from networking.** The credential-store half is pure local-filesystem
-  + parsing logic with no async networking, keeping it small and trivially testable; the join/
-  impersonate/tunnel/renew-loop orchestration lives in the binary that drives it.
+- **No implicit rejoin after identity failure.** Expiry, invalid identity,
+  generation mismatch, lock, and revocation are terminal. Only absent stored
+  credentials or an explicit token change selects startup join.
+- **Owned network lifecycle.** The supervisor joins bot/application/listener
+  children; shutdown aborts and joins accepted forward tasks.
+  Forward listeners wait for initial application credentials before binding, so TCP readiness
+  cannot race initial issuance and discard the first request. This wait remains shutdown-cancellable;
+  established listeners still revalidate credentials on each accepted connection.
 - **Forward config is fail-closed and verification-preserving.** `proxy_app_client_config` always
   builds a verifying client (proxy cert checked against the cluster CA) and rejects malformed/empty
   PEM material up front, so a misconfigured forward fails to build rather than silently dialing
-  without verification. The bridge is a thin per-connection primitive so the binary can reload
-  credentials per connection and keep working across renewals.
+  without verification. Each accepted connection reads immutable current snapshots,
+  so renewals are picked up without extending an older stream's captured expiry.
 
 ## Dependencies
 
@@ -129,12 +150,21 @@ the actual cert format:
 - `needs_renewal_within_interval` — a 10-minute cert needs renewal under a 30-minute interval but
   not under a 1-minute interval, and is not yet expired.
 - `startup_action_rejoin_on_token_change` — same token hash → `Renew(_)`; changed hash → `Join`.
-- `startup_action_rejoin_on_expired_cert` — a 1-second cert evaluated 120s in the future → `Join`.
+- `persisted_identity_failure_never_implicitly_rejoins` covers expired/corrupt
+  same-token state, explicit token rotation, and missing token-binding denial.
 
-Forward-module tests (`forward.rs`, test mod `#[allow(clippy::unwrap_used)]`) mint a real CA + leaf
-via `pw_ca`:
-- `config_rejects_bad_ca` — non-PEM CA input → "no CA certificates" error.
-- `config_rejects_missing_client_cert` — a valid CA block but no client cert → "no client
-  certificate" error.
-- `config_built_from_issued_creds_negotiates_proxy_app_alpn` — a config built from freshly issued
-  credentials has `alpn_protocols == [ALPN_PROXY_APP]`.
+Controlled-time supervisor tests cover the fixed bot schedule even under
+rate limiting, source expiry during stalled Auth and retry waits, independent
+application backoff through expiry, and recovery of expired durable results.
+Real loopback restart coverage reloads a persisted two-second trust view after
+expiry, observes the recovery transport rather than serving cached authority, and
+requires cancellation to close that pending transport. An unavailable dependency
+keeps startup retrying and unready instead of accepting the cached view.
+The server's real recovery-TLS scenario stalls periodic refresh across expiry,
+observes `StaleCredential` while the owner stays alive, restores authenticated
+recovery and readiness, then requires joined shutdown.
+
+Forward tests use real loopback mTLS, negotiated ALPN, and echoed application
+bytes. Separate five-second bot and application credentials prove that valid
+credentials inside the 30-second refresh window work, either source expiry
+closes the live stream, and subsequent admission never dials the upstream.

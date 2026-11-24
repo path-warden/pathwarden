@@ -163,9 +163,12 @@ async fn run() -> Result<()> {
             let control_observations = observations.clone();
             let control_shutdown = shutdown.clone();
             tokio::spawn(async move {
-                if let Err(error) =
-                    serve_responder_control(control_listener, control_observations, control_shutdown)
-                        .await
+                if let Err(error) = serve_responder_control(
+                    control_listener,
+                    control_observations,
+                    control_shutdown,
+                )
+                .await
                 {
                     tracing::error!("HTTP responder control endpoint failed: {error}");
                 }

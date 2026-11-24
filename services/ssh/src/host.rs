@@ -16,7 +16,6 @@ use ssh_key::{Certificate, PrivateKey};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio_util::sync::CancellationToken;
 
 /// Minimal host-cert issuance contract (a subset of the cluster CA's `issue_ssh_host`) so this crate
 /// provisions host identities without depending on the full CA crate. The combined server implements
@@ -105,58 +104,98 @@ fn renewal_delay(valid_before: u64, now: u64) -> Duration {
     Duration::from_secs((remaining.saturating_mul(4) / 5).max(1))
 }
 
+/// Stable provisioning inputs, separate from the current certificate's authenticated expiry.
+pub struct HostRenewalConfig {
+    pub node_name: String,
+    pub principals: Vec<String>,
+    pub ttl: Duration,
+    pub dir: std::path::PathBuf,
+}
+
 /// Keep the served host certificate fresh: sleep until ~80% of the current cert's lifetime elapses,
 /// re-issue + persist a new identity, and swap the new key into `shared` so later connections serve
-/// it. On a renewal failure it retries after a short backoff (the on-disk cert stays valid until its
-/// expiry). Stops when `shutdown` fires.
-// Each argument is a distinct provisioning input threaded from the caller; a one-off struct would not
-// improve clarity.
-#[allow(clippy::too_many_arguments)]
+/// it. Dependency failures withdraw readiness and retry after one second, with a three-second
+/// issuance deadline. Cancellation withdraws readiness; the caller joins the returned owner.
 pub fn spawn_host_cert_renewal(
     issuer: Arc<dyn HostCertIssuer>,
     shared: SharedHostKey,
-    node_name: String,
-    principals: Vec<String>,
-    ttl: Duration,
-    dir: std::path::PathBuf,
+    config: HostRenewalConfig,
     initial_valid_before: u64,
-    shutdown: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let mut valid_before = initial_valid_before;
-        loop {
-            let delay = renewal_delay(valid_before, now_unix());
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(delay) => {}
-            }
-            match provision_host_identity(&issuer, &node_name, &principals, ttl, &dir).await {
-                Ok(id) => {
-                    valid_before = id.valid_before;
-                    match shared.lock() {
-                        Ok(mut guard) => *guard = Arc::new(id.key),
-                        Err(error) => {
-                            tracing::error!(%error, "ssh host key lock poisoned; renewal not installed");
-                            return;
-                        }
-                    }
-                    tracing::info!(valid_before, "ssh host certificate renewed");
+    set_ready: impl Fn(bool) + Send + Sync + 'static,
+) -> pw_backend::authority::AuthorityTask {
+    let HostRenewalConfig {
+        node_name,
+        principals,
+        ttl,
+        dir,
+    } = config;
+    pw_backend::authority::AuthorityTask::spawn(
+        "SSH host certificate renewal",
+        move |shutdown| async move {
+            let mut valid_before = initial_valid_before;
+            let mut delay = renewal_delay(valid_before, now_unix());
+            set_ready(true);
+            loop {
+                let remaining = valid_before.saturating_sub(now_unix());
+                if remaining == 0 {
+                    set_ready(false);
+                    return Err(Error::access_denied("SSH host certificate expired"));
                 }
-                Err(e) => {
-                    tracing::warn!("ssh host cert renewal failed: {e}; retrying");
-                    tokio::select! {
-                        _ = shutdown.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        set_ready(false);
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(delay.min(Duration::from_secs(remaining))) => {}
+                }
+                let remaining = Duration::from_secs(valid_before.saturating_sub(now_unix()));
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        set_ready(false);
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(remaining) => {
+                        set_ready(false);
+                        return Err(Error::access_denied("SSH host certificate expired during renewal"));
+                    }
+                    result = tokio::time::timeout(Duration::from_secs(3),
+                        provision_host_identity(&issuer, &node_name, &principals, ttl, &dir)) => {
+                        result.unwrap_or_else(|_| Err(Error::unavailable("SSH host renewal deadline exceeded")))
+                    }
+                };
+                match result {
+                    Ok(id) => {
+                        valid_before = id.valid_before;
+                        let mut guard = shared
+                            .lock()
+                            .map_err(|_| Error::internal("SSH host key lock poisoned"))?;
+                        *guard = Arc::new(id.key);
+                        delay = renewal_delay(valid_before, now_unix());
+                        set_ready(true);
+                        tracing::info!(valid_before, "ssh host certificate renewed");
+                    }
+                    Err(error @ (Error::Unavailable(_) | Error::HistoryUnavailable(_))) => {
+                        set_ready(false);
+                        tracing::warn!(%error, "SSH host renewal dependency unavailable");
+                        delay = Duration::from_secs(1);
+                    }
+                    Err(error) => {
+                        set_ready(false);
+                        return Err(error);
                     }
                 }
             }
-        }
-    });
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pw_audit::{BackendLog, Log};
+    use pw_backend::{Backend, MemoryBackend};
     use pw_ca::{CertAuthority, Encryptor, Issuer, SshHostReq};
     use pw_test_support::TestResult;
     use ssh_key::certificate::CertType;
@@ -174,18 +213,87 @@ mod tests {
             let pair = self
                 .0
                 .issue_ssh_host(SshHostReq {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    actor: "system".into(),
+                    expires: None,
                     node_name: node_name.to_string(),
                     principals: principals.to_vec(),
                     ttl,
+                    checks: Vec::new(),
                 })
                 .await?;
             Ok((pair.key_pem, pair.cert_pem))
         }
     }
 
-    fn ca() -> TestResult<Arc<dyn HostCertIssuer>> {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+    async fn ca() -> TestResult<Arc<dyn HostCertIssuer>> {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+        let ca = CertAuthority::load_or_init("test", Encryptor::from_master(b"k")?, backend, audit)
+            .await?;
         Ok(Arc::new(CaIssuer(Arc::new(ca))))
+    }
+
+    struct RecoveringIssuer {
+        inner: Arc<dyn HostCertIssuer>,
+        unavailable: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl HostCertIssuer for RecoveringIssuer {
+        async fn issue_host(
+            &self,
+            node_name: &str,
+            principals: &[String],
+            ttl: Duration,
+        ) -> Result<(String, String)> {
+            if self.unavailable.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::unavailable("injected issuer outage"));
+            }
+            self.inner.issue_host(node_name, principals, ttl).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_outage_withdraws_readiness_and_retries_before_normal_refresh() -> TestResult {
+        let issuer = ca().await?;
+        let dir = std::env::temp_dir().join(format!("pw-ssh-renewal-{}", uuid::Uuid::new_v4()));
+        let principals = vec!["node".to_owned()];
+        let ttl = Duration::from_secs(3600);
+        let identity = provision_host_identity(&issuer, "node", &principals, ttl, &dir).await?;
+        let shared = Arc::new(Mutex::new(Arc::new(identity.key)));
+        let recovering = Arc::new(RecoveringIssuer {
+            inner: issuer,
+            unavailable: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (health, mut readiness) = tokio::sync::watch::channel(false);
+        let renewal = spawn_host_cert_renewal(
+            recovering.clone(),
+            shared,
+            HostRenewalConfig {
+                node_name: "node".to_owned(),
+                principals,
+                ttl,
+                dir: dir.clone(),
+            },
+            identity.valid_before,
+            move |ready| {
+                health.send_replace(ready);
+            },
+        );
+        readiness.wait_for(|ready| *ready).await?;
+        tokio::time::timeout(ttl, readiness.wait_for(|ready| !ready)).await??;
+        recovering
+            .unavailable
+            .store(false, std::sync::atomic::Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(2), readiness.wait_for(|ready| *ready)).await??;
+        renewal.cancel();
+        renewal
+            .supervise(tokio_util::sync::CancellationToken::new())
+            .await?;
+        assert!(!*readiness.borrow(), "shutdown withdraws host readiness");
+        cleanup(&dir)?;
+        Ok(())
     }
 
     fn cleanup(dir: &Path) -> TestResult {
@@ -217,8 +325,9 @@ mod tests {
     async fn provision_writes_key_and_cert_at_0600_and_returns_a_valid_host_cert() -> TestResult {
         let dir = std::env::temp_dir().join(format!("pw-ssh-host-{}", uuid::Uuid::new_v4()));
         let ttl = Duration::from_secs(24 * 3600);
+        let issuer = ca().await?;
         let id =
-            provision_host_identity(&ca()?, "node-7", &["node-7".to_string()], ttl, &dir).await?;
+            provision_host_identity(&issuer, "node-7", &["node-7".to_string()], ttl, &dir).await?;
 
         // The certificate is a genuine host certificate for the node.
         let cert = Certificate::from_openssh(&id.cert_pem)?;
@@ -256,7 +365,7 @@ mod tests {
         // Simulates what the renewal task does: a second provision yields a distinct key that a reader
         // sees after the swap (renewal actually rotates the served key).
         let dir = std::env::temp_dir().join(format!("pw-ssh-host-{}", uuid::Uuid::new_v4()));
-        let issuer = ca()?;
+        let issuer = ca().await?;
         let ttl = Duration::from_secs(3600);
         let first = provision_host_identity(&issuer, "n", &["n".into()], ttl, &dir).await?;
         let shared: SharedHostKey = Arc::new(Mutex::new(Arc::new(first.key)));

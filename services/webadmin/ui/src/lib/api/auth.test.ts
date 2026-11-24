@@ -61,7 +61,7 @@ describe('logout', () => {
 
 describe('connectors', () => {
 	it('returns the list on 200', async () => {
-		mockFetch(() => ({ ok: true, json: async () => [{ name: 'okta', login_path: '/web/sso/oidc/okta/login' }] }));
+		mockFetch(() => ({ ok: true, json: async () => [{ name: 'okta', login_path: '/web/sso/okta/login' }] }));
 		const list = await connectors();
 		expect(list).toHaveLength(1);
 		expect(list[0].name).toBe('okta');

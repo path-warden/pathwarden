@@ -40,12 +40,13 @@ with `register(Box<dyn HealthCheck>)`, and optionally attach a live metrics sour
 The service is a small `axum` router with three routes and no business logic beyond aggregation. The
 `healthz` handler iterates `state.checks`, calling each `check().await`; it collects `"name: reason"`
 strings for any failures. Empty failure list → 200/`ok`; otherwise → 503 with the reasons array — a
-straightforward all-must-pass health aggregation suitable for a load-balancer or k8s probe. `metrics`
-writes the `pathwarden_up 1` gauge and, when `state.metrics` is `Some`, appends
-`source.snapshot().await.to_prometheus()` after it — so a single `MetricsSource` backs both this
-endpoint and the console's `/admin/v1/metrics`. `set_log_level` validates the body against the allowed
-level set and returns 200/400. `serve()` binds the (localhost) address and serves until the supplied
-shutdown future resolves, mapping bind/serve failures to `pw_errs::Error`.
+clear, machine-readable health contract. The `/metrics` handler always emits the `pathwarden_up`
+liveness gauge when no source is configured. When `metrics` is `Some`, it appends
+`source.snapshot().await` rendered as Prometheus text after the liveness gauge. A snapshot error
+returns its canonical HTTP error status and no fabricated metrics body. `set_log_level` validates
+the body against the allowed level set and returns 200/400. `serve()` binds the (localhost) address
+and serves until the supplied shutdown future resolves, mapping bind/serve failures to
+`pw_errs::Error`.
 
 ## Key Design Decisions & Rationale
 - **Localhost-bound.** Health, metrics, and log-level are operational surfaces not meant for external
@@ -57,10 +58,10 @@ shutdown future resolves, mapping bind/serve failures to `pw_errs::Error`.
 - **Validated runtime log level.** Restricting input to known levels prevents misconfiguration; the
   200/400 contract is the stable interface even though the live reload is deployment-specific.
 - **One metrics source, two surfaces.** Rather than duplicate collection, an optional
-  `MetricsSource` is injected and its snapshot is appended to the always-present `pathwarden_up`
-  gauge, so the localhost `/metrics` endpoint and the admin console's `/admin/v1/metrics` expose the
-  same live numbers. When no source is wired, `/metrics` still answers (liveness only), so probes
-  never depend on metrics being configured.
+  `MetricsSource` is injected and its successful snapshot is appended to the liveness gauge, so the
+  localhost `/metrics` endpoint and the admin console's `/admin/v1/metrics` expose the same live
+  numbers. Snapshot failures return an error status instead of fabricated gauges; when no source is
+  wired, `/metrics` still answers with liveness only.
 
 ## Dependencies
 Internal: `pw-errs` (error type for `serve`), `pw-metrics` (the optional `MetricsSource` whose

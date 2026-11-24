@@ -91,21 +91,40 @@ async fn healthz(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
     }
 }
 
-async fn metrics(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
-    // Always report liveness; append the live snapshot when a metrics source is attached.
-    let mut body = String::from(
-        "# HELP pathwarden_up 1 if the process is running\n\
-         # TYPE pathwarden_up gauge\n\
-         pathwarden_up 1\n",
-    );
+async fn metrics(State(state): State<Arc<DebugState>>) -> axum::response::Response {
     if let Some(source) = &state.metrics {
-        body.push_str(&source.snapshot().await.to_prometheus());
+        match source.snapshot().await {
+            Ok(snapshot) => {
+                let mut body = String::from(
+                    "# HELP pathwarden_up 1 if the process is running\n\
+                     # TYPE pathwarden_up gauge\n\
+                     pathwarden_up 1\n",
+                );
+                body.push_str(&snapshot.to_prometheus());
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/plain; version=0.0.4")],
+                    body,
+                )
+                    .into_response()
+            }
+            Err(error) => (
+                error.http_status(),
+                [("content-type", "text/plain; version=0.0.4")],
+                "metrics unavailable\n",
+            )
+                .into_response(),
+        }
+    } else {
+        (
+            StatusCode::OK,
+            [("content-type", "text/plain; version=0.0.4")],
+            "# HELP pathwarden_up 1 if the process is running\n\
+             # TYPE pathwarden_up gauge\n\
+             pathwarden_up 1\n",
+        )
+            .into_response()
     }
-    (
-        StatusCode::OK,
-        [("content-type", "text/plain; version=0.0.4")],
-        body,
-    )
 }
 
 async fn set_log_level(body: String) -> impl IntoResponse {
@@ -182,7 +201,6 @@ mod tests {
     #[tokio::test]
     async fn healthz_503_when_a_check_fails() -> TestResult {
         let mut s = DebugState::new();
-        s.register(Box::new(Healthy));
         s.register(Box::new(Unhealthy));
         assert_eq!(
             status(Arc::new(s), "/healthz").await?,
@@ -201,15 +219,35 @@ mod tests {
     struct StubMetrics;
     #[async_trait]
     impl pw_metrics::MetricsSource for StubMetrics {
-        async fn snapshot(&self) -> pw_metrics::MetricsSnapshot {
-            pw_metrics::MetricsSnapshot::assemble(
+        async fn snapshot(&self) -> pw_errs::Result<pw_metrics::MetricsSnapshot> {
+            Ok(pw_metrics::MetricsSnapshot::assemble(
                 &pw_metrics::Metrics::new(),
                 &vec!["cluster_node".to_string(); 4],
                 &[],
                 &[],
                 0,
-            )
+            ))
         }
+    }
+
+    struct FailingMetrics;
+    #[async_trait]
+    impl pw_metrics::MetricsSource for FailingMetrics {
+        async fn snapshot(&self) -> pw_errs::Result<pw_metrics::MetricsSnapshot> {
+            Err(pw_errs::Error::unavailable("metrics backend unavailable"))
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_failure_is_not_reported_as_success() -> TestResult {
+        let mut s = DebugState::new();
+        s.set_metrics(Arc::new(FailingMetrics));
+        let req = http::Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty())?;
+        let resp = router(Arc::new(s)).oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        Ok(())
     }
 
     #[tokio::test]

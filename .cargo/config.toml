@@ -1,0 +1,3 @@
+[env]
+# Egress owns IPv4, private IPv6, and an Ethernet-derived IPv6 link-local address.
+SMOLTCP_IFACE_MAX_ADDR_COUNT = "3"

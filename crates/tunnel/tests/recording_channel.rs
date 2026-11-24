@@ -21,7 +21,12 @@ struct Terminator {
 #[async_trait]
 impl ChannelHandler for Terminator {
     async fn handle(&self, stream: Box<dyn RwStream>) -> Result<()> {
-        replay_frames(stream, self.recorder.clone()).await
+        replay_frames(
+            stream,
+            self.recorder.clone(),
+            pw_recording::FailurePolicy::Strict,
+        )
+        .await
     }
 }
 
@@ -41,7 +46,7 @@ async fn agent_records_over_reverse_tunnel_channel() -> TestResult {
     let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
     let recorder: Arc<dyn Recorder> = Arc::new(BackendRecorder::new(
         backend.clone(),
-        Arc::new(pw_audit::BufferLog::new(64)),
+        Arc::new(pw_audit::BackendLog::new(backend.clone())),
         1 << 20,
     ));
     let terminator: Arc<dyn ChannelHandler> = Arc::new(Terminator {
@@ -75,7 +80,7 @@ async fn agent_records_over_reverse_tunnel_channel() -> TestResult {
     let sink = tokio::time::timeout(Duration::from_secs(5), sink_rx).await??;
     let payload: Vec<u8> = (0u8..=255).cycle().take(300).collect();
     {
-        let fwd = ForwardingRecorder::new(sink);
+        let fwd = ForwardingRecorder::new(sink).await?;
         let meta = SessionMeta::new(
             "pw-tunnel-sess",
             SessionKind::Pathway,

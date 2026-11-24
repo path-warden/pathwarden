@@ -20,7 +20,8 @@ mod http;
 pub use http::{
     bind_http_control, bind_http_responder, execute_http_initiator, serve_http_responder,
     serve_initiator_control, serve_responder_control, HttpInitiatorConfig, HttpInitiatorResult,
-    HttpObservation, HttpResultDocument, HttpTargetResponse, InitiatorResultStore, ObservationStore,
+    HttpObservation, HttpResultDocument, HttpTargetResponse, InitiatorResultStore,
+    ObservationStore,
 };
 
 use pw_errs::{Error, Result};
@@ -384,10 +385,7 @@ pub struct TargetSpec {
 
 /// Load and parse a YAML [`FileConfig`].
 pub fn load_file_config(path: &str) -> Result<FileConfig> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| Error::bad_parameter(format!("read config {path}: {e}")))?;
-    serde_yaml::from_str(&raw)
-        .map_err(|e| Error::bad_parameter(format!("parse config {path}: {e}")))
+    pw_config::load_yaml_file(path)
 }
 
 #[cfg(test)]
@@ -476,8 +474,7 @@ mod tests {
         let addr = required(listeners.first(), "responder listener")?.local_addr()?;
         let resp_metrics = Arc::new(Metrics::default());
         let shutdown = CancellationToken::new();
-        let responder_task =
-            spawn_serve_echo(listeners, resp_metrics.clone(), shutdown.clone());
+        let responder_task = spawn_serve_echo(listeners, resp_metrics.clone(), shutdown.clone());
 
         let init_metrics = Arc::new(Metrics::default());
         let cfg = InitiateConfig {
@@ -551,7 +548,9 @@ mod tests {
         let shutdown = CancellationToken::new();
         let task = {
             let (m, sd) = (metrics.clone(), shutdown.clone());
-            tokio::spawn(async move { serve_health(addr.to_string(), "initiate".into(), m, sd).await })
+            tokio::spawn(
+                async move { serve_health(addr.to_string(), "initiate".into(), m, sd).await },
+            )
         };
         // Retry until serve_health has bound (avoids a fixed-sleep race on slow CI).
         let mut c = None;
@@ -601,10 +600,8 @@ targets:
 interval_ms: 250
 payload: "hello"
 "#;
-        let path = std::env::temp_dir().join(format!(
-            "pw-mock-test-config-{}.yaml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("pw-mock-test-config-{}.yaml", std::process::id()));
         std::fs::write(&path, yaml)?;
         let cfg = load_file_config(required(path.to_str(), "UTF-8 test config path")?)?;
         assert_eq!(cfg.binds.len(), 2);

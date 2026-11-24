@@ -1,3 +1,4 @@
+{{- if not .Values.server.pathways.qualify }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -20,3 +21,4 @@ spec:
       {{- if eq .Values.server.service.type "NodePort" }}
       nodePort: {{ .Values.server.service.nodePort }}
       {{- end }}
+{{- end }}

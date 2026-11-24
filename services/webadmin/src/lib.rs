@@ -26,8 +26,8 @@ pub use auth::{Caller, CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
 pub use error::{AdminError, AdminResult};
 pub use handlers::AdminMetricsSource;
 pub use health::{BackendHealth, HealthReport, HealthSource};
-pub use sso::{build_connectors, LoginStateStore, OidcConnector};
-pub use state::{AdminState, ConnectorInfo};
+pub use sso::OidcProviderFactory;
+pub use state::AdminState;
 pub use web::{web_app, WebState};
 
 use axum::extract::Request;
@@ -46,6 +46,22 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/logout", post(handlers::logout))
         .route("/admin/v1/overview", get(handlers::overview))
         .route(
+            "/admin/v1/okta/:tenant/:id",
+            get(handlers::okta_status).post(handlers::okta_enroll),
+        )
+        .route("/admin/v1/okta/:tenant/:id/governance/policy", post(handlers::okta_policy))
+        .route("/admin/v1/okta/:tenant/:id/lifecycle", post(handlers::okta_lifecycle))
+        .route("/admin/v1/okta/:tenant/:id/governance/writes", post(handlers::okta_governance_writes))
+        .route("/admin/v1/okta/:tenant/:id/candidate", put(handlers::okta_draft))
+        .route("/admin/v1/okta/:tenant/:id/publish", post(handlers::okta_publish))
+        .route("/admin/v1/okta/:tenant/:id/publish/step-up", post(handlers::okta_publish_begin))
+        .route("/admin/v1/okta/:tenant/:id/publish/finish", post(handlers::okta_publish_finish))
+        .route("/admin/v1/okta/:tenant/:id/rollback", post(handlers::okta_rollback))
+        .route("/admin/v1/okta/:tenant/:id/default", post(handlers::okta_default))
+        .route("/admin/v1/okta/:tenant/:id/candidate/test", post(handlers::okta_test_begin))
+        .route("/admin/v1/okta/:tenant/:id/candidate/result", post(handlers::okta_test_finish))
+        .route("/admin/v1/okta/candidate/claim", post(handlers::okta_test_claim))
+        .route(
             "/admin/v1/resources/summary",
             get(handlers::resources_summary),
         )
@@ -63,12 +79,33 @@ pub fn router(state: Arc<AdminState>) -> Router {
             "/admin/v1/pathways",
             get(handlers::list_pathways).post(handlers::create_pathway),
         )
+        .route(
+            "/admin/v1/pathways/backends",
+            get(handlers::pathway_backends),
+        )
         .route("/admin/v1/pathways/:id", get(handlers::get_pathway))
         .route(
             "/admin/v1/pathways/:id",
             delete(handlers::terminate_pathway),
         )
+        .route(
+            "/admin/v1/pathways/:id/force-hide",
+            post(handlers::force_hide_pathway),
+        )
+        .route(
+            "/admin/v1/pathways/cleanup",
+            get(handlers::cleanup_status_all),
+        )
+        .route("/admin/v1/pathways/unowned", get(handlers::unowned_pathways))
+        .route(
+            "/admin/v1/pathways/:id/cleanup",
+            get(handlers::cleanup_status).post(handlers::retry_cleanup),
+        )
         .route("/admin/v1/connectors", get(handlers::connectors))
+        .route(
+            "/admin/v1/connectors/:name/diagnose",
+            post(handlers::diagnose_connector),
+        )
         .route("/admin/v1/roles", get(handlers::list_roles))
         .route("/admin/v1/roles", post(handlers::create_role))
         .route("/admin/v1/roles/:name", get(handlers::get_role))
@@ -164,13 +201,21 @@ async fn security_headers(req: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    h.entry("referrer-policy").or_insert(HeaderValue::from_static("same-origin"));
     resp
 }
 
-/// Emit an audit event tagged with the acting admin (best-effort; never fails the request).
-pub(crate) async fn audit(state: &AdminState, event: AuditEvent, actor: &str) {
-    if let Err(error) = state.audit.emit(event.with("actor", actor)).await {
-        tracing::warn!(%error, actor, "web-admin audit event emission failed");
-    }
+/// Emit a mandatory audit event tagged with the acting admin.
+///
+/// Security mutations must not report success when durable audit acceptance fails.
+pub(crate) async fn audit(
+    state: &AdminState,
+    event: AuditEvent,
+    actor: &str,
+) -> Result<(), pw_errs::Error> {
+    state
+        .audit
+        .emit(event.with("actor", actor))
+        .await
+        .map(|_| ())
 }

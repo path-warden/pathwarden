@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 pw-errs = { path = "../../crates/errs" }
+pw-lifecycle = { path = "../../crates/lifecycle" }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

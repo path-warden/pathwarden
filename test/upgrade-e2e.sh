@@ -49,7 +49,7 @@ cargo build -q -p pathward-server -p pathwardctl 2>&1 | tail -2
 echo "== starting server =="
 PATHWARD_DEV=true \
     PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
-    PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
+    PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="upg-token" \
     PATHWARD_JOIN_ROLES="node,app,proxy" \
     ./target/debug/pathward-server >"$WORK/server.log" 2>&1 &
@@ -65,7 +65,7 @@ check "$code" "200" "healthz returns 200"
 PROXY_HOST="localhost:${PROXY##*:}"
 ctl() {
     ./target/debug/pathwardctl --proxy-addr "$PROXY_HOST" \
-        --cert "$WORK/admin/admin-cert.pem" --key "$WORK/admin/admin-key.pem" "$@"
+        --cert "$WORK/admin/admin-cert.pem" --key "$WORK/admin/admin-key.pem" --trust "$WORK/admin/trust.json" "$@"
 }
 
 echo "== admin advertises a target version =="

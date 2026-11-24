@@ -58,7 +58,6 @@
         "service",
         "adminUiEnabled",
         "webAdminUser",
-        "rbacEnforceApp",
         "pathways",
         "resources"
       ],
@@ -78,15 +77,38 @@
         },
         "adminUiEnabled": { "type": "boolean" },
         "webAdminUser": { "type": "string", "minLength": 1 },
-        "rbacEnforceApp": { "type": "boolean" },
         "pathways": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "defaultBackend", "requireTunnel"],
+          "required": ["enabled", "defaultBackend", "requireTunnel", "qualify", "profile"],
           "properties": {
             "enabled": { "type": "boolean" },
             "defaultBackend": { "type": "string", "minLength": 1 },
-            "requireTunnel": { "type": "boolean" }
+            "requireTunnel": { "type": "boolean" },
+            "qualify": { "type": "boolean" },
+            "profile": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["existingConfigMap", "profileKey", "recordKey", "signatureKey", "trustedKeyKey"],
+              "properties": {
+                "existingConfigMap": { "type": "string" },
+                "profileKey": { "type": "string", "minLength": 1 },
+                "recordKey": { "type": "string", "minLength": 1 },
+                "signatureKey": { "type": "string", "minLength": 1 },
+                "trustedKeyKey": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "existingClaim", "storageClass", "size"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 }
           }
         },
         "resources": { "type": "object" }
@@ -95,12 +117,29 @@
     "relay": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["replicas", "nodeName", "appName", "appUri", "resources"],
+      "required": ["replicas", "config", "resources"],
       "properties": {
         "replicas": { "type": "integer", "minimum": 0, "maximum": 1 },
-        "nodeName": { "type": "string", "minLength": 1 },
-        "appName": { "type": "string", "minLength": 1 },
-        "appUri": { "type": "string", "minLength": 1 },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingConfigMap", "key"],
+          "properties": {
+            "existingConfigMap": { "type": "string", "minLength": 1 },
+            "key": { "type": "string", "minLength": 1 }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "existingClaim", "storageClass", "size"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 }
+          }
+        },
         "resources": { "type": "object" }
       }
     },
@@ -124,6 +163,7 @@
         "replicas",
         "botName",
         "destDir",
+        "persistence",
         "apps",
         "renewSecs",
         "forwards",
@@ -134,6 +174,17 @@
         "replicas": { "type": "integer", "minimum": 0, "maximum": 1 },
         "botName": { "type": "string", "minLength": 1 },
         "destDir": { "type": "string", "minLength": 1 },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "existingClaim", "storageClass", "size"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 }
+          }
+        },
         "apps": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "renewSecs": { "type": "integer", "minimum": 1 },
         "forwards": {
@@ -199,9 +250,10 @@
     "roleSetup": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "storageClass", "role"],
+      "required": ["enabled", "trustInitImage", "storageClass", "role"],
       "properties": {
         "enabled": { "type": "boolean" },
+        "trustInitImage": { "type": "string", "minLength": 1 },
         "storageClass": { "type": "string" },
         "role": {
           "type": "object",
@@ -220,6 +272,52 @@
     }
   },
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "server": { "properties": {
+            "dev": { "const": false },
+            "pathways": { "properties": { "enabled": { "const": true } } }
+          } }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": { "properties": {
+            "pathways": { "properties": {
+              "defaultBackend": { "const": "remote" },
+              "requireTunnel": { "const": true },
+              "profile": { "properties": { "existingConfigMap": { "minLength": 1 } } }
+            } }
+          } }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "server": { "properties": {
+            "pathways": { "properties": { "qualify": { "const": true } } }
+          } }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": { "properties": {
+            "dev": { "const": false },
+            "pathways": { "properties": { "enabled": { "const": true } } }
+          } },
+          "roleSetup": { "properties": { "enabled": { "const": false } } },
+          "connector": { "properties": { "enabled": { "const": false } } },
+          "relay": { "properties": { "replicas": { "const": 0 } } },
+          "federation": { "properties": { "token": { "maxLength": 0 } } },
+          "mock": { "properties": {
+            "initiator": { "properties": { "enabled": { "const": false } } },
+            "responder": { "properties": { "enabled": { "const": false } } }
+          } }
+        }
+      }
+    },
     {
       "if": {
         "properties": {

@@ -72,6 +72,7 @@
 			<option value="">All</option>
 			<option value="ssh-pty">SSH (interactive)</option>
 			<option value="ssh-exec">SSH (exec)</option>
+			<option value="ssh-shell">SSH (shell without PTY)</option>
 			<option value="pathway">Pathway</option>
 		</select>
 	</label>

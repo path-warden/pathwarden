@@ -2,35 +2,37 @@
 //!
 //! A Pathway must hold a **short-lived, non-renewable** identity derived from its owner's authority —
 //! never a renewable bot credential or a user private key. The orchestrator mints it through a
-//! [`Delegator`]; the trait lives here in the dependency-light core so backends and the orchestrator
-//! share one definition, while the default implementation (which talks to the auth API) lives in the
-//! orchestrator service.
+//! [`Delegator`]; this core trait is implemented by the shared credential authority used by Auth,
+//! browser sessions, and the orchestrator.
 
 use async_trait::async_trait;
 use pw_errs::Result;
-use pw_identity::CertIdentity;
+use pw_identity::AuthContext;
 use std::time::Duration;
 
-/// A minted credential pair (PEM). Mirrors `pw_ca::CertPair` without taking the heavy CA dependency
-/// into the core crate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A minted credential pair and its finite trust enrollment.
+///
+/// The enrollment contains the independently-issued recovery material needed to
+/// validate the delegated certificate's finite trust view. It intentionally does
+/// not implement `Debug` because it carries a private recovery key.
+#[derive(Clone)]
 pub struct DelegatedCreds {
     pub cert_pem: String,
     pub key_pem: String,
-    pub ca_pem: String,
+    pub trust: pw_authclient::TrustEnrollment,
 }
 
 /// Mints the short-lived delegated identity bound to a Pathway.
 #[async_trait]
 pub trait Delegator: Send + Sync {
-    /// Issue a non-renewable, bot-name-less credential for `owner`, scoped to `roles` (which the
-    /// caller has already constrained to a subset of the owner's roles), bound to `pathway_id`, and
-    /// valid for at most `ttl`.
+    /// Issue a delegated identity only after durable authorization for this operation.
     async fn delegate(
         &self,
-        owner: &CertIdentity,
+        owner: &AuthContext,
         roles: Vec<String>,
         pathway_id: &str,
         ttl: Duration,
+        operation_id: &str,
+        checks: Vec<pw_backend::Condition>,
     ) -> Result<DelegatedCreds>;
 }

@@ -1,0 +1,5 @@
+apiVersion: v2
+name: pathwarden-integration-relay-config
+description: Integration-only fixture for an operator-owned Pathwarden relay configuration
+version: 0.1.0
+type: application

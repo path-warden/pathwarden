@@ -11,6 +11,7 @@ Components:
   - control plane : deployment/{{ include "pathwarden.serverName" . }}  (proxy :{{ .Values.server.proxyPort }}, debug :3434)
   - relay         : deployment/{{ include "pathwarden.fullname" . }}-relay      (x{{ .Values.relay.replicas }})
   - connector     : deployment/{{ include "pathwarden.fullname" . }}-connector  (x{{ .Values.connector.replicas }})
+  - relay config  : ConfigMap/{{ .Values.relay.config.existingConfigMap }}, key {{ .Values.relay.config.key }} (operator-owned)
 
 1. Watch everything come up:
    kubectl -n {{ .Release.Namespace }} get pods -w

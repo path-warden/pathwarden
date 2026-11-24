@@ -5,6 +5,7 @@
 	import { api, AuthError, handleAuthError } from '$lib/api/client';
 	import type { RemoteCluster, FederationToken } from '$lib/api/types';
 	import { tsfmt } from '$lib/api/util';
+	import { buildFederationArtifacts } from '$lib/federation';
 	import { renderSnippet } from '$lib/components/ui/data-table/index.js';
 	import DataTable from '$lib/components/data-table.svelte';
 	import { Badge } from '$lib/components/ui/badge/index.js';
@@ -54,26 +55,24 @@
 	}
 
 	async function create() {
+		const leafName = fLeafName.trim();
+		if (!leafName) {
+			toast.error('Leaf cluster name is required');
+			return;
+		}
 		try {
 			const t = await api.post<FederationToken>('/federation/tokens', { ttl_secs: fTtl });
 			token = t.token;
-			const roleMapLine = fRoleMap.trim() ? `  roleMap: "${fRoleMap.trim()}"\n` : '';
-			helmSnippet =
-				`federation:\n` +
-				`  name: "${t.cluster_name}"\n` +
-				`  rootAddr: "${t.root_addr}"\n` +
-				`  tunnelAddr: "${t.tunnel_addr}"\n` +
-				roleMapLine +
-				`# token is a SECRET — provide via secrets.federationToken, do not commit:\n` +
-				`#   token: "${t.token}"`;
-			const mapArg = fRoleMap.trim() ? ` \\\n  --map ${fRoleMap.trim()}` : '';
-			cliSnippet =
-				`pathwardctl federation join \\\n` +
-				`  --name ${t.cluster_name} \\\n` +
-				`  --root-addr ${t.root_addr} \\\n` +
-				`  --tunnel-addr ${t.tunnel_addr} \\\n` +
-				`  --token ${t.token}` +
-				mapArg;
+			const artifacts = buildFederationArtifacts({
+				leafName,
+				rootName: t.cluster_name,
+				rootAddr: t.root_addr,
+				tunnelAddr: t.tunnel_addr,
+				roleMap: fRoleMap,
+				token: t.token
+			});
+			helmSnippet = artifacts.helmValues;
+			cliSnippet = artifacts.joinCommand;
 			createOpen = false;
 			resultOpen = true;
 		} catch (e) {

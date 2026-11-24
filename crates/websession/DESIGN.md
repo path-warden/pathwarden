@@ -1,83 +1,121 @@
 # pw-websession — Design
 
 ## Purpose
-Browser web-session management for the proxy's web UI. A web session is an ES256 JWT signed by the
-cluster JWT CA **and** backed by a server-side record in the key-value backend. Validation is
-two-step: the JWT signature/claims are checked locally (cheap pre-filter), then the backend record is
-re-checked so that logout/locks (which delete the record) take effect immediately rather than waiting
-for JWT expiry. Validation auto-renews a session that has entered the last 25% of its TTL.
-(design.md §3.9; Requirement 14.)
+`pw-websession` manages browser sessions as ES256 JWTs backed by accepted server-side records.
+JWT verification is a cryptographic pre-filter; the authoritative check loads the record and verifies
+its accepted audit release and exact backend revision. Revocation therefore wins immediately, and a
+rewritten record cannot resurrect an older token. Issuance and renewal are durable, operation-ID
+keyed workflows that recover their original result after a lost response.
+
+Grant redemption and persisted session deadlines are rounded down to durable millisecond
+precision before both record serialization and item expiry are constructed. Exact expiry,
+revision, and source-binding checks remain mandatory; SQLite round-tripping must not reject
+an otherwise accepted browser login. Canonicalization never extends source or policy authority.
 
 ## Public API
-- `pub struct Session { id, username, roles: Vec<String>, traits: Traits, issued_at: SystemTime, expires_at: SystemTime, renewed_at: Option<SystemTime>, connector_id: String }`
-  - `pub fn needs_renewal(&self, now: SystemTime) -> bool` — true when `now` is at/after the 75% point of the lifetime (or when `expires_at <= issued_at`).
-- `pub struct ValidateResult { pub session: Session, pub renewed_token: Option<String> }` — `renewed_token` is set when the session auto-renewed; caller should set a fresh cookie.
-- `pub trait SessionManager: Send + Sync` (async_trait):
-  - `async fn issue(&self, username: &str, roles: Vec<String>, traits: Traits, ttl: Duration, connector_id: &str) -> Result<(String, Session)>`
-  - `async fn validate(&self, token: &str) -> Result<ValidateResult>`
-  - `async fn renew(&self, session_id: &str) -> Result<(String, Session)>`
-  - `async fn revoke(&self, session_id: &str) -> Result<()>`
-  - `async fn revoke_all(&self, username: &str) -> Result<()>`
-  - `async fn get_by_id(&self, session_id: &str) -> Result<Session>`
-- `pub struct Manager { ... }` — backend-backed, JWT-issuing implementation of `SessionManager`.
-  - `pub fn new(backend: Arc<dyn Backend>, jwt_private_pem: &[u8], jwt_public_pems: &[Vec<u8>], cluster: impl Into<String>) -> Result<Self>`
-- `const AUDIENCE: &str = "web"` (private).
+```rust
+pub struct Session {
+    pub id: String,
+    pub username: String,
+    pub roles: Vec<String>,
+    pub traits: Traits,
+    pub issued_at: SystemTime,
+    pub expires_at: SystemTime,
+    pub renewed_at: Option<SystemTime>,
+    pub connector_id: String,
+    pub release_ref: ReleaseRef,
+}
 
-## Architecture & Implementation
-- **Keys.** `Manager::new` builds an `EncodingKey::from_ec_pem` (the cluster JWT CA private key) and a
-  `Vec<DecodingKey>` (`DecodingKey::from_ec_pem`) — multiple public PEMs are accepted to support key
-  rotation. `cluster` becomes the JWT issuer string.
-- **Claims.** Private `struct Claims { sub, jti, iss, aud, iat, exp, roles, traits }`. `jti` is the
-  session id, `sub` the username, `aud` is the constant `"web"`.
-- **Signing.** `sign()` builds `Claims` from a `Session` and calls
-  `jsonwebtoken::encode(Header::new(Algorithm::ES256), …)`.
-- **Verifying.** `verify()` constructs `Validation::new(Algorithm::ES256)`, sets the audience to
-  `["web"]` and the issuer to the cluster name, then tries each decoding key in turn — returns the
-  first successful decode, else `Error::unauthenticated`.
-- **Session ids.** `new_session_id()` draws 16 random bytes via `ring::rand::SystemRandom` and hex-
-  encodes them.
-- **Storage.** `store()` serializes the `Session` to JSON and `backend.put`s it at the key
-  `/web_sessions/<id>` with `with_expiry(session.expires_at)` (record TTL matches the JWT exp).
-- **Issue.** `build_and_store` sets `issued_at = now`, `expires_at = now + ttl`, signs, stores, and
-  returns `(token, session)`.
-- **Validate (two-step).** Step 1: `verify` the JWT (no I/O). Step 2: `get_by_id(claims.jti)` — a
-  missing record maps to `Error::unauthenticated("session revoked or expired")`. Then if
-  `now >= expires_at` returns `unauthenticated("session expired")`. If `session.needs_renewal(now)`,
-  it recomputes the original `ttl = expires_at - issued_at`, re-issues under the **same** session id
-  via `build_and_store`, sets `renewed_at = Some(now)`, and returns a `renewed_token`; otherwise
-  returns the session with `renewed_token = None`.
-- **Renew.** `renew(session_id)` loads the record, recomputes the original TTL, and re-issues under
-  the same id.
-- **Revoke.** `revoke` deletes `/web_sessions/<id>`; treats `Ok(())` and `Error::NotFound` as success.
-- **Revoke-all.** `revoke_all(username)` does a `get_range("/web_sessions/", "/web_sessions0", 0)`
-  prefix scan, deserializes each record, and deletes those whose `username` matches.
-- **Time.** `unix()` converts `SystemTime` to seconds since epoch, defaulting to `0` on error (no
-  panics; the crate denies `unwrap`/`expect`/`panic` and forbids `unsafe`).
+pub fn needs_renewal(&self, now: SystemTime) -> bool;
+pub struct ValidateResult { pub session: Session, pub renewed_token: Option<String> }
+```
 
-## Key Design Decisions & Rationale
-- **Two-step validation (JWT + record).** The cryptographic JWT check is a cheap local pre-filter; the
-  authoritative check is the backend record. This is what makes logout and account locks effective
-  immediately — deleting the record invalidates a still-cryptographically-valid JWT. (Tested by
-  `revoked_session_fails_validation_even_with_valid_jwt`.)
-- **ES256 + multiple decoding keys.** Asymmetric signing lets any node verify with the public PEM;
-  accepting several public keys enables zero-downtime CA key rotation.
-- **Auto-renew at 75% lifetime.** Long-lived active sessions silently roll forward (under the same id,
-  preserving the record key), avoiding mid-session logout, while idle sessions still expire.
-- **Issuer + audience pinning.** `aud = "web"` and `iss = cluster` prevent tokens minted for other
-  audiences/clusters from being accepted here.
+`SessionManager` methods are:
+```rust
+async fn issue(&self, operation_id: &str, username: &str, roles: Vec<String>, traits: Traits,
+               ttl: Duration, connector_id: &str) -> Result<(String, Session)>;
+async fn validate(&self, token: &str) -> Result<ValidateResult>;
+async fn renew(&self, operation_id: &str, session_id: &str) -> Result<(String, Session)>;
+async fn revoke(&self, session_id: &str) -> Result<()>;
+async fn revoke_all(&self, username: &str) -> Result<()>;
+async fn get_by_id(&self, session_id: &str) -> Result<Session>;
+```
 
-## Dependencies
-- Internal: `pw-errs` (`Error`/`Result`), `pw-backend` (`Backend`, `Item`, `MemoryBackend` in tests),
-  `pw-identity` (`Traits`).
-- External: `jsonwebtoken` (ES256 encode/decode), `ring` (`SystemRandom`), `hex`, `serde`/`serde_json`,
-  `async-trait`. Dev: `tokio`, `rcgen` (generates ECDSA P-256 keypairs for tests).
+`Manager::new(backend: Arc<dyn Backend>, issuer: Arc<dyn Issuer>, cluster: impl Into<String>,
+audit: Arc<dyn Log>) -> Result<Self>` requires audit and session backend identity to be the same.
+The manager keeps the opaque `Issuer` and obtains `issuer.jwt_signer()` only when signing; it does
+not extract private PEM material. The signer must itself be bound to the session backend and supplies
+an authority condition used by the signing commit.
+
+## Durable issue/renew workflow
+The caller must provide a non-empty operation ID. Issue derives a stable session ID from the
+operation ID; renew uses the supplied session ID and first loads its accepted record. A preparation
+record progresses through `Pending`, `Signing`, and `Signed` phases. Preparation, effect, signing,
+and outcome each carry release references and revision/authority checks. The final `session.outcome`
+commit atomically writes the session record with its expiry, publishes `session.start`, and then
+re-reads the accepted record and exact committed revision before returning.
+
+The preparation fingerprint covers cluster, operation ID, and the complete request (including mode,
+identity inputs, TTL, connector, and source session revision). A retry with the same operation ID and
+same request resumes the stored preparation and returns the exact original token and deadline. A
+changed request under that operation ID fails with `AlreadyExists`; it does not mint a new session.
+Concurrent preparers converge on the first durable preparation. If signing/outcome commit succeeds
+but its response is lost, a retry recovers the stored signed token/outcome. The signing phase uses the
+opaque one-shot signer with conditions binding the session effect revision and preparation revision;
+its signed token is retained rather than regenerated on retry.
+
+`needs_renewal` becomes true at or after the last quarter of the lifetime (or for a non-positive
+lifetime). Validation auto-renews using operation ID `<original session release operation>:renew` and
+returns `renewed_token`; otherwise it returns no replacement token. Renewal preserves the exact
+session identity and request-derived lifetime for its operation. Expired preparations/sessions are
+rejected and expiry guards/record TTLs are never extended by stale retries.
+
+## Validation and storage
+Session records live at `/web_sessions/<id>` with backend expiry. JWT claims include subject, session
+ID, issuer (`cluster`), audience `"web"`, times, roles, traits, connector ID, operation ID, and
+`session.outcome` phase. Verification obtains current JWT CA certificates from the issuer and tries
+ES256 decoding with issuer/audience pinning.
+
+After decoding, validation loads the record, checks its `release_ref` through `audit.check_release`,
+requires receipt `committed_revision == item.revision`, and compares every security-relevant claim to
+the record. Missing, expired, unaccepted, revision-mismatched, or rewritten records fail closed as
+unauthenticated/release-unavailable. `get_by_id` uses the same accepted-record path.
+
+### Credential derivation provenance
+`SessionManager::is_bound_to` exposes backend identity for composition checks.
+`credential_origin(&AuthContext)` resolves the actual accepted session release operation,
+session ID, and expiry, retaining the current session's `AdmissionChecks` for child publication.
+It rejects TLS contexts and one-use grants, and requires the original flow/source binding,
+connector, methods, and subject to match. Attenuated roles, traits, MFA state, and lifetime
+cannot exceed the current accepted session. Revocation or policy changes fence subsequent signing.
+
+`pw_credentials` uses this method for browser-owned Pathway grants. It does not manufacture a
+TLS `CertIdentity` or substitute the Pathway ID for the parent session's issuance operation.
+
+## Revocation
+Revoke is denial-first and idempotent for a missing session. For an existing record it stages an
+audit intent and conditional delete, then calls `accept`; the delete is committed only if the record
+revision is still the staged revision. `revoke_all` scans `/web_sessions/` and applies the same staged
+conditional deletion per matching username, retaining the first failure while attempting the rest.
+No raw backend delete is a valid revocation path. Once deleted, the old JWT remains cryptographically
+valid but cannot pass record/release validation; a rewritten row also cannot pass the old release
+revision.
+
+## Failure behavior
+
+| Failure | Result |
+|---|---|
+| Empty issue/renew operation ID | `BadParameter`; no preparation or token. |
+| Same operation ID, changed request | `AlreadyExists`; original preparation/token/deadline retained. |
+| Audit/backend binding mismatch | Constructor or signer use denied before session effects. |
+| Source session missing, expired, revoked, or rewritten | Renewal denied; no new outcome. |
+| Preparation/effect/signing revision changed | Conditional workflow fails or converges to the already durable preparation. |
+| Audit response lost after durable commit | Same operation retry recovers exact token and deadline. |
+| Revoke race/revision change | Conditional accept/delete fails; current record is not accidentally deleted. |
+| Audit acceptance/release missing | Validation and record reads fail closed. |
 
 ## Testing
-- `issue_then_validate_returns_session` — round-trip; fresh session does not renew.
-- `revoked_session_fails_validation_even_with_valid_jwt` — record deletion beats valid JWT.
-- `tampered_token_is_rejected` — appended byte fails verification.
-- `token_from_other_issuer_is_rejected` — a different signing keypair fails to validate.
-- `revoke_all_clears_user_sessions` — only the named user's sessions are removed.
-- `needs_renewal_threshold` — boundary at the 75% point (299s no, 301s yes for a 400s TTL).
-- `validate_auto_renews_near_expiry` — a record aged into the last 25% returns a `renewed_token` with
-  a later `expires_at`.
+Tests cover issue/validate round trips, issuer and token tampering rejection, accepted-release and
+revision checks, operation retry and lost-response recovery, changed-payload conflicts, auto-renew
+threshold and exact retry deadline/token behavior, denial-first revoke/revoke-all, and revoked or
+rewritten records never validating.

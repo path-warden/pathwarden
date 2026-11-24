@@ -13,16 +13,11 @@
 version: v1
 cluster_name: pathwarden
 
-auth:
-  listen_addr: "0.0.0.0:3025"
 
 proxy:
   listen_addr: "0.0.0.0:443"
   # Host part is the CA-issued proxy certificate identity; relays/connectors dial and SNI to it.
   public_addr: "pathwarden.example.com:443"
-  # The proxy dials the in-process auth service; the server derives the real dial address from
-  # auth.listen_addr at runtime, so a loopback placeholder is fine here.
-  auth_addr: "127.0.0.1:3025"
   # Serve the admin web console on the proxy ingress.
   admin_ui_enabled: true
 
@@ -34,11 +29,19 @@ debug:
 #   enabled: true
 #   default_backend: mock
 
-# Optional OIDC SSO connectors.
+# Standalone Okta login via generic OIDC (not a typed okta_oidc resource).
+# Register a Web application with client_secret_post and the exact redirect URI below.
+# Emit the "groups" claim in the ID token; "viewer" must already exist locally.
 # sso:
 #   connectors:
 #     - name: okta
-#       issuer: "https://example.okta.com"
-#       client_id: "..."
-#       client_secret: "..."   # prefer injecting via env override in production
-#       redirect_uri: "https://pathwarden.example.com/web/sso/oidc/okta/callback"
+#       issuer: "https://example.okta.com/oauth2/default"
+#       client_id: "<Okta application client ID>"
+#       client_secret: "<supply the value through protected configuration>"
+#       redirect_uri: "https://pathwarden.example.com/web/sso/okta/callback"
+#       scopes: "openid profile groups"
+#       username_claim: sub
+#       claim_mappings:
+#         - claim: groups
+#           value: pathwarden-viewers
+#           roles: [viewer]

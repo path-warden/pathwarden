@@ -48,10 +48,10 @@ pub async fn run_retention_sweep(
                     Err(e) => tracing::warn!("retention: delete {} failed: {e}", idx.session_id),
                 }
             }
-            // Finish an orphaned deletion (a prior sweep crashed after claiming). No audit — the
-            // event was emitted when the record was first claimed.
+            // A claimed record is only finalized by the stable operation below.  It is safe for
+            // any retry to attempt this path, but retries are not counted as fresh claims.
             RecordingState::Deleting => {
-                if let Err(e) = purge(backend, &idx).await {
+                if let Err(e) = finish_delete(backend, audit, &idx, &item.revision).await {
                     tracing::warn!("retention: purge orphan {} failed: {e}", idx.session_id);
                 }
             }
@@ -62,9 +62,10 @@ pub async fn run_retention_sweep(
     Ok(deleted)
 }
 
-/// CAS-claim `item` (index state → `Deleting`); on success delete its chunks and index record and
-/// audit the deletion. Returns `Ok(true)` if this call performed the deletion, `Ok(false)` if the
-/// claim was lost to a concurrent sweeper.
+/// CAS-claim `item` (index state → `Deleting`), then durably finalize the deletion. The audit
+/// commit conditionally removes the exact claimed index revision, so a successful deletion event
+/// can never describe a different owner's claim. The operation id is derived from the immutable
+/// index key and claim revision; retries recover the same durable audit outcome.
 async fn claim_and_delete(
     backend: &Arc<dyn Backend>,
     audit: &Arc<dyn Log>,
@@ -74,47 +75,113 @@ async fn claim_and_delete(
     let mut claimed = idx.clone();
     claimed.state = RecordingState::Deleting;
     let replace = Item::new(item.key.clone(), claimed.to_bytes()?);
-    match backend.compare_and_swap(item.clone(), replace).await {
-        Ok(_) => {}
-        // A revision mismatch (or the key already gone) means another sweeper claimed it first. The
-        // backend reports a CAS mismatch as `AlreadyExists` (see `Backend::compare_and_swap`).
+    let claimed = match backend.compare_and_swap(item.clone(), replace).await {
+        Ok(item) => item,
+        // A revision mismatch (or the key already gone) means another sweeper claimed it first.
         Err(Error::AlreadyExists(_)) | Err(Error::NotFound(_)) => return Ok(false),
         Err(e) => return Err(e),
-    }
-    purge(backend, idx).await?;
-    if let Err(e) = audit
-        .emit(
-            AuditEvent::new(events::RECORDING_DELETED)
-                .with("session_id", &idx.session_id)
-                .with("user", &idx.user)
-                .with("target", &idx.target),
-        )
-        .await
-    {
-        tracing::warn!("recording.deleted audit emit failed: {e}");
-    }
+    };
+    finish_delete(backend, audit, idx, &claimed.revision).await?;
     Ok(true)
 }
 
-/// Delete a recording's chunks and its index record. Idempotent: a missing index key is not an error.
-async fn purge(backend: &Arc<dyn Backend>, idx: &RecordingIndex) -> Result<()> {
+/// Remove chunks, then atomically publish the durable deletion event with the conditional index
+/// delete. `claim_revision` is supplied for a fresh claim; an existing `Deleting` row uses the
+/// revision observed by the sweep item. No index row is removed until audit commit succeeds.
+async fn finish_delete(
+    backend: &Arc<dyn Backend>,
+    audit: &Arc<dyn Log>,
+    idx: &RecordingIndex,
+    claim_revision: &str,
+) -> Result<()> {
+    let item = backend.get(&idx.key()).await?;
+    let revision = claim_revision;
+    if item.revision != revision
+        || RecordingIndex::from_bytes(&item.value)?.state != RecordingState::Deleting
+    {
+        return Err(Error::AlreadyExists(format!(
+            "recording '{}' claim changed",
+            idx.session_id
+        )));
+    }
     let (cs, ce) = chunk_range(&idx.session_id);
     backend.delete_range(&cs, &ce).await?;
-    match backend.delete(&idx.key()).await {
-        Ok(()) | Err(Error::NotFound(_)) => Ok(()),
-        Err(e) => Err(e),
+    let remaining = backend.get_range(&cs, &ce, 1).await?;
+    if !remaining.is_empty() {
+        return Err(Error::unavailable("recording chunks remain after purge"));
     }
+    let operation_id = format!("recording.delete:{}:{revision}", idx.key());
+    let event = AuditEvent::new(events::RECORDING_DELETED)
+        .with("session_id", &idx.session_id)
+        .with("user", &idx.user)
+        .with("target", &idx.target)
+        .for_operation(operation_id.clone(), "commit");
+    let batch = pw_backend::Batch {
+        operation_id,
+        checks: vec![pw_backend::Condition::Revision {
+            key: item.key.clone(),
+            revision: revision.to_string(),
+        }],
+        writes: vec![pw_backend::Mutation::Delete {
+            key: item.key,
+            expected_revision: Some(revision.to_string()),
+        }],
+    };
+    audit
+        .commit(
+            pw_audit::AuditIntent::new(event, batch.checks.clone(), None),
+            batch,
+        )
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::chunk_key;
-    use pw_audit::BufferLog;
-    use pw_backend::MemoryBackend;
+    use async_trait::async_trait;
+    use pw_audit::{AuditIntent, AuditReceipt, BackendLog, ReleaseRef};
+    use pw_backend::{
+        Backend, BackendWatermark, Batch, BatchReceipt, ChangeCursor, MemoryBackend,
+        PositionedWatch,
+    };
     use pw_session::{SessionKind, SessionMeta};
     use pw_test_support::TestResult;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    struct FailingCommitLog {
+        inner: BackendLog,
+        failed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Log for FailingCommitLog {
+        async fn emit(&self, event: AuditEvent) -> Result<AuditReceipt> {
+            self.inner.emit(event).await
+        }
+        async fn stage(&self, intent: AuditIntent, batch: Batch) -> Result<BatchReceipt> {
+            self.inner.stage(intent, batch).await
+        }
+        async fn accept(&self, release: &ReleaseRef) -> Result<AuditReceipt> {
+            self.inner.accept(release).await
+        }
+        async fn commit(&self, intent: AuditIntent, batch: Batch) -> Result<AuditReceipt> {
+            if !self.failed.swap(true, Ordering::AcqRel) {
+                return Err(Error::unavailable("injected audit failure"));
+            }
+            self.inner.commit(intent, batch).await
+        }
+        async fn check_release(&self, release: &ReleaseRef) -> Result<AuditReceipt> {
+            self.inner.check_release(release).await
+        }
+        fn is_bound_to(&self, backend: &dyn Backend) -> bool {
+            self.inner.is_bound_to(backend)
+        }
+        async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>> {
+            self.inner.search(kind, limit).await
+        }
+    }
     /// Store an index record directly with a controlled end time and state, plus one chunk.
     async fn put_record(
         backend: &Arc<dyn Backend>,
@@ -136,6 +203,59 @@ mod tests {
         Ok(())
     }
 
+    struct PartialDeleteBackend {
+        inner: Arc<dyn Backend>,
+        once: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Backend for PartialDeleteBackend {
+        async fn create(&self, item: Item) -> Result<Item> {
+            self.inner.create(item).await
+        }
+        async fn put(&self, item: Item) -> Result<Item> {
+            self.inner.put(item).await
+        }
+        async fn get(&self, key: &str) -> Result<Item> {
+            self.inner.get(key).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+        }
+        async fn delete_range(&self, start: &str, end: &str) -> Result<()> {
+            if !self.once.swap(true, Ordering::AcqRel) {
+                let items = self.inner.get_range(start, end, 1).await?;
+                if let Some(item) = items.first() {
+                    self.inner.delete(&item.key).await?;
+                }
+                return Ok(());
+            }
+            self.inner.delete_range(start, end).await
+        }
+        async fn get_range(&self, start: &str, end: &str, limit: usize) -> Result<Vec<Item>> {
+            self.inner.get_range(start, end, limit).await
+        }
+        async fn compare_and_swap(&self, expected: Item, replace: Item) -> Result<Item> {
+            self.inner.compare_and_swap(expected, replace).await
+        }
+        async fn subscribe_after(
+            &self,
+            prefix: &str,
+            cursor: Option<ChangeCursor>,
+        ) -> Result<PositionedWatch> {
+            self.inner.subscribe_after(prefix, cursor).await
+        }
+        async fn conditional_batch(&self, batch: Batch) -> Result<BatchReceipt> {
+            self.inner.conditional_batch(batch).await
+        }
+        async fn watermark(&self, checks: &[pw_backend::Condition]) -> Result<BackendWatermark> {
+            self.inner.watermark(checks).await
+        }
+        async fn close(&self) -> Result<()> {
+            self.inner.close().await
+        }
+    }
+
     async fn index_count(backend: &Arc<dyn Backend>) -> TestResult<usize> {
         let (s, e) = index_range();
         Ok(backend.get_range(&s, &e, 0).await?.len())
@@ -149,7 +269,7 @@ mod tests {
     #[tokio::test]
     async fn deletes_only_records_past_retention() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let audit: Arc<dyn Log> = Arc::new(BufferLog::new(64));
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         // now = 1_000_000; retention = 10s (10_000ms) → cutoff = 990_000.
         put_record(&backend, "old", 100, 500_000, RecordingState::Closed).await?; // ended way before cutoff
         put_record(&backend, "fresh", 100, 995_000, RecordingState::Closed).await?; // ended after cutoff
@@ -179,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn active_records_are_never_deleted() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let audit: Arc<dyn Log> = Arc::new(BufferLog::new(64));
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         // Active with an ancient start and no end: still must not be swept.
         put_record(&backend, "live", 1, 1, RecordingState::Active).await?;
         let n = run_retention_sweep(&backend, &audit, Duration::from_secs(1), u64::MAX).await?;
@@ -192,7 +312,7 @@ mod tests {
     async fn concurrent_sweepers_delete_each_record_exactly_once() -> TestResult {
         // REQ-036: two sweepers over the same backend must not double-delete or double-audit.
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let audit: Arc<dyn Log> = Arc::new(BufferLog::new(256));
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         for i in 0..20 {
             put_record(
                 &backend,
@@ -231,22 +351,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphaned_deleting_record_is_finished_without_audit() -> TestResult {
+    async fn deleting_record_retry_emits_audited_evidence() -> TestResult {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
-        let audit: Arc<dyn Log> = Arc::new(BufferLog::new(64));
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         put_record(&backend, "orphan", 100, 1000, RecordingState::Deleting).await?;
         let n = run_retention_sweep(&backend, &audit, Duration::from_secs(0), 1_000_000).await?;
-        // Not counted as a fresh deletion, but the orphan is cleaned up.
+        // Not counted as a fresh deletion, but the claim is finalized with durable evidence.
         assert_eq!(n, 0);
         assert_eq!(index_count(&backend).await?, 0);
         assert_eq!(chunk_count(&backend, "orphan").await?, 0);
-        // No new audit event (it was emitted when first claimed).
+        assert_eq!(
+            audit
+                .search(Some(events::RECORDING_DELETED.into()), 0)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn audit_failure_keeps_claim_for_recovery() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let failing: Arc<dyn Log> = Arc::new(FailingCommitLog {
+            inner: BackendLog::new(backend.clone()),
+            failed: AtomicBool::new(false),
+        });
+        put_record(&backend, "recover", 100, 1000, RecordingState::Closed).await?;
+        let first =
+            run_retention_sweep(&backend, &failing, Duration::from_secs(0), 1_000_000).await?;
+        assert_eq!(first, 0);
+        assert_eq!(
+            index_count(&backend).await?,
+            1,
+            "failed audit retains claim"
+        );
+        assert_eq!(chunk_count(&backend, "recover").await?, 0);
+
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+        let second =
+            run_retention_sweep(&backend, &audit, Duration::from_secs(0), 1_000_000).await?;
+        assert_eq!(second, 0, "retry is not a second fresh claim");
+
+        assert_eq!(index_count(&backend).await?, 0);
+        assert_eq!(
+            audit
+                .search(Some(events::RECORDING_DELETED.into()), 0)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn partial_chunk_delete_keeps_claim_and_withholds_evidence() -> TestResult {
+        let base: Arc<dyn Backend> = MemoryBackend::new();
+        let wrapped: Arc<dyn Backend> = Arc::new(PartialDeleteBackend {
+            inner: base.clone(),
+            once: AtomicBool::new(false),
+        });
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(base.clone()));
+        put_record(&base, "partial", 100, 1000, RecordingState::Closed).await?;
+        base.create(Item::new(chunk_key("partial", 1), b"chunk".to_vec()))
+            .await?;
+
+        let first =
+            run_retention_sweep(&wrapped, &audit, Duration::from_secs(0), 1_000_000).await?;
+        assert_eq!(first, 0);
+        assert_eq!(index_count(&base).await?, 1);
         assert_eq!(
             audit
                 .search(Some(events::RECORDING_DELETED.into()), 0)
                 .await?
                 .len(),
             0
+        );
+
+        let second =
+            run_retention_sweep(&wrapped, &audit, Duration::from_secs(0), 1_000_000).await?;
+        assert_eq!(second, 0);
+        assert_eq!(index_count(&base).await?, 0);
+        assert_eq!(chunk_count(&base, "partial").await?, 0);
+        assert_eq!(
+            audit
+                .search(Some(events::RECORDING_DELETED.into()), 0)
+                .await?
+                .len(),
+            1
         );
         Ok(())
     }

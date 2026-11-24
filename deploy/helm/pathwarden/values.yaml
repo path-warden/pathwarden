@@ -43,10 +43,15 @@ server:
   replicas: 1
   # Development mode (default): ephemeral in-memory store + ephemeral CA, zero-config. Trusted
   # clusters require a durable CA, so set dev=false (+ a persistent secrets.encryptionKey) to use
-  # federation. dev=false mounts a writable emptyDir for the SQLite store at server.dataDir.
+  # federation. dev=false uses the persistent store below unless persistence is explicitly disabled.
   dev: true
   # Durable store location (used when dev=false). Mounted as a writable volume.
   dataDir: "/var/lib/pathwarden"
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
   # Non-privileged proxy port (the nonroot container cannot bind <1024). Clients and the Service all
   # use this port; it is also advertised as the proxy public address.
   proxyPort: 8443
@@ -59,13 +64,19 @@ server:
   adminUiEnabled: true
   # PATHWARD_WEB_ADMIN_USER (password comes from secrets.webAdminPassword)
   webAdminUser: "admin"
-  # PATHWARD_RBAC_ENFORCE_APP
-  rbacEnforceApp: false
   pathways:
     enabled: true
+    # Production/qualification always use a remote Firecracker profile. Mock is a development-only
+    # choice and is intentionally explicit.
     defaultBackend: "mock"
-    # Mock/dev backend has no in-VM agent, so do not wait for a tunnel on create.
     requireTunnel: false
+    qualify: false
+    profile:
+      existingConfigMap: ""
+      profileKey: "profile.json"
+      recordKey: "qualification.json"
+      signatureKey: "qualification.sig"
+      trustedKeyKey: "trusted-key.pem"
   resources:
     requests:
       cpu: 100m
@@ -73,10 +84,17 @@ server:
 
 relay:
   replicas: 1
-  # CLI flags for the relay binary.
-  nodeName: "relay-1"
-  appName: "echo"
-  appUri: "tcp://127.0.0.1:9000"
+  # Existing operator-owned ConfigMap containing the complete non-secret relay YAML. Changing its
+  # contents does not roll the Deployment; use an immutable/versioned name for each revision.
+  config:
+    existingConfigMap: ""
+    key: ""
+  # Identity must survive pod replacement because relay join tokens are single-use.
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
   resources:
     requests:
       cpu: 50m
@@ -105,9 +123,14 @@ connector:
   # CLI flags for the connector binary.
   botName: "bot-1"
   destDir: "/var/run/pathwarden"
-  # Rendered as repeated --app flags; each entry is "name:role1,role2". Illustrative: roles must
-  # exist in the cluster (built-ins: bot, app, proxy, node). A missing role/app is logged and skipped
-  # by the connector — the bot credential is still issued either way.
+  # One owner per durable identity/journal; pod replacement must not replay bootstrap enrollment.
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  # Each entry is "name:role1,role2"; roles must exist before startup.
+  # Failed application credential issuance fails closed rather than skipping a requested app.
   apps:
     - "grafana:app"
   renewSecs: 1800
@@ -145,18 +168,20 @@ mock:
         cpu: 25m
         memory: 16Mi
 
-# Cluster role configuration via pathwardctl (an in-cluster Job), as an alternative to the admin
-# console / API. When enabled: the server writes a bootstrap admin cert to a PVC, its auth port is
-# published internally, and a Job runs `pathwardctl role create <name> --allow <rule>...`. This
-# verifies the CLI configuration workflow end-to-end; pair it with cluster.impersonateRoles and
-# connector.apps referencing the same role name.
+# Development/integration provisioning via pathwardctl (an in-cluster Job), as an alternative to the
+# admin console / API. When enabled: the server writes a bootstrap admin cert to a PVC, and the Job
+# provisions the relay from the same mounted relay YAML before creating the configured access role.
+# Pair it with cluster.impersonateRoles and connector.apps referencing the same role name.
 #
 # ⚠  DEV/TEST ONLY: enabling this writes a real bootstrap ADMIN certificate to a PVC (readable by any
-#    pod that can mount it) and publishes the internal auth port (3025) on the Service. The auth API
-#    is certificate-authenticated, but do NOT enable this on a shared or production cluster — manage
-#    roles via the admin console / a properly credentialed pathwardctl instead.
+#    pod that can mount it). The auth API is certificate-authenticated through the proxy ingress, but
+#    do NOT enable this on a shared or production cluster — manage roles via the admin console / a
+#    properly credentialed pathwardctl instead.
 roleSetup:
   enabled: false
+  # Copy only public bootstrap trust into a writable memory volume for CLI trust refresh.
+  # The admin certificate/key PVC remains read-only in every provisioning container.
+  trustInitImage: "busybox:1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
   # Storage class for the admin-cred PVC. "" uses the cluster default (kind's local-path). Set this
   # if the default class is unavailable/unsuitable.
   storageClass: ""

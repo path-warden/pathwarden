@@ -16,8 +16,10 @@
 	let error = $state('');
 	let busy = $state(false);
 	let sso = $state<LoginConnector[]>([]);
+	let loginTokenId = $state<string | undefined>(undefined);
 
 	onMount(async () => {
+		loginTokenId = new URLSearchParams(window.location.search).get('login_token') || undefined;
 		sso = await connectors();
 	});
 
@@ -25,8 +27,7 @@
 		e.preventDefault();
 		error = '';
 		busy = true;
-		const r = await login(username, password);
-		busy = false;
+		const r = await login(username, password, loginTokenId);
 		if (r.ok) {
 			await goto(`${base}/admin`);
 		} else {
@@ -73,7 +74,7 @@
 				</div>
 				<div class="flex flex-col gap-2">
 					{#each sso as c (c.name)}
-						<Button variant="outline" href={c.login_path}>Sign in with {c.name}</Button>
+						<Button variant={c.default ? 'default' : 'outline'} href={loginTokenId ? `${c.login_path}?login_token_id=${encodeURIComponent(loginTokenId)}` : c.login_path}>Sign in with {c.name}{c.default ? ' (default)' : ''}</Button>
 					{/each}
 				</div>
 			{/if}

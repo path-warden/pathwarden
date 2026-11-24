@@ -4,10 +4,9 @@
 //! - **Strict parsing**: every config struct is `#[serde(deny_unknown_fields)]`, so a typo or a
 //!   field placed on the wrong service (e.g. `auth_addr` under `ssh`) is a hard error.
 //! - **Env overrides**: `PATHWARD_<SECTION>_<KEY>=value` overrides `section.key`. The value is
-//!   parsed as a YAML scalar, so `PATHWARD_PROXY_LISTEN_ADDR=...` (string) and a numeric/bool
-//!   override both work.
-//! - **Structural rule**: only [`ProxyConfig`] has an `auth_addr`; the non-proxy service configs
-//!   omit the field, so `deny_unknown_fields` rejects it there.
+//!   parsed as a YAML scalar, so numeric/bool overrides work.
+//! - **Structural rule**: only [`ProxyConfig`] has the proxy's networking fields; auth policy is
+//!   configured in [`AuthConfig`].
 //! - **Validation**: required scalar fields are non-`Option`, so serde rejects their absence;
 //!   [`Root::validate`] adds cross-field checks.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -16,6 +15,7 @@
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,6 +23,20 @@ mod handle;
 pub use handle::{
     is_runtime_mutable, ApplyOutcome, ConfigHandle, ConfigPatch, RUNTIME_MUTABLE_PATHS,
 };
+
+pub mod relay;
+
+/// Read and deserialize a strict YAML configuration document with consistent path-aware errors.
+///
+/// Strictness comes from the destination schema's `serde(deny_unknown_fields)` declaration.
+pub fn load_yaml_file<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    let path = path.as_ref();
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        Error::bad_parameter(format!("read config {}: {error}", path.display()))
+    })?;
+    serde_yaml::from_str(&raw)
+        .map_err(|error| Error::bad_parameter(format!("parse config {}: {error}", path.display())))
+}
 
 /// Top-level configuration document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -157,7 +171,73 @@ fn parse_retention(s: &str) -> Result<Duration> {
 pub struct SsoConfig {
     #[serde(default)]
     pub connectors: Vec<SsoConnectorConfig>,
+    #[serde(default)]
+    pub resources: Vec<pw_sso::resource::SsoConnectorResource>,
 }
+impl SsoConfig {
+    pub fn to_resources(
+        &self,
+        existing_roles: &BTreeSet<String>,
+    ) -> Result<Vec<pw_sso::resource::SsoConnectorResource>> {
+        let mut resources = self
+            .connectors
+            .iter()
+            .map(|connector| connector.to_resource(0, existing_roles))
+            .collect::<Result<Vec<_>>>()?;
+        for resource in &self.resources {
+            validate_static_source(resource)?;
+        }
+        resources.extend(self.resources.iter().cloned());
+        pw_sso::resource::validate_resources(&resources, existing_roles)?;
+        Ok(resources)
+    }
+}
+
+fn validate_static_source(resource: &pw_sso::resource::SsoConnectorResource) -> Result<()> {
+    if resource.revision != 0 {
+        return Err(Error::bad_parameter(format!(
+            "typed connector '{}' must start at revision zero",
+            resource.name
+        )));
+    }
+    let test_mode = match &resource.spec {
+        pw_sso::resource::SsoConnectorSpec::Oidc(spec) => {
+            spec.client_secret.validate_env()?;
+            spec.test_mode
+        }
+        pw_sso::resource::SsoConnectorSpec::OktaOidc(spec) => {
+            spec.oidc.client_secret.validate_env()?;
+            spec.oidc.test_mode
+        }
+        pw_sso::resource::SsoConnectorSpec::Github(spec) => {
+            spec.client_secret.validate_env()?;
+            spec.test_mode
+        }
+        pw_sso::resource::SsoConnectorSpec::Saml(spec) => {
+            for certificate in &spec.signing_certificates {
+                certificate.validate_env()?;
+            }
+            if let Some(key) = &spec.signing_key {
+                key.validate_env()?;
+            }
+            if let Some(certificate) = &spec.signing_certificate {
+                certificate.validate_env()?;
+            }
+            if let Some(key) = &spec.decryption_key {
+                key.validate_env()?;
+            }
+            spec.test_mode
+        }
+    };
+    if test_mode {
+        return Err(Error::bad_parameter(format!(
+            "typed connector '{}' cannot enable test mode",
+            resource.name
+        )));
+    }
+    Ok(())
+}
+
 
 fn default_scopes() -> String {
     "openid email profile groups".to_string()
@@ -193,6 +273,69 @@ pub struct SsoConnectorConfig {
     #[serde(default)]
     pub jwks_uri: Option<String>,
 }
+impl SsoConnectorConfig {
+    /// Convert legacy-shaped static YAML through the same typed validator used by backend resources.
+    pub fn to_resource(
+        &self,
+        revision: u64,
+        existing_roles: &BTreeSet<String>,
+    ) -> Result<pw_sso::resource::SsoConnectorResource> {
+        use pw_sso::resource::{
+            ClaimMapping, ExplicitOidcEndpoints, OidcSpec, SecretRef, SsoConnectorResource,
+            SsoConnectorSpec, SSO_CONNECTOR_SCHEMA_VERSION,
+        };
+
+        let endpoints = match (
+            self.authorization_endpoint.as_ref(),
+            self.token_endpoint.as_ref(),
+            self.jwks_uri.as_ref(),
+        ) {
+            (None, None, None) => None,
+            (Some(authorization), Some(token), Some(jwks)) => Some(ExplicitOidcEndpoints {
+                authorization: authorization.clone(),
+                token: token.clone(),
+                jwks: jwks.clone(),
+            }),
+            _ => {
+                return Err(Error::bad_parameter(format!(
+                    "connector '{}' has partial explicit OIDC endpoints",
+                    self.name
+                )))
+            }
+        };
+        let resource = SsoConnectorResource {
+            schema_version: SSO_CONNECTOR_SCHEMA_VERSION,
+            name: self.name.clone(),
+            revision,
+            enabled: true,
+            logout_policy: pw_sso::resource::LogoutPolicy::LocalOnly,
+            spec: SsoConnectorSpec::Oidc(OidcSpec {
+                issuer: self.issuer.clone(),
+                client_id: self.client_id.clone(),
+                client_secret: SecretRef::new(self.client_secret.clone())?,
+                redirect_uri: self.redirect_uri.clone(),
+                scopes: self.scopes.split_whitespace().map(str::to_string).collect(),
+                username_claim: self.username_claim.clone(),
+                groups_claim: self.claim_key.clone(),
+                mappings: self
+                    .claim_mappings
+                    .iter()
+                    .map(|mapping| ClaimMapping {
+                        claim: mapping.claim.clone(),
+                        value: mapping.value.clone(),
+                        roles: mapping.roles.clone(),
+                    })
+                    .collect(),
+                endpoints,
+                allowed_signing_algorithms: Vec::new(),
+                required_acr: Vec::new(),
+                test_mode: false,
+            }),
+        };
+        resource.validate(existing_roles)?;
+        Ok(resource)
+    }
+}
 
 /// Maps an IdP claim value to cluster roles.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -207,27 +350,23 @@ pub struct ClaimMappingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
-    pub listen_addr: String,
     #[serde(default)]
     pub max_join_attempts_per_ip: Option<u32>,
     #[serde(default)]
     pub cert_ttl: Option<String>,
 }
 
-/// Only the proxy dials auth directly, so it is the *only* config that carries `auth_addr`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     pub listen_addr: String,
     pub public_addr: String,
-    pub auth_addr: String,
     #[serde(default)]
     pub join_token: Option<String>,
     #[serde(default)]
     pub data_dir: Option<String>,
     /// Serve the admin web console on the proxy public ingress. Off by default so the console (and
-    /// the backend surface that supports it) is inert until an operator opts in (specs/admin-web-ui;
-    /// Requirement 15.2, 16.1).
+    /// the backend surface that supports it) is inert until an operator opts in.
     #[serde(default)]
     pub admin_ui_enabled: bool,
 }
@@ -374,7 +513,7 @@ impl Root {
 /// Top-level `Root` sections that a `PATHWARD_<SECTION>_<KEY>` variable may override. Any other
 /// prefix is **ignored** here: components read those variables directly from the environment (e.g.
 /// the server's secret `PATHWARD_JOIN_TOKEN` / `PATHWARD_ENCRYPTION_KEY` and toggles like
-/// `PATHWARD_JOIN_ROLES` / `PATHWARD_RBAC_ENFORCE_APP` / `PATHWARD_BOOTSTRAP_ADMIN_DIR` /
+/// `PATHWARD_JOIN_ROLES` / `PATHWARD_BOOTSTRAP_ADMIN_DIR` / `PATHWARD_QUALIFICATION_*` /
 /// `PATHWARD_FEDERATION_*` / `PATHWARD_WEB_ADMIN_*`), and they are not part of `Root`. Skipping them
 /// lets a strict `--config` load succeed even when those variables are present in the environment.
 /// (Keep this in sync with the optional section fields on [`Root`].)
@@ -394,16 +533,23 @@ const OVERRIDABLE_SECTIONS: &[&str] = &[
 /// Apply `PATHWARD_<SECTION>_<KEY>` overrides onto a YAML mapping. `SECTION` is the first
 /// underscore-delimited token after the prefix; the remainder is the (snake_case) key. The value is
 /// re-parsed as a YAML scalar so numbers and booleans keep their type. Variables whose `SECTION` is
-/// not a recognized `Root` section (see [`OVERRIDABLE_SECTIONS`]) are ignored — they are consumed
-/// directly from the environment elsewhere and are not `Root` fields. Overrides that target a real
-/// section but an unknown *key* are still applied, so `deny_unknown_fields` catches the typo on
-/// decode.
+/// not a recognized `Root` section are ignored — they are consumed directly from the environment.
+/// Overrides targeting a real section but an unknown key are applied so `deny_unknown_fields` catches
+/// the typo on decode.
 fn apply_env_overrides<I>(doc: &mut Value, env: I) -> Result<()>
 where
     I: IntoIterator<Item = (String, String)>,
 {
     const PREFIX: &str = "PATHWARD_";
     for (name, value) in env {
+        if matches!(
+            name.as_str(),
+            "PATHWARD_AUTH_LISTEN_ADDR" | "PATHWARD_PROXY_AUTH_ADDR"
+        ) {
+            return Err(Error::bad_parameter(format!(
+                "config: legacy environment override {name} is no longer supported"
+            )));
+        }
         let Some(rest) = name.strip_prefix(PREFIX) else {
             continue;
         };
@@ -442,11 +588,11 @@ mod tests {
 version: v1
 cluster_name: test-cluster
 auth:
-  listen_addr: "0.0.0.0:3025"
+  max_join_attempts_per_ip: 10
+  cert_ttl: 1h
 proxy:
   listen_addr: "0.0.0.0:443"
   public_addr: "cluster.example.com:443"
-  auth_addr: "localhost:3025"
 ssh:
   proxy_addr: "proxy:443"
 "#;
@@ -468,13 +614,24 @@ ssh:
         assert_eq!(root.version, "v1");
         assert_eq!(root.cluster_name, "test-cluster");
         assert_eq!(
-            required(root.proxy.as_ref(), "proxy section missing")?.auth_addr,
-            "localhost:3025"
+            required(root.auth.as_ref(), "auth section missing")?.max_join_attempts_per_ip,
+            Some(10)
         );
         assert_eq!(
             required(root.ssh.as_ref(), "SSH section missing")?.proxy_addr,
             "proxy:443"
         );
+        Ok(())
+    }
+    #[test]
+    fn policy_only_auth_config_loads() -> TestResult {
+        let yaml =
+            "version: v1\ncluster_name: c\nauth:\n  max_join_attempts_per_ip: 3\n  cert_ttl: 1h\n";
+        let root = Root::load_str_with_env(yaml, no_env())?;
+        let auth = required(root.auth.as_ref(), "auth section missing")?;
+        assert_eq!(auth.max_join_attempts_per_ip, Some(3));
+        assert_eq!(auth.cert_ttl.as_deref(), Some("1h"));
+        assert!(root.proxy.is_none());
         Ok(())
     }
 
@@ -502,7 +659,6 @@ cluster_name: c
 proxy:
   listen_addr: "0.0.0.0:443"
   public_addr: "cluster.example.com:443"
-  auth_addr: "localhost:3025"
   admin_ui_enabled: true
 "#;
         let root = Root::load_str_with_env(yaml, no_env())?;
@@ -538,15 +694,11 @@ ssh:
     }
 
     #[test]
-    fn missing_required_field_is_rejected() -> TestResult {
-        // proxy requires public_addr.
-        let yaml = r#"
-version: v1
-cluster_name: c
-proxy:
-  listen_addr: "0.0.0.0:443"
-  auth_addr: "localhost:3025"
-"#;
+    fn legacy_auth_fields_are_rejected() -> TestResult {
+        let yaml = "version: v1\ncluster_name: c\nauth:\n  listen_addr: '0.0.0.0:3025'\n";
+        let err = rejected(yaml, no_env())?;
+        assert!(matches!(err, Error::BadParameter(_)));
+        let yaml = "version: v1\ncluster_name: c\nproxy:\n  listen_addr: '0.0.0.0:443'\n  public_addr: c\n  auth_addr: '127.0.0.1:3025'\n";
         let err = rejected(yaml, no_env())?;
         assert!(matches!(err, Error::BadParameter(_)));
         Ok(())
@@ -561,21 +713,14 @@ proxy:
     }
 
     #[test]
-    fn env_override_replaces_scalar_value() -> TestResult {
-        let env = vec![(
-            "PATHWARD_AUTH_LISTEN_ADDR".to_string(),
-            "0.0.0.0:9999".to_string(),
-        )];
-        let root = Root::load_str_with_env(MINIMAL, env)?;
-        assert_eq!(
-            required(root.auth.as_ref(), "auth section missing")?.listen_addr,
-            "0.0.0.0:9999"
-        );
-        // A non-overridden field is untouched.
-        assert_eq!(
-            required(root.proxy.as_ref(), "proxy section missing")?.listen_addr,
-            "0.0.0.0:443"
-        );
+    fn legacy_env_overrides_are_rejected() -> TestResult {
+        for name in ["PATHWARD_AUTH_LISTEN_ADDR", "PATHWARD_PROXY_AUTH_ADDR"] {
+            let err = rejected(
+                MINIMAL,
+                vec![(name.to_string(), "127.0.0.1:3025".to_string())],
+            )?;
+            assert!(matches!(err, Error::BadParameter(_)));
+        }
         Ok(())
     }
 
@@ -693,18 +838,9 @@ pathways:
             ),
             ("PATHWARD_FEDERATION_NAME".to_string(), "root".to_string()),
             ("PATHWARD_WEB_ADMIN_PASSWORD".to_string(), "pw".to_string()),
-            // A legitimate, real-section override applied at the same time:
-            (
-                "PATHWARD_AUTH_LISTEN_ADDR".to_string(),
-                "0.0.0.0:9999".to_string(),
-            ),
         ];
         let root = Root::load_str_with_env(MINIMAL, env)?;
         assert_eq!(root.cluster_name, "test-cluster");
-        assert_eq!(
-            required(root.auth.as_ref(), "auth section missing")?.listen_addr,
-            "0.0.0.0:9999"
-        );
         Ok(())
     }
 
@@ -839,6 +975,147 @@ recording:
             required(root.pathways.as_ref(), "pathways section missing")?.require_tunnel,
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_yaml_file_loader_deserializes_strict_schemas() -> TestResult {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TinyConfig {
+            name: String,
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "pw-config-shared-loader-{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "name: relay-a\n")?;
+        let config: TinyConfig = load_yaml_file(&path)?;
+        std::fs::remove_file(path)?;
+        assert_eq!(config.name, "relay-a");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sso_resource_tests {
+    use super::*;
+    use pw_test_support::TestResult;
+
+    fn roles() -> BTreeSet<String> {
+        ["viewer"].into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn static_oidc_config_uses_typed_resource_validation() -> TestResult {
+        let config: SsoConfig = serde_yaml::from_str(
+            r#"
+connectors:
+  - name: workforce
+    issuer: https://idp.example.com
+    client_id: pathwarden
+    client_secret: secret/workforce
+    redirect_uri: https://proxy.example.com/web/sso/callback
+    claim_mappings:
+      - claim: groups
+        value: readers
+        roles: [viewer]
+"#,
+        )?;
+        let resources = config.to_resources(&roles())?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].name, "workforce");
+        assert!(!format!("{resources:?}").contains("secret/workforce"));
+        Ok(())
+    }
+
+    #[test]
+    fn static_config_rejects_duplicates_partial_endpoints_and_missing_roles() -> TestResult {
+        let duplicate: SsoConfig = serde_yaml::from_str(
+            r#"
+connectors:
+  - name: duplicate
+    issuer: https://idp.example.com
+    client_id: pathwarden
+    client_secret: secret/workforce
+    redirect_uri: https://proxy.example.com/callback
+    claim_mappings:
+      - { claim: groups, value: readers, roles: [viewer] }
+  - name: duplicate
+    issuer: https://idp.example.com
+    client_id: pathwarden
+    client_secret: secret/workforce
+    redirect_uri: https://proxy.example.com/callback
+    claim_mappings:
+      - { claim: groups, value: readers, roles: [viewer] }
+"#,
+        )?;
+        assert!(duplicate.to_resources(&roles()).is_err());
+
+        let mut partial = duplicate.connectors[0].clone();
+        partial.name = "partial".to_string();
+        partial.authorization_endpoint = Some("https://idp.example.com/authorize".to_string());
+        assert!(partial.to_resource(0, &roles()).is_err());
+
+        let mut missing = duplicate.connectors[0].clone();
+        missing.name = "missing".to_string();
+        missing.claim_mappings[0].roles = vec!["not-created".to_string()];
+        assert!(missing.to_resource(0, &roles()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_saml_resource_projects_and_rejects_untrusted_variants() -> TestResult {
+        let config: SsoConfig = serde_yaml::from_str(
+            r#"
+resources:
+  - schema_version: 1
+    name: saml
+    revision: 0
+    enabled: true
+    logout_policy: local_only
+    kind: saml
+    metadata_url: https://provider.test:9443/saml/metadata
+    issuer: https://idp.test:8443/realms/pathwarden-offline
+    audience: https://pw.test/saml
+    assertion_consumer_url: https://pw.test/web/sso/saml/callback
+    signing_certificates: [env:SAML_SIGNING_CERT]
+    binding: http_post
+    username_attribute: username
+    mappings:
+      - { claim: username, value: synthetic.saml.operator, roles: [viewer] }
+"#,
+        )?;
+        let resources = config.to_resources(&roles())?;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].name, "saml");
+        assert!(!format!("{resources:?}").contains("env:SAML_SIGNING_CERT"));
+
+        let mut duplicate = config.clone();
+        duplicate.resources.push(config.resources[0].clone());
+        assert!(duplicate.to_resources(&roles()).is_err());
+
+        let mut invalid_name = config.clone();
+        invalid_name.resources[0].name = "bad/name".into();
+        assert!(invalid_name.to_resources(&roles()).is_err());
+
+        let mut test_mode = config.clone();
+        if let pw_sso::resource::SsoConnectorSpec::Saml(spec) = &mut test_mode.resources[0].spec {
+            spec.test_mode = true;
+        }
+        assert!(test_mode.to_resources(&roles()).is_err());
+
+        let mut revision = config.clone();
+        revision.resources[0].revision = 1;
+        assert!(revision.to_resources(&roles()).is_err());
+
+        let mut secret = config;
+        if let pw_sso::resource::SsoConnectorSpec::Saml(spec) = &mut secret.resources[0].spec {
+            spec.signing_certificates[0] =
+                pw_sso::resource::SecretRef::new("certificate-material")?;
+        }
+        assert!(secret.to_resources(&roles()).is_err());
         Ok(())
     }
 }

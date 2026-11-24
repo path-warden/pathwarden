@@ -8,28 +8,61 @@
 #![forbid(unsafe_code)]
 
 mod leaf_tunnel;
+mod normal_identity;
+mod egress;
 
 use async_trait::async_trait;
-use pw_auth::{AuthState, TtlCaps};
-use pw_backend::{Backend, MemoryBackend};
+use pw_auth::AuthState;
+use pw_backend::authority::{
+    AdmissionChecks, AuthorityStatus, AuthorityTask, AuthorityWatch, CacheState,
+    CONTINUITY_DEADLINE,
+};
+use pw_backend::{Backend, Condition, Event, Item, MemoryBackend};
 use pw_ca::{CertAuthority, Encryptor};
 use pw_ca::{Issuer, TlsCertReq};
+use pw_credentials::{CredentialAuthority, CredentialAuthorityDeps, TtlCaps};
 use pw_debug::DebugState;
 use pw_errs::{Error, Result};
 use pw_inventory::{BackendRegistry, Registry};
 use pw_join::{AllowedToken, K8sJoinToken, RateLimiter, TokenValidator};
-use pw_locks::BackendLockStore;
+use pw_locks::{BackendLockStore, LockStore};
 use pw_pathways_remote::HostRegistry;
 use pw_pathways_svc::{
-    CaDelegator, ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy, PathwayStore,
-    PathwaysSvc, PoolReadiness, ReadinessProbe,
+    AdmissionPolicy, ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy,
+    PathwayStore, PathwaysSvc, PoolReadiness, ReadinessProbe,
+};
+fn qualification_path(key: &str) -> Result<std::path::PathBuf> {
+    let value = std::env::var(key)
+        .map_err(|_| Error::bad_parameter(format!("{key} is required for this admission mode")))?;
+    if value.trim().is_empty() {
+        return Err(Error::bad_parameter(format!("{key} must not be empty")));
+    }
+    Ok(value.into())
+}
+
+fn qualification_files() -> Result<ProfileFiles> {
+    Ok(ProfileFiles {
+        profile: qualification_path("PATHWARD_QUALIFICATION_PROFILE")?,
+        record: qualification_path("PATHWARD_QUALIFICATION_RECORD")?,
+        signature: qualification_path("PATHWARD_QUALIFICATION_SIGNATURE")?,
+        trusted_key: qualification_path("PATHWARD_QUALIFICATION_KEY")?,
+    })
+}
+use pw_pathways::qualification::{
+    CapabilityProfile, ProfileFiles, QualificationInputs, QualifiedProfile,
 };
 use pw_proxy::Ingress;
+use pw_rbac::RoleStore;
 use pw_supervisor::{Service, Supervisor};
+use pw_websession::SessionManager;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 const BCRYPT_COST: u32 = 12;
@@ -103,10 +136,124 @@ async fn main() -> ExitCode {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathwaysMode {
+    Development,
+    Production,
+    Qualification,
+}
+
+impl PathwaysMode {
+    fn selected() -> Result<Self> {
+        let dev =
+            std::env::args().any(|arg| arg == "--dev") || env_or("PATHWARD_DEV", "false") == "true";
+        let qualification = std::env::args().any(|arg| arg == "--pathways-qualify");
+        if dev && qualification {
+            return Err(Error::bad_parameter(
+                "--pathways-qualify cannot be combined with --dev or PATHWARD_DEV=true",
+            ));
+        }
+        Ok(if qualification {
+            Self::Qualification
+        } else if dev {
+            Self::Development
+        } else {
+            Self::Production
+        })
+    }
+
+    fn is_development(self) -> bool {
+        matches!(self, Self::Development)
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct EffectivePathwaysSettings<'a> {
+    cluster: &'a str,
+    proxy_listen: &'a str,
+    proxy_hostname: &'a str,
+    debug_listen: &'a str,
+    configuration_authority: &'a [Condition],
+    readiness_timeout_secs: u64,
+    pathways_enabled: bool,
+    default_backend: String,
+    require_tunnel: bool,
+    root: &'a pw_config::Root,
+}
+
+fn digest_bytes(bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    format!("{:x}", digest.finalize())
+}
+
+fn executable_digest() -> Result<String> {
+    let mut file = std::fs::File::open("/proc/self/exe")
+        .map_err(|e| Error::internal(format!("open running executable: {e}")))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    loop {
+        let count = std::io::Read::read(&mut file, &mut buffer)
+            .map_err(|e| Error::internal(format!("hash running executable: {e}")))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn pathways_readiness_timeout() -> Duration {
+    Duration::from_secs(
+        env_or("PATHWARD_PATHWAYS_READINESS_TIMEOUT_SECS", "60")
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(60),
+    )
+}
+
+fn pathways_config_digest(
+    settings: &Settings,
+    root: &pw_config::Root,
+    authority: &[Condition],
+) -> Result<String> {
+    let effective = EffectivePathwaysSettings {
+        cluster: &settings.cluster,
+        proxy_listen: &settings.proxy_listen,
+        proxy_hostname: &settings.proxy_hostname,
+        debug_listen: &settings.debug_listen,
+        configuration_authority: authority,
+        readiness_timeout_secs: pathways_readiness_timeout().as_secs(),
+        pathways_enabled: env_or("PATHWARD_PATHWAYS_ENABLED", "false") == "true",
+        default_backend: env_or("PATHWARD_PATHWAYS_DEFAULT_BACKEND", "remote"),
+        require_tunnel: env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") != "false",
+        root,
+    };
+    let canonical = serde_json::to_value(&effective)
+        .map_err(|e| Error::internal(format!("canonicalize effective Pathways settings: {e}")))?;
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|e| Error::internal(format!("serialize effective Pathways settings: {e}")))?;
+    Ok(digest_bytes(&bytes))
+}
+
+fn operator_inspection(
+    settings: &Settings,
+    root: &pw_config::Root,
+    authority: &[Condition],
+) -> Result<()> {
+    let executable = executable_digest()?;
+    let configuration = pathways_config_digest(settings, root, authority)?;
+    let revision = serde_json::to_string(authority)
+        .map_err(|e| Error::internal(format!("serialize configuration authority: {e}")))?;
+    println!("pathways-executable-sha256={executable}");
+    println!("pathways-configuration-sha256={configuration}");
+    println!("pathways-configuration-revision={revision}");
+    Ok(())
+}
 
 struct Settings {
     cluster: String,
-    auth_listen: String,
     proxy_listen: String,
     proxy_hostname: String,
     debug_listen: String,
@@ -129,11 +276,6 @@ fn load_settings() -> Result<(Settings, pw_config::Root)> {
         let cfg = pw_config::Root::load(std::path::Path::new(&path))?;
         let settings = Settings {
             cluster: cfg.cluster_name.clone(),
-            auth_listen: cfg
-                .auth
-                .as_ref()
-                .map(|a| a.listen_addr.clone())
-                .unwrap_or_else(|| "0.0.0.0:3025".to_string()),
             proxy_listen: cfg
                 .proxy
                 .as_ref()
@@ -154,12 +296,11 @@ fn load_settings() -> Result<(Settings, pw_config::Root)> {
     } else {
         let settings = Settings {
             cluster: env_or("PATHWARD_CLUSTER_NAME", "pathwarden"),
-            auth_listen: env_or("PATHWARD_AUTH_LISTEN_ADDR", "0.0.0.0:3025"),
             proxy_listen: env_or("PATHWARD_PROXY_LISTEN_ADDR", "0.0.0.0:443"),
             proxy_hostname: host_of(&env_or("PATHWARD_PROXY_PUBLIC_ADDR", "localhost")),
             debug_listen: env_or("PATHWARD_DEBUG_LISTEN_ADDR", "127.0.0.1:3434"),
         };
-        let root = env_effective_root(&settings);
+        let root = env_effective_root(&settings)?;
         Ok((settings, root))
     }
 }
@@ -212,56 +353,29 @@ fn kube_user_role() -> pw_rbac::Role {
 /// `PATHWARD_*` env overrides the loader uses, so the console's config view reflects *all*
 /// env-derived fields, not a synthetic subset (Requirement 12). For `--config` deployments the real
 /// parsed `Root` is used instead (see [`load_settings`]).
-fn env_effective_root(settings: &Settings) -> pw_config::Root {
+fn env_effective_root(settings: &Settings) -> Result<pw_config::Root> {
     let public_addr = format!(
         "{}:{}",
         settings.proxy_hostname,
         port_of(&settings.proxy_listen)
     );
-    let auth_addr = dial_addr(&settings.auth_listen);
     let base = format!(
         "version: v1\n\
          cluster_name: {cluster}\n\
-         auth:\n  listen_addr: \"{auth_listen}\"\n\
-         proxy:\n  listen_addr: \"{proxy_listen}\"\n  public_addr: \"{public_addr}\"\n  auth_addr: \"{auth_addr}\"\n\
+         auth: {{}}\n\
+         proxy:\n  listen_addr: \"{proxy_listen}\"\n  public_addr: \"{public_addr}\"\n\
          debug:\n  listen_addr: \"{debug_listen}\"\n\
          pathways:\n  enabled: false\n",
         cluster = settings.cluster,
-        auth_listen = settings.auth_listen,
         proxy_listen = settings.proxy_listen,
         debug_listen = settings.debug_listen,
     );
-    // Apply env overrides through the real loader; fall back to the bare base if an override is
-    // malformed (the console still shows the required fields).
-    pw_config::Root::load_str_with_env(&base, std::env::vars()).unwrap_or_else(|_| {
-        pw_config::Root {
-            version: "v1".to_string(),
-            cluster_name: settings.cluster.clone(),
-            auth: Some(pw_config::AuthConfig {
-                listen_addr: settings.auth_listen.clone(),
-                max_join_attempts_per_ip: None,
-                cert_ttl: None,
-            }),
-            proxy: Some(pw_config::ProxyConfig {
-                listen_addr: settings.proxy_listen.clone(),
-                public_addr,
-                auth_addr,
-                join_token: None,
-                data_dir: None,
-                admin_ui_enabled: env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true",
-            }),
-            ssh: None,
-            kube: None,
-            app: None,
-            connector: None,
-            debug: Some(pw_config::DebugConfig {
-                listen_addr: settings.debug_listen.clone(),
-            }),
-            pathways: Some(pw_config::PathwaysConfig::default()),
-            sso: None,
-            recording: None,
-        }
-    })
+    pw_config::Root::load_str_with_env(&base, std::env::vars())
+}
+fn is_loopback_addr(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+    let host = host.trim_matches(['[', ']']);
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 /// Strip any `:port` from an address, returning the host.
@@ -292,7 +406,7 @@ fn optional_env(key: &str) -> Result<Option<String>> {
 /// to read. A malformed or unreadable JWKS is a fatal startup error, never a silent disable
 /// (specs/kubernetes-serviceaccount-join; REQ-153/162). These variables use the `JOIN` first token, so
 /// they stay out of the `PATHWARD_<SECTION>_<KEY>` config-override namespace and are read directly.
-fn build_k8s_join() -> pw_errs::Result<Option<Arc<K8sJoinToken>>> {
+fn build_k8s_join() -> pw_errs::Result<Option<K8sJoinToken>> {
     let jwks_src = env_or("PATHWARD_JOIN_K8S_JWKS", "");
     let jwks_src = jwks_src.trim();
     if jwks_src.is_empty() {
@@ -326,7 +440,7 @@ fn build_k8s_join() -> pw_errs::Result<Option<Arc<K8sJoinToken>>> {
     tracing::info!(
         "Kubernetes ServiceAccount join enabled ({subject_count} subject(s) allowlisted)"
     );
-    Ok(Some(Arc::new(token)))
+    Ok(Some(token))
 }
 
 fn port_of(addr: &str) -> String {
@@ -346,28 +460,51 @@ fn port_of(addr: &str) -> String {
 fn build_orchestrator(
     settings: &Settings,
     backend: Arc<dyn Backend>,
-    ca: Arc<CertAuthority>,
+    credentials: Arc<CredentialAuthority>,
     locks: Arc<BackendLockStore>,
     audit: Arc<dyn pw_audit::Log>,
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Arc<HostRegistry>,
-    // The shared cluster checker (a DynamicChecker backed by the role store), so console role edits
-    // affect Pathway authorization without a restart (Requirement 8.4).
     rbac: Arc<dyn pw_rbac::Checker>,
+    config: Arc<pw_config::ConfigHandle>,
+    admission: AdmissionPolicy,
+    profile_config_checks: Vec<Condition>,
 ) -> Result<Option<Arc<Orchestrator>>> {
     if env_or("PATHWARD_PATHWAYS_ENABLED", "false") != "true" {
         return Ok(None);
     }
-    use pw_pathways::{Capabilities, ImageKind, NetworkMode};
+    let default_backend = env_or("PATHWARD_PATHWAYS_DEFAULT_BACKEND", "remote");
+    if !matches!(&admission, AdmissionPolicy::Development)
+        && (default_backend != "remote"
+            || env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") == "false")
+    {
+        return Err(Error::bad_parameter(
+            "production and qualification Pathways require the remote backend and real tunnel readiness",
+        ));
+    }
+    let profile_caps = match &admission {
+        AdmissionPolicy::Production(profile) => profile.profile().capabilities().clone(),
+        AdmissionPolicy::Qualification(profile) => profile.capabilities().clone(),
+        AdmissionPolicy::Development => pw_pathways::Capabilities {
+            image_kinds: vec![
+                pw_pathways::ImageKind::KernelRootfs,
+                pw_pathways::ImageKind::Oci,
+            ],
+            network_modes: vec![
+                pw_pathways::NetworkMode::Tap,
+                pw_pathways::NetworkMode::InMemory,
+            ],
+            max_vcpus: 0,
+            max_mem_mib: 0,
+            max_disk_mib: 0,
+            supports_restricted_egress: true,
+            supports_snapshot: false,
+        },
+    };
 
-    let default_backend = env_or("PATHWARD_PATHWAYS_DEFAULT_BACKEND", "mock");
-
-    // VM backend registry: local mock + local firecracker + remote (host-agent) backend.
+    // Production Firecracker runs only on catalog-configured host agents, not inside the Root.
     let mut reg = pw_pathways::BackendRegistry::new();
     reg.register(Arc::new(pw_pathways::MockBackend::new("mock")));
-    reg.register(Arc::new(pw_pathways_firecracker::FirecrackerBackend::new(
-        Default::default(),
-    )));
     // Should-tier backends drop in via the same registry with no core change (Requirement 14.5).
     reg.register(Arc::new(
         pw_pathways_cloud_hypervisor::CloudHypervisorBackend::new(Default::default()),
@@ -378,20 +515,17 @@ fn build_orchestrator(
     reg.register(Arc::new(pw_pathways_kata::KataBackend::new(
         Default::default(),
     )));
-    let remote_caps = Capabilities {
-        image_kinds: vec![ImageKind::KernelRootfs, ImageKind::Oci],
-        network_modes: vec![NetworkMode::Tap, NetworkMode::InMemory],
-        max_vcpus: 0,
-        max_mem_mib: 0,
-        max_disk_mib: 0,
-        supports_restricted_egress: true,
-        supports_snapshot: false,
+    let host_selector = match &admission {
+        AdmissionPolicy::Production(profile) => profile.profile().host_labels().clone(),
+        AdmissionPolicy::Qualification(profile) => profile.host_labels().clone(),
+        AdmissionPolicy::Development => BTreeMap::new(),
     };
+    let remote_caps = profile_caps;
     reg.register(Arc::new(pw_pathways_remote::RemoteBackend::new(
         "remote",
         hosts,
         remote_caps,
-        BTreeMap::new(),
+        host_selector,
     )));
 
     // Default resource policy for the `pathway-user` role.
@@ -399,14 +533,18 @@ fn build_orchestrator(
     role_limits.insert(
         "pathway-user".to_string(),
         pw_config::PathwayLimitsConfig {
-            backends: vec![
-                "mock".into(),
-                "firecracker".into(),
-                "cloud-hypervisor".into(),
-                "qemu".into(),
-                "kata".into(),
-                "remote".into(),
-            ],
+            backends: if matches!(&admission, AdmissionPolicy::Development) {
+                vec![
+                    "mock".into(),
+                    "firecracker".into(),
+                    "cloud-hypervisor".into(),
+                    "qemu".into(),
+                    "kata".into(),
+                    "remote".into(),
+                ]
+            } else {
+                vec!["remote".into()]
+            },
             max_vcpus: 8,
             max_mem_mib: 8192,
             max_disk_mib: 0,
@@ -424,54 +562,74 @@ fn build_orchestrator(
     };
     let policy = PathwayPolicy::from_config(&cfg)?;
 
-    let readiness_timeout = Duration::from_secs(
-        env_or("PATHWARD_PATHWAYS_READINESS_TIMEOUT_SECS", "60")
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .unwrap_or(60),
-    );
+    let readiness_timeout = pathways_readiness_timeout();
     let proxy_addr = format!(
         "{}:{}",
         settings.proxy_hostname,
         port_of(&settings.proxy_listen)
     );
 
-    // Readiness composition: production waits for the in-VM agent to register its tunnel; a mock/dev
-    // deployment (no real guest agent) can opt out so `create` returns as soon as the backend boots.
-    let readiness: Arc<dyn ReadinessProbe> =
-        if env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") == "false" {
-            Arc::new(ImmediateReadiness)
-        } else {
-            Arc::new(PoolReadiness::new(pool))
-        };
-
+    let readiness: Arc<dyn ReadinessProbe> = if matches!(&admission, AdmissionPolicy::Development)
+        && env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") == "false"
+    {
+        Arc::new(ImmediateReadiness)
+    } else {
+        Arc::new(PoolReadiness::new(pool))
+    };
     let orch = Orchestrator::new(OrchestratorDeps {
         backends: reg,
-        store: PathwayStore::new(backend),
+        store: PathwayStore::new(backend.clone(), audit.clone()),
         rbac,
         locks: locks.clone(),
-        audit,
-        delegator: Arc::new(CaDelegator::new(ca, locks, settings.cluster.clone())),
+        audit: audit.clone(),
+        delegator: credentials,
         readiness,
         policy,
+        config: Some(config),
+        admission,
+        profile_config_checks,
         proxy_addr,
         proxy_sni: settings.proxy_hostname.clone(),
         readiness_timeout,
         default_backend: Some(default_backend),
-        // Wired to the live config handle when the admin console is assembled (Task 15).
-        config: None,
     });
     Ok(Some(Arc::new(orch)))
 }
 
 async fn run() -> Result<()> {
-    let (settings, config_root) = load_settings()?;
-    tracing::info!(cluster = %settings.cluster, "starting pathward-server");
+    let mut supervisor = Supervisor::new();
+    match configure(&mut supervisor).await {
+        Ok(Some(shutdown)) => supervisor.run(shutdown).await,
+        Ok(None) => supervisor.shutdown_started().await,
+        Err(error) => {
+            if let Err(cleanup) = supervisor.shutdown_started().await {
+                tracing::error!(%cleanup, "startup owner cleanup failed");
+            }
+            Err(error)
+        }
+    }
+}
 
+async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationToken>> {
+    let (settings, config_root) = load_settings()?;
+    let replace_session_policy = std::env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|args| args[0] == "--replace-session-policy")
+        .map(|args| args[1].clone());
+
+    let mode = PathwaysMode::selected()?;
+    if matches!(mode, PathwaysMode::Qualification)
+        && env_or("PATHWARD_PATHWAYS_ENABLED", "false") != "true"
+    {
+        return Err(Error::bad_parameter(
+            "--pathways-qualify requires PATHWARD_PATHWAYS_ENABLED=true",
+        ));
+    }
     // Dev mode (default off) permits an ephemeral in-memory deployment; production defaults to a
-    // durable SQLite store (Requirement 14.5). Recognized via `--dev` or `PATHWARD_DEV=true`.
-    let dev = env_or("PATHWARD_DEV", "false") == "true" || std::env::args().any(|a| a == "--dev");
+    // durable SQLite store (Requirement 14.5).
+    let dev = mode.is_development();
     // Postgres is selected by providing its URL; it is the only multi-instance-capable backend.
     let pg_url = optional_env("PATHWARD_PG_URL")?.filter(|value| !value.is_empty());
     let kind = if dev {
@@ -482,9 +640,8 @@ async fn run() -> Result<()> {
         BackendKind::Sqlite
     };
 
-    // Instance-count contract (Requirement 7.6-7.7): only Postgres provides the cross-instance
-    // coordination (LISTEN/NOTIFY watch fan-out, sequence-unique CAS, leader-elected sweep). Refuse a
-    // horizontally-scaled deployment on a single-node backend rather than silently violating it.
+    // Instance-count contract (Requirement 7.6-7.7): only Postgres provides cross-instance
+    // coordination; refuse a horizontally-scaled single-node deployment.
     if env_or("PATHWARD_MULTI_INSTANCE", "false") == "true"
         && !matches!(kind, BackendKind::Postgres)
     {
@@ -493,8 +650,7 @@ async fn run() -> Result<()> {
              SQLite and in-memory are single-node only",
         ));
     }
-
-    // Select the backend. SQLite lives under the configured `data_dir` (created if missing).
+    // Select the backend. SQLite lives under the configured data directory.
     let backend: Arc<dyn Backend> = match kind {
         BackendKind::Memory => MemoryBackend::new(),
         BackendKind::Sqlite => {
@@ -524,9 +680,27 @@ async fn run() -> Result<()> {
         }
     };
 
+    // Durable, append-only audit log: every event is persisted to the backend and survives restarts
+    // (Requirement 6.1-6.3). `MetricsLog` wraps it so cumulative counters (cert-issued / auth-failure
+    // / pathway-created) increment as a side effect of emission with no handler changes, and `search`
+    // delegates to the durable store so the admin console reads persisted history.
+    let audit_store = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+    let metrics = Arc::new(pw_metrics::Metrics::new());
+    let audit: Arc<dyn pw_audit::Log> =
+        Arc::new(pw_audit::MetricsLog::new(audit_store, metrics.clone()));
+    let config_handle = Arc::new(
+        pw_config::ConfigHandle::restore(config_root.clone(), backend.clone(), audit.clone())
+            .await?,
+    );
+    supervisor.register_started(Box::new(AuthoritySvc::Config(config_handle.clone())));
+    let (effective_root, authority) = config_handle.authority_snapshot().await?;
+    if std::env::args().any(|arg| arg == "--pathways-inspect") {
+        operator_inspection(&settings, &effective_root, authority.conditions())?;
+        return Ok(None);
+    }
     // Fail closed on a missing encryption key unless dev mode explicitly opts into an ephemeral key
     // (teleport-parity-hardening Req 4.1-4.4); `dev` is the single explicit insecure opt-in.
-    let enc = Encryptor::from_env_strict(dev)?;
+    let enc = Arc::new(Encryptor::from_env_strict(dev)?);
     // Enforce the production safety gate and learn whether the CA is durable (Requirement 14).
     let persistent_ca = resolve_storage(dev, enc.ephemeral, kind)?;
     if !persistent_ca {
@@ -538,14 +712,22 @@ async fn run() -> Result<()> {
     // Load-or-init the CA from the backend so the same CA keys are restored across restarts
     // (Requirement 14). On a durable backend with a stable encryption key this is persistent.
     let ca = Arc::new(
-        CertAuthority::load_or_init(settings.cluster.clone(), enc, backend.clone()).await?,
+        CertAuthority::load_or_init(
+            settings.cluster.clone(),
+            enc.clone(),
+            backend.clone(),
+            audit.clone(),
+        )
+        .await?,
     );
+    supervisor.register_started(Box::new(AuthoritySvc::Ca(ca.clone())));
 
     // Optional bootstrap: write an admin certificate for pathwardctl to a directory.
     if let Some(dir) = optional_env("PATHWARD_BOOTSTRAP_ADMIN_DIR")? {
         let admin = ca
             .issue_tls(TlsCertReq {
                 username: "admin".to_string(),
+                checks: Vec::new(),
                 roles: vec!["admin".to_string()],
                 traits: Default::default(),
                 cluster: settings.cluster.clone(),
@@ -557,16 +739,57 @@ async fn run() -> Result<()> {
                 route_to_database: None,
                 route_to_cluster: None,
                 bot_instance: None,
+                host_binding: None,
                 generation: None,
                 mfa_verified: false,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                actor: "system".into(),
+                expires: None,
             })
             .await?;
+        let trust = pw_authclient::TrustEnrollment::issue_for_certificate(
+            ca.as_ref(),
+            &admin.cert_pem,
+            &format!("recovery:{}", admin.release_ref.operation_id),
+        )
+        .await?;
+        // Used only for initial authenticated enrollment, never as a live verifier.
+        let bootstrap_ca = trust
+            .live_view(&settings.cluster, SystemTime::now())?
+            .public_keys()
+            .join("\n");
+        let trust = serde_json::to_vec(&trust)
+            .map_err(|error| Error::internal(format!("serialize bootstrap trust: {error}")))?;
         std::fs::create_dir_all(&dir)
-            .map_err(|e| Error::internal(format!("bootstrap dir: {e}")))?;
-        std::fs::write(format!("{dir}/admin-cert.pem"), &admin.cert_pem)
-            .map_err(|e| Error::internal(format!("write admin cert: {e}")))?;
-        std::fs::write(format!("{dir}/admin-key.pem"), &admin.key_pem)
-            .map_err(|e| Error::internal(format!("write admin key: {e}")))?;
+            .map_err(|error| Error::internal(format!("bootstrap dir: {error}")))?;
+        for (name, bytes) in [
+            ("admin-cert.pem", admin.cert_pem.as_bytes()),
+            ("admin-key.pem", admin.key_pem.as_bytes()),
+            ("trust.json", trust.as_slice()),
+            ("bootstrap-ca.pem", bootstrap_ca.as_bytes()),
+        ] {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = std::path::Path::new(&dir).join(name);
+            let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+            let result = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                std::fs::rename(&temporary, &path)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            result.map_err(|error| Error::internal(format!("write bootstrap {name}: {error}")))?;
+        }
+        std::fs::File::open(&dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| Error::internal(format!("sync bootstrap directory: {error}")))?;
         tracing::warn!("bootstrap admin certificate written to {dir} (dev only)");
     }
 
@@ -592,47 +815,72 @@ async fn run() -> Result<()> {
         );
     }
     let allowed = AllowedToken::from_plaintext(&token, roles, BCRYPT_COST)?
-        .with_impersonate(impersonate_roles);
+        .with_impersonate(impersonate_roles)
+        .authorize(
+            backend.clone(),
+            audit.clone(),
+            &uuid::Uuid::new_v4().to_string(),
+            "system:bootstrap-config",
+        )
+        .await?;
     // Enable the dynamic node-token path so admin-minted, per-relay join tokens (specs/resources-
     // console; Requirement 4) are accepted at join in addition to the static configured token.
-    let validator =
-        Arc::new(TokenValidator::new(vec![allowed], backend.clone()).with_dynamic(true));
-    // Kubernetes ServiceAccount delegated join (specs/kubernetes-serviceaccount-join); `None` unless a
-    // JWKS is configured. A malformed JWKS fails startup here rather than silently disabling the method.
-    let k8s_join = build_k8s_join()?;
-
-    let (jwt_priv, jwt_pubs) = ca.jwt_signing_material()?;
-    let jwt_pub_vecs: Vec<Vec<u8>> = jwt_pubs.iter().map(|p| p.as_bytes().to_vec()).collect();
-    let web_sessions = Arc::new(pw_websession::Manager::new(
+    let allowed = vec![allowed];
+    AllowedToken::retain_authorities(
+        &allowed,
         backend.clone(),
-        jwt_priv.as_bytes(),
-        &jwt_pub_vecs,
-        settings.cluster.clone(),
-    )?);
+        audit.clone(),
+        &uuid::Uuid::new_v4().to_string(),
+        "system:startup",
+    )
+    .await?;
+    let validator = Arc::new(TokenValidator::new(allowed, backend.clone()).with_dynamic(true));
+    // Kubernetes authority binding is performed before any listener is registered. The canonical
+    // authority revision is therefore a startup fence for every prepared delegated join.
+    let k8s_join = match build_k8s_join()? {
+        Some(token) => Some(Arc::new(
+            token
+                .bind(
+                    backend.clone(),
+                    audit.clone(),
+                    &uuid::Uuid::new_v4().to_string(),
+                    "system:startup",
+                )
+                .await?,
+        )),
+        None => {
+            K8sJoinToken::disable(
+                backend.clone(),
+                audit.clone(),
+                &uuid::Uuid::new_v4().to_string(),
+                "system:startup",
+            )
+            .await?;
+            None
+        }
+    };
+
     let webauthn = Arc::new(pw_webauthn::BackendManager::new(
         backend.clone(),
         settings.proxy_hostname.clone(),
+        audit.clone(),
+        pw_webauthn::UserVerification::Required,
     ));
 
     // Shared dependencies between the auth handlers, the proxy dispatch, and the Pathways
     // orchestrator (so locks, audit, the relay pool, and the host registry are one instance each).
-    let locks = Arc::new(BackendLockStore::new(backend.clone()));
-    // Durable, append-only audit log: every event is persisted to the backend and survives restarts
-    // (Requirement 6.1-6.3). `MetricsLog` wraps it so cumulative counters (cert-issued / auth-failure
-    // / pathway-created) increment as a side effect of emission with no handler changes, and `search`
-    // delegates to the durable store so the admin console reads persisted history.
-    let audit_store = Arc::new(pw_audit::BackendLog::new(backend.clone()));
-    let metrics = Arc::new(pw_metrics::Metrics::new());
-    let audit: Arc<dyn pw_audit::Log> =
-        Arc::new(pw_audit::MetricsLog::new(audit_store, metrics.clone()));
+    let locks = Arc::new(BackendLockStore::new(backend.clone()).await?);
+    supervisor.register_started(Box::new(AuthoritySvc::Locks(locks.clone())));
     let pool = Arc::new(pw_tunnel::RelayPool::new());
-    let hosts = Arc::new(HostRegistry::new());
+    let hosts = Arc::new(HostRegistry::new(backend.clone()));
 
-    // Session recording (specs/session-recording). Build the recorder + retention from config; when
-    // disabled this is inert and no sweep runs (REQ-037). The recorder is consumed by the SSH access
-    // service once its listener is wired (pathwarden-rust-port task 11.4); it is constructed and its
-    // crash-recovery pass run here so recording is validated and recovered at startup regardless.
+    // Disabled recording creates no persistence owner or retention worker. Enabled recording
+    // recovers abandoned writers before admission and participates in supervised shutdown.
     let recording_cfg = config_root.recording.clone().unwrap_or_default();
+    let policy = match recording_cfg.failure_policy {
+        pw_config::FailurePolicy::BestEffort => pw_recording::FailurePolicy::BestEffort,
+        pw_config::FailurePolicy::Strict => pw_recording::FailurePolicy::Strict,
+    };
     let (session_recorder, retention_period): (
         Option<Arc<dyn pw_session::Recorder>>,
         Option<Duration>,
@@ -643,12 +891,13 @@ async fn run() -> Result<()> {
                     tracing::warn!("recovered {n} interrupted recording(s) from a prior run")
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!("recording recovery failed: {e}"),
+                Err(error) if recording_cfg.failure_policy == pw_config::FailurePolicy::Strict => {
+                    return Err(Error::unavailable(format!(
+                        "strict recording recovery failed: {error}"
+                    )));
+                }
+                Err(error) => tracing::warn!(%error, "best-effort recording recovery incomplete"),
             }
-            let policy = match recording_cfg.failure_policy {
-                pw_config::FailurePolicy::BestEffort => pw_recording::FailurePolicy::BestEffort,
-                pw_config::FailurePolicy::Strict => pw_recording::FailurePolicy::Strict,
-            };
             let backend_rec = pw_recording::BackendRecorder::new(
                 backend.clone(),
                 audit.clone(),
@@ -657,6 +906,7 @@ async fn run() -> Result<()> {
             let recorder: Arc<dyn pw_session::Recorder> = Arc::new(
                 pw_recording::PolicyRecorder::new(Arc::new(backend_rec), audit.clone(), policy),
             );
+            supervisor.register_started(Box::new(AuthoritySvc::Recording(recorder.clone())));
             tracing::info!(
                 "session recording enabled (policy {:?})",
                 recording_cfg.failure_policy
@@ -671,6 +921,7 @@ async fn run() -> Result<()> {
         session_recorder.as_ref().map(|r| {
             Arc::new(RecordingTerminator {
                 recorder: r.clone(),
+                policy,
             }) as Arc<dyn pw_tunnel::ChannelHandler>
         });
 
@@ -680,28 +931,17 @@ async fn run() -> Result<()> {
     // additional editable roles. Its `DynamicChecker` is the cluster's authoritative checker.
     let role_store = pw_rbac::BackendRoleStore::new(
         backend.clone(),
+        audit.clone(),
         vec![pathway_user_role(), kube_user_role()],
     )
     .await?;
+    supervisor.register_started(Box::new(AuthoritySvc::Policy(role_store.clone())));
 
     // Trusted-cluster (federation) trust store + single-use join tokens, shared with the auth
     // handlers (and, later, the leaf tunnel dialer and the dynamic tunnel verifier).
     let trust = Arc::new(pw_federation::TrustStore::new(backend.clone()));
+    supervisor.register_started(Box::new(AuthoritySvc::Trust(trust.clone())));
     let fed_tokens = Arc::new(pw_federation::FederationTokens::new(backend.clone()));
-
-    let pathways = build_orchestrator(
-        &settings,
-        backend.clone(),
-        ca.clone(),
-        locks.clone(),
-        audit.clone(),
-        pool.clone(),
-        hosts.clone(),
-        role_store.checker(),
-    )?;
-    if pathways.is_some() {
-        tracing::info!("Pathways orchestrator enabled");
-    }
 
     // Proxy public coordinates baked into generated relay YAML / federation leaf config. Same shape
     // as the orchestrator's injected proxy_addr and the config's proxy.public_addr.
@@ -725,74 +965,113 @@ async fn run() -> Result<()> {
         }
     };
 
-    let auth_state = Arc::new(AuthState {
-        ca: ca.clone(),
-        validator,
-        rate: Arc::new(RateLimiter::default_limits()),
-        locks: locks.clone(),
-        registry: Arc::new(BackendRegistry::new(backend.clone())),
-        backend: backend.clone(),
-        audit: audit.clone(),
-        web_sessions: web_sessions.clone(),
-        webauthn,
-        // SCIM provisioning token from the environment; absent → SCIM disabled (deny-all, Req 3.1).
-        scim_token: optional_env("PATHWARD_SCIM_TOKEN")?.filter(|value| !value.is_empty()),
-        group_role_bindings: Default::default(),
-        cluster: settings.cluster.clone(),
-        caps: TtlCaps::default(),
-        join_cert_ttl: Duration::from_secs(12 * 3600),
-        pathways: pathways.clone(),
-        // The same shared dynamic checker the orchestrator uses, so console role edits affect auth
-        // decisions live (Requirement 11). App RBAC enforcement is opt-in.
-        checker: role_store.checker(),
-        roles: role_store.clone(),
-        enforce_app_rbac: env_or("PATHWARD_RBAC_ENFORCE_APP", "false") == "true",
-        trust: trust.clone(),
-        fed_tokens: fed_tokens.clone(),
-        persistent_ca,
-        proxy_public_addr: proxy_public_addr.clone(),
-        proxy_sni: proxy_sni.clone(),
-        kube_public_addr,
-        k8s_join,
-    });
-
-    // Provision the proxy's TLS server cert in-process from the CA (combined auth+proxy deployment).
-    let proxy_cert = ca
-        .issue_tls(TlsCertReq {
-            username: settings.proxy_hostname.clone(),
-            roles: vec!["proxy".to_string()],
-            traits: Default::default(),
-            cluster: settings.cluster.clone(),
-            ttl: Duration::from_secs(12 * 3600),
-            renewable: false,
-            bot_name: None,
-            pinned_ip: None,
-            route_to_app: None,
-            route_to_database: None,
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: false,
-        })
-        .await?;
-    let ca_pems = ca.ca_certs(pw_ca::CaType::Tls).await?;
+    // Capture a finite local TLS trust view before constructing any listener or client. The view is
+    // checked by Ingress and AuthClient on every use and expires held work at its signed deadline.
+    ca.reconcile_rotations().await?;
+    let local_view = ca.trust_view(pw_ca::CaType::Tls).await?;
+    let local_ca_pems = local_view.public_keys().to_vec();
+    let identity_store = normal_identity::Store::new(
+        backend.clone(),
+        audit.clone(),
+        enc,
+        settings.cluster.clone(),
+        settings.proxy_hostname.clone(),
+    )?;
+    let selection = identity_store.refresh(ca.as_ref(), &local_view).await?;
+    let proxy_cert = &selection.pair;
+    let proxy_peers = Arc::new(pw_auth::ProxyAssertionPeers::default());
+    proxy_peers.register(&pw_ca::pem_to_der(&proxy_cert.cert_pem)?)?;
     let ingress = Arc::new(Ingress::from_pem(
         &proxy_cert.cert_pem,
         &proxy_cert.key_pem,
-        &ca_pems,
+        &local_ca_pems,
     )?);
-
-    // Trust the host CAs of every currently-enabled remote cluster on the tunnel listener, and keep
-    // that set live by watching the `/remote_clusters/` keyspace: enabling/disabling/deleting a leaf
-    // (via the auth API) reloads the verifier, so a revoked leaf's tunnels stop being accepted with
-    // no restart (specs/trusted-clusters; Requirement 3.2, 6.2, 7.2).
-    reload_remote_ca_anchors(&ingress, &trust, &pool).await;
+    ingress.reload_ca_trust(&local_view, local_view.authority_checks())?;
+    // Recovery is an independently authenticated transport. Its certificate and peer pins are
+    // refreshed on their own lease, so recovery remains usable while live CA views are expired.
+    let recovery_cert = ca
+        .issue_recovery_tls(pw_ca::RecoveryTlsReq {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            actor: "system".into(),
+            name: settings.proxy_hostname.clone(),
+            ttl: Duration::from_secs(5 * 60),
+            dns_names: vec![settings.proxy_hostname.clone()],
+            checks: Vec::new(),
+        })
+        .await?;
+    let local_recovery_anchor = ca.recovery_anchor().await?;
+    let mut recovery_peers = vec![local_recovery_anchor];
+    for remote in trust.list_remote().await? {
+        if remote.enabled && !remote.leaf_recovery_ca_pem.is_empty() {
+            recovery_peers.push(remote.leaf_recovery_ca_pem);
+        }
+    }
+    for trusted in trust.list_trusted().await? {
+        if trusted.enabled && !trusted.root_recovery_ca_pem.is_empty() {
+            recovery_peers.push(trusted.root_recovery_ca_pem);
+        }
+    }
+    ingress.reload_recovery(
+        &recovery_cert.cert_pem,
+        &recovery_cert.key_pem,
+        &recovery_peers,
+        Vec::new(),
+        std::time::SystemTime::now()
+            .checked_add(Duration::from_secs(90))
+            .ok_or_else(|| Error::internal("recovery lease overflow"))?,
+    )?;
+    let recovery_name = settings.proxy_hostname.clone();
+    supervisor.register_started(Box::new(AuthoritySvc::Task {
+        name: "recovery-trust",
+        task: recovery_refresh_task(ingress.clone(), ca.clone(), trust.clone(), recovery_name),
+    }));
+    let mut app_auth_address = tokio::net::lookup_host(settings.proxy_listen.as_str())
+        .await
+        .map_err(Error::unavailable)?
+        .next()
+        .ok_or_else(|| Error::bad_parameter("proxy listen address has no local endpoint"))?;
+    if app_auth_address.ip().is_unspecified() {
+        app_auth_address.set_ip(if app_auth_address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let app_auth_client = Arc::new(
+        pw_authclient::Client::with_trust_identity(
+            &proxy_public_addr,
+            &proxy_cert.cert_pem,
+            &proxy_cert.key_pem,
+            local_view.clone(),
+        )?
+        .with_dial_address(app_auth_address),
+    );
+    let app_assertions = Arc::new(pw_proxy::auth_proxy::AppAssertionClient::new(
+        app_auth_client.clone(),
+    ));
+    let normal_identity = Arc::new(normal_identity::Runtime::new(
+        ca.clone(),
+        identity_store,
+        ingress.clone(),
+        app_auth_client.clone(),
+        proxy_peers.clone(),
+        selection,
+        local_view.clone(),
+    ));
+    normal_identity.refresh().await?;
+    let local_trust = AuthorityStatus::default();
+    let remote_trust = AuthorityStatus::default();
+    ingress.bind_authority(backend.clone(), local_trust.clone(), remote_trust.clone())?;
 
     let mut debug_state = DebugState::new();
 
     // Local web-user store + bootstrap (specs/admin-console-completion Req 1-3). Ensures a fresh
     // cluster is loginable from a browser: an env-provided admin, else a generated one logged once.
-    let web_users = Arc::new(pw_webuser::WebUserStore::new(backend.clone(), BCRYPT_COST));
+    let web_users = Arc::new(pw_webuser::WebUserStore::new(
+        backend.clone(),
+        BCRYPT_COST,
+        audit.clone(),
+    )?);
     let env_admin = match (
         std::env::var("PATHWARD_WEB_ADMIN_USER"),
         std::env::var("PATHWARD_WEB_ADMIN_PASSWORD"),
@@ -807,40 +1086,215 @@ async fn run() -> Result<()> {
         );
     }
 
-    // Optional OIDC SSO connectors (Requirement 14). Resolved from config (explicit endpoints or
-    // discovery); shared by the login flow and the connectors view. Empty when no SSO is configured.
+    // Validate and build static plus backend-managed connector resources before serving. Secrets in
+    // static legacy config are mapped locally; backend resources use explicit `env:NAME` references.
     let sso_cfg = config_root.sso.clone().unwrap_or_default();
-    let (oidc_connectors, connector_infos) = pw_webadmin::build_connectors(&sso_cfg).await;
-    let oidc = Arc::new(oidc_connectors);
-    let connectors = Arc::new(connector_infos);
-    if !connectors.is_empty() {
-        tracing::info!("loaded {} SSO connector(s)", connectors.len());
+    let role_names = role_store
+        .list()
+        .await?
+        .into_iter()
+        .map(|role| role.role.name)
+        .collect::<Vec<_>>();
+    let role_names_set = role_names.iter().cloned().collect();
+    let sso_resources = Arc::new(sso_cfg.to_resources(&role_names_set)?);
+    let secret_resolver = Arc::new(pw_sso::registry::SecretMapResolver::new(
+        sso_cfg.connectors.iter().map(|connector| {
+            (
+                connector.client_secret.clone(),
+                connector.client_secret.clone(),
+            )
+        }),
+    )?);
+    let provider_factory = Arc::new(pw_webadmin::OidcProviderFactory);
+    let providers = Arc::new(pw_sso::registry::ProviderRegistry::new());
+    providers
+        .start_backend(
+            backend.clone(),
+            audit.clone(),
+            sso_resources.as_ref().clone(),
+            role_names_set.clone(),
+            secret_resolver.clone(),
+            provider_factory.clone(),
+        )
+        .await?;
+    supervisor.register_started(Box::new(AuthoritySvc::Providers(providers.clone())));
+    if !providers.snapshot().is_empty() {
+        tracing::info!("loaded {} SSO connector(s)", providers.snapshot().len());
     }
+
+    let session_policy = Arc::new(pw_auth::ControlPlaneSessionPolicy {
+        cluster: settings.cluster.clone(),
+        roles: role_store.clone(),
+        locks: locks.clone(),
+        web_users: web_users.clone(),
+        providers: providers.clone(),
+        connectors: pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?,
+        scim: pw_scim::ScimStore::new(backend.clone(), audit.clone())?,
+        static_connectors: sso_resources.clone(),
+        group_role_bindings: BTreeMap::new(),
+        max_ttl: Duration::from_secs(12 * 3600),
+    });
+    let web_sessions = Arc::new(pw_websession::Manager::new(
+        backend.clone(),
+        ca.clone(),
+        settings.cluster.clone(),
+        audit.clone(),
+        session_policy,
+    )?);
+    // The shared, idempotent remediation fence invalidates every pre-cutover cookie before any
+    // protected listener is registered. Failure is a startup failure, not a readiness warning.
+    web_sessions
+        .activate_remediation(replace_session_policy.as_deref())
+        .await?;
+    let credentials = Arc::new(CredentialAuthority::new(CredentialAuthorityDeps {
+        web_sessions: Some(web_sessions.clone()),
+        ca: ca.clone(),
+        backend: backend.clone(),
+        audit: audit.clone(),
+        locks: locks.clone(),
+        roles: role_store.clone(),
+        checker: role_store.checker(),
+        trust: trust.clone(),
+        cluster: settings.cluster.clone(),
+        caps: TtlCaps::default(),
+    })?);
+    let admission = if env_or("PATHWARD_PATHWAYS_ENABLED", "false") != "true"
+        || mode.is_development()
+    {
+        AdmissionPolicy::Development
+    } else {
+        let expected = QualificationInputs {
+            control_plane_sha256: executable_digest()?,
+            configuration_sha256: pathways_config_digest(
+                &settings,
+                &effective_root,
+                authority.conditions(),
+            )?,
+        };
+        match mode {
+            PathwaysMode::Development => AdmissionPolicy::Development,
+            PathwaysMode::Qualification => {
+                if !is_loopback_addr(&settings.proxy_listen)
+                    || !is_loopback_addr(&settings.debug_listen)
+                    || env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") == "false"
+                    || !env_or("PATHWARD_FEDERATION_TOKEN", "").is_empty()
+                    || {
+                        let addr = env_or("PATHWARD_SSHACCESS_LISTEN", "");
+                        !addr.is_empty() && !is_loopback_addr(&addr)
+                    }
+                    || {
+                        let addr = env_or("PATHWARD_KUBEACCESS_LISTEN", "");
+                        !addr.is_empty() && !is_loopback_addr(&addr)
+                    }
+                {
+                    return Err(Error::bad_parameter(
+                        "isolated qualification requires loopback listeners, no federation join, and tunnel readiness",
+                    ));
+                }
+                AdmissionPolicy::Qualification(Arc::new(CapabilityProfile::load(
+                    &qualification_path("PATHWARD_QUALIFICATION_PROFILE")?,
+                    &expected,
+                )?))
+            }
+            PathwaysMode::Production => AdmissionPolicy::Production(Arc::new(
+                QualifiedProfile::load(&qualification_files()?, &expected, SystemTime::now())?,
+            )),
+        }
+    };
+    let profile_config_checks = if matches!(&admission, AdmissionPolicy::Development) {
+        Vec::new()
+    } else {
+        authority.conditions().to_vec()
+    };
+    let pathways = build_orchestrator(
+        &settings,
+        backend.clone(),
+        credentials.clone(),
+        locks.clone(),
+        audit.clone(),
+        pool.clone(),
+        hosts.clone(),
+        role_store.checker(),
+        config_handle.clone(),
+        admission,
+        profile_config_checks,
+    )?;
+    if let Some(orchestrator) = &pathways {
+        tracing::info!(admission = ?orchestrator.admission_diagnostics(), "Pathways admission configured");
+    }
+
+    let scim_credentials = optional_env("PATHWARD_SCIM_SCOPED_CREDENTIALS")?
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| pw_auth::ScimCredentials::from_json(&value))
+        .transpose()?
+        .unwrap_or_default();
+    let assignment_writers = Arc::new(
+        optional_env("PATHWARD_OKTA_WRITERS")?
+            .map(|raw| pw_adminops::okta::assignment::Writers::from_json(raw.as_bytes()))
+            .transpose()?
+            .unwrap_or_default(),
+    );
+    let auth_state = Arc::new(AuthState {
+        ca: ca.clone(),
+        app_proxy_peers: Some(proxy_peers),
+        validator,
+        rate: Arc::new(RateLimiter::default_limits()),
+        locks: locks.clone(),
+        registry: Arc::new(BackendRegistry::new(backend.clone())),
+        providers: providers.clone(),
+        backend: backend.clone(),
+        audit: audit.clone(),
+        web_sessions: web_sessions.clone(),
+        webauthn,
+        workforce_readers: optional_env("PATHWARD_OKTA_READERS")?
+            .map(|raw| pw_auth::workforce::Readers::from_json(raw.as_bytes()))
+            .transpose()?.unwrap_or_default(),
+        assignment_writers: assignment_writers.clone(),
+        // SCIM provisioning token from the environment; absent → SCIM disabled (deny-all, Req 3.1).
+        scim_token: optional_env("PATHWARD_SCIM_TOKEN")?.filter(|token| !token.trim().is_empty()),
+        scim_credentials,
+        group_role_bindings: Default::default(),
+        cluster: settings.cluster.clone(),
+        credentials,
+        join_cert_ttl: Duration::from_secs(12 * 3600),
+        pathways: pathways.clone(),
+        // The same shared dynamic checker the orchestrator uses, so console role edits affect auth
+        // decisions live (Requirement 11). App RBAC enforcement is opt-in.
+        checker: role_store.checker(),
+        roles: role_store.clone(),
+        trust: trust.clone(),
+        fed_tokens: fed_tokens.clone(),
+        persistent_ca,
+        proxy_public_addr: proxy_public_addr.clone(),
+        proxy_sni: proxy_sni.clone(),
+        kube_public_addr,
+        k8s_join,
+    });
 
     // Assemble the admin console when enabled. All handles are shared with the running services so
     // the console reflects live state. Login always works (below) regardless of this flag.
-    let admin_ui_enabled = env_or("PATHWARD_PROXY_ADMIN_UI_ENABLED", "false") == "true";
+    let admin_ui_enabled = effective_root
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.admin_ui_enabled);
     let console = if admin_ui_enabled {
-        // Inspect/stage against the real effective config (Requirement 12), merging any previously
-        // staged pending-restart patches over it.
-        let config_handle =
-            Arc::new(pw_config::ConfigHandle::restore(config_root.clone(), backend.clone()).await?);
         let admin_state = Arc::new(pw_webadmin::AdminState {
             sessions: web_sessions.clone(),
             // The same checker/store the orchestrator authorizes against, so edits are live.
             checker: role_store.checker(),
             roles: role_store.clone(),
+            config: config_handle.clone(),
             relays: pool.clone(),
             hosts: hosts.clone(),
             pathways: pathways.clone(),
-            connectors: connectors.clone(),
-            config: config_handle,
+            providers: providers.clone(),
             metrics: metrics.clone(),
             audit: audit.clone(),
             backend: backend.clone(),
             recordings: Arc::new(pw_recording::RecordingStore::new(backend.clone())),
             locks: locks.clone(),
             web_users: web_users.clone(),
+            assignment_writers: assignment_writers.clone(),
             health: Arc::new(pw_webadmin::BackendHealth {
                 backend: backend.clone(),
             }),
@@ -858,15 +1312,37 @@ async fn run() -> Result<()> {
     } else {
         None
     };
-    let debug_state = Arc::new(debug_state);
+    let pathways_service = pathways.as_ref().map(|orch| PathwaysSvc::new(orch.clone()));
+    let leaf_health = leaf_tunnel::LeafHealth::default();
+    debug_state.register(Box::new(AuthorityHealth {
+        process: supervisor.health(),
+        backend: backend.clone(),
+        ca: ca.clone(),
+        locks: locks.clone(),
+        roles: role_store.clone(),
+        config: config_handle.clone(),
+        providers: providers.clone(),
+        trust: trust.clone(),
+        local_trust: local_trust.clone(),
+        remote_trust: remote_trust.clone(),
+        pathways: pathways_service.clone(),
+        leaf: persistent_ca.then(|| leaf_health.clone()),
+    }));
 
     // The unified browser web app: login/portal always, console merged when enabled.
     let web_state = Arc::new(pw_webadmin::WebState {
+        backend: backend.clone(),
         sessions: web_sessions.clone(),
+        device_logins: Arc::new(pw_websession::device_login::DeviceLoginStore::new(
+            backend.clone(),
+            audit.clone(),
+        )?),
         web_users: web_users.clone(),
-        connectors: connectors.clone(),
-        oidc,
-        login_state: Arc::new(pw_webadmin::LoginStateStore::new(
+        providers: providers.clone(),
+        roles: role_store.clone(),
+        audit: audit.clone(),
+        metrics: metrics.clone(),
+        login_transactions: Arc::new(pw_sso::transaction::LoginTransactionStore::new(
             backend.clone(),
             Duration::from_secs(600),
         )),
@@ -875,37 +1351,56 @@ async fn run() -> Result<()> {
         login_ttl: Duration::from_secs(12 * 3600),
         cluster: settings.cluster.clone(),
     });
-    let web = Some(pw_webadmin::web_app(web_state, console));
+    let web = Some(pw_webadmin::web_app(web_state, console)
+        .merge(pw_auth::workforce_scim_router(auth_state.clone())));
+    let session_runtime = Arc::new(pw_session::guard::SessionRuntime::new(backend.clone()));
+    let host_authority = match &pathways {
+        Some(orchestrator) => Some(egress::authority_factory(
+            orchestrator.clone(), auth_state.clone(), session_runtime.clone(),
+            role_store.clone(), &settings.proxy_listen, &settings.proxy_hostname,
+        ).await?),
+        None => None,
+    };
+    let guest_authority = pathways.as_ref().map(|orchestrator|
+        egress::guest_authority(orchestrator.clone(), auth_state.clone(), session_runtime.clone()));
 
-    let mut supervisor = Supervisor::new();
-    supervisor.register(Box::new(AuthSvc {
-        state: auth_state,
-        listen: settings.auth_listen.clone(),
-    }));
+    let enforcement = pw_proxy::Enforcement {
+        backend: Some(backend.clone()),
+        session_runtime: Some(session_runtime),
+        checker: Some(role_store.checker()),
+        recording_terminator,
+        resolver: Some(Arc::new(RelayDefResolver {
+            backend: backend.clone(),
+            roles: role_store.clone(),
+            pathways: pathways.clone(),
+        })),
+        locks: Some(locks.clone()),
+        audit: Some(audit.clone()),
+        app_assertions: Some(app_assertions),
+        trust: Some(trust.clone()),
+        host_authority,
+        guest_authority,
+    };
     supervisor.register(Box::new(ProxySvc {
         ingress: ingress.clone(),
         pool: pool.clone(),
         // Only register host agents into the registry when Pathways is enabled.
         hosts: pathways.as_ref().map(|_| hosts.clone()),
         listen: settings.proxy_listen.clone(),
-        auth_addr: dial_addr(&settings.auth_listen),
+        auth_router: pw_auth::router(auth_state.clone()),
+        recovery_router: pw_auth::ca_recovery::router(pw_auth::ca_recovery::RecoveryState {
+            ca: auth_state.ca.clone(),
+            trust: auth_state.trust.clone(),
+            locks: auth_state.locks.clone(),
+            backend: auth_state.backend.clone(),
+            cluster: auth_state.cluster.clone(),
+        }),
         web,
-        enforcement: pw_proxy::Enforcement {
-            recording_terminator,
-            resolver: Some(Arc::new(RelayDefResolver {
-                backend: backend.clone(),
-            })),
-            locks: Some(locks.clone()),
-            audit: Some(audit.clone()),
-        },
+        enforcement: enforcement.clone(),
     }));
-    if let Some(orch) = &pathways {
-        supervisor.register(Box::new(PathwaysSvc::new(orch.clone())));
+    if let Some(service) = pathways_service {
+        supervisor.register(Box::new(service));
     }
-    supervisor.register(Box::new(DebugSvc {
-        state: debug_state,
-        listen: settings.debug_listen.clone(),
-    }));
 
     // SSH access service on the configured listen addr (opt-in via PATHWARD_SSHACCESS_LISTEN, e.g.
     // "0.0.0.0:3022"). Serves cert-authenticated SSH to the local host with recording + live lock
@@ -914,7 +1409,7 @@ async fn run() -> Result<()> {
     // unchanged.
     let ssh_access_listen = env_or("PATHWARD_SSHACCESS_LISTEN", "");
     if !ssh_access_listen.is_empty() {
-        let ssh_ca_pems = ca.ca_certs(pw_ca::CaType::Ssh).await?;
+        let ssh_trust = ca.trust_view(pw_ca::CaType::Ssh).await?;
         let ssh_recorder: Arc<dyn pw_session::Recorder> = session_recorder
             .clone()
             .unwrap_or_else(|| Arc::new(pw_session::NoopRecorder));
@@ -923,15 +1418,23 @@ async fn run() -> Result<()> {
             Arc::new(CaHostIssuer { ca: ca.clone() });
         let registry: Arc<dyn Registry> = Arc::new(BackendRegistry::new(backend.clone()));
         tracing::info!("SSH access service enabled on {ssh_access_listen} (node {node_name})");
+        let maintenance = MaintenanceHealth::new("ssh_inventory");
+        debug_state.register(Box::new(maintenance.clone()));
+        let renewal_health = MaintenanceHealth::new("ssh_host_renewal");
+        debug_state.register(Box::new(renewal_health.clone()));
         supervisor.register(Box::new(SshAccessSvc {
             listen: ssh_access_listen,
-            ssh_ca_pems,
+            ssh_trust,
+            ca: ca.clone(),
             recorder: ssh_recorder,
             locks: locks.clone(),
+            backend: backend.clone(),
             node_name,
             host_issuer,
             host_dir: ssh_host_dir(&config_root)?,
             registry,
+            maintenance,
+            renewal_health,
         }));
     }
 
@@ -950,66 +1453,121 @@ async fn run() -> Result<()> {
                 "PATHWARD_KUBEACCESS_LISTEN is set but PATHWARD_KUBEACCESS_UPSTREAM is empty; kube access disabled"
             );
         } else {
-            let server_cfg = pw_tls::server_config(
-                &proxy_cert.cert_pem,
-                &proxy_cert.key_pem,
-                &ca_pems,
-                &[b"http/1.1"],
-            )?;
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
-            let verifier = Arc::new(pw_kube::verify::KubeCertVerifier::from_pem(&ca_pems)?);
             let cluster_name = env_or("PATHWARD_KUBEACCESS_CLUSTER", &settings.cluster);
             let role_kube_groups =
                 parse_role_kube_groups(&env_or("PATHWARD_KUBEACCESS_ROLE_GROUPS", ""));
-            let checker: Arc<dyn pw_rbac::Checker> = role_store.checker();
             let registry: Arc<dyn Registry> = Arc::new(BackendRegistry::new(backend.clone()));
             tracing::info!(
                 "kube access service enabled on {kube_listen} (cluster {cluster_name}, upstream {kube_upstream})"
             );
+            let maintenance = MaintenanceHealth::new("kubernetes_inventory");
+            debug_state.register(Box::new(maintenance.clone()));
             supervisor.register(Box::new(KubeAccessSvc {
                 listen: kube_listen,
-                acceptor,
-                verifier,
-                checker,
-                cluster_name,
-                role_kube_groups,
+                ingress: ingress.clone(),
+                authorizer: Arc::new(pw_kube::KubeAuthorizer {
+                    backend: backend.clone(),
+                    roles: role_store.clone(),
+                    locks: locks.clone(),
+                    cluster: pw_rbac::KubeCluster {
+                        name: cluster_name,
+                        labels: Default::default(),
+                    },
+                    role_kube_groups,
+                }),
                 upstream_addr: kube_upstream,
                 registry,
                 audit: audit.clone(),
+                maintenance,
             }));
         }
     }
 
     let shutdown = CancellationToken::new();
-    spawn_signal_handler(shutdown.clone());
+    supervisor.register(Box::new(SignalSvc {
+        health: supervisor.health(),
+    }));
+
+    if auth_state.workforce_readers.has_cluster(&auth_state.cluster) {
+        let state = auth_state.clone();
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "okta-workforce-sync",
+            task: AuthorityTask::spawn("Okta workforce synchronization", move |shutdown| {
+                pw_auth::workforce::run_scheduled(state, shutdown)
+            }),
+        }));
+    }
+    if auth_state.assignment_writers.scopes(&auth_state.cluster).next().is_some() {
+        let state = auth_state.clone();
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "okta-assignment-reconciliation",
+            task: AuthorityTask::spawn("Okta assignment reconciliation", move |shutdown| {
+                pw_auth::assignment_worker::run(state, shutdown)
+            }),
+        }));
+    }
 
     // Retention sweep for recordings, when a retention period is configured (REQ-033/035).
     if let Some(period) = retention_period {
-        spawn_retention_sweep(backend.clone(), audit.clone(), period, shutdown.clone());
+        let maintenance = MaintenanceHealth::new("recording_retention");
+        debug_state.register(Box::new(maintenance.clone()));
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "recording-retention",
+            task: retention_task(backend.clone(), audit.clone(), period, maintenance),
+        }));
         tracing::info!(
             "recording retention sweep enabled ({}s period)",
             period.as_secs()
         );
     }
 
-    // Keep the tunnel verifier + relay pool live by watching the `/remote_clusters/` keyspace:
-    // enabling/disabling/deleting a leaf reloads the verifier and evicts revoked tunnels with no
-    // restart (specs/trusted-clusters; Requirement 3.2, 6.2, 7.2).
-    spawn_remote_ca_watcher(
+    // Own both monitors for the serving lifetime. No listener starts before its trust snapshot
+    // is installed and a real backend watermark establishes continuity.
+    let remote_ca_watcher = remote_ca_task(
         ingress.clone(),
-        trust.clone(),
         backend.clone(),
         pool.clone(),
-        shutdown.clone(),
+        remote_trust.clone(),
     );
-
-    // Keep the proxy's client-cert verifiers current across CA rotation (Requirement 1.6): a cert
-    // signed by a newly-active CA key must still verify, with no restart. The combined server shares
-    // the CA, so poll its active TLS CA set and rebuild the ingress verifiers on change.
-    {
-        let ca_dyn: Arc<dyn pw_ca::Issuer> = ca.clone();
-        spawn_ca_rotation_watcher(ingress.clone(), ca_dyn, ca_pems.clone(), shutdown.clone());
+    let local_ca_watcher = ca_rotation_task(
+        normal_identity.clone(),
+        backend.clone(),
+        pool.clone(),
+        local_trust.clone(),
+    );
+    let trust_ready = tokio::select! {
+        biased;
+        _ = local_ca_watcher.stopped() => Err(Error::internal("local TLS trust monitor ended during startup")),
+        _ = remote_ca_watcher.stopped() => Err(Error::internal("remote TLS trust monitor ended during startup")),
+        result = async {
+            let (local, remote) = tokio::join!(local_trust.wait_ready(), remote_trust.wait_ready());
+            local.and(remote).map(|_| ())
+        } => result,
+    };
+    if let Err(error) = trust_ready {
+        local_ca_watcher.cancel();
+        remote_ca_watcher.cancel();
+        let (local, remote) = tokio::join!(
+            local_ca_watcher.supervise(CancellationToken::new()),
+            remote_ca_watcher.supervise(CancellationToken::new()),
+        );
+        local.and(remote)?;
+        return Err(error);
     }
+    // Initial trust installation owns refresh until readiness. Starting the periodic
+    // worker earlier queues duplicate refreshes behind the same serialized writer.
+    supervisor.register_started(Box::new(AuthoritySvc::Task {
+        name: "proxy-identity-renewal",
+        task: normal_identity.task(),
+    }));
+    supervisor.register_started(Box::new(AuthoritySvc::Task {
+        name: "local-tls-trust",
+        task: local_ca_watcher,
+    }));
+    supervisor.register_started(Box::new(AuthoritySvc::Task {
+        name: "remote-tls-trust",
+        task: remote_ca_watcher,
+    }));
 
     // When this server is a leaf (has enabled trusted clusters), maintain outbound reverse tunnels
     // to each root and serve cross-cluster channels into the local relay pool. Only enabled with a
@@ -1024,40 +1582,211 @@ async fn run() -> Result<()> {
                     root_proxy_addr: env_or("PATHWARD_FEDERATION_ROOT_ADDR", ""),
                     tunnel_addr: env_or("PATHWARD_FEDERATION_TUNNEL_ADDR", ""),
                     token,
+                    root_ca_pem: std::fs::read_to_string(
+                        std::env::var("PATHWARD_FEDERATION_ROOT_CA").map_err(|_| {
+                            Error::bad_parameter("PATHWARD_FEDERATION_ROOT_CA is required")
+                        })?,
+                    )
+                    .map_err(|e| Error::not_found(format!("read federation root CA: {e}")))?,
+                    root_recovery_ca_pem: std::fs::read_to_string(
+                        std::env::var("PATHWARD_FEDERATION_ROOT_RECOVERY_CA").map_err(|_| {
+                            Error::bad_parameter("PATHWARD_FEDERATION_ROOT_RECOVERY_CA is required")
+                        })?,
+                    )
+                    .map_err(|e| Error::not_found(format!("read federation recovery CA: {e}")))?,
                     role_map: leaf_tunnel::parse_role_map(&env_or(
                         "PATHWARD_FEDERATION_ROLE_MAP",
                         "",
                     )),
                 };
                 let ca_dyn: Arc<dyn pw_ca::Issuer> = ca.clone();
-                if let Err(e) =
-                    leaf_tunnel::bootstrap_join(&ca_dyn, &trust, &settings.cluster, join).await
-                {
-                    tracing::warn!("federation: bootstrap join failed: {e}");
-                }
+                leaf_tunnel::bootstrap_join(&ca_dyn, &trust, &audit, &settings.cluster, join)
+                    .await?;
             }
         }
     }
 
     if persistent_ca {
-        Arc::new(leaf_tunnel::LeafTunnels {
-            ca: ca.clone(),
-            checker: role_store.checker(),
-            trust: trust.clone(),
-            pool: pool.clone(),
-            backend: backend.clone(),
-            cluster: settings.cluster.clone(),
-        })
-        .spawn(shutdown.clone());
+        let max_user_connections = optional_env("PATHWARD_LEAF_MAX_USER_CONNECTIONS")?
+            .map(|value| {
+                value.parse::<usize>().map_err(|error| {
+                    Error::bad_parameter(format!("PATHWARD_LEAF_MAX_USER_CONNECTIONS: {error}"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(leaf_tunnel::DEFAULT_MAX_USER_CONNECTIONS);
+        if max_user_connections == 0 {
+            return Err(Error::bad_parameter(
+                "PATHWARD_LEAF_MAX_USER_CONNECTIONS must be greater than zero",
+            ));
+        }
+        supervisor.register(Box::new(AuthoritySvc::Leaf(Arc::new(
+            leaf_tunnel::LeafTunnels {
+                ca: ca.clone(),
+                roles: role_store.clone(),
+                enforcement,
+                app_ttl: auth_state.credentials.caps().app_cert,
+                user_connections: Arc::new(pw_app::ConnLimiter::new(max_user_connections)),
+                trust: trust.clone(),
+                pool: pool.clone(),
+                backend: backend.clone(),
+                cluster: settings.cluster.clone(),
+                health: leaf_health,
+            },
+        ))));
     }
+    supervisor.register(Box::new(DebugSvc {
+        state: Arc::new(debug_state),
+        listen: settings.debug_listen.clone(),
+    }));
 
     tracing::info!(
-        auth = %settings.auth_listen,
+        auth = "in-process",
         proxy = %settings.proxy_listen,
         debug = %settings.debug_listen,
         "services starting"
     );
-    supervisor.run(shutdown).await
+    Ok(Some(shutdown))
+}
+
+enum AuthoritySvc {
+    Ca(Arc<CertAuthority>),
+    Locks(Arc<BackendLockStore>),
+    Policy(Arc<pw_rbac::BackendRoleStore>),
+    Config(Arc<pw_config::ConfigHandle>),
+    Providers(Arc<pw_sso::registry::ProviderRegistry>),
+    Trust(Arc<pw_federation::TrustStore>),
+    Leaf(Arc<leaf_tunnel::LeafTunnels>),
+    Recording(Arc<dyn pw_session::Recorder>),
+    Task {
+        name: &'static str,
+        task: AuthorityTask,
+    },
+}
+
+#[async_trait]
+impl Service for AuthoritySvc {
+    fn name(&self) -> &str {
+        match self {
+            Self::Ca(_) => "ca-authority",
+            Self::Locks(_) => "lock-authority",
+            Self::Policy(_) => "policy-authority",
+            Self::Config(_) => "configuration-authority",
+            Self::Providers(_) => "sso-authority",
+            Self::Trust(_) => "federation-authority",
+            Self::Leaf(_) => "leaf-tunnels",
+            Self::Recording(_) => "session-recording",
+            Self::Task { name, .. } => name,
+        }
+    }
+
+    async fn run(&self, shutdown: CancellationToken) -> Result<()> {
+        match self {
+            Self::Ca(owner) => owner.supervise(shutdown).await,
+            Self::Locks(owner) => owner.supervise(shutdown).await,
+            Self::Policy(owner) => owner.supervise(shutdown).await,
+            Self::Config(owner) => owner.supervise(shutdown).await,
+            Self::Providers(owner) => owner.supervise(shutdown).await,
+            Self::Trust(owner) => owner.supervise(shutdown).await,
+            Self::Leaf(owner) => owner.clone().run(shutdown).await,
+            Self::Recording(owner) => {
+                shutdown.cancelled().await;
+                owner.shutdown().await
+            }
+            Self::Task { task, .. } => task.supervise(shutdown).await,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MaintenanceHealth {
+    name: &'static str,
+    ready: Arc<AtomicBool>,
+}
+
+impl MaintenanceHealth {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            ready: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl pw_debug::HealthCheck for MaintenanceHealth {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    async fn check(&self) -> std::result::Result<(), String> {
+        if self.ready.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("maintenance_unavailable".into())
+        }
+    }
+}
+
+struct AuthorityHealth {
+    process: pw_supervisor::SupervisorHealth,
+    backend: Arc<dyn Backend>,
+    ca: Arc<CertAuthority>,
+    locks: Arc<BackendLockStore>,
+    roles: Arc<pw_rbac::BackendRoleStore>,
+    config: Arc<pw_config::ConfigHandle>,
+    providers: Arc<pw_sso::registry::ProviderRegistry>,
+    trust: Arc<pw_federation::TrustStore>,
+    local_trust: AuthorityStatus,
+    remote_trust: AuthorityStatus,
+    pathways: Option<PathwaysSvc>,
+    leaf: Option<leaf_tunnel::LeafHealth>,
+}
+
+#[async_trait]
+impl pw_debug::HealthCheck for AuthorityHealth {
+    fn name(&self) -> &str {
+        "authority"
+    }
+
+    async fn check(&self) -> std::result::Result<(), String> {
+        let process = self.process.readiness();
+        if !process.is_ready() {
+            return Err(process.as_label().into());
+        }
+        if self
+            .pathways
+            .as_ref()
+            .is_some_and(|service| !service.is_ready())
+        {
+            return Err("pathways_unavailable".into());
+        }
+        if self.leaf.as_ref().is_some_and(|health| !health.is_ready()) {
+            return Err("leaf_tunnel_unavailable".into());
+        }
+        for (name, state) in [
+            ("ca", self.ca.cache_state()),
+            ("locks", self.locks.cache_state()),
+            ("policy", self.roles.cache_state()),
+            ("configuration", self.config.cache_state()),
+            ("sso", self.providers.cache_state()),
+            ("federation", self.trust.cache_state()),
+            ("local_tls", self.local_trust.state()),
+            ("remote_tls", self.remote_trust.state()),
+        ] {
+            if !matches!(state, CacheState::Consistent { .. }) {
+                return Err(format!("{name}_unavailable"));
+            }
+        }
+        match tokio::time::timeout(CONTINUITY_DEADLINE, self.backend.watermark(&[])).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err("backend_unavailable".into()),
+        }
+    }
 }
 
 /// Reconcile the proxy tunnel verifier and relay pool with the current remote (leaf) clusters:
@@ -1065,36 +1794,48 @@ async fn run() -> Result<()> {
 /// tunnel whose remote is now disabled or deleted so the root both refuses new tunnels AND closes
 /// existing ones and stops routing to it (Requirement 7.2).
 async fn reload_remote_ca_anchors(
-    ingress: &Arc<Ingress>,
-    trust: &Arc<pw_federation::TrustStore>,
-    pool: &Arc<pw_tunnel::RelayPool>,
-) {
-    let remotes = match trust.list_remote().await {
-        Ok(remotes) => remotes,
-        Err(e) => {
-            tracing::warn!("federation: listing remote clusters failed: {e}");
-            return;
+    ingress: &Ingress,
+    items: &BTreeMap<String, Item>,
+    pool: &pw_tunnel::RelayPool,
+) -> Result<()> {
+    let mut enabled = std::collections::HashSet::new();
+    let mut views = Vec::new();
+    let mut checks = Vec::with_capacity(items.len());
+    for item in items.values() {
+        let remote: pw_federation::RemoteCluster = serde_json::from_slice(&item.value)
+            .map_err(|error| Error::bad_parameter(format!("remote trust snapshot: {error}")))?;
+        pw_federation::validate_cluster_name(&remote.name)?;
+        if item.key != format!("{}{}", pw_federation::REMOTE_PREFIX, remote.name) {
+            return Err(Error::bad_parameter("remote trust key/name mismatch"));
         }
-    };
-    let enabled: std::collections::HashSet<String> = remotes
-        .iter()
-        .filter(|r| r.enabled)
-        .map(|r| r.name.clone())
-        .collect();
-    let pems = remotes
-        .into_iter()
-        .filter(|r| r.enabled)
-        .flat_map(|r| r.leaf_host_ca_pems)
-        .collect::<Vec<_>>();
-    if let Err(e) = ingress.reload_tunnel_root_pems(&pems) {
-        tracing::warn!("federation: reloading tunnel CA anchors failed: {e}");
+        if remote.enabled {
+            match remote.leaf_trust.clone().verify(
+                &remote.leaf_recovery_ca_pem,
+                &remote.name,
+                pw_ca::CaType::Tls,
+                SystemTime::now(),
+            ) {
+                Ok(view) => {
+                    enabled.insert(remote.name);
+                    views.push(view);
+                    checks.push(Condition::Revision {
+                        key: item.key.clone(),
+                        revision: item.revision.clone(),
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(peer = %remote.name, %error, "foreign trust view unavailable");
+                }
+            }
+        }
     }
-    // Close any leaf tunnel whose remote record is no longer enabled (disabled or deleted).
-    let ids: Vec<String> = pool.list().into_iter().map(|r| r.id).collect();
+    ingress.reload_tunnel_trust(&views, checks)?;
+    let ids: Vec<String> = pool.list().into_iter().map(|relay| relay.id).collect();
     for id in leaf_tunnels_to_evict(&ids, &enabled) {
-        tracing::info!(relay = %id, "federation: closing tunnel for disabled/removed leaf");
+        tracing::info!(relay = %id, "federation: closing tunnel for disabled/removed/expired leaf");
         pool.remove(&id);
     }
+    Ok(())
 }
 
 /// Pure tear-down decision (Requirement 7.2): of the relay-pool ids, return the `leaf/<name>`
@@ -1114,188 +1855,287 @@ fn leaf_tunnels_to_evict(
         .cloned()
         .collect()
 }
-
-/// Watch for CA rotation and rebuild the proxy's client-cert verifiers so a certificate signed by any
-/// currently-active CA key still verifies with no restart (Requirement 1.6). The combined server
-/// shares the CA, so this polls its active TLS CA set and reloads the ingress on change (rotation is
-/// rare; the poll is cheap relative to a backend watch and needs no extra keyspace).
-fn spawn_ca_rotation_watcher(
+fn recovery_refresh_task(
     ingress: Arc<Ingress>,
     ca: Arc<dyn pw_ca::Issuer>,
-    initial: Vec<String>,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    tokio::spawn(async move {
-        let mut current = initial;
+    trust: Arc<pw_federation::TrustStore>,
+    name: String,
+) -> AuthorityTask {
+    AuthorityTask::spawn("recovery trust monitor", move |shutdown| async move {
+        let mut refresh = tokio::time::interval(Duration::from_secs(60));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        refresh.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-            }
-            match ca.ca_certs(pw_ca::CaType::Tls).await {
-                Ok(pems) if pems != current => match ingress.reload_ca_root_pems(&pems) {
-                    Ok(()) => {
-                        tracing::info!("ca rotation: proxy client-cert verifiers reloaded");
-                        current = pems;
-                    }
-                    Err(e) => tracing::warn!("ca rotation: reloading proxy verifiers failed: {e}"),
-                },
-                Ok(_) => {}
-                Err(e) => tracing::warn!("ca rotation: fetching active CA set failed: {e}"),
-            }
-        }
-    });
-}
-
-/// Watch the remote-cluster keyspace and reconcile on any change, so trust add/enable/disable/delete
-/// take effect with no restart (Requirement 7.2). The watch is re-established with a short backoff if
-/// the backend stream ends, so a transient backend blip does not permanently freeze reconciliation.
-fn spawn_remote_ca_watcher(
-    ingress: Arc<Ingress>,
-    trust: Arc<pw_federation::TrustStore>,
-    backend: Arc<dyn Backend>,
-    pool: Arc<pw_tunnel::RelayPool>,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    tokio::spawn(async move {
-        loop {
-            let mut watcher = match backend.watch(pw_federation::REMOTE_PREFIX).await {
-                Ok(w) => w,
-                Err(e) => {
-                    tracing::warn!("federation: cannot watch remote clusters: {e}");
-                    tokio::select! {
-                        _ = shutdown.cancelled() => return,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
-                    }
-                }
-            };
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => return,
-                    ev = watcher.next() => match ev {
-                        Some(_) => reload_remote_ca_anchors(&ingress, &trust, &pool).await,
-                        None => {
-                            tracing::warn!("federation: remote-cluster watch ended; re-establishing");
-                            break;
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = refresh.tick() => {
+                    let cert = ca.issue_recovery_tls(pw_ca::RecoveryTlsReq {
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        actor: "system".into(),
+                        name: name.clone(),
+                        ttl: Duration::from_secs(5 * 60),
+                        dns_names: vec![name.clone()],
+                        checks: Vec::new(),
+                    }).await?;
+                    let mut peers = vec![ca.recovery_anchor().await?];
+                    for remote in trust.list_remote().await? {
+                        if remote.enabled && !remote.leaf_recovery_ca_pem.is_empty() {
+                            peers.push(remote.leaf_recovery_ca_pem);
                         }
                     }
+                    for trusted in trust.list_trusted().await? {
+                        if trusted.enabled && !trusted.root_recovery_ca_pem.is_empty() {
+                            peers.push(trusted.root_recovery_ca_pem);
+                        }
+                    }
+                    let lease = std::time::SystemTime::now().checked_add(Duration::from_secs(90))
+                        .ok_or_else(|| Error::internal("recovery lease overflow"))?;
+                    ingress.reload_recovery(&cert.cert_pem, &cert.key_pem, &peers, Vec::new(), lease)?;
                 }
             }
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-            }
         }
-    });
+    })
 }
 
-/// Turn a listen address into a dial address (replace a wildcard host with loopback).
-fn dial_addr(listen: &str) -> String {
-    if let Some((host, port)) = listen.rsplit_once(':') {
-        if host.is_empty() || host == "0.0.0.0" || host == "::" {
-            return format!("127.0.0.1:{port}");
+/// Positioned local trust monitoring. The owner aborts on drop; an errored or stalled generation
+/// cannot continue admitting handshakes through the previously installed verifier.
+fn ca_rotation_task(
+    identity: Arc<normal_identity::Runtime>,
+    backend: Arc<dyn Backend>,
+    pool: Arc<pw_tunnel::RelayPool>,
+    status: AuthorityStatus,
+) -> AuthorityTask {
+    AuthorityTask::spawn("local TLS trust monitor", move |shutdown| async move {
+        loop {
+            let result: Result<()> = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                result = async {
+                    let (mut watch, snapshot) = AuthorityWatch::open(
+                        backend.clone(), pw_ca::CA_TLS_KEY, status.clone(), Vec::new(),
+                    ).await?;
+                    // Subscriptions are prefix-scoped: this snapshot also includes
+                    // trust-ledger and rotation history rows below the CA key.
+                    if !snapshot.items.iter().any(|item| item.key == pw_ca::CA_TLS_KEY) {
+                        return Err(Error::access_denied("TLS authority snapshot omitted its CA row"));
+                    }
+                    tokio::time::timeout(CONTINUITY_DEADLINE,
+                        identity.refresh(),
+                    ).await.map_err(|_| Error::unavailable("TLS authority reload deadline exceeded"))??;
+                    watch.applied()?;
+                    // Runtime's renewal task owns the timer and handoff deadlines.
+                    // Keep polling continuity while it renews an unchanged CA; a
+                    // second refresh here queues behind it and starves this watch.
+                    loop {
+                        let change = watch.next().await?;
+                        if change.event.key() != pw_ca::CA_TLS_KEY {
+                            watch.applied()?;
+                            continue;
+                        }
+                        let Event::Put(_) = change.event else {
+                            return Err(Error::access_denied("TLS authority was removed"));
+                        };
+                        tokio::time::timeout(CONTINUITY_DEADLINE,
+                            identity.refresh(),
+                        ).await.map_err(|_| Error::unavailable("TLS authority reload deadline exceeded"))??;
+                        watch.applied()?;
+                    }
+                } => result,
+            };
+            let error = result
+                .err()
+                .ok_or_else(|| Error::internal("local trust monitor returned"))?;
+            for relay in pool.list() {
+                pool.remove(&relay.id);
+            }
+            if !matches!(error, Error::Unavailable(_) | Error::HistoryUnavailable(_)) {
+                return Err(error);
+            }
+            tracing::warn!(%error, "local trust unavailable; recovering without serving");
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
-    }
-    listen.to_string()
+    })
+}
+
+/// Install complete decoded remote snapshots and apply ordered changes before acknowledging
+/// progress. Backend heartbeats, not passive watch traffic, maintain authority continuity.
+fn remote_ca_task(
+    ingress: Arc<Ingress>,
+    backend: Arc<dyn Backend>,
+    pool: Arc<pw_tunnel::RelayPool>,
+    status: AuthorityStatus,
+) -> AuthorityTask {
+    AuthorityTask::spawn("remote TLS trust monitor", move |shutdown| async move {
+        loop {
+            let result: Result<()> = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                result = async {
+                    let (mut watch, snapshot) = AuthorityWatch::open(
+                        backend.clone(), pw_federation::REMOTE_PREFIX, status.clone(), Vec::new(),
+                    ).await?;
+                    let mut items: BTreeMap<String, Item> = snapshot.items.into_iter()
+                        .map(|item| (item.key.clone(), item)).collect();
+                    reload_remote_ca_anchors(&ingress, &items, &pool).await?;
+                    watch.applied()?;
+                    let mut refresh = tokio::time::interval(Duration::from_secs(60));
+                    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    refresh.tick().await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = refresh.tick() => {
+                                reload_remote_ca_anchors(&ingress, &items, &pool).await?;
+                            }
+                            change = watch.next() => {
+                                let change = change?;
+                                match change.event {
+                                    Event::Put(item) => { items.insert(item.key.clone(), item); }
+                                    Event::Delete { key } => { items.remove(&key); }
+                                }
+                                reload_remote_ca_anchors(&ingress, &items, &pool).await?;
+                                watch.applied()?;
+                            }
+                        }
+                    }
+                } => result,
+            };
+            let error = result
+                .err()
+                .ok_or_else(|| Error::internal("remote trust monitor returned"))?;
+            ingress.reload_tunnel_trust(&[], Vec::new())?;
+            for relay in pool.list() {
+                pool.remove(&relay.id);
+            }
+            if !matches!(error, Error::Unavailable(_) | Error::HistoryUnavailable(_)) {
+                return Err(error);
+            }
+            tracing::warn!(%error, "remote trust unavailable; recovering without serving");
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    })
 }
 
 /// A [`pw_tunnel::ChannelHandler`] terminating the Pathway reverse recording channel: it decodes the
 /// agent's recording frames into calls on the shared durable recorder (specs/session-recording §3.4).
 struct RecordingTerminator {
     recorder: Arc<dyn pw_session::Recorder>,
+    policy: pw_recording::FailurePolicy,
 }
 
 #[async_trait]
 impl pw_tunnel::ChannelHandler for RecordingTerminator {
     async fn handle(&self, stream: Box<dyn pw_tunnel::RwStream>) -> Result<()> {
-        pw_recording::replay_frames(stream, self.recorder.clone()).await
+        pw_recording::replay_frames(stream, self.recorder.clone(), self.policy).await
     }
 }
 
 /// Periodically sweep recordings past their retention period (REQ-033, REQ-036). Cadence is the
 /// retention period capped to [60s, 1h]; on the Postgres backend the sweep's CAS claim keeps
 /// concurrent instances from double-deleting.
-fn spawn_retention_sweep(
+fn retention_task(
     backend: Arc<dyn Backend>,
     audit: Arc<dyn pw_audit::Log>,
     period: Duration,
-    shutdown: CancellationToken,
-) {
+    health: MaintenanceHealth,
+) -> AuthorityTask {
     let interval = period
         .min(Duration::from_secs(3600))
         .max(Duration::from_secs(60));
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
+    AuthorityTask::spawn("recording retention", move |shutdown| async move {
+        let mut delay = Duration::ZERO;
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tick.tick() => {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    match pw_recording::run_retention_sweep(&backend, &audit, period, now_ms).await {
-                        Ok(n) if n > 0 => tracing::info!("retention: deleted {n} expired recording(s)"),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("retention sweep failed: {e}"),
+                biased;
+                _ = shutdown.cancelled() => {
+                    health.set_ready(false);
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::internal("recording retention clock precedes epoch"))?
+                .as_millis();
+            let now_ms = u64::try_from(now_ms).map_err(|_| {
+                Error::internal("recording retention clock exceeds supported range")
+            })?;
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    health.set_ready(false);
+                    return Ok(());
+                }
+                result = pw_recording::run_retention_sweep(&backend, &audit, period, now_ms) => result,
+            };
+            match result {
+                Ok(count) => {
+                    health.set_ready(true);
+                    delay = interval;
+                    if count > 0 {
+                        tracing::info!(count, "retention deleted expired recordings");
                     }
+                }
+                Err(error @ (Error::Unavailable(_) | Error::HistoryUnavailable(_))) => {
+                    health.set_ready(false);
+                    delay = Duration::from_secs(1);
+                    tracing::warn!(%error, "recording retention dependency unavailable");
+                }
+                Err(error) => {
+                    health.set_ready(false);
+                    return Err(error);
                 }
             }
         }
-    });
+    })
 }
 
-fn spawn_signal_handler(shutdown: CancellationToken) {
-    tokio::spawn(async move {
-        let ctrl_c = tokio::signal::ctrl_c();
-        #[cfg(unix)]
-        {
-            let mut term =
-                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::error!("failed to install SIGTERM handler: {e}");
-                        if let Err(error) = ctrl_c.await {
-                            tracing::error!("failed to monitor Ctrl-C signal: {error}");
-                        }
-                        shutdown.cancel();
-                        return;
-                    }
-                };
-            tokio::select! {
-                result = ctrl_c => {
-                    if let Err(error) = result {
-                        tracing::error!("failed to monitor Ctrl-C signal: {error}");
-                    }
-                }
-                _ = term.recv() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if let Err(error) = ctrl_c.await {
-                tracing::error!("failed to monitor Ctrl-C signal: {error}");
-            }
-        }
-        tracing::info!("shutdown signal received");
-        shutdown.cancel();
-    });
-}
-
-struct AuthSvc {
-    state: Arc<AuthState>,
-    listen: String,
+struct SignalSvc {
+    health: pw_supervisor::SupervisorHealth,
 }
 
 #[async_trait]
-impl Service for AuthSvc {
+impl Service for SignalSvc {
     fn name(&self) -> &str {
-        "auth"
+        "signal-monitor"
     }
+
     async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        pw_auth::serve(self.state.clone(), &self.listen, shutdown.cancelled_owned())
-            .await
-            .map_err(|e| Error::internal(format!("auth service: {e}")))
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(
+                    |error| Error::internal(format!("install SIGTERM handler: {error}")),
+                )?;
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                result = tokio::signal::ctrl_c() => {
+                    result.map_err(|error| Error::internal(format!("monitor SIGINT: {error}")))?;
+                }
+                received = term.recv() => {
+                    received.ok_or_else(|| Error::internal("SIGTERM signal stream closed"))?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            result = tokio::signal::ctrl_c() => {
+                result.map_err(|error| Error::internal(format!("monitor shutdown signal: {error}")))?;
+            }
+        }
+        tracing::info!("shutdown signal received");
+        self.health.request_shutdown(&shutdown);
+        Ok(())
     }
 }
 
@@ -1304,7 +2144,8 @@ struct ProxySvc {
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     listen: String,
-    auth_addr: String,
+    auth_router: axum::Router,
+    recovery_router: axum::Router,
     /// The unified browser web app (login/portal always; admin console merged when enabled), served
     /// on the public ingress (specs/admin-console-completion). `None` serves a 503 for `/web`.
     web: Option<axum::Router>,
@@ -1319,6 +2160,8 @@ struct ProxySvc {
 /// fail-closed for access (Requirement 8.1-8.2).
 struct RelayDefResolver {
     backend: Arc<dyn Backend>,
+    roles: Arc<pw_rbac::BackendRoleStore>,
+    pathways: Option<Arc<pw_pathways_svc::Orchestrator>>,
 }
 
 #[async_trait]
@@ -1350,24 +2193,113 @@ impl pw_proxy::TargetResolver for RelayDefResolver {
         targets
     }
 
-    async fn required_roles_for(&self, target: &str) -> Option<Vec<String>> {
-        // Scan the relay definitions for the app addressed by name or cluster hostname; `None` (an
-        // unknown app or a backend error) makes the proxy deny (fail closed, Requirement 14.10).
-        let defs = match pw_adminops::relays::list_relay_defs(&self.backend).await {
-            Ok(defs) => defs,
-            Err(error) => {
-                tracing::error!(%target, "relay authorization lookup failed closed: {error}");
-                return None;
-            }
-        };
-        for def in defs {
-            for app in def.apps {
-                if app.name == target || app.cluster_hostname.as_deref() == Some(target) {
-                    return Some(app.required_roles);
-                }
-            }
+    async fn contains_target(&self, target: &str) -> Result<bool> {
+        Ok(pw_adminops::relays::list_relay_defs(&self.backend)
+            .await?
+            .iter()
+            .any(|definition| {
+                definition.apps.iter().any(|app| {
+                    app.name == target || app.cluster_hostname.as_deref() == Some(target)
+                })
+            }))
+    }
+
+    async fn http_upstream(&self, relay_cn: &str, target: &str) -> Result<Option<String>> {
+        let node = relay_cn.rsplit('/').next().unwrap_or(relay_cn);
+        let item = self
+            .backend
+            .get(&format!("{}{node}", pw_adminops::relays::RELAY_DEF_PREFIX))
+            .await?;
+        let definition: pw_adminops::relays::RelayDef = serde_json::from_slice(&item.value)
+            .map_err(|error| Error::unavailable(format!("relay definition decode: {error}")))?;
+        if definition.node_name != node {
+            return Err(Error::access_denied("relay definition key/name mismatch"));
         }
-        None
+        let app = definition
+            .apps
+            .into_iter()
+            .find(|app| app.name == target || app.cluster_hostname.as_deref() == Some(target))
+            .ok_or_else(|| {
+                Error::access_denied("selected relay does not serve this application")
+            })?;
+        if app.uri.starts_with("http://") || app.uri.starts_with("https://") {
+            Ok(Some(app.uri))
+        } else if app.uri.starts_with("tcp://") {
+            Ok(None)
+        } else {
+            Err(Error::bad_parameter(
+                "unsupported application upstream scheme",
+            ))
+        }
+    }
+
+    async fn authorize_target(
+        &self,
+        relay_cn: &str,
+        target: &str,
+        caller: &pw_identity::CertIdentity,
+    ) -> Result<AdmissionChecks> {
+        if let Some(id) = target.strip_prefix("pathway/") {
+            if relay_cn != target {
+                return Err(Error::access_denied(
+                    "selected relay does not match the pathway",
+                ));
+            }
+            let pathways = self
+                .pathways
+                .as_ref()
+                .ok_or_else(|| Error::unavailable("pathway authority is not configured"))?;
+            return pathways.connection_admission(caller, id).await;
+        }
+        let authority = self.roles.authority(&caller.identity.roles).await?;
+        let node = relay_cn.rsplit('/').next().unwrap_or(relay_cn);
+        let key = format!("{}{}", pw_adminops::relays::RELAY_DEF_PREFIX, node);
+        let item = self.backend.get(&key).await?;
+        let definition: pw_adminops::relays::RelayDef = serde_json::from_slice(&item.value)
+            .map_err(|error| Error::unavailable(format!("relay authority decode: {error}")))?;
+        if definition.node_name != node {
+            return Err(Error::access_denied("relay definition key/name mismatch"));
+        }
+        let app = definition
+            .apps
+            .iter()
+            .find(|app| app.name == target || app.cluster_hostname.as_deref() == Some(target))
+            .ok_or_else(|| {
+                Error::access_denied("selected relay does not serve this application")
+            })?;
+        pw_app::validate_target_port(
+            &app.uri,
+            caller
+                .route_to_app
+                .as_ref()
+                .map_or(0, |route| route.target_port),
+            app.tcp_ports.iter().map(|port| pw_app::TcpPort {
+                port: *port,
+                end_port: 0,
+            }),
+        )?;
+        if authority.roles.is_empty()
+            || (!app.required_roles.is_empty()
+                && !app
+                    .required_roles
+                    .iter()
+                    .any(|role| authority.roles.contains_key(role)))
+        {
+            return Err(Error::access_denied(
+                "no current role permits this application",
+            ));
+        }
+        let mut checks = authority.check_access(
+            &caller.identity,
+            pw_rbac::ResourceKind::App,
+            pw_rbac::Action::Read,
+            &pw_rbac::Labels::new(),
+        )?;
+        checks.add_conditions(vec![Condition::Revision {
+            key,
+            revision: item.revision,
+        }]);
+        Ok(checks)
     }
 }
 
@@ -1380,7 +2312,8 @@ impl Service for ProxySvc {
         pw_proxy::serve(
             self.ingress.clone(),
             &self.listen,
-            self.auth_addr.clone(),
+            self.auth_router.clone(),
+            Some(self.recovery_router.clone()),
             self.pool.clone(),
             self.hosts.clone(),
             self.web.clone(),
@@ -1410,9 +2343,13 @@ impl pw_ssh::host::HostCertIssuer for CaHostIssuer {
         let pair = self
             .ca
             .issue_ssh_host(pw_ca::SshHostReq {
+                checks: Vec::new(),
                 node_name: node_name.to_string(),
                 principals: principals.to_vec(),
                 ttl,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                actor: "system".into(),
+                expires: None,
             })
             .await?;
         Ok((pair.key_pem, pair.cert_pem))
@@ -1428,15 +2365,17 @@ fn ssh_host_dir(config_root: &pw_config::Root) -> Result<std::path::PathBuf> {
             return Ok(std::path::PathBuf::from(d));
         }
     }
-    Ok(match config_root
-        .proxy
-        .as_ref()
-        .and_then(|p| p.data_dir.clone())
-        .filter(|d| !d.is_empty())
-    {
-        Some(d) => std::path::Path::new(&d).join("ssh"),
-        None => std::env::temp_dir().join("pathwarden-ssh"),
-    })
+    Ok(
+        match config_root
+            .proxy
+            .as_ref()
+            .and_then(|p| p.data_dir.clone())
+            .filter(|d| !d.is_empty())
+        {
+            Some(d) => std::path::Path::new(&d).join("ssh"),
+            None => std::env::temp_dir().join("pathwarden-ssh"),
+        },
+    )
 }
 
 /// SSH node presence TTL; re-registered at half this interval (mirrors the relay heartbeat cadence).
@@ -1452,25 +2391,52 @@ fn spawn_inventory_heartbeat(
     kind: &'static str,
     name: String,
     addr: String,
-    shutdown: CancellationToken,
-) {
-    tokio::spawn(async move {
+    health: MaintenanceHealth,
+) -> AuthorityTask {
+    AuthorityTask::spawn(kind, move |shutdown| async move {
+        health.set_ready(true);
+        let period = Duration::from_secs(SSH_NODE_TTL_SECS / 2);
+        let mut delay = period;
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(SSH_NODE_TTL_SECS / 2)) => {}
+                biased;
+                _ = shutdown.cancelled() => {
+                    health.set_ready(false);
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(delay) => {}
             }
             let mut res = pw_inventory::Resource::new(kind, &name);
             res.addr = addr.clone();
-            match registry
-                .register(res, Duration::from_secs(SSH_NODE_TTL_SECS))
-                .await
-            {
-                Ok(()) => tracing::debug!(kind, name = %name, "inventory heartbeat"),
-                Err(e) => tracing::warn!(kind, name = %name, "inventory heartbeat failed: {e}"),
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    health.set_ready(false);
+                    return Ok(());
+                }
+                result = tokio::time::timeout(
+                    CONTINUITY_DEADLINE,
+                    registry.register(res, Duration::from_secs(SSH_NODE_TTL_SECS), Vec::new()),
+                ) => result.unwrap_or_else(|_| Err(Error::unavailable("inventory heartbeat timed out"))),
+            };
+            match result {
+                Ok(()) => {
+                    health.set_ready(true);
+                    delay = period;
+                    tracing::debug!(kind, name = %name, "inventory heartbeat");
+                }
+                Err(error @ (Error::Unavailable(_) | Error::HistoryUnavailable(_))) => {
+                    health.set_ready(false);
+                    delay = Duration::from_secs(1);
+                    tracing::warn!(kind, %error, "inventory dependency unavailable");
+                }
+                Err(error) => {
+                    health.set_ready(false);
+                    return Err(error);
+                }
             }
         }
-    });
+    })
 }
 
 /// Parse `role=group1,group2;role2=group3` into a role→kube-groups map (used to build
@@ -1502,16 +2468,20 @@ fn parse_role_kube_groups(s: &str) -> BTreeMap<String, Vec<String>> {
 /// durable recorder; a lock on the authenticated principal drops the connection immediately.
 struct SshAccessSvc {
     listen: String,
-    /// The cluster SSH CA public keys (OpenSSH PEMs), parsed once at startup.
-    ssh_ca_pems: Vec<String>,
+    /// Finite SSH CA view; each accepted connection checks its expiry before admission.
+    ssh_trust: pw_ca::TrustView,
+    ca: Arc<dyn pw_ca::Issuer>,
     recorder: Arc<dyn pw_session::Recorder>,
     locks: Arc<BackendLockStore>,
+    backend: Arc<dyn pw_backend::Backend>,
     node_name: String,
     /// Issues + renews this server's host certificate (delegates to the in-process CA).
     host_issuer: Arc<dyn pw_ssh::host::HostCertIssuer>,
     /// Where the host key + certificate are persisted (mode 0600).
     host_dir: std::path::PathBuf,
     registry: Arc<dyn Registry>,
+    maintenance: MaintenanceHealth,
+    renewal_health: MaintenanceHealth,
 }
 
 #[async_trait]
@@ -1520,8 +2490,6 @@ impl Service for SshAccessSvc {
         "ssh-access"
     }
     async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        let ca_pubkeys = pw_ssh::server::parse_ssh_ca_pubkeys(&self.ssh_ca_pems)?;
-
         // Provision a stable host key + certificate (0600) from the CA and keep it fresh on a timer
         // (task 11.1). Subsequent connections read the current key from `host_key`, which the renewal
         // task swaps on re-issuance.
@@ -1538,64 +2506,100 @@ impl Service for SshAccessSvc {
         tracing::info!(node = %self.node_name, dir = %self.host_dir.display(), "ssh host certificate provisioned");
         let host_key: pw_ssh::host::SharedHostKey =
             Arc::new(std::sync::Mutex::new(Arc::new(host_id.key)));
-        pw_ssh::host::spawn_host_cert_renewal(
-            self.host_issuer.clone(),
-            host_key.clone(),
-            self.node_name.clone(),
-            host_principals,
-            host_ttl,
-            self.host_dir.clone(),
-            host_id.valid_before,
-            shutdown.clone(),
-        );
 
         // Register the node in inventory now (so it is present before the first connection) and keep
         // it alive with a half-TTL heartbeat (Requirement 10.7).
         let mut res = pw_inventory::Resource::new("node", &self.node_name);
         res.addr = self.listen.clone();
         self.registry
-            .register(res, Duration::from_secs(SSH_NODE_TTL_SECS))
+            .register(res, Duration::from_secs(SSH_NODE_TTL_SECS), Vec::new())
             .await?;
         tracing::info!(node = %self.node_name, addr = %self.listen, "ssh access node registered in inventory");
-        spawn_inventory_heartbeat(
-            self.registry.clone(),
-            "node",
-            self.node_name.clone(),
-            self.listen.clone(),
-            shutdown.clone(),
-        );
 
+        let mut ssh_trust = self.ssh_trust.clone();
+        let consumer = format!("ssh:{}:{}", self.node_name, uuid::Uuid::new_v4());
+        self.ca
+            .acknowledge_trust(
+                ssh_trust.as_signed().clone(),
+                &consumer,
+                "system",
+                ssh_trust.authority_checks(),
+            )
+            .await?;
         let listener = tokio::net::TcpListener::bind(&self.listen)
             .await
             .map_err(|e| Error::unavailable(format!("ssh access bind {}: {e}", self.listen)))?;
         tracing::info!("ssh access listening on {}", self.listen);
-        loop {
+        let renewal_health = self.renewal_health.clone();
+        let renewal = pw_ssh::host::spawn_host_cert_renewal(
+            self.host_issuer.clone(),
+            host_key.clone(),
+            pw_ssh::host::HostRenewalConfig {
+                node_name: self.node_name.clone(),
+                principals: host_principals,
+                ttl: host_ttl,
+                dir: self.host_dir.clone(),
+            },
+            host_id.valid_before,
+            move |ready| renewal_health.set_ready(ready),
+        );
+        let heartbeat = spawn_inventory_heartbeat(
+            self.registry.clone(),
+            "node",
+            self.node_name.clone(),
+            self.listen.clone(),
+            self.maintenance.clone(),
+        );
+        let runtime = Arc::new(pw_session::guard::SessionRuntime::new(self.backend.clone()));
+        let mut connections = tokio::task::JoinSet::new();
+        let mut trust_refresh = tokio::time::interval(Duration::from_secs(60));
+        trust_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        trust_refresh.tick().await;
+        let mut result = loop {
             tokio::select! {
-                _ = shutdown.cancelled() => break,
+                biased;
+                _ = renewal.stopped() => break Err(Error::internal("SSH host renewal stopped")),
+                _ = heartbeat.stopped() => break Err(Error::internal("SSH inventory heartbeat stopped")),
+                _ = trust_refresh.tick() => {
+                    ssh_trust = match self.ca.trust_view(pw_ca::CaType::Ssh).await {
+                        Ok(view) => view,
+                        Err(error) => break Err(error),
+                    };
+                    if let Err(error) = self.ca.acknowledge_trust(
+                        ssh_trust.as_signed().clone(), &consumer, "system", ssh_trust.authority_checks(),
+                    ).await {
+                        break Err(error);
+                    }
+                }
+                _ = shutdown.cancelled() => break Ok(()),
+                completed = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(_)) = completed {
+                        break Err(Error::internal("SSH connection owner panicked"));
+                    }
+                }
                 accepted = listener.accept() => {
                     let (tcp, _) = match accepted {
                         Ok(v) => v,
                         Err(e) => {
-                            tracing::warn!("ssh access accept error: {e}");
-                            continue;
+                            break Err(Error::unavailable(format!("SSH access accept: {e}")));
                         }
                     };
                     // Serve the current (stable, renewable) host key rather than a fresh per-connection
                     // one (task 11.1), so a host-key-pinning client sees a consistent key.
                     let host_key = match host_key.lock() {
                         Ok(guard) => (**guard).clone(),
-                        Err(e) => {
-                            tracing::warn!("ssh access host key lock poisoned: {e}");
-                            continue;
+                        Err(_) => {
+                            break Err(Error::internal("SSH access host key lock poisoned"));
                         }
                     };
-                    let ca_pubkeys = ca_pubkeys.clone();
                     let recorder = self.recorder.clone();
                     let locks: Arc<dyn pw_locks::LockStore> = self.locks.clone();
                     let node = self.node_name.clone();
-                    tokio::spawn(async move {
+                    let trust = ssh_trust.clone();
+                    let runtime = runtime.clone();
+                    connections.spawn(async move {
                         if let Err(e) = pw_ssh::server::serve_ssh_session(
-                            tcp, host_key, ca_pubkeys, recorder, node, Some(locks),
+                            tcp, host_key, &trust, recorder, node, locks, runtime,
                         )
                         .await
                         {
@@ -1604,12 +2608,34 @@ impl Service for SshAccessSvc {
                     });
                 }
             }
+        };
+        drop(listener);
+        renewal.cancel();
+        heartbeat.cancel();
+        connections.abort_all();
+        while let Some(completed) = connections.join_next().await {
+            if let Err(error) = completed {
+                if !error.is_cancelled() {
+                    result = Err(Error::internal(
+                        "SSH connection owner panicked during shutdown",
+                    ));
+                }
+            }
         }
-        // Best-effort deregister so the node's presence clears promptly on graceful shutdown.
-        if let Err(error) = self.registry.deregister("node", &self.node_name).await {
-            tracing::warn!(node = %self.node_name, "SSH node deregistration failed: {error}");
-        }
-        Ok(())
+        let (renewed, heartbeat, stopped) = tokio::join!(
+            renewal.supervise(shutdown.clone()),
+            heartbeat.supervise(shutdown.clone()),
+            runtime.shutdown(),
+        );
+        let deregistered = self
+            .registry
+            .deregister("node", &self.node_name, Vec::new())
+            .await;
+        renewed
+            .and(heartbeat)
+            .and(result)
+            .and(stopped)
+            .and(deregistered)
     }
 }
 
@@ -1621,17 +2647,14 @@ impl Service for SshAccessSvc {
 /// resource is registered in inventory. Opt-in via `PATHWARD_KUBE_LISTEN`; off by default.
 struct KubeAccessSvc {
     listen: String,
-    acceptor: tokio_rustls::TlsAcceptor,
-    verifier: Arc<pw_kube::verify::KubeCertVerifier>,
-    checker: Arc<dyn pw_rbac::Checker>,
-    /// The kube cluster's RBAC + inventory name.
-    cluster_name: String,
-    role_kube_groups: BTreeMap<String, Vec<String>>,
+    ingress: Arc<Ingress>,
+    authorizer: Arc<pw_kube::KubeAuthorizer>,
     /// The upstream API server address (host:port) requests are forwarded to.
     upstream_addr: String,
     registry: Arc<dyn Registry>,
     /// Audit sink for exec/port-forward events (Requirement 12.4).
     audit: Arc<dyn pw_audit::Log>,
+    maintenance: MaintenanceHealth,
 }
 
 #[async_trait]
@@ -1641,70 +2664,65 @@ impl Service for KubeAccessSvc {
     }
     async fn run(&self, shutdown: CancellationToken) -> Result<()> {
         // Register the cluster in inventory before serving, then keep it alive at half the TTL.
-        let mut res = pw_inventory::Resource::new("kube_cluster", &self.cluster_name);
+        let mut res = pw_inventory::Resource::new("kube_cluster", &self.authorizer.cluster.name);
         res.addr = self.listen.clone();
         self.registry
-            .register(res, Duration::from_secs(SSH_NODE_TTL_SECS))
+            .register(res, Duration::from_secs(SSH_NODE_TTL_SECS), Vec::new())
             .await?;
-        tracing::info!(cluster = %self.cluster_name, addr = %self.listen, "kube access cluster registered in inventory");
-        spawn_inventory_heartbeat(
-            self.registry.clone(),
-            "kube_cluster",
-            self.cluster_name.clone(),
-            self.listen.clone(),
-            shutdown.clone(),
-        );
+        tracing::info!(cluster = %self.authorizer.cluster.name, addr = %self.listen, "kube access cluster registered in inventory");
 
         let listener = tokio::net::TcpListener::bind(&self.listen)
             .await
             .map_err(|e| Error::unavailable(format!("kube access bind {}: {e}", self.listen)))?;
         tracing::info!("kube access listening on {}", self.listen);
-        loop {
+        let heartbeat = spawn_inventory_heartbeat(
+            self.registry.clone(),
+            "kube_cluster",
+            self.authorizer.cluster.name.clone(),
+            self.listen.clone(),
+            self.maintenance.clone(),
+        );
+        let runtime = Arc::new(pw_session::guard::SessionRuntime::new(
+            self.authorizer.backend.clone(),
+        ));
+        let mut connections = tokio::task::JoinSet::new();
+        let mut result = loop {
             tokio::select! {
-                _ = shutdown.cancelled() => break,
+                biased;
+                _ = heartbeat.stopped() => break Err(Error::internal("Kubernetes inventory heartbeat stopped")),
+                _ = shutdown.cancelled() => break Ok(()),
+                result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(Err(_)) = result {
+                        break Err(Error::internal("Kubernetes connection owner panicked"));
+                    }
+                }
                 accepted = listener.accept() => {
                     let (tcp, _) = match accepted {
                         Ok(v) => v,
                         Err(e) => {
-                            tracing::warn!("kube access accept error: {e}");
-                            continue;
+                            break Err(Error::unavailable(format!("Kubernetes access accept: {e}")));
                         }
                     };
-                    let acceptor = self.acceptor.clone();
-                    let verifier = self.verifier.clone();
-                    let checker = self.checker.clone();
-                    let cluster = pw_rbac::KubeCluster {
-                        name: self.cluster_name.clone(),
-                        labels: Default::default(),
-                    };
-                    let map = self.role_kube_groups.clone();
+                    let ingress = self.ingress.clone();
+                    let authorizer = self.authorizer.clone();
                     let upstream = self.upstream_addr.clone();
                     let audit = self.audit.clone();
-                    tokio::spawn(async move {
-                        let tls = match acceptor.accept(tcp).await {
-                            Ok(s) => s,
+                    let runtime = runtime.clone();
+                    connections.spawn(async move {
+                        let accepted = match ingress.accept_local(tcp).await {
+                            Ok(accepted) => accepted,
                             Err(e) => {
                                 tracing::debug!("kube tls accept: {e}");
                                 return;
                             }
                         };
-                        // Identity comes from the CA-verified client certificate (Requirement 12.1).
-                        let der = match tls.get_ref().1.peer_certificates().and_then(|c| c.first()) {
-                            Some(c) => c.as_ref().to_vec(),
-                            None => {
-                                tracing::debug!("kube: connection without a client certificate");
-                                return;
-                            }
-                        };
-                        if let Err(e) = pw_kube::serve_kube(
-                            tls,
-                            &der,
-                            &verifier,
-                            checker.as_ref(),
-                            &cluster,
-                            &map,
-                            &upstream,
-                            Some(audit),
+                        if !matches!(accepted.alpn(), None | Some(b"http/1.1")) {
+                            tracing::debug!("kube: unsupported negotiated protocol");
+                            return;
+                        }
+                        let transport = accepted.transport_context().clone();
+                        if let Err(e) = pw_kube::serve_kube_transport(
+                            accepted.stream, &transport, authorizer, &runtime, upstream, Some(audit),
                         )
                         .await
                         {
@@ -1713,15 +2731,26 @@ impl Service for KubeAccessSvc {
                     });
                 }
             }
+        };
+        drop(listener);
+        heartbeat.cancel();
+        connections.abort_all();
+        while let Some(completed) = connections.join_next().await {
+            if let Err(error) = completed {
+                if !error.is_cancelled() {
+                    result = Err(Error::internal(
+                        "Kubernetes connection owner panicked during shutdown",
+                    ));
+                }
+            }
         }
-        if let Err(error) = self
+        let (heartbeat, cleanup) =
+            tokio::join!(heartbeat.supervise(shutdown.clone()), runtime.shutdown(),);
+        let deregistered = self
             .registry
-            .deregister("kube_cluster", &self.cluster_name)
-            .await
-        {
-            tracing::warn!(cluster = %self.cluster_name, "Kubernetes cluster deregistration failed: {error}");
-        }
-        Ok(())
+            .deregister("kube_cluster", &self.authorizer.cluster.name, Vec::new())
+            .await;
+        heartbeat.and(result).and(cleanup).and(deregistered)
     }
 }
 
@@ -1746,6 +2775,171 @@ impl Service for DebugSvc {
 mod tests {
     use super::*;
     use pw_test_support::{required, TestResult};
+
+    #[tokio::test]
+    async fn relay_admission_pins_the_selected_definition() -> TestResult {
+        use pw_proxy::TargetResolver;
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit, Vec::new()).await?;
+        let resolver = RelayDefResolver {
+            backend: backend.clone(),
+            roles,
+            pathways: None,
+        };
+        let caller = pw_identity::CertIdentity {
+            identity: pw_identity::Identity {
+                username: "alice".into(),
+                roles: vec!["admin".into()],
+                traits: Default::default(),
+                mfa_verified: false,
+            },
+            cluster: "test".into(),
+            renewable: false,
+            bot_name: None,
+            host_binding: None,
+            pinned_ip: None,
+            route_to_app: None,
+            route_to_database: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            not_after: std::time::SystemTime::now() + Duration::from_secs(300),
+            subject_authority: vec![pw_backend::Condition::Absent {
+                key: pw_locks::revocation::subject_key("alice"),
+            }],
+        };
+        let mut definition = pw_adminops::relays::RelayDef {
+            node_name: "relay-a".into(),
+            roles: Vec::new(),
+            apps: vec![pw_adminops::relays::AppEntryDto {
+                name: "app".into(),
+                uri: "tcp://127.0.0.1:8080".into(),
+                tcp_ports: Vec::new(),
+                tls_ca_pems: Vec::new(),
+                cluster_hostname: None,
+                required_roles: vec!["admin".into()],
+            }],
+            created_at_unix: 0,
+        };
+        backend
+            .create(Item::new(
+                "/relay_defs/relay-a",
+                serde_json::to_vec(&definition)?,
+            ))
+            .await?;
+        definition.node_name = "relay-b".into();
+        definition.apps[0].required_roles = vec!["different-role".into()];
+        backend
+            .create(Item::new(
+                "/relay_defs/relay-b",
+                serde_json::to_vec(&definition)?,
+            ))
+            .await?;
+        assert!(
+            matches!(
+                resolver
+                    .authorize_target("cluster/relay-b", "app", &caller)
+                    .await,
+                Err(Error::AccessDenied(_))
+            ),
+            "a permissive definition on another relay must not authorize this channel"
+        );
+        let admission = resolver
+            .authorize_target("cluster/relay-a", "app", &caller)
+            .await?;
+        definition.node_name = "relay-a".into();
+        backend
+            .put(Item::new(
+                "/relay_defs/relay-a",
+                serde_json::to_vec(&definition)?,
+            ))
+            .await?;
+        let publication = admission
+            .commit(|conditions| async move {
+                backend.watermark(&conditions).await?;
+                Ok(())
+            })
+            .await;
+        assert!(
+            publication.is_err(),
+            "a replica's policy change must fence an already-read admission"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_remote_change_cancels_the_serving_generation() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let ca = CertAuthority::load_or_init(
+            "trust-test",
+            Encryptor::from_master(b"isolated-trust-test")?,
+            backend.clone(),
+            audit,
+        )
+        .await?;
+        let pair = ca
+            .issue_tls(TlsCertReq {
+                username: "proxy.test".into(),
+                roles: vec!["proxy".into()],
+                traits: Default::default(),
+                cluster: "trust-test".into(),
+                ttl: Duration::from_secs(60),
+                renewable: false,
+                bot_name: None,
+                pinned_ip: None,
+                route_to_app: None,
+                route_to_database: None,
+                route_to_cluster: None,
+                bot_instance: None,
+                host_binding: None,
+                generation: None,
+                mfa_verified: false,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                actor: "test".into(),
+                expires: None,
+                checks: Vec::new(),
+            })
+            .await?;
+        let ingress = Arc::new(Ingress::from_pem(
+            &pair.cert_pem,
+            &pair.key_pem,
+            &ca.ca_certs(pw_ca::CaType::Tls).await?,
+        )?);
+        let status = AuthorityStatus::default();
+        let shutdown = CancellationToken::new();
+        let watcher = remote_ca_task(
+            ingress,
+            backend.clone(),
+            Arc::new(pw_tunnel::RelayPool::new()),
+            status.clone(),
+        );
+        let continuity = status.wait_ready().await?;
+        backend
+            .put(Item::new("/remote_clusters/broken", b"not-json".to_vec()))
+            .await?;
+        let result = tokio::time::timeout(
+            CONTINUITY_DEADLINE,
+            continuity.guard(std::future::pending::<Result<()>>()),
+        )
+        .await?;
+        assert!(
+            result.is_err(),
+            "malformed authority must cancel an in-flight admission"
+        );
+        assert!(
+            status.lease().is_err(),
+            "the old serving generation must not remain ready"
+        );
+        let outcome =
+            tokio::time::timeout(CONTINUITY_DEADLINE, watcher.supervise(shutdown)).await?;
+        assert!(
+            matches!(outcome, Err(Error::Internal(_))),
+            "malformed trust must produce a terminal supervised failure"
+        );
+        Ok(())
+    }
 
     #[test]
     fn backend_kind_durability() {

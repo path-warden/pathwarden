@@ -2,36 +2,32 @@
 //! over a shared [`RoleStore`], used identically by the CLI (`/auth/v1/roles`) and the web console
 //! (`/admin/v1/roles`). The audit event is emitted here so both doors record it identically.
 
-use pw_audit::{AuditEvent, Log};
-use pw_errs::{Error, Result};
+use pw_audit::{AuditEvent, AuditIntent, Log};
+use pw_backend::Condition;
+use pw_errs::Result;
 use pw_rbac::{Role, RoleStore, StoredRole};
 use std::sync::Arc;
 
-/// Create an editable role, rejecting a duplicate name (409). Audits `role.created`.
 pub async fn create(
     roles: &Arc<dyn RoleStore>,
     audit: &Arc<dyn Log>,
     actor: &str,
     role: Role,
+    operation_id: &str,
+    checks: Vec<Condition>,
 ) -> Result<()> {
-    // Reject a structurally invalid role (e.g. session_ttl == 0) at the door, before persistence
-    // (specs/per-session-mfa-and-ttl; REQ-126).
     role.validate()?;
-    if roles.get(&role.name).await?.is_some() {
-        return Err(Error::already_exists(format!(
-            "role '{}' already exists",
-            role.name
-        )));
-    }
     let name = role.name.clone();
-    roles.put(role).await?;
-    audit
-        .emit(
-            AuditEvent::new("role.created")
-                .with("role", &name)
-                .with("actor", actor),
-        )
-        .await?;
+    let event = AuditEvent::new("role.created")
+        .with("role", &name)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    let mut intent_checks = checks;
+    intent_checks.push(Condition::Absent {
+        key: format!("/roles/{name}"),
+    });
+    let intent = AuditIntent::new(event, intent_checks, None);
+    roles.put_audited(role, audit.clone(), intent).await?;
     Ok(())
 }
 
@@ -44,15 +40,16 @@ pub async fn put(
     audit: &Arc<dyn Log>,
     actor: &str,
     role: Role,
+    operation_id: &str,
+    checks: Vec<Condition>,
 ) -> Result<()> {
     let name = role.name.clone();
-    roles.put(role).await?;
-    audit
-        .emit(
-            AuditEvent::new("role.upserted")
-                .with("role", &name)
-                .with("actor", actor),
-        )
+    let event = AuditEvent::new("role.upserted")
+        .with("role", &name)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    roles
+        .put_audited(role, audit.clone(), AuditIntent::new(event, checks, None))
         .await?;
     Ok(())
 }
@@ -68,14 +65,15 @@ pub async fn delete(
     audit: &Arc<dyn Log>,
     actor: &str,
     name: &str,
+    operation_id: &str,
+    checks: Vec<Condition>,
 ) -> Result<()> {
-    roles.delete(name).await?;
-    audit
-        .emit(
-            AuditEvent::new("role.deleted")
-                .with("role", name)
-                .with("actor", actor),
-        )
+    let event = AuditEvent::new("role.deleted")
+        .with("role", name)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    roles
+        .delete_audited(name, audit.clone(), AuditIntent::new(event, checks, None))
         .await?;
     Ok(())
 }

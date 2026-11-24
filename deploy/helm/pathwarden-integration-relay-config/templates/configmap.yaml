@@ -1,0 +1,15 @@
+{{- $name := required "configMap.name is required" .Values.configMap.name -}}
+{{- $key := required "configMap.key is required" .Values.configMap.key -}}
+{{- $relayYaml := required "relayYaml is required" .Values.relayYaml -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name | quote }}
+  labels:
+    app.kubernetes.io/name: pathwarden-integration-relay-config
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+immutable: true
+data:
+  {{ $key }}: |
+{{ $relayYaml | nindent 4 }}

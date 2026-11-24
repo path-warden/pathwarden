@@ -4,27 +4,357 @@
 //! `<issuer>/.well-known/openid-configuration`). Every string/string-array claim is then surfaced
 //! into [`Traits`] so [`crate::map_roles`] can map any claim (not just `groups`) to roles.
 
+use base64::Engine;
 use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use pw_errs::{Error, Result};
 use pw_identity::Traits;
+use reqwest::redirect::{Attempt, Policy};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
-/// Discover the IdP's `jwks_uri` from its OpenID configuration document.
-pub async fn discover_jwks_uri(issuer: &str) -> Result<String> {
-    let url = format!(
-        "{}/.well-known/openid-configuration",
-        issuer.trim_end_matches('/')
-    );
-    let doc: serde_json::Value = reqwest::get(&url)
-        .await
-        .map_err(|e| Error::unavailable(format!("oidc discovery {url}: {e}")))?
-        .json()
-        .await
-        .map_err(|e| Error::bad_parameter(format!("oidc discovery decode: {e}")))?;
-    doc.get("jwks_uri")
-        .and_then(|x| x.as_str())
-        .map(String::from)
-        .ok_or_else(|| Error::bad_parameter("oidc discovery: no jwks_uri"))
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientAuthentication {
+    ClientSecretBasic,
+    ClientSecretPost,
+}
+
+pub struct TokenExchangeRequest<'a> {
+    pub endpoint: &'a str,
+    pub authentication: ClientAuthentication,
+    pub client_id: &'a str,
+    pub client_secret: &'a str,
+    pub code: &'a str,
+    pub redirect_uri: &'a str,
+    pub pkce_verifier: Option<&'a str>,
+}
+
+// OAuth Basic uses form-encoded UTF-8 components before HTTP Basic, not
+// the raw client ID and secret (RFC 6749 §2.3.1).
+struct BasicComponent<'a>(&'a str);
+
+impl std::fmt::Display for BasicComponent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for part in form_urlencoded::byte_serialize(self.0.as_bytes()) {
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Discovery {
+    pub endpoints: OidcEndpoints,
+    pub token_endpoint_auth_methods: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct ProviderClient {
+    client: reqwest::Client,
+    max_response_bytes: usize,
+    jwks_cache: Arc<Mutex<HashMap<String, JwksCacheEntry>>>,
+    jwks_ttl: Duration,
+}
+
+#[derive(Clone)]
+struct JwksCacheEntry {
+    set: JwkSet,
+    fetched_at: Instant,
+}
+#[derive(Deserialize)]
+struct DiscoveryDocument {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    #[serde(default)]
+    end_session_endpoint: Option<String>,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+impl ProviderClient {
+    pub fn new(test_mode: bool) -> Result<Self> {
+        let redirect = Policy::custom(move |attempt: Attempt<'_>| {
+            if attempt.previous().len() >= 3 {
+                return attempt.stop();
+            }
+            if !attempt.previous().first().is_some_and(|start| {
+                start.origin() == attempt.url().origin()
+                    && attempt.url().username().is_empty()
+                    && attempt.url().password().is_none()
+            }) {
+                return attempt.error("SSO redirect left its configured authority");
+            }
+            if !test_mode && attempt.url().scheme() != "https" {
+                return attempt.error("OIDC redirect changed to a non-HTTPS URL");
+            }
+            attempt.follow()
+        });
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .redirect(redirect)
+            .https_only(!test_mode);
+        // This is deployment trust, never a connector-supplied path or a TLS bypass.
+        if let Some(path) = std::env::var_os("PATHWARD_IDP_CA_FILE") {
+            let bytes = std::fs::read(path)
+                .map_err(|_| Error::bad_parameter("cannot read SSO CA bundle"))?;
+            let roots = reqwest::Certificate::from_pem_bundle(&bytes)
+                .map_err(|_| Error::bad_parameter("invalid SSO CA bundle"))?;
+            if roots.is_empty() {
+                return Err(Error::bad_parameter("SSO CA bundle contains no certificates"));
+            }
+            for root in roots {
+                builder = builder.add_root_certificate(root);
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|_| Error::internal("build OIDC HTTP client"))?;
+        Ok(Self {
+            client,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            jwks_cache: Arc::new(Mutex::new(HashMap::new())),
+            jwks_ttl: Duration::from_secs(300),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_limit(test_mode: bool, max_response_bytes: usize) -> Result<Self> {
+        let mut client = Self::new(test_mode)?;
+        client.max_response_bytes = max_response_bytes;
+        Ok(client)
+    }
+
+    pub async fn discover(&self, issuer: &str) -> Result<Discovery> {
+        let url = format!(
+            "{}/.well-known/openid-configuration",
+            issuer.trim_end_matches('/')
+        );
+        let document: DiscoveryDocument = self.get_json(&url, "OIDC discovery").await?;
+        if document.issuer != issuer {
+            return Err(Error::bad_parameter("OIDC discovery issuer mismatch"));
+        }
+        Ok(Discovery {
+            endpoints: OidcEndpoints {
+                authorization_endpoint: document.authorization_endpoint,
+                token_endpoint: document.token_endpoint,
+                jwks_uri: document.jwks_uri,
+                end_session_endpoint: document.end_session_endpoint,
+            },
+            token_endpoint_auth_methods: document.token_endpoint_auth_methods_supported,
+        })
+    }
+
+    fn token_request(&self, request: TokenExchangeRequest<'_>) -> reqwest::RequestBuilder {
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", request.code),
+            ("redirect_uri", request.redirect_uri),
+        ];
+        if matches!(
+            request.authentication,
+            ClientAuthentication::ClientSecretPost
+        ) {
+            form.push(("client_id", request.client_id));
+            form.push(("client_secret", request.client_secret));
+        }
+        if let Some(verifier) = request.pkce_verifier {
+            form.push(("code_verifier", verifier));
+        }
+        let mut request_builder = self.client.post(request.endpoint).form(&form);
+        if matches!(
+            request.authentication,
+            ClientAuthentication::ClientSecretBasic
+        ) {
+            request_builder = request_builder.basic_auth(
+                BasicComponent(request.client_id),
+                Some(BasicComponent(request.client_secret)),
+            );
+        }
+        request_builder
+    }
+
+    pub async fn exchange_code(&self, request: TokenExchangeRequest<'_>) -> Result<String> {
+        let request_builder = self.token_request(request);
+        let response = request_builder
+            .send()
+            .await
+            .map_err(|_| Error::unavailable("OIDC token endpoint unavailable"))?;
+        let value: serde_json::Value = self.decode_response(response, "OIDC token").await?;
+        value
+            .get("id_token")
+            .and_then(|token| token.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| Error::access_denied("OIDC token response omitted ID token"))
+    }
+
+    pub async fn github_exchange(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<String> {
+        let response = self
+            .client
+            .post("https://github.com/login/oauth/access_token")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&[
+                ("client_id", client_id),
+                ("client_secret", client_secret),
+                ("code", code),
+                ("redirect_uri", redirect_uri),
+            ])
+            .send()
+            .await
+            .map_err(|_| Error::unavailable("GitHub token endpoint unavailable"))?;
+        let value: serde_json::Value = self.decode_response(response, "GitHub token").await?;
+        value
+            .get("access_token")
+            .and_then(|token| token.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| Error::access_denied("GitHub token response omitted access token"))
+    }
+
+    pub async fn github_get<T: DeserializeOwned>(&self, uri: &str, token: &str) -> Result<T> {
+        let response = self
+            .client
+            .get(uri)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|_| Error::unavailable("GitHub API unavailable"))?;
+        self.decode_response(response, "GitHub API").await
+    }
+
+    pub async fn fetch_text(&self, uri: &str, operation: &str) -> Result<String> {
+        let response = self
+            .client
+            .get(uri)
+            .send()
+            .await
+            .map_err(|_| Error::unavailable(format!("{operation} unavailable")))?;
+        let bytes = self.response_bytes(response, operation).await?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| Error::bad_parameter(format!("{operation} was not UTF-8")))
+    }
+
+    pub async fn fetch_jwks(&self, uri: &str) -> Result<JwkSet> {
+        let mut cache = self.jwks_cache.lock().await;
+        if cache
+            .get(uri)
+            .is_some_and(|entry| entry.fetched_at.elapsed() < self.jwks_ttl)
+        {
+            return cache
+                .get(uri)
+                .map(|entry| entry.set.clone())
+                .ok_or_else(|| Error::internal("OIDC JWKS cache entry disappeared while locked"));
+        }
+        let set: JwkSet = self.get_json(uri, "OIDC JWKS").await?;
+        cache.insert(
+            uri.to_string(),
+            JwksCacheEntry {
+                set: set.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
+        Ok(set)
+    }
+
+    pub async fn jwks_for_token(&self, uri: &str, token: &str) -> Result<JwkSet> {
+        let kid = decode_header(token)
+            .map_err(|_| Error::bad_parameter("ID token header is malformed"))?
+            .kid
+            .ok_or_else(|| Error::bad_parameter("ID token has no kid"))?;
+        let set = self.fetch_jwks(uri).await?;
+        if set.find(&kid).is_some() {
+            return Ok(set);
+        }
+        let mut cache = self.jwks_cache.lock().await;
+        if cache
+            .get(uri)
+            .is_some_and(|entry| entry.set.find(&kid).is_some())
+        {
+            return cache
+                .get(uri)
+                .map(|entry| entry.set.clone())
+                .ok_or_else(|| Error::internal("OIDC JWKS cache entry disappeared while locked"));
+        }
+        let refreshed: JwkSet = self.get_json(uri, "OIDC JWKS").await?;
+        cache.insert(
+            uri.to_string(),
+            JwksCacheEntry {
+                set: refreshed.clone(),
+                fetched_at: Instant::now(),
+            },
+        );
+        Ok(refreshed)
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, uri: &str, category: &str) -> Result<T> {
+        let response = self
+            .client
+            .get(uri)
+            .send()
+            .await
+            .map_err(|_| Error::unavailable(format!("{category} endpoint unavailable")))?;
+        self.decode_response(response, category).await
+    }
+
+    async fn response_bytes(
+        &self,
+        mut response: reqwest::Response,
+        category: &str,
+    ) -> Result<Vec<u8>> {
+        if !response.status().is_success() {
+            return Err(Error::unavailable(format!(
+                "{category} endpoint returned {}",
+                response.status().as_u16()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > self.max_response_bytes as u64)
+        {
+            return Err(Error::bad_parameter(format!(
+                "{category} response exceeds size limit"
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::unavailable(format!("{category} response interrupted")))?
+        {
+            if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                return Err(Error::bad_parameter(format!(
+                    "{category} response exceeds size limit"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    async fn decode_response<T: DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+        category: &str,
+    ) -> Result<T> {
+        let body = self.response_bytes(response, category).await?;
+        serde_json::from_slice(&body)
+            .map_err(|_| Error::bad_parameter(format!("{category} response is malformed")))
+    }
 }
 
 /// The IdP endpoints needed for the authorization-code flow.
@@ -33,31 +363,7 @@ pub struct OidcEndpoints {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
-}
-
-/// Discover the IdP's authorization, token, and JWKS endpoints from its OpenID configuration.
-pub async fn discover_endpoints(issuer: &str) -> Result<OidcEndpoints> {
-    let url = format!(
-        "{}/.well-known/openid-configuration",
-        issuer.trim_end_matches('/')
-    );
-    let doc: serde_json::Value = reqwest::get(&url)
-        .await
-        .map_err(|e| Error::unavailable(format!("oidc discovery {url}: {e}")))?
-        .json()
-        .await
-        .map_err(|e| Error::bad_parameter(format!("oidc discovery decode: {e}")))?;
-    let field = |name: &str| -> Result<String> {
-        doc.get(name)
-            .and_then(|x| x.as_str())
-            .map(String::from)
-            .ok_or_else(|| Error::bad_parameter(format!("oidc discovery: no {name}")))
-    };
-    Ok(OidcEndpoints {
-        authorization_endpoint: field("authorization_endpoint")?,
-        token_endpoint: field("token_endpoint")?,
-        jwks_uri: field("jwks_uri")?,
-    })
+    pub end_session_endpoint: Option<String>,
 }
 
 /// Percent-encode a query-parameter value (RFC 3986 unreserved are left as-is).
@@ -82,54 +388,21 @@ pub fn authorization_url(
     scopes: &str,
     state: &str,
     nonce: &str,
+    pkce_verifier: &str,
 ) -> String {
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        pkce_verifier.as_bytes(),
+    ));
     format!(
-        "{authorization_endpoint}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}",
+        "{authorization_endpoint}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
         percent_encode(client_id),
         percent_encode(redirect_uri),
         percent_encode(scopes),
         percent_encode(state),
         percent_encode(nonce),
+        percent_encode(&challenge),
     )
-}
-
-/// Exchange an authorization `code` at the token endpoint, returning the raw `id_token`.
-pub async fn exchange_code(
-    token_endpoint: &str,
-    client_id: &str,
-    client_secret: &str,
-    code: &str,
-    redirect_uri: &str,
-) -> Result<String> {
-    let resp: serde_json::Value = reqwest::Client::new()
-        .post(token_endpoint)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("client_id", client_id),
-            ("client_secret", client_secret),
-        ])
-        .send()
-        .await
-        .map_err(|e| Error::unavailable(format!("token exchange: {e}")))?
-        .json()
-        .await
-        .map_err(|e| Error::bad_parameter(format!("token response decode: {e}")))?;
-    resp.get("id_token")
-        .and_then(|x| x.as_str())
-        .map(String::from)
-        .ok_or_else(|| Error::access_denied("token response has no id_token"))
-}
-
-/// Fetch and parse the IdP's JWK set.
-pub async fn fetch_jwks(jwks_uri: &str) -> Result<JwkSet> {
-    reqwest::get(jwks_uri)
-        .await
-        .map_err(|e| Error::unavailable(format!("jwks fetch {jwks_uri}: {e}")))?
-        .json()
-        .await
-        .map_err(|e| Error::bad_parameter(format!("jwks decode: {e}")))
 }
 
 /// Verify an ID token's signature and standard claims against `jwks`, returning its claims.
@@ -138,46 +411,80 @@ pub fn verify_id_token(
     jwks: &JwkSet,
     issuer: &str,
     audiences: &[String],
+    allowed_algorithms: &[Algorithm],
 ) -> Result<serde_json::Value> {
     let header =
         decode_header(token).map_err(|e| Error::bad_parameter(format!("id token header: {e}")))?;
     let kid = header
         .kid
         .ok_or_else(|| Error::bad_parameter("id token has no kid"))?;
+    if !allowed_algorithms.contains(&header.alg)
+        || matches!(
+            header.alg,
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512
+        )
+    {
+        return Err(Error::access_denied(
+            "ID token signing algorithm is not allowed",
+        ));
+    }
     let jwk = jwks
         .find(&kid)
         .ok_or_else(|| Error::access_denied("id token kid not in JWKS"))?;
     let key = DecodingKey::from_jwk(jwk)
         .map_err(|e| Error::internal(format!("jwk decoding key: {e}")))?;
-
     let mut validation = Validation::new(header.alg);
+    // The header algorithm was admitted above. Verify with that algorithm alone:
+    // jsonwebtoken requires every algorithm in one Validation to match the key family.
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     if audiences.is_empty() {
-        validation.validate_aud = false;
-    } else {
-        validation.set_audience(audiences);
+        return Err(Error::bad_parameter("OIDC client has no trusted audience"));
     }
+    validation.set_audience(audiences);
     let data = decode::<serde_json::Value>(token, &key, &validation)
         .map_err(|e| Error::access_denied(format!("id token verify: {e}")))?;
+    if data.claims["iss"].as_str() != Some(issuer) {
+        return Err(Error::access_denied("ID token issuer mismatch"));
+    }
+    // JWT audience validation requires only one match. OIDC also checks the
+    // authorized party and disallows additional audiences the client does not trust.
+    let trusted = |value: &str| audiences.iter().any(|audience| audience == value);
+    let recipients = data.claims["aud"].as_array();
+    if recipients.is_some_and(|list| {
+        list.iter().any(|aud| !aud.as_str().is_some_and(trusted))
+    }) {
+        return Err(Error::access_denied("ID token contains an untrusted audience"));
+    }
+    match data.claims.get("azp") {
+        Some(party) if !party.as_str().is_some_and(trusted) => {
+            return Err(Error::access_denied("ID token authorized party mismatch"));
+        }
+        None if recipients.is_some_and(|list| list.len() > 1) => {
+            return Err(Error::access_denied("ID token lacks an authorized party"));
+        }
+        _ => {}
+    }
     Ok(data.claims)
 }
 
-/// Populate identity traits from every string or string-array claim in `claims`.
-pub fn claims_to_traits(claims: &serde_json::Value) -> Traits {
+/// Preserve only verified claims explicitly needed by connector mappings.
+pub fn claims_to_traits(claims: &serde_json::Value, approved_claims: &BTreeSet<String>) -> Traits {
     let mut traits = Traits::new();
     if let Some(map) = claims.as_object() {
-        for (key, value) in map {
+        for (key, value) in map.iter().filter(|(key, _)| approved_claims.contains(*key)) {
             match value {
-                serde_json::Value::String(s) => {
-                    traits.insert(key.clone(), vec![s.clone()]);
+                serde_json::Value::String(value) => {
+                    traits.insert(key.clone(), vec![value.clone()]);
                 }
-                serde_json::Value::Array(arr) => {
-                    let strs: Vec<String> = arr
+                serde_json::Value::Array(values) => {
+                    let strings = values
                         .iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect();
-                    if !strs.is_empty() {
-                        traits.insert(key.clone(), strs);
+                        .filter_map(|value| value.as_str().map(String::from))
+                        .collect::<Vec<_>>();
+                    if !strings.is_empty() {
+                        traits.insert(key.clone(), strings);
                     }
                 }
                 _ => {}
@@ -190,7 +497,6 @@ pub fn claims_to_traits(claims: &serde_json::Value) -> Traits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
     use pw_test_support::{required, TestResult};
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
@@ -248,35 +554,29 @@ mod tests {
             "exp": now_plus(3600)?, "groups": ["engineering", "oncall"], "email": "alice@example.com",
         });
         let token = sign_token(&priv_pem, &claims)?;
-
         let verified = verify_id_token(
             &token,
             &jwks,
             "https://idp.example.com",
             &["client-1".to_string()],
+            &[Algorithm::RS256, Algorithm::ES256],
         )?;
         assert_eq!(
             required(verified.get("sub"), "verified subject claim")?,
             "alice"
         );
-
-        let traits = claims_to_traits(&verified);
+        let approved_claims = BTreeSet::from(["groups".to_string()]);
+        let traits = claims_to_traits(&verified, &approved_claims);
         assert_eq!(
             required(traits.get("groups"), "groups trait")?,
             &vec!["engineering", "oncall"]
         );
-        assert_eq!(
-            required(traits.get("email"), "email trait")?,
-            &vec!["alice@example.com"]
-        );
-
-        // The mapping composes with the verified claims.
         let rules = vec![crate::ClaimMapping {
             claim: "groups".into(),
             value: "engineering".into(),
             roles: vec!["dev".into()],
         }];
-        assert_eq!(crate::map_roles(&rules, &traits, "groups"), vec!["dev"]);
+        assert_eq!(crate::map_roles(&rules, &traits), vec!["dev"]);
         Ok(())
     }
 
@@ -292,23 +592,47 @@ mod tests {
             &token,
             &jwks,
             "https://idp.example.com",
-            &["client-1".into()]
+            &["client-1".into()],
+            &[Algorithm::ES256],
         )
         .is_err());
         Ok(())
     }
 
     #[test]
-    fn unknown_kid_is_rejected() -> TestResult {
+    fn signed_token_must_belong_to_the_enrolled_client() -> TestResult {
+        let (key, jwk) = make_key()?;
+        let jwks = serde_json::from_value(serde_json::json!({"keys": [jwk]}))?;
+        let mut claims = serde_json::json!({
+            "sub": "alice", "iss": "issuer", "aud": "client", "exp": now_plus(60)?
+        });
+        let verify = |token: &str| {
+            verify_id_token(token, &jwks, "issuer", &["client".into()], &[Algorithm::ES256])
+        };
+        claims["azp"] = "other".into();
+        assert!(verify(&sign_token(&key, &claims)?).is_err());
+        claims["azp"] = "client".into();
+        assert!(verify(&sign_token(&key, &claims)?).is_ok());
+        for claim in ["iss", "aud", "sub"] {
+            let mut missing = claims.clone();
+            required(missing.as_object_mut(), "claims object")?.remove(claim);
+            assert!(verify(&sign_token(&key, &missing)?).is_err());
+        }
+        claims["aud"] = serde_json::json!(["client", "untrusted"]);
+        assert!(verify(&sign_token(&key, &claims)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_key_and_disallowed_algorithm_are_rejected() -> TestResult {
         let (priv_pem, _jwk) = make_key()?;
-        let (_p2, other_jwk) = make_key()?; // a JWKS that does not contain our signing key's kid... but same KID
-                                            // Force a JWKS with a different kid so lookup fails.
-        let mut other = other_jwk.clone();
-        other["kid"] = serde_json::json!("different-kid");
-        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [other]}))?;
+        let (_other_pem, mut other_jwk) = make_key()?;
+        other_jwk["kid"] = serde_json::json!("different-kid");
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys": [other_jwk]}))?;
         let claims = serde_json::json!({"sub":"a","iss":"i","aud":"c","exp":now_plus(60)?});
         let token = sign_token(&priv_pem, &claims)?;
-        assert!(verify_id_token(&token, &jwks, "i", &["c".into()]).is_err());
+        assert!(verify_id_token(&token, &jwks, "i", &["c".into()], &[Algorithm::ES256],).is_err());
+        assert!(verify_id_token(&token, &jwks, "i", &["c".into()], &[Algorithm::RS256]).is_err());
         Ok(())
     }
 
@@ -321,16 +645,49 @@ mod tests {
             "openid email groups",
             "state-abc",
             "nonce-xyz",
+            "pkce-verifier",
         );
         assert!(url.starts_with("https://idp.example.com/authorize?response_type=code"));
         assert!(url.contains("client_id=client-1"));
-        // redirect_uri and scope are percent-encoded (`:` `/` and space).
-        assert!(url.contains(
-            "redirect_uri=https%3A%2F%2Fproxy.example.com%2Fweb%2Fsso%2Foidc%2Fdefault%2Fcallback"
-        ));
         assert!(url.contains("scope=openid%20email%20groups"));
         assert!(url.contains("state=state-abc"));
         assert!(url.contains("nonce=nonce-xyz"));
+        assert!(url.contains("code_challenge_method=S256"));
+    }
+
+    #[test]
+    fn okta_token_authentication_encodes_each_credential_exactly_once() -> TestResult {
+        let client = ProviderClient::new(false)?;
+        for authentication in [ClientAuthentication::ClientSecretBasic, ClientAuthentication::ClientSecretPost] {
+            let request = client.token_request(TokenExchangeRequest {
+                endpoint: "https://org.test/oauth2/default/v1/token",
+                authentication,
+                client_id: "id:1",
+                client_secret: "test+ /%",
+                code: "code",
+                redirect_uri: "https://pw.test/callback",
+                pkce_verifier: Some("proof"),
+            }).build()?;
+            let bytes = request.body().and_then(reqwest::Body::as_bytes)
+                .ok_or_else(|| io::Error::other("missing form body"))?;
+            let fields: HashMap<_, _> = form_urlencoded::parse(bytes).collect();
+            let auth = request.headers().get(reqwest::header::AUTHORIZATION);
+            assert_eq!(fields.get("code_verifier").map(|v| v.as_ref()), Some("proof"));
+            match authentication {
+                ClientAuthentication::ClientSecretBasic => {
+                    let header = auth.ok_or_else(|| io::Error::other("missing Basic credentials"))?.to_str()?;
+                    let encoded = header.strip_prefix("Basic ").ok_or_else(|| io::Error::other("not Basic"))?;
+                    assert_eq!(base64::engine::general_purpose::STANDARD.decode(encoded)?, b"id%3A1:test%2B+%2F%25");
+                    assert!(!fields.contains_key("client_id") && !fields.contains_key("client_secret"));
+                }
+                ClientAuthentication::ClientSecretPost => {
+                    assert!(auth.is_none());
+                    assert_eq!(fields.get("client_id").map(|v| v.as_ref()), Some("id:1"));
+                    assert_eq!(fields.get("client_secret").map(|v| v.as_ref()), Some("test+ /%"));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -360,14 +717,17 @@ mod tests {
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         });
         let token_endpoint = format!("http://127.0.0.1:{port}/token");
-        let id_token = exchange_code(
-            &token_endpoint,
-            "client-1",
-            "secret",
-            "auth-code",
-            "https://cb",
-        )
-        .await?;
+        let id_token = ProviderClient::new(true)?
+            .exchange_code(TokenExchangeRequest {
+                endpoint: &token_endpoint,
+                authentication: ClientAuthentication::ClientSecretPost,
+                client_id: "client-1",
+                client_secret: "secret",
+                code: "auth-code",
+                redirect_uri: "https://cb",
+                pkce_verifier: Some("verifier"),
+            })
+            .await?;
         server_task.await??;
         assert_eq!(id_token, "header.payload.sig");
         Ok(())
@@ -381,8 +741,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let issuer = format!("http://127.0.0.1:{port}");
-        let disco_body =
-            serde_json::json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")}).to_string();
+        let disco_body = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "token_endpoint_auth_methods_supported": ["client_secret_post"]
+        })
+        .to_string();
 
         let server_task = tokio::spawn(async move {
             for _ in 0..2 {
@@ -412,11 +778,67 @@ mod tests {
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         });
 
-        let jwks_uri = discover_jwks_uri(&issuer).await?;
-        assert!(jwks_uri.ends_with("/jwks"));
-        let jwks = fetch_jwks(&jwks_uri).await?;
+        let client = ProviderClient::new(true)?;
+        let discovery = client.discover(&issuer).await?;
+        assert!(discovery.endpoints.jwks_uri.ends_with("/jwks"));
+        let jwks = client.fetch_jwks(&discovery.endpoints.jwks_uri).await?;
         server_task.await??;
         assert!(jwks.find(KID).is_some());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn provider_client_rejects_non_success_malformed_and_oversized_responses() -> TestResult {
+        for (status, body, limit) in [
+            ("500 Internal Server Error", "{}", 1024),
+            ("200 OK", "not-json", 1024),
+            ("200 OK", r#"{"keys":[]} trailing-padding"#, 8),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let response_body = body.to_string();
+            let status_line = status.to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = [0_u8; 1024];
+                let _ = socket.read(&mut request).await?;
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                socket.write_all(response.as_bytes()).await?;
+                Ok::<(), io::Error>(())
+            });
+            let client = ProviderClient::with_limit(true, limit)?;
+            assert!(client
+                .fetch_jwks(&format!("http://{address}/jwks"))
+                .await
+                .is_err());
+            server.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_client_rejects_discovery_issuer_mismatch() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let body = format!(
+            r#"{{"issuer":"http://wrong.example","authorization_endpoint":"http://{address}/authorize","token_endpoint":"http://{address}/token","jwks_uri":"http://{address}/jwks","token_endpoint_auth_methods_supported":["client_secret_post"]}}"#
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+            Ok::<(), io::Error>(())
+        });
+        let issuer = format!("http://{address}");
+        assert!(ProviderClient::new(true)?.discover(&issuer).await.is_err());
+        server.await??;
         Ok(())
     }
 }

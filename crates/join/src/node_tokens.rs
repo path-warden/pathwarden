@@ -10,7 +10,8 @@
 //! from ever satisfying a node join and vice-versa (mirrors the federation-token separation).
 
 use crate::TokenKind;
-use pw_backend::{Backend, Item};
+use pw_audit::{AuditIntent, AuditReceipt, BackendLog, Log};
+use pw_backend::{Backend, Batch, Item, Mutation};
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -38,6 +39,10 @@ pub struct NodeTokenRecord {
     /// gate (Requirement 13.3-13.4).
     #[serde(default)]
     pub multi_use: bool,
+    #[serde(default)]
+    pub audit_operation_id: Option<String>,
+    #[serde(default)]
+    pub audit_phase: Option<String>,
 }
 
 fn node_token_key(secret: &str) -> String {
@@ -63,81 +68,163 @@ impl NodeTokenStore {
 
     /// Persist a freshly-minted token secret keyed by its hash. The caller generates the random
     /// secret and shows it to the operator exactly once. Fails if the key already exists.
-    pub async fn mint(&self, secret: &str, record: NodeTokenRecord) -> Result<()> {
-        let value = serde_json::to_vec(&record)
-            .map_err(|e| Error::internal(format!("node token encode: {e}")))?;
-        self.backend
-            .create(Item::new(node_token_key(secret), value))
-            .await?;
-        Ok(())
-    }
-
-    /// Validate and atomically consume a token (single-use), returning its grant.
-    ///
-    /// Name allowlists are checked **before** the consuming delete, so a join with a mismatched node
-    /// or bot name is rejected without burning the token (matching the static validator's order).
-    /// Expiry and unknown-token both deny; only a fully-valid join deletes the record.
-    pub async fn consume(
+    pub async fn mint_audited(
         &self,
         secret: &str,
-        node_name: Option<&str>,
-        bot_name: Option<&str>,
-        now: SystemTime,
-    ) -> Result<NodeTokenRecord> {
+        mut record: NodeTokenRecord,
+        audit: Arc<dyn Log>,
+        mut intent: AuditIntent,
+        mut writes: Vec<Mutation>,
+    ) -> Result<AuditReceipt> {
+        if !audit.is_bound_to(self.backend.as_ref()) {
+            return Err(Error::bad_parameter(
+                "audit log is bound to a different backend",
+            ));
+        }
         let key = node_token_key(secret);
-        let item = match self.backend.get(&key).await {
-            Ok(item) => item,
-            Err(_) => return Err(Error::access_denied("invalid join token")),
+        let expires_at = record
+            .expires_at_unix
+            .map(|seconds| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        // The token row and release intent must expire no later than the token's own deadline.
+        if let Some(token_expiry) = expires_at {
+            intent.expires = Some(match intent.expires {
+                Some(existing) if existing <= token_expiry => existing,
+                _ => token_expiry,
+            });
+        }
+        record.audit_operation_id = Some(intent.event.operation_id.clone());
+        record.audit_phase = Some(intent.event.phase.clone());
+        let value = serde_json::to_vec(&record)
+            .map_err(|e| Error::internal(format!("node token encode: {e}")))?;
+        let mut token = Item::new(key.clone(), value);
+        token.expires = expires_at;
+        writes.insert(0, Mutation::Put(token));
+        let mut checks = intent.checks.clone();
+        checks.push(pw_backend::Condition::Absent { key });
+        let batch = Batch {
+            operation_id: intent.event.operation_id.clone(),
+            checks,
+            writes,
         };
+        audit.commit(intent, batch).await
+    }
+    /// Purely inspect and authorize a token without consuming it.
+    pub async fn inspect(
+        &self,
+        ctx: &crate::JoinCtx,
+        now: SystemTime,
+    ) -> Result<(NodeTokenRecord, String)> {
+        ctx.validate()?;
+        let key = node_token_key(&ctx.token);
+        let item = self.backend.get(&key).await.map_err(|error| match error {
+            Error::NotFound(_) => Error::access_denied("invalid join token"),
+            other => other,
+        })?;
         let record: NodeTokenRecord = serde_json::from_slice(&item.value)
             .map_err(|e| Error::internal(format!("node token decode: {e}")))?;
-
-        if let Some(exp) = record.expires_at_unix {
-            if unix_secs(now) >= exp {
-                // Expired: clean up before denying; a storage failure remains observable.
-                match self.backend.delete(&key).await {
-                    Ok(()) | Err(Error::NotFound(_)) => {}
-                    Err(error) => {
-                        return Err(Error::unavailable(format!(
-                            "expired token cleanup: {error}"
-                        )))
-                    }
-                }
-                return Err(Error::access_denied("token_expired"));
-            }
+        let operation_id = record
+            .audit_operation_id
+            .as_deref()
+            .ok_or_else(|| Error::access_denied("token release not authorized"))?;
+        let phase = record
+            .audit_phase
+            .as_deref()
+            .ok_or_else(|| Error::access_denied("token release not authorized"))?;
+        let release = BackendLog::new(self.backend.clone())
+            .check_release(&pw_audit::ReleaseRef {
+                operation_id: operation_id.into(),
+                phase: phase.into(),
+            })
+            .await?;
+        if release.operation_id != operation_id
+            || release.phase != phase
+            || release.committed_revision != item.revision
+        {
+            return Err(Error::access_denied("token release revision changed"));
         }
-        if !record.allowed_node_names.is_empty() {
-            let node = node_name.unwrap_or("");
-            if !record.allowed_node_names.iter().any(|n| n == node) {
-                return Err(Error::access_denied("node_name_not_allowed"));
-            }
+        if record
+            .expires_at_unix
+            .is_some_and(|exp| unix_secs(now) >= exp)
+        {
+            return Err(Error::access_denied("token_expired"));
         }
-        if !record.allowed_bot_names.is_empty() {
-            let bot = bot_name.unwrap_or("");
-            if !record.allowed_bot_names.iter().any(|n| n == bot) {
-                return Err(Error::access_denied("bot_name_not_allowed"));
-            }
+        if record.kind != TokenKind::Node {
+            return Err(Error::access_denied("dynamic token kind not allowed"));
         }
-
-        // Multi-use: valid for repeated registrations until expiry — do not consume (Requirement
-        // 13.4). Single-use: the delete is the atomic gate; a concurrent consumer that loses the race
-        // sees NotFound and is rejected.
-        if !record.multi_use {
-            self.backend
-                .delete(&key)
-                .await
-                .map_err(|_| Error::access_denied("token_already_used"))?;
-        }
-        Ok(record)
+        crate::validate_token_target(
+            &ctx.target,
+            record.kind,
+            &record.allowed_node_names,
+            &record.allowed_bot_names,
+        )?;
+        Ok((record, item.revision))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{JoinCtx, JoinOperationStore, TokenValidator, Validator};
+    use pw_audit::{AuditEvent, AuditIntent, BackendLog, Log};
     use pw_backend::MemoryBackend;
     use pw_test_support::TestResult;
     use std::time::Duration;
+    fn secret_safe_operation_id(prefix: &str, secret: &str) -> String {
+        let digest = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
+        format!("{prefix}-{}", hex::encode(digest.as_ref()))
+    }
+
+    async fn consume_fixture(
+        store: &NodeTokenStore,
+        secret: &str,
+        target: crate::JoinTarget,
+        now: SystemTime,
+    ) -> Result<NodeTokenRecord> {
+        let backend = store.backend.clone();
+        let validator = TokenValidator::new(Vec::new(), backend.clone()).with_dynamic(true);
+        let ctx = JoinCtx {
+            token: secret.into(),
+            method: crate::JoinMethod::Token,
+            target,
+        };
+        let (record, _) = store.inspect(&ctx, now).await?;
+        let prepared = validator.prepare(&ctx).await?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+        let operation_id = format!(
+            "node-token-test-{}",
+            NEXT_OPERATION.fetch_add(1, Ordering::Relaxed)
+        );
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+        let operations = JoinOperationStore::new(backend, audit)?;
+        let operation = operations
+            .begin(&operation_id, &ctx, prepared, Duration::from_secs(3600))
+            .await?;
+        operations.consume(&operation).await?;
+        Ok(record)
+    }
+
+    async fn mint_fixture(
+        store: &NodeTokenStore,
+        secret: &str,
+        record: NodeTokenRecord,
+    ) -> TestResult {
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(store.backend.clone()));
+        let event = AuditEvent::new("test.node_token").for_operation(
+            secret_safe_operation_id("test-node-token", secret),
+            "commit",
+        );
+        store
+            .mint_audited(
+                secret,
+                record,
+                audit,
+                AuditIntent::new(event, Vec::new(), None),
+                Vec::new(),
+            )
+            .await?;
+        Ok(())
+    }
 
     fn rec(roles: &[&str]) -> NodeTokenRecord {
         NodeTokenRecord {
@@ -148,6 +235,8 @@ mod tests {
             kind: TokenKind::Node,
             expires_at_unix: None,
             multi_use: false,
+            audit_operation_id: None,
+            audit_phase: None,
         }
     }
 
@@ -157,26 +246,39 @@ mod tests {
         let store = NodeTokenStore::new(backend);
         let mut r = rec(&["node"]);
         r.multi_use = true;
-        store.mint("shared", r).await?;
+        mint_fixture(&store, "shared", r).await?;
         // Repeated registrations with the same token both succeed (Requirement 13.4).
-        assert!(store
-            .consume("shared", None, None, SystemTime::now())
-            .await
-            .is_ok());
-        assert!(store
-            .consume("shared", None, None, SystemTime::now())
-            .await
-            .is_ok());
+        assert!(consume_fixture(
+            &store,
+            "shared",
+            crate::JoinTarget::Node("node-a".into()),
+            SystemTime::now()
+        )
+        .await
+        .is_ok());
+        assert!(consume_fixture(
+            &store,
+            "shared",
+            crate::JoinTarget::Node("node-b".into()),
+            SystemTime::now()
+        )
+        .await
+        .is_ok());
 
         // An expired multi-use token is still denied.
         let mut r2 = rec(&["node"]);
         r2.multi_use = true;
-        r2.expires_at_unix = Some(unix_secs(SystemTime::now() - Duration::from_secs(5)));
-        store.mint("expired-multi", r2).await?;
-        assert!(store
-            .consume("expired-multi", None, None, SystemTime::now())
-            .await
-            .is_err());
+        let expiry = SystemTime::now() + Duration::from_secs(60);
+        r2.expires_at_unix = Some(unix_secs(expiry));
+        mint_fixture(&store, "expired-multi", r2).await?;
+        assert!(consume_fixture(
+            &store,
+            "expired-multi",
+            crate::JoinTarget::Node("node".into()),
+            expiry + Duration::from_secs(1)
+        )
+        .await
+        .is_err());
         Ok(())
     }
 
@@ -184,10 +286,14 @@ mod tests {
     async fn mint_then_consume_returns_record() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
-        store.mint("s3cret", rec(&["node", "app"])).await?;
-        let got = store
-            .consume("s3cret", None, None, SystemTime::now())
-            .await?;
+        mint_fixture(&store, "s3cret", rec(&["node", "app"])).await?;
+        let got = consume_fixture(
+            &store,
+            "s3cret",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await?;
         assert_eq!(got.roles, vec!["node", "app"]);
         assert_eq!(got.kind, TokenKind::Node);
         Ok(())
@@ -197,9 +303,21 @@ mod tests {
     async fn single_use_second_consume_denied() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
-        store.mint("once", rec(&["node"])).await?;
-        store.consume("once", None, None, SystemTime::now()).await?;
-        let result = store.consume("once", None, None, SystemTime::now()).await;
+        mint_fixture(&store, "once", rec(&["node"])).await?;
+        consume_fixture(
+            &store,
+            "once",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await?;
+        let result = consume_fixture(
+            &store,
+            "once",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await;
         // Second consume sees the record gone (treated as unknown token).
         assert!(matches!(result, Err(Error::AccessDenied(_))));
         Ok(())
@@ -209,7 +327,13 @@ mod tests {
     async fn unknown_token_denied() -> TestResult {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
-        let result = store.consume("nope", None, None, SystemTime::now()).await;
+        let result = consume_fixture(
+            &store,
+            "nope",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await;
         assert!(
             matches!(&result, Err(error) if error.to_string() == "access denied: invalid join token")
         );
@@ -221,9 +345,16 @@ mod tests {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend);
         let mut r = rec(&["node"]);
-        r.expires_at_unix = Some(unix_secs(SystemTime::now() - Duration::from_secs(10)));
-        store.mint("old", r).await?;
-        let result = store.consume("old", None, None, SystemTime::now()).await;
+        let expiry = SystemTime::now() + Duration::from_secs(60);
+        r.expires_at_unix = Some(unix_secs(expiry));
+        mint_fixture(&store, "old", r).await?;
+        let result = consume_fixture(
+            &store,
+            "old",
+            crate::JoinTarget::Node("node".into()),
+            expiry + Duration::from_secs(1),
+        )
+        .await;
         assert!(
             matches!(&result, Err(error) if error.to_string() == "access denied: token_expired")
         );
@@ -236,19 +367,25 @@ mod tests {
         let store = NodeTokenStore::new(backend);
         let mut r = rec(&["node"]);
         r.allowed_node_names = vec!["relay-1".into()];
-        store.mint("bound", r).await?;
+        mint_fixture(&store, "bound", r).await?;
 
         // Wrong name is rejected...
-        let result = store
-            .consume("bound", Some("relay-2"), None, SystemTime::now())
-            .await;
-        assert!(
-            matches!(&result, Err(error) if error.to_string() == "access denied: node_name_not_allowed")
-        );
+        let result = consume_fixture(
+            &store,
+            "bound",
+            crate::JoinTarget::Relay("relay-2".into()),
+            SystemTime::now(),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::AccessDenied(_))));
         // ...and the token is still usable with the correct name (it was not consumed).
-        let got = store
-            .consume("bound", Some("relay-1"), None, SystemTime::now())
-            .await?;
+        let got = consume_fixture(
+            &store,
+            "bound",
+            crate::JoinTarget::Relay("relay-1".into()),
+            SystemTime::now(),
+        )
+        .await?;
         assert_eq!(got.allowed_node_names, vec!["relay-1"]);
         Ok(())
     }
@@ -259,10 +396,22 @@ mod tests {
         // same backend still rejects the reused token.
         let backend = MemoryBackend::new();
         let s1 = NodeTokenStore::new(backend.clone());
-        s1.mint("once", rec(&["node"])).await?;
-        s1.consume("once", None, None, SystemTime::now()).await?;
+        mint_fixture(&s1, "once", rec(&["node"])).await?;
+        consume_fixture(
+            &s1,
+            "once",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await?;
         let s2 = NodeTokenStore::new(backend);
-        let result = s2.consume("once", None, None, SystemTime::now()).await;
+        let result = consume_fixture(
+            &s2,
+            "once",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await;
         assert!(matches!(result, Err(Error::AccessDenied(_))));
         Ok(())
     }
@@ -272,7 +421,7 @@ mod tests {
         let backend = MemoryBackend::new();
         let store = NodeTokenStore::new(backend.clone());
         let secret = "super-secret-value";
-        store.mint(secret, rec(&["node"])).await?;
+        mint_fixture(&store, secret, rec(&["node"])).await?;
         // The key is the hash (not the secret), and the stored value carries no plaintext.
         let items = backend
             .get_range(NODE_TOKEN_PREFIX, "/node_join_tokens0", 0)
@@ -280,6 +429,80 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(!items[0].key.contains(secret));
         assert!(!String::from_utf8_lossy(&items[0].value).contains(secret));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_record_cannot_use_old_release_receipt() -> TestResult {
+        let backend = MemoryBackend::new();
+        let store = NodeTokenStore::new(backend.clone());
+        mint_fixture(&store, "replace", rec(&["old"])).await?;
+        let mut replacement = rec(&["new"]);
+        replacement.audit_operation_id =
+            Some(secret_safe_operation_id("test-node-token", "replace"));
+        replacement.audit_phase = Some("commit".into());
+        backend
+            .put(Item::new(
+                node_token_key("replace"),
+                serde_json::to_vec(&replacement)?,
+            ))
+            .await?;
+        let result = consume_fixture(
+            &store,
+            "replace",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::AccessDenied(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mint_rejects_cross_backend_audit() -> TestResult {
+        let token_backend = MemoryBackend::new();
+        let audit_backend = MemoryBackend::new();
+        let store = NodeTokenStore::new(token_backend);
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(audit_backend));
+        let event = AuditEvent::new("test.node_token").for_operation("cross-backend", "commit");
+        let result = store
+            .mint_audited(
+                "cross",
+                rec(&["node"]),
+                audit,
+                AuditIntent::new(event, Vec::new(), None),
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::BadParameter(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_mint_does_not_replace_authority() -> TestResult {
+        let backend = MemoryBackend::new();
+        let store = NodeTokenStore::new(backend.clone());
+        mint_fixture(&store, "duplicate", rec(&["first"])).await?;
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend));
+        let event = AuditEvent::new("test.node_token").for_operation("duplicate-second", "commit");
+        let result = store
+            .mint_audited(
+                "duplicate",
+                rec(&["second"]),
+                audit,
+                AuditIntent::new(event, Vec::new(), None),
+                Vec::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::AlreadyExists(_))));
+        let result = consume_fixture(
+            &store,
+            "duplicate",
+            crate::JoinTarget::Node("node".into()),
+            SystemTime::now(),
+        )
+        .await?;
+        assert_eq!(result.roles, vec!["first"]);
         Ok(())
     }
 }

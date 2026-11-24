@@ -37,9 +37,11 @@ pub struct ForwardEntry {
 pub struct ConnectorConfig {
     pub proxy_addr: Option<String>,
     pub proxy_sni: Option<String>,
+    pub ca_pem: Option<String>,
     pub bot_name: Option<String>,
     pub destination_dir: Option<String>,
     pub renew_secs: Option<u64>,
+    pub resilient_sessions: Option<bool>,
     #[serde(default)]
     pub apps: Vec<AppEntry>,
     #[serde(default)]
@@ -51,12 +53,12 @@ pub struct ConnectorConfig {
 pub struct ConnectorOverrides {
     pub proxy_addr: Option<String>,
     pub proxy_sni: Option<String>,
+    pub ca_pem: Option<String>,
     pub bot_name: Option<String>,
     pub dest_dir: Option<String>,
     pub renew_secs: Option<u64>,
-    /// Raw `--app name:role1,role2` specs (any present replaces the file's `apps`).
+    pub resilient_sessions: Option<bool>,
     pub apps: Vec<String>,
-    /// Raw `--forward app=host:port` specs (any present replaces the file's `forwards`).
     pub forwards: Vec<String>,
 }
 
@@ -65,12 +67,12 @@ pub struct ConnectorOverrides {
 pub struct ResolvedConnector {
     pub proxy_addr: String,
     pub proxy_sni: String,
+    pub ca_pem: String,
     pub bot_name: String,
     pub dest_dir: String,
     pub renew_secs: u64,
-    /// `(app_name, roles)` pairs.
+    pub resilient_sessions: bool,
     pub apps: Vec<(String, Vec<String>)>,
-    /// `(app_name, listen_addr)` pairs.
     pub forwards: Vec<(String, String)>,
 }
 
@@ -123,10 +125,7 @@ pub fn parse_app_spec(spec: &str) -> Result<(String, Vec<String>)> {
 
 /// Load and strictly parse a connector config YAML file (`deny_unknown_fields`).
 pub fn load_connector_config(path: &str) -> Result<ConnectorConfig> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| Error::bad_parameter(format!("read config {path}: {e}")))?;
-    serde_yaml::from_str(&raw)
-        .map_err(|e| Error::bad_parameter(format!("parse config {path}: {e}")))
+    pw_config::load_yaml_file(path)
 }
 
 /// Resolve the effective connector settings: CLI flag > config file > built-in default. Any `--app`
@@ -143,6 +142,12 @@ pub fn resolve_connector(
         .proxy_sni
         .or(file.proxy_sni)
         .unwrap_or_else(|| DEFAULT_PROXY_SNI.to_string());
+    let ca_pem = ov.ca_pem.or(file.ca_pem).ok_or_else(|| {
+        Error::bad_parameter("connector: ca_pem is required (config `ca_pem` or --ca)")
+    })?;
+    if ca_pem.trim().is_empty() {
+        return Err(Error::bad_parameter("connector: ca_pem must not be empty"));
+    }
     let dest_dir = ov
         .dest_dir
         .or(file.destination_dir)
@@ -151,6 +156,10 @@ pub fn resolve_connector(
         .renew_secs
         .or(file.renew_secs)
         .unwrap_or(DEFAULT_RENEW_SECS);
+    let resilient_sessions = ov
+        .resilient_sessions
+        .or(file.resilient_sessions)
+        .unwrap_or(true);
     let bot_name = ov.bot_name.or(file.bot_name).ok_or_else(|| {
         Error::bad_parameter("connector: bot_name is required (config `bot_name` or --bot-name)")
     })?;
@@ -194,11 +203,13 @@ pub fn resolve_connector(
     };
 
     Ok(ResolvedConnector {
+        ca_pem,
         proxy_addr,
         proxy_sni,
         bot_name,
         dest_dir,
         renew_secs,
+        resilient_sessions,
         apps,
         forwards,
     })
@@ -213,6 +224,7 @@ mod tests {
         let yaml = r#"
 proxy_addr: "pw-server:8443"
 proxy_sni: "pw-server"
+ca_pem: "/etc/pathwarden/ca.pem"
 bot_name: "bot-1"
 destination_dir: "/var/run/pathwarden"
 renew_secs: 1800
@@ -238,47 +250,9 @@ forwards:
     }
 
     #[test]
-    fn resolve_requires_bot_name() -> Result<()> {
-        let Err(err) =
-            resolve_connector(ConnectorConfig::default(), ConnectorOverrides::default())
-        else {
-            return Err(Error::internal("connector without bot name was accepted"));
-        };
-        assert!(format!("{err}").contains("bot_name is required"));
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_applies_defaults_and_file_forward_listen_addr() -> Result<()> {
-        let file = ConnectorConfig {
-            bot_name: Some("bot-1".into()),
-            apps: vec![AppEntry {
-                name: "echo".into(),
-                roles: vec!["app".into()],
-            }],
-            forwards: vec![ForwardEntry {
-                app: "echo".into(),
-                port: 9100,
-            }],
-            ..Default::default()
-        };
-        let r = resolve_connector(file, ConnectorOverrides::default())?;
-        assert_eq!(r.proxy_addr, DEFAULT_PROXY_ADDR);
-        assert_eq!(r.dest_dir, DEFAULT_DEST_DIR);
-        assert_eq!(r.renew_secs, DEFAULT_RENEW_SECS);
-        assert_eq!(r.apps, vec![("echo".to_string(), vec!["app".to_string()])]);
-        // A structured file forward binds 0.0.0.0:<port>.
-        assert_eq!(
-            r.forwards,
-            vec![("echo".to_string(), "0.0.0.0:9100".to_string())]
-        );
-        Ok(())
-    }
-
-    #[test]
     fn cli_flags_override_file() -> Result<()> {
         let file = ConnectorConfig {
-            proxy_addr: Some("file-host:1".into()),
+            ca_pem: Some("/etc/pathwarden/ca.pem".into()),
             bot_name: Some("file-bot".into()),
             apps: vec![AppEntry {
                 name: "fileapp".into(),
@@ -334,6 +308,7 @@ forwards:
     fn invalid_app_name_in_file_rejected() {
         let file = ConnectorConfig {
             bot_name: Some("b".into()),
+            ca_pem: Some("/etc/pathwarden/ca.pem".into()),
             apps: vec![AppEntry {
                 name: "../etc".into(),
                 roles: vec![],

@@ -1,126 +1,86 @@
 # pw-backend-sqlite — Design
 
 ## Purpose
-`pw-backend-sqlite` is the SQLite implementation of `pw_backend::Backend` (design.md §3.2, §14;
-Requirement 18.3). It stores all cluster state in a single `kv` table via `sqlx`, suitable for
-single-node / embedded deployments. Because SQLite is single-process, it reuses the same in-process
-`tokio::sync::broadcast` watch model as `MemoryBackend` rather than any database notification
-mechanism. It passes `pw_backend::backendtest::run_conformance`.
+SQLite implementation of `pw_backend::Backend` for embedded deployments. State, operation receipts,
+commit revisions, and exact change records are durable. Independent handles to one database observe
+the same history through polling; a local broadcast is only a wakeup optimization.
 
 ## Public API
+`SqliteBackend::open(path)` opens or creates a file-backed database. `memory()` pins a private
+in-memory database to one connection. Both return `Arc<SqliteBackend>` and implement the shared
+CRUD/CAS, `conditional_batch`, `subscribe_after`, and `close` contracts.
 
-```rust
-pub struct SqliteBackend { /* pool, broadcast tx, rev counter, sweep handle */ }
+## Transaction and revision model
+- `kv` stores key, value, opaque revision, and optional Unix-millisecond expiry.
+- `backend_revision_gate` persists the backend generation, commit counter, change sequence,
+  retained-history floor, and encoded log-byte accounting.
+- Operation receipts deduplicate exact batch retries across reopen. Reusing an operation ID with
+  changed content conflicts rather than replaying a different mutation.
+- `backend_changes` stores exact serialized `Change` payloads, their keys, sequence positions,
+  encoded sizes, and commit times. Events are never reconstructed from later current rows.
 
-impl SqliteBackend {
-    pub async fn open(path: &str) -> Result<Arc<Self>>; // file-backed, create_if_missing
-    pub async fn memory() -> Result<Arc<Self>>;          // private in-memory db (max 1 conn)
-}
+Every mutation uses `BEGIN IMMEDIATE`. Conditions, prior physical revisions, state writes, log
+records, and receipts commit together or roll back together. A batch has one commit revision, while
+its individual changes have distinct ordered cursors. Persisted generation/counters prevent CAS
+revision reuse after reopen. Legacy history lacking the current cursor schema starts a new generation
+rather than claiming continuity it cannot prove.
 
-#[async_trait]
-impl Backend for SqliteBackend { /* create, put, get, delete, delete_range,
-                                    get_range, compare_and_swap, watch, close */ }
-```
+File-backed stores use WAL on local storage so retained read snapshots do not block authority
+commits. Only mutations reserve the writer lock with `BEGIN IMMEDIATE`. Authority watermarks and
+snapshot-plus-cursor observations use consistent read transactions and do not wait for uncommitted
+writers. WAL does not relax conditional checks, durable receipts, or the caller's continuity deadline.
+Deployment storage must support SQLite's local shared-memory/WAL files; network filesystems are not supported.
+Each backend queues mutations and TTL/history maintenance on one asynchronous writer gate before
+borrowing a pool connection. Waiting local writers therefore cannot exhaust the pool needed by
+committed authority reads. SQLite still arbitrates independent handles/processes; this gate does not
+relax external lock errors, cancellation rollback, or observation deadlines.
 
-`open` uses `SqliteConnectOptions::filename(path).create_if_missing(true)`. `memory` opens
-`sqlite::memory:` with `max_connections(1)` so the single connection keeps the private in-memory DB
-alive. Both delegate to `from_pool`, which creates the schema and spawns the TTL sweep. The watcher
-type is the private `SqliteWatcher` returned as `Box<dyn Watcher>`.
+`create`, `put`, and CAS use the batch seam. Expired rows are absent for live-state conditions, but
+their physical revisions remain available for exact replacement/deletion records. SQL expiry values,
+returned items, and logged values use the same millisecond precision.
 
-## Architecture & Implementation
+Watermark observation time begins after acquiring the read transaction and before its first query
+establishes the snapshot. Query latency therefore cannot extend the returned observation's freshness;
+the caller's finite authority deadline still bounds acquisition and observation.
 
-### Schema
-One table, created idempotently on open:
-```sql
-CREATE TABLE IF NOT EXISTS kv (
-    key      TEXT PRIMARY KEY,
-    value    BLOB NOT NULL,
-    revision TEXT NOT NULL,
-    expires  INTEGER            -- unix milliseconds, NULL == no TTL
-);
-```
+## Snapshot and replay
+`subscribe_after(prefix, None)` obtains a prefix snapshot and its tail cursor inside one read
+transaction. `Some(cursor)` validates generation and retained history, then replays strictly after
+that cursor without requiring a snapshot. Foreign, future, or truncated positions return
+`HistoryUnavailable`; callers reset with `None`.
+Snapshot prefixes use indexed half-open key intervals, including Unicode scalar boundaries and
+unbounded empty/maximal prefixes, rather than scanning unrelated keys with `substr`.
 
-### Revision / CAS semantics
-Revisions are produced by an `AtomicU64` (`rev`, initialized to 1) via
-`fetch_add(1, Relaxed).to_string()` — process-local and monotonic, not persisted. `compare_and_swap`
-forces `replace.key = expected.key`, assigns a fresh revision, then issues:
-```sql
-UPDATE kv SET value = ?, revision = ?, expires = ?
-WHERE key = ? AND revision = ? AND (expires IS NULL OR expires > ?)
-```
-If `rows_affected() == 0` (revision mismatch or the row expired) it returns `Error::AlreadyExists`;
-otherwise it emits `Event::Put(replace)`.
+Replay selection is bounded in SQL before payload materialization: at most 1,024 records and 1 MiB
+of encoded changes. Prefix filtering emits watermarks for examined excluded activity without jumping
+over an unreturned matching record. The durable retention policy is 24 hours or 1 GiB, whichever
+limit is reached first; pruning and floor/accounting updates are transactional.
+Byte-floor calculation streams records in sequence order and stops as soon as the excess bytes are
+covered. It does not sort a cumulative sum across the retained log on every over-cap mutation or
+authority observation. The same transaction still binds the floor to its byte accounting.
 
-### TTL handling
-Expiry is stored as **unix milliseconds** (`now_unix`, `expiry_to_unix`, `unix_to_expiry`) — not
-seconds — so sub-second TTLs keep their precision and match the in-memory adapter's `SystemTime`
-semantics. Enforcement is twofold:
-1. **Lazy on read** — `get` checks `now >= expires` and returns `NotFound`; `get_range` filters with
-   `(expires IS NULL OR expires > ?)`. `create` first runs
-   `DELETE FROM kv WHERE key = ? AND expires IS NOT NULL AND expires <= ?` so an expired row does not
-   block a fresh insert.
-2. **Periodic sweep** — `from_pool` spawns `sweep_loop`, ticking every `SWEEP_INTERVAL` (200 ms). It
-   `SELECT key`s the expired rows, deletes them with
-   `DELETE FROM kv WHERE expires IS NOT NULL AND expires <= ?`, and broadcasts a `Delete` event per
-   key. DB errors during a tick are swallowed (`continue`). The `JoinHandle` is aborted on `close`
-   and `Drop`.
+`SqliteWatcher` combines local wakeups with durable polling, so missing notifications and independent
+handles do not lose committed changes. Overflow, closure, and history/poll failures produce one
+terminal `ContinuityLost`, then `None`. A reset snapshot is required before authority is current again.
 
-### Method → SQL mapping
-- `create` — clear-expired delete, then `INSERT INTO kv (...) VALUES (?,?,?,?)`. A unique-violation
-  (detected via `as_database_error().is_unique_violation()`) maps to `Error::AlreadyExists`; other
-  DB errors map through `map_db`.
-- `put` — `INSERT ... ON CONFLICT(key) DO UPDATE SET value = excluded.value, revision = ...,
-  expires = ...` (upsert).
-- `get` — `SELECT value, revision, expires FROM kv WHERE key = ?` via `fetch_optional`; `None` or
-  expired ⇒ `NotFound`.
-- `delete` — `DELETE FROM kv WHERE key = ?`; `rows_affected() == 0` ⇒ `NotFound`, else emit
-  `Delete`.
-- `delete_range` — `SELECT key`s in `[start, end)` (to know which `Delete` events to emit), then
-  `DELETE ... WHERE key >= ? AND key < ?`, emitting one `Delete` per removed key.
-- `get_range` — `SELECT ... WHERE key >= ? AND key < ? AND (expires IS NULL OR expires > ?)
-  ORDER BY key`, with `LIMIT {limit}` interpolated when `limit != 0`. Returns items sorted ascending
-  by key, expired rows excluded.
+## Expiry and large ranges
+Reads filter expired rows immediately. The 200 ms sweeper uses a fixed cutoff and drains bounded
+metadata pages under one transaction and one operation/revision. `delete_range` uses the same
+bounded-page, single-logical-commit pattern. Size checks precede metadata materialization and each
+encoded change is checked before insertion. An oversized physical row causes rollback instead of a
+silent stalled sweep or partial deletion. Maintenance failures are surfaced to watchers as loss.
+An expiry-only `(expires, key)` index and matching candidate order keep an empty sweep from scanning
+non-expiring audit and operation rows. Both candidate selection and the remaining-row check seek this
+index; bounded metadata and atomic expiry publication are unchanged.
+`close`/`Drop` abort maintenance and notify watchers.
 
-### Watch mechanism
-A single `broadcast::Sender<Event>` (capacity 1024) created in `from_pool`. Every mutating method
-calls `emit`, which `tx.send(event)` (errors ignored when there are no subscribers). `SqliteWatcher`
-holds a `broadcast::Receiver` plus the prefix and loops `recv().await`, keeping only events whose
-key `starts_with` the prefix; `Lagged` ⇒ skip, `Closed` ⇒ `None`. All notifications are in-process,
-which is correct because SQLite is single-process.
+## Dependencies and verification
+Uses `sqlx`, `futures`, `tokio`, `parking_lot`, `async-trait`, UUID generation, and serde change encoding, behind
+the shared `pw-backend`/`pw-errs` contracts. Unsafe code and unwrap/expect/panic remain prohibited.
 
-## Key Design Decisions & Rationale
-- **Millisecond-precision expiry** — chosen deliberately over seconds so short TTLs (the
-  conformance suite uses a 50 ms expiry) round-trip faithfully and behave identically to the memory
-  adapter's `SystemTime`.
-- **In-process broadcast instead of a DB-native watch** — SQLite has no cross-connection
-  notification and runs in one process, so the broadcast channel from `MemoryBackend` is both
-  sufficient and uniform across adapters.
-- **Process-local atomic revision counter** — simple and lock-free; CAS only needs revisions to be
-  unique and monotonic within a running process, not durable.
-- **CAS via conditional `UPDATE` + `rows_affected`** — lets SQLite enforce the revision match
-  atomically in one statement instead of read-modify-write under a mutex.
-- **Sweep errors are non-fatal** — a transient DB error on one tick is ignored and retried next
-  tick, so the sweep task never dies on a hiccup.
-- **`memory()` pins one connection** — an in-memory SQLite DB is per-connection; capping the pool at
-  one connection keeps the database alive for the backend's lifetime (used by the conformance test).
-- Same strict gate as the core crate: `#![deny(clippy::unwrap_used, clippy::expect_used,
-  clippy::panic)]`, `#![forbid(unsafe_code)]`. All `sqlx` errors funnel through `map_db` into
-  `Error::Unavailable`.
-
-## Dependencies
-- **Internal:** `pw-errs` (`Error`/`Result`), `pw-backend` (the `Backend`/`Watcher`/`Item`/`Event`
-  types and the conformance suite).
-- **External:**
-  - `sqlx` 0.8 with `default-features = false, features = ["runtime-tokio", "sqlite"]` — connection
-    pool, query execution, row decoding, unique-violation detection.
-  - `tokio` — `broadcast` watch channel, `task::JoinHandle` + `time::interval` for the sweep.
-  - `parking_lot` — `Mutex` guarding the sweep `JoinHandle`.
-  - `async-trait` — async trait impls.
-
-## Testing
-`#[tokio::test] sqlite_backend_passes_conformance` opens `SqliteBackend::memory()` and runs the full
-shared `pw_backend::backendtest::run_conformance` suite (CRUD, atomic create, not-found, range
-queries, delete-range, CAS, ordered watch, and TTL expiry including the ~450 ms sweep wait). No
-external service is required — the test uses a private in-memory database — so it runs in the
-default `cargo test` pass. The conformance test module is `#[allow(clippy::unwrap_used)]` so it may
-`.unwrap()` for brevity.
+Inline tests cover shared conformance, receipts across reopen, prefix snapshots, terminal closure,
+cross-handle polling, overflow/reset, age and byte retention, prefix paging, aggregate replay bounds,
+large range/TTL revisions with prior-row identities, Unicode prefix boundaries, retained-reader
+snapshot isolation with concurrent authority writes, observations during an uncommitted writer,
+committed observations under a queued write burst, and oversized mutation rollback. Tests use
+private in-memory databases or isolated temporary files; no external database service is required.

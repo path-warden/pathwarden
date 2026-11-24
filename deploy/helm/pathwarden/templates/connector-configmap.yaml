@@ -13,6 +13,7 @@ data:
     # Dial host and forward-path SNI both use the proxy hostname so the proxy server cert validates.
     proxy_addr: {{ include "pathwarden.proxyHostPort" . | quote }}
     proxy_sni: {{ include "pathwarden.proxyHost" . | quote }}
+    ca_pem: "/admin/bootstrap-ca.pem"
     bot_name: {{ .Values.connector.botName | quote }}
     destination_dir: {{ .Values.connector.destDir | quote }}
     renew_secs: {{ .Values.connector.renewSecs }}

@@ -17,13 +17,8 @@ data:
   server.yaml: |
     version: v1
     cluster_name: {{ .Values.cluster.name | quote }}
-    auth:
-      listen_addr: "0.0.0.0:3025"
     proxy:
-      listen_addr: {{ printf "0.0.0.0:%v" .Values.server.proxyPort | quote }}
+      listen_addr: {{ if .Values.server.pathways.qualify }}"127.0.0.1:{{ .Values.server.proxyPort }}"{{ else }}{{ printf "0.0.0.0:%v" .Values.server.proxyPort | quote }}{{ end }}
       public_addr: {{ include "pathwarden.proxyHostPort" . | quote }}
-      # Required by the schema; the server derives the real in-process auth dial address from
-      # auth.listen_addr at runtime, so this loopback value is a placeholder.
-      auth_addr: "127.0.0.1:3025"
     debug:
-      listen_addr: "0.0.0.0:3434"
+      listen_addr: {{ if .Values.server.pathways.qualify }}"127.0.0.1:3434"{{ else }}"0.0.0.0:3434"{{ end }}

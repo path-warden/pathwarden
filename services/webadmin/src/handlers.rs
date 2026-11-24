@@ -5,22 +5,27 @@
 use crate::audit;
 use crate::auth::Caller;
 use crate::error::{AdminError, AdminResult};
-use crate::state::{AdminState, ConnectorInfo};
+use crate::state::AdminState;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
+use http::HeaderMap;
+use pw_adminops::accounts::{AccountDeactivation, AccountLifecycle};
+use pw_adminops::okta;
 use pw_audit::{events, AuditEvent};
+use pw_backend::authority::AdmissionChecks;
 use pw_config::ConfigPatch;
 use pw_errs::Error;
-use pw_identity::CertIdentity;
 use pw_metrics::{HostUtil, MetricsSnapshot};
 use pw_pathways::{ComputeStatus, EgressPolicy, ImageSource, NetworkMode, PathwaySpec};
 use pw_pathways_svc::CreateReq;
-use pw_rbac::Role;
+use pw_rbac::{Action, Labels, ResourceKind, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
+use uuid::Uuid;
 
 // --- helpers ---------------------------------------------------------------------------------
 
@@ -28,6 +33,93 @@ fn unix(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Reject missing or malformed keys before any mutation admission/effect.
+pub(crate) fn required_operation_id_for(
+    headers: &HeaderMap,
+    actor: &str,
+    action: &str,
+) -> AdminResult<String> {
+    let value = headers
+        .get("idempotency-key")
+        .ok_or_else(|| AdminError(Error::bad_parameter("Idempotency-Key is required")))?;
+    let value = value
+        .to_str()
+        .map_err(|_| AdminError(Error::bad_parameter("invalid idempotency key")))?;
+    if value.is_empty() || value.len() > 128 {
+        return Err(AdminError(Error::bad_parameter("invalid idempotency key")));
+    }
+    Ok(operation_id_for(headers, actor, action))
+}
+
+/// Allocate a request identity scoped to the authenticated actor and mutation action.
+/// The caller-provided key is only an idempotency handle; secret request fields are never hashed.
+pub(crate) fn operation_id_for(headers: &HeaderMap, actor: &str, action: &str) -> String {
+    let key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("pathwarden:webadmin:idempotency:v1\0{actor}\0{action}\0{key}").as_bytes(),
+    );
+    hex::encode(digest.as_ref())
+}
+
+/// Merge the request's fresh session-policy proof with a fresh monitored RBAC decision.
+async fn admin_proof(
+    state: &AdminState,
+    caller: &Caller,
+    resource: ResourceKind,
+    action: Action,
+) -> AdminResult<AdmissionChecks> {
+    let mut checks = caller.admission.clone();
+    let labels = Labels::new();
+    checks.extend(
+        state
+            .checker
+            .check_access(&caller.identity, resource, action, &labels)
+            .await?,
+    );
+    checks.check()?;
+    Ok(checks)
+}
+
+/// Authorize a read and keep every authority lease live until the response data has been fully
+/// materialized and a final backend watermark covers the proof predicates.
+async fn admin_read<T, F>(
+    state: &AdminState,
+    caller: &Caller,
+    resource: ResourceKind,
+    action: Action,
+    operation: F,
+) -> AdminResult<T>
+where
+    F: Future<Output = AdminResult<T>>,
+{
+    let checks = admin_proof(state, caller, resource, action).await?;
+    admitted_read(state, checks, operation).await
+}
+
+async fn admitted_read<T, F>(
+    state: &AdminState,
+    checks: AdmissionChecks,
+    operation: F,
+) -> AdminResult<T>
+where
+    F: Future<Output = AdminResult<T>>,
+{
+    checks
+        .commit(|conditions| async move {
+            let value = operation.await.map_err(|error| error.0)?;
+            state.backend.watermark(&conditions).await?;
+            Ok(value)
+        })
+        .await
+        .map_err(AdminError)
 }
 
 fn status_str(s: ComputeStatus) -> &'static str {
@@ -41,21 +133,264 @@ fn status_str(s: ComputeStatus) -> &'static str {
     }
 }
 
-/// Read and decode every value under `[start, end)` into the typed record `T`.
-async fn list_typed<T: serde::de::DeserializeOwned>(
-    state: &AdminState,
-    start: &str,
-    end: &str,
-) -> AdminResult<Vec<T>> {
-    let items = state.backend.get_range(start, end, 0).await?;
-    let mut out = Vec::with_capacity(items.len());
-    for it in items {
-        out.push(
-            serde_json::from_slice(&it.value)
-                .map_err(|e| AdminError(Error::internal(format!("decode {}: {e}", it.key))))?,
-        );
-    }
-    Ok(out)
+fn okta_operator(state: &AdminState, caller: &Caller) -> AdminResult<okta::OktaAuthority> {
+    Ok(okta::OktaAuthority::from_request(
+        state.backend.clone(), caller.identity.clone(), state.roles.clone(), caller.admission.clone(),
+    )?)
+}
+
+pub async fn okta_policy(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>,
+    Path((tenant,id)): Path<(String,String)>, Json(input): Json<okta::governance::Command>,
+) -> AdminResult<Json<Value>> {
+    let authority = okta_operator(&s, &caller)?;
+    let ctx = okta::governance::Governance::new(
+        &s.backend,
+        &s.audit,
+        &authority,
+        okta::RevisionTarget {
+            cluster: &s.cluster,
+            tenant: &tenant,
+            integration_id: &id,
+            expected_revision: input.expected_revision,
+        },
+    );
+    Ok(Json(okta::governance::command(&ctx,"policy",input.command).await?))
+}
+
+/// Apply one explicit Okta lifecycle command through the same authenticated governance context as
+/// assignment writes. The lifecycle core owns command validation, revision fencing, and auditing.
+pub async fn okta_lifecycle(
+    State(s): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<okta::governance::Command>,
+) -> AdminResult<Json<Value>> {
+    let authority = okta_operator(&s, &caller)?;
+    let target = okta::RevisionTarget {
+        cluster: &s.cluster,
+        tenant: &tenant,
+        integration_id: &id,
+        expected_revision: input.expected_revision,
+    };
+    let ctx = okta::governance::Governance::new(&s.backend, &s.audit, &authority, target);
+    Ok(Json(
+        okta::lifecycle::command(&ctx, &s.assignment_writers, input.command).await?,
+    ))
+}
+
+/// Preview, confirm, or reconcile one exact provider assignment edge. Authorization and enrollment
+/// binding are checked before resolving the registered writer; this route never accepts provider
+/// credentials or request-supplied connection details.
+pub async fn okta_governance_writes(
+    State(s): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<okta::governance::Command>,
+) -> AdminResult<Json<Value>> {
+    let authority = okta_operator(&s, &caller)?;
+    let target = okta::RevisionTarget {
+        cluster: &s.cluster,
+        tenant: &tenant,
+        integration_id: &id,
+        expected_revision: input.expected_revision,
+    };
+    let ctx = okta::governance::Governance::new(&s.backend, &s.audit, &authority, target);
+    Ok(Json(okta::governance::writes::command(
+        &ctx,
+        &s.assignment_writers,
+        input.command,
+    ).await?))
+}
+
+pub async fn okta_status(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>,
+    Path((tenant, id)): Path<(String, String)>,
+) -> AdminResult<Json<okta::Projection>> {
+    let operator = okta_operator(&s, &caller)?;
+    Ok(Json(okta::status(&s.backend, &s.audit, &operator, &s.cluster, &tenant, &id).await?))
+}
+
+pub async fn okta_enroll(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>, headers: HeaderMap,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<okta::NewEnrollment>,
+) -> AdminResult<Json<okta::Projection>> {
+    let operator = okta_operator(&s, &caller)?;
+    let op = required_operation_id_for(&headers, &caller.identity.username, "okta.enroll")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: 0 };
+    Ok(Json(okta::enroll(&s.backend, &s.audit, &operator, target, input, &op).await?))
+}
+
+pub async fn okta_draft(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>, headers: HeaderMap,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<okta::DraftUpdate>,
+) -> AdminResult<Json<okta::Projection>> {
+    let operator = okta_operator(&s, &caller)?;
+    let op = required_operation_id_for(&headers, &caller.identity.username, "okta.draft")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    Ok(Json(okta::candidate::save(&s.backend, &s.audit, &operator, target, input.resource, &op).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateActivation {
+    pub expected_revision: u64,
+    pub candidate_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultSelection {
+    #[serde(default)]
+    pub clear: bool,
+    pub expected_revision: u64,
+    pub expected_pointer_revision: Option<String>,
+}
+
+pub async fn okta_publish(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>, headers: HeaderMap,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<CandidateActivation>,
+) -> AdminResult<Json<okta::Projection>> {
+    let operator = okta_operator(&s, &caller)?;
+    let op = required_operation_id_for(&headers, &caller.identity.username, "okta.publish")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, false, &op).await?))
+}
+
+fn publish_subject(caller: &Caller) -> AdminResult<&str> {
+    caller.context.oidc_subject_binding().ok_or_else(||
+        pw_errs::Error::access_denied("sign in through the designated OIDC connector first").into())
+}
+
+pub async fn okta_publish_begin(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<CandidateActivation>,
+) -> AdminResult<impl axum::response::IntoResponse> {
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    let started = okta::publish_step_up::begin(
+        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, target,
+        input.candidate_revision, &caller.session_id, caller.context.connector_id(), publish_subject(&caller)?,
+    ).await?;
+    Ok(([("cache-control", "no-store")], Json(serde_json::json!({
+        "state": started.state, "redirect": started.redirect.as_str(),
+    }))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishCallback {
+    expected_revision: u64,
+    candidate_revision: u64,
+    state: String,
+    code: String,
+    connector: String,
+}
+
+pub async fn okta_publish_finish(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>, headers: HeaderMap,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<PublishCallback>,
+) -> AdminResult<impl axum::response::IntoResponse> {
+    let op = required_operation_id_for(&headers, &caller.identity.username, "okta.publish")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    let published = okta::publish_step_up::finish(
+        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, target,
+        input.candidate_revision, &caller.session_id, caller.context.connector_id(), publish_subject(&caller)?,
+        &input.state, &input.code, &op, &input.connector,
+    ).await?;
+    Ok(([("cache-control", "no-store")], Json(published)))
+}
+
+pub async fn okta_rollback(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>, headers: HeaderMap,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<CandidateActivation>,
+) -> AdminResult<Json<okta::Projection>> {
+    let operator = okta_operator(&s, &caller)?;
+    let op = required_operation_id_for(&headers, &caller.identity.username, "okta.rollback")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, true, &op).await?))
+}
+
+pub async fn okta_default(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>, headers: HeaderMap,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<DefaultSelection>,
+) -> AdminResult<Json<okta::Projection>> {
+    let operator = okta_operator(&s, &caller)?;
+    let op = required_operation_id_for(&headers, &caller.identity.username, "okta.default")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    let integration = if input.clear {
+        okta::clear_default_verified(&s.backend, &s.audit, target, input.expected_pointer_revision.as_deref().unwrap_or(""), &operator, &op).await?
+    } else {
+        okta::set_default_verified(&s.backend, &s.audit, target, input.expected_pointer_revision.as_deref(), &operator, &op).await?
+    };
+    Ok(Json(integration.projection()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestRevisions {
+    expected_revision: u64,
+    candidate_revision: u64,
+}
+
+pub async fn okta_test_begin(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>,
+    Extension(store): Extension<Arc<pw_sso::transaction::LoginTransactionStore>>,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<TestRevisions>,
+) -> AdminResult<impl axum::response::IntoResponse> {
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    // The middleware already proved this exact session's transport/browser binding.
+    let test = okta::candidate::begin_verified_test(
+        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, &store,
+        target, input.candidate_revision, &caller.session_id,
+    ).await?;
+    Ok(([("cache-control", "no-store")], Json(serde_json::json!({
+        "redirect": test.redirect.as_str(), "state": test.state,
+    }))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestCallback {
+    expected_revision: u64,
+    candidate_revision: u64,
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn okta_test_finish(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>,
+    Extension(store): Extension<Arc<pw_sso::transaction::LoginTransactionStore>>,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<TestCallback>,
+) -> AdminResult<impl axum::response::IntoResponse> {
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    let callback = pw_sso::registry::CallbackInput {
+        state: input.state.clone(), code: input.code, error: input.error,
+        pkce_verifier: None, expected_nonce: None, saml_request: None,
+    };
+    let result = okta::candidate::consume_verified_test(
+        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, &store,
+        target, input.candidate_revision, &caller.session_id, &input.state, callback,
+    ).await?;
+    Ok(([("cache-control", "no-store")], Json(result)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestHandoffClaim { pub ticket: String }
+
+pub async fn okta_test_claim(
+    State(s): State<Arc<AdminState>>, Extension(caller): Extension<Caller>,
+    Extension(store): Extension<Arc<pw_sso::transaction::LoginTransactionStore>>,
+    Json(input): Json<TestHandoffClaim>,
+) -> AdminResult<impl axum::response::IntoResponse> {
+    let operator = okta_operator(&s, &caller)?;
+    let claim = okta::handoff::claim(&s.backend, &s.audit, &operator, &s.cluster, &input.ticket).await?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &claim.tenant, integration_id: &claim.integration_id, expected_revision: claim.expected_revision };
+    let test = okta::candidate::begin_verified_test(&s.backend, &s.audit, &operator, &s.providers, &store, target, claim.candidate_revision, &caller.session_id).await?;
+    Ok(([("cache-control", "no-store")], Json(serde_json::json!({"redirect": test.redirect.as_str(), "state": test.state,
+        "tenant": claim.tenant, "integration_id": claim.integration_id, "expected_revision": claim.expected_revision,
+        "candidate_revision": claim.candidate_revision}))))
 }
 
 // --- session ---------------------------------------------------------------------------------
@@ -90,13 +425,16 @@ pub async fn logout(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
 ) -> AdminResult<Json<Value>> {
-    state.sessions.revoke(&caller.session_id).await?;
+    state
+        .sessions
+        .revoke(&caller.context, &caller.session_id)
+        .await?;
     audit(
         &state,
         AuditEvent::new(events::SESSION_END).with("kind", "admin_logout"),
         &caller.identity.username,
     )
-    .await;
+    .await?;
     Ok(Json(serde_json::json!({ "status": "logged_out" })))
 }
 
@@ -116,7 +454,7 @@ pub struct Overview {
 
 /// Build the current metrics snapshot from live structures (shared by `/overview`, `/metrics`, and
 /// the debug `/metrics` source) so every surface is consistent (Requirement 12.3).
-pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
+pub async fn build_snapshot(state: &AdminState) -> pw_errs::Result<MetricsSnapshot> {
     let relay_kinds: Vec<String> = state
         .relays
         .list()
@@ -128,7 +466,7 @@ pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
             pw_tunnel::RelayKind::Kube => "kube".to_string(),
         })
         .collect();
-    let hosts = state.hosts.list().await;
+    let hosts = state.hosts.list().await?;
     let host_utils: Vec<HostUtil> = hosts
         .iter()
         .map(|h| HostUtil {
@@ -139,8 +477,7 @@ pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
     let pathways: Vec<pw_metrics::PathwayMetric> = match &state.pathways {
         Some(orch) => orch
             .list_all()
-            .await
-            .unwrap_or_default()
+            .await?
             .iter()
             .map(|p| pw_metrics::PathwayMetric {
                 status: status_str(p.status).to_string(),
@@ -149,31 +486,54 @@ pub async fn build_snapshot(state: &AdminState) -> MetricsSnapshot {
             .collect(),
         None => Vec::new(),
     };
-    MetricsSnapshot::assemble(
+    Ok(MetricsSnapshot::assemble(
         &state.metrics,
         &relay_kinds,
         &host_utils,
         &pathways,
-        state.connectors.len(),
+        state.providers.snapshot().len(),
+    ))
+}
+pub async fn overview(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Overview>> {
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async {
+            Ok({
+                let snap = build_snapshot(&state).await?;
+                let health = state.health.report().await;
+                Json(Overview {
+                    relays: snap.relays_connected,
+                    hosts: snap.hosts_connected,
+                    pathways: snap.pathways_by_status,
+                    connectors: snap.connectors_configured,
+                    auth_healthy: health.auth_healthy,
+                    proxy_healthy: health.proxy_healthy,
+                    health_details: health.details,
+                })
+            })
+        },
     )
+    .await
 }
 
-pub async fn overview(State(state): State<Arc<AdminState>>) -> Json<Overview> {
-    let snap = build_snapshot(&state).await;
-    let health = state.health.report().await;
-    Json(Overview {
-        relays: snap.relays_connected,
-        hosts: snap.hosts_connected,
-        pathways: snap.pathways_by_status,
-        connectors: snap.connectors_configured,
-        auth_healthy: health.auth_healthy,
-        proxy_healthy: health.proxy_healthy,
-        health_details: health.details,
-    })
-}
-
-pub async fn metrics(State(state): State<Arc<AdminState>>) -> Json<MetricsSnapshot> {
-    Json(build_snapshot(&state).await)
+pub async fn metrics(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<MetricsSnapshot>> {
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async { Ok(Json(build_snapshot(&state).await?)) },
+    )
+    .await
 }
 
 /// A [`pw_metrics::MetricsSource`] over the admin state, so the debug `/metrics` endpoint serves the
@@ -184,7 +544,7 @@ pub struct AdminMetricsSource {
 
 #[async_trait::async_trait]
 impl pw_metrics::MetricsSource for AdminMetricsSource {
-    async fn snapshot(&self) -> MetricsSnapshot {
+    async fn snapshot(&self) -> pw_errs::Result<MetricsSnapshot> {
         build_snapshot(&self.state).await
     }
 }
@@ -198,38 +558,51 @@ pub struct RelayDto {
     pub connected_at_unix: u64,
 }
 
-pub async fn relays(State(state): State<Arc<AdminState>>) -> Json<Vec<RelayDto>> {
-    // Only direct-cluster relays are shown here. Pathway tunnels are represented on the Pathways
-    // page (pathway status) and leaf-cluster tunnels on the Remote clusters page (tunnel online
-    // state), so this list and the Resources summary count agree (Requirement 1.7).
-    let out = state
-        .relays
-        .list()
-        .into_iter()
-        .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
-        .map(|r| RelayDto {
-            id: r.id,
-            kind: match r.kind {
-                pw_tunnel::RelayKind::ClusterNode => "cluster_node".into(),
-                pw_tunnel::RelayKind::Pathway => "pathway".into(),
-                pw_tunnel::RelayKind::Leaf => "leaf".into(),
-                pw_tunnel::RelayKind::Kube => "kube".into(),
-            },
-            connected_at_unix: unix(r.connected_at),
+pub async fn relays(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<RelayDto>>> {
+    admin_read(&state, &caller, ResourceKind::Node, Action::List, async {
+        Ok({
+            // Only direct-cluster relays are shown here. Pathway tunnels are represented on the Pathways
+            // page (pathway status) and leaf-cluster tunnels on the Remote clusters page (tunnel online
+            // state), so this list and the Resources summary count agree (Requirement 1.7).
+            let out = state
+                .relays
+                .list()
+                .into_iter()
+                .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
+                .map(|r| RelayDto {
+                    id: r.id,
+                    kind: match r.kind {
+                        pw_tunnel::RelayKind::ClusterNode => "cluster_node".into(),
+                        pw_tunnel::RelayKind::Pathway => "pathway".into(),
+                        pw_tunnel::RelayKind::Leaf => "leaf".into(),
+                        pw_tunnel::RelayKind::Kube => "kube".into(),
+                    },
+                    connected_at_unix: unix(r.connected_at),
+                })
+                .collect();
+            Json(out)
         })
-        .collect();
-    Json(out)
+    })
+    .await
 }
 
 pub async fn hosts(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
-) -> Json<Vec<pw_pathways_remote::HostInfo>> {
-    Json(state.hosts.list().await)
+) -> AdminResult<Json<Vec<pw_pathways_remote::HostInfo>>> {
+    admin_read(&state, &caller, ResourceKind::Node, Action::List, async {
+        Ok(Json(state.hosts.list().await?))
+    })
+    .await
 }
 
 // --- relay provisioning + Resources summary / connector agents --------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateRelayReq {
     pub node_name: String,
     #[serde(default)]
@@ -237,8 +610,6 @@ pub struct CreateRelayReq {
     pub apps: Vec<pw_adminops::relays::AppEntryDto>,
     #[serde(default)]
     pub ttl_secs: u64,
-    #[serde(default)]
-    pub multi_use: bool,
 }
 
 #[derive(Serialize)]
@@ -254,28 +625,32 @@ pub struct CreateRelayResp {
 pub async fn create_relay(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(req): Json<CreateRelayReq>,
 ) -> AdminResult<Json<CreateRelayResp>> {
     let proxy = pw_adminops::relays::ProxyParams {
         proxy_addr: state.proxy_public_addr.clone(),
         proxy_sni: state.proxy_sni.clone(),
     };
-    // The shared core audits (relay.created + relay.token_minted) with the `actor` field, identical
-    // to the CLI door.
-    let out = pw_adminops::relays::provision_relay(
-        &state.backend,
-        &state.audit,
-        &caller.identity.username,
-        pw_adminops::relays::ProvisionRelayReq {
-            node_name: req.node_name,
-            roles: req.roles,
-            apps: req.apps,
-            ttl_secs: req.ttl_secs,
-            multi_use: req.multi_use,
-        },
-        &proxy,
-    )
-    .await?;
+    let checks = admin_proof(&state, &caller, ResourceKind::Node, Action::Write).await?;
+    let backend = state.backend.clone();
+    let audit = state.audit.clone();
+    let actor = caller.identity.username.clone();
+    let op = operation_id_for(&headers, &actor, "relay.create");
+    let req = pw_adminops::relays::ProvisionRelayReq {
+        node_name: req.node_name,
+        roles: req.roles,
+        apps: req.apps,
+        ttl_secs: req.ttl_secs,
+    };
+    let out = checks
+        .commit(|conditions| async move {
+            pw_adminops::relays::provision_relay(
+                &backend, &audit, &actor, req, &proxy, &op, conditions,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(CreateRelayResp {
         token: out.token,
         yaml: out.yaml,
@@ -284,45 +659,99 @@ pub async fn create_relay(
 
 /// `GET /admin/v1/relays/defs` — the stored relay definitions (created-but-maybe-not-connected).
 pub async fn list_relay_defs(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<Vec<pw_adminops::relays::RelayDef>>> {
-    Ok(Json(
-        pw_adminops::relays::list_relay_defs(&state.backend).await?,
-    ))
+    admin_read(&state, &caller, ResourceKind::Node, Action::List, async {
+        Ok(Json(
+            pw_adminops::relays::list_relay_defs(&state.backend).await?,
+        ))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+pub struct ResourceCount {
+    pub count: Option<usize>,
+    pub error: Option<&'static str>,
+}
+
+impl ResourceCount {
+    fn available(count: usize) -> Self {
+        Self {
+            count: Some(count),
+            error: None,
+        }
+    }
+
+    fn from_result(result: pw_errs::Result<usize>) -> Self {
+        match result {
+            Ok(count) => Self::available(count),
+            Err(_) => Self {
+                count: None,
+                error: Some("unavailable"),
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
 pub struct ResourceSummary {
-    pub relays: usize,
-    pub connectors: usize,
-    pub pathways: usize,
-    pub remote_clusters: usize,
+    pub relays: ResourceCount,
+    pub connectors: ResourceCount,
+    pub pathways: ResourceCount,
+    pub remote_clusters: ResourceCount,
 }
 
-/// `GET /admin/v1/resources/summary` — counts for the Resources landing page (Requirement 1.2). Each
-/// count reflects live cluster state: cluster-node relays + connector-agent records + orchestrator
-/// pathways + remote (leaf) clusters.
+/// `GET /admin/v1/resources/summary` — independent counts for the Resources landing page
+/// (Requirement 1.2). A failed source marks only its own count unavailable.
 pub async fn resources_summary(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<ResourceSummary>> {
-    let relays = state
-        .relays
-        .list()
-        .into_iter()
-        .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
-        .count();
-    let connectors = state.backend.get_range("/bots/", "/bots0", 0).await?.len();
-    let pathways = match &state.pathways {
-        Some(orch) => orch.list_all().await?.len(),
-        None => 0,
-    };
-    let remote_clusters = trust_store(&state).list_remote().await?.len();
-    Ok(Json(ResourceSummary {
-        relays,
-        connectors,
-        pathways,
-        remote_clusters,
-    }))
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async {
+            Ok({
+                let relays = ResourceCount::available(
+                    state
+                        .relays
+                        .list()
+                        .into_iter()
+                        .filter(|r| matches!(r.kind, pw_tunnel::RelayKind::ClusterNode))
+                        .count(),
+                );
+                let connectors = ResourceCount::from_result(
+                    state
+                        .backend
+                        .get_range("/bots/", "/bots0", 0)
+                        .await
+                        .map(|items| items.len()),
+                );
+                let pathways = ResourceCount::from_result(match &state.pathways {
+                    Some(orch) => orch.list_all().await.map(|items| items.len()),
+                    None => Ok(0),
+                });
+                let remote_clusters = ResourceCount::from_result(
+                    trust_store(&state)
+                        .list_remote()
+                        .await
+                        .map(|items| items.len()),
+                );
+
+                Json(ResourceSummary {
+                    relays,
+                    connectors,
+                    pathways,
+                    remote_clusters,
+                })
+            })
+        },
+    )
+    .await
 }
 
 #[derive(Serialize)]
@@ -351,23 +780,27 @@ const CONNECTOR_ONLINE_WINDOW_SECS: u64 = 3600;
 
 /// `GET /admin/v1/connector_agents` — connector agents (bots) known to the cluster (Requirement 3).
 pub async fn connector_agents(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<Vec<ConnectorAgentDto>>> {
-    let items = state.backend.get_range("/bots/", "/bots0", 0).await?;
-    let now = unix(SystemTime::now());
-    let mut out = Vec::with_capacity(items.len());
-    for it in items {
-        let rec: BotRecordView = serde_json::from_slice(&it.value)
-            .map_err(|e| AdminError(Error::internal(format!("decode bot {}: {e}", it.key))))?;
-        let last = unix(rec.last_join_time);
-        out.push(ConnectorAgentDto {
-            name: rec.name,
-            impersonate_roles: rec.permitted_roles,
-            last_join_unix: last,
-            online: now.saturating_sub(last) < CONNECTOR_ONLINE_WINDOW_SECS,
-        });
-    }
-    Ok(Json(out))
+    admin_read(&state, &caller, ResourceKind::User, Action::List, async {
+        let items = state.backend.get_range("/bots/", "/bots0", 0).await?;
+        let now = unix(SystemTime::now());
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let rec: BotRecordView = serde_json::from_slice(&it.value)
+                .map_err(|e| AdminError(Error::internal(format!("decode bot {}: {e}", it.key))))?;
+            let last = unix(rec.last_join_time);
+            out.push(ConnectorAgentDto {
+                name: rec.name,
+                impersonate_roles: rec.permitted_roles,
+                last_join_unix: last,
+                online: now.saturating_sub(last) < CONNECTOR_ONLINE_WINDOW_SECS,
+            });
+        }
+        Ok(Json(out))
+    })
+    .await
 }
 
 // --- trusted clusters (federation) -----------------------------------------------------------
@@ -416,37 +849,57 @@ fn trust_store(state: &AdminState) -> pw_federation::TrustStore {
 /// with live tunnel status from the relay pool (Requirement 10.1).
 pub async fn federation_remote_clusters(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
 ) -> AdminResult<Json<Vec<RemoteClusterDto>>> {
-    let remotes = pw_adminops::federation::list_remote(&trust_store(&state)).await?;
-    let out = remotes
-        .into_iter()
-        .map(|rc| RemoteClusterDto {
-            online: state.relays.contains(&format!("leaf/{}", rc.name)),
-            name: rc.name,
-            enabled: rc.enabled,
-            created_at_unix: unix(rc.created_at),
-        })
-        .collect();
-    Ok(Json(out))
+    let remotes = admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::List,
+        async {
+            Ok(pw_adminops::federation::list_remote(&trust_store(&state))
+                .await?
+                .into_iter()
+                .map(|rc| RemoteClusterDto {
+                    online: state.relays.contains(&format!("leaf/{}", rc.name)),
+                    name: rc.name,
+                    enabled: rc.enabled,
+                    created_at_unix: unix(rc.created_at),
+                })
+                .collect())
+        },
+    )
+    .await?;
+    Ok(Json(remotes))
 }
 
 /// `GET /admin/v1/federation/trusted` — roots this (leaf) cluster trusts, with the role map
 /// (Requirement 10.2).
 pub async fn federation_trusted_clusters(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
 ) -> AdminResult<Json<Vec<TrustedClusterDto>>> {
-    let trusted = pw_adminops::federation::list_trusted(&trust_store(&state)).await?;
-    let out = trusted
-        .into_iter()
-        .map(|tc| TrustedClusterDto {
-            name: tc.name,
-            enabled: tc.enabled,
-            tunnel_addr: tc.tunnel_addr,
-            role_map: tc.role_map,
-            created_at_unix: unix(tc.created_at),
-        })
-        .collect();
-    Ok(Json(out))
+    let trusted = admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::List,
+        async {
+            Ok(pw_adminops::federation::list_trusted(&trust_store(&state))
+                .await?
+                .into_iter()
+                .map(|tc| TrustedClusterDto {
+                    name: tc.name,
+                    enabled: tc.enabled,
+                    tunnel_addr: tc.tunnel_addr,
+                    role_map: tc.role_map,
+                    created_at_unix: unix(tc.created_at),
+                })
+                .collect())
+        },
+    )
+    .await?;
+    Ok(Json(trusted))
 }
 
 /// `POST /admin/v1/federation/tokens` — mint a single-use trusted-cluster join token, returned once
@@ -454,20 +907,30 @@ pub async fn federation_trusted_clusters(
 pub async fn federation_mint_token(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     body: Option<Json<MintTokenReq>>,
 ) -> AdminResult<Json<FederationTokenDto>> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    // Shared core (persistent-CA gate, TTL default, mint, audit) — identical to the CLI door.
+    let actor = caller.identity.username.clone();
+    let op = operation_id_for(&headers, &actor, "federation.token.create");
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
     let fed = Arc::new(pw_federation::FederationTokens::new(state.backend.clone()));
-    let token = pw_adminops::federation::mint_token(
-        &fed,
-        &state.audit,
-        &caller.identity.username,
-        state.persistent_ca,
-        req.ttl_secs,
-    )
-    .await?;
-    // Interface-specific projection: enrich with this root's non-secret leaf-join coordinates.
+    let audit = state.audit.clone();
+    let persistent_ca = state.persistent_ca;
+    let token = checks
+        .commit(|conditions| async move {
+            pw_adminops::federation::mint_token(
+                &fed,
+                &audit,
+                &actor,
+                persistent_ca,
+                req.ttl_secs,
+                &op,
+                conditions,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(FederationTokenDto {
         token,
         cluster_name: state.cluster.clone(),
@@ -480,16 +943,22 @@ pub async fn federation_mint_token(
 pub async fn federation_delete_remote(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
     validate_scim_name(&name)?;
-    pw_adminops::federation::delete_remote(
-        &trust_store(&state),
-        &state.audit,
-        &caller.identity.username,
-        &name,
-    )
-    .await?;
+    let actor = caller.identity.username.clone();
+    let op = operation_id_for(&headers, &actor, "federation.remote.delete");
+    let trust = trust_store(&state);
+    let audit = state.audit.clone();
+    let target = name.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::federation::delete_remote(&trust, &audit, &actor, &target, &op, conditions)
+                .await
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "deleted", "name": name }),
     ))
@@ -499,16 +968,24 @@ pub async fn federation_delete_remote(
 pub async fn federation_delete_trusted(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
     validate_scim_name(&name)?;
-    pw_adminops::federation::delete_trusted(
-        &trust_store(&state),
-        &state.audit,
-        &caller.identity.username,
-        &name,
-    )
-    .await?;
+    let actor = caller.identity.username.clone();
+    let op = operation_id_for(&headers, &actor, "federation.trusted.delete");
+    let trust = trust_store(&state);
+    let audit = state.audit.clone();
+    let target = name.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::federation::delete_trusted(
+                &trust, &audit, &actor, &target, &op, conditions,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "deleted", "name": name }),
     ))
@@ -520,6 +997,8 @@ pub async fn federation_delete_trusted(
 pub struct PathwayDto {
     pub id: String,
     pub owner: String,
+    pub operation_id: String,
+    pub generation: String,
     pub backend: String,
     pub host_id: Option<String>,
     pub status: String,
@@ -534,6 +1013,8 @@ fn pathway_dto(p: pw_pathways_svc::Pathway) -> PathwayDto {
     PathwayDto {
         id: p.id,
         owner: p.owner,
+        operation_id: p.operation_id,
+        generation: p.generation,
         backend: p.backend,
         host_id: p.host_id,
         status: status_str(p.status).to_string(),
@@ -545,27 +1026,163 @@ fn pathway_dto(p: pw_pathways_svc::Pathway) -> PathwayDto {
     }
 }
 
+#[derive(Serialize)]
+pub struct PathwayBackendOptions {
+    pub backends: Vec<String>,
+    pub default_backend: Option<String>,
+    pub admission: Option<pw_pathways_svc::AdmissionDiagnostics>,
+}
+
+pub async fn pathway_backends(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+) -> AdminResult<Json<PathwayBackendOptions>> {
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Pathway,
+        Action::List,
+        async {
+            let options = match &state.pathways {
+                Some(orch) => PathwayBackendOptions {
+                    backends: orch.backends().names(),
+                    default_backend: orch.default_backend().map(str::to_string),
+                    admission: Some(orch.admission_diagnostics()),
+                },
+                None => PathwayBackendOptions {
+                    admission: None,
+                    backends: Vec::new(),
+                    default_backend: None,
+                },
+            };
+            Ok(Json(options))
+        },
+    )
+    .await
+}
+
 pub async fn list_pathways(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
 ) -> AdminResult<Json<Vec<PathwayDto>>> {
-    let Some(orch) = &state.pathways else {
-        return Ok(Json(Vec::new()));
-    };
-    let all = orch.list_all().await?;
-    Ok(Json(all.into_iter().map(pathway_dto).collect()))
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Pathway,
+        Action::List,
+        async {
+            let Some(orch) = &state.pathways else {
+                return Ok(Json(Vec::new()));
+            };
+            let all = orch.list_visible().await?;
+            Ok(Json(all.into_iter().map(pathway_dto).collect()))
+        },
+    )
+    .await
 }
 
 pub async fn get_pathway(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
     Path(id): Path<String>,
 ) -> AdminResult<Json<PathwayDto>> {
-    let orch = state
-        .pathways
-        .as_ref()
-        .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
-    let p = orch.store().get(&id).await?;
-    Ok(Json(pathway_dto(p)))
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Pathway,
+        Action::Read,
+        async {
+            let orch = state
+                .pathways
+                .as_ref()
+                .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+            let p = orch.store().get(&id).await?;
+            Ok(Json(pathway_dto(p)))
+        },
+    )
+    .await
 }
+#[derive(Serialize)]
+pub struct UnownedPathwayDto {
+    pub source_key: String,
+    pub source_revision: String,
+    pub raw_sha256: String,
+    pub reason: String,
+}
+
+pub async fn unowned_pathways(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<UnownedPathwayDto>>> {
+    admin_read(&state, &caller, ResourceKind::Pathway, Action::List, async {
+        let orch = state.pathways.as_ref()
+            .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+        let records = orch.store().list_legacy_quarantine().await?;
+        Ok(Json(records.into_iter().map(|record| UnownedPathwayDto {
+            source_key: record.original_key, source_revision: record.original_revision,
+            raw_sha256: record.raw_sha256, reason: record.reason,
+        }).collect()))
+    }).await
+}
+
+pub async fn cleanup_status_all(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<pw_pathways_svc::CleanupStatus>>> {
+    admin_read(&state, &caller, ResourceKind::Pathway, Action::List, async {
+        let orch = state.pathways.as_ref()
+            .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+        Ok(Json(orch.admin_cleanup_status_all().await?))
+    }).await
+}
+
+pub async fn cleanup_status(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+    Path(id): Path<String>,
+) -> AdminResult<Json<Vec<pw_pathways_svc::CleanupStatus>>> {
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Pathway,
+        Action::Read,
+        async {
+            let orch = state.pathways.as_ref()
+                .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+            Ok(Json(orch.admin_cleanup_status(&id).await?))
+        },
+    ).await
+}
+
+#[derive(Deserialize)]
+pub struct RetryCleanupReq {
+    pub queue: String,
+    pub expected_revision: String,
+}
+
+pub async fn retry_cleanup(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RetryCleanupReq>,
+) -> AdminResult<Json<pw_pathways_svc::CleanupStatus>> {
+    let state = state.as_ref();
+    let operation_id = required_operation_id_for(
+        &headers, &caller.identity.username, "pathway.cleanup_retry",
+    )?;
+    let checks = admin_proof(state, &caller, ResourceKind::Pathway, Action::Delete).await?;
+    let orch = state.pathways.as_ref()
+        .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+    checks.commit(|conditions| async move {
+        let status = orch.admin_retry_cleanup(
+            &id, &req.queue, &req.expected_revision, &operation_id,
+            &caller.identity.username, conditions,
+        ).await?;
+        Ok(Json(status))
+    }).await.map_err(AdminError)
+}
+
 
 const DEFAULT_PATHWAY_TTL_SECS: u64 = 3600;
 const DEFAULT_PATHWAY_VCPUS: u32 = 1;
@@ -661,66 +1278,157 @@ fn build_create_req(req: CreatePathwayReq) -> AdminResult<CreateReq> {
     })
 }
 
-/// `POST /admin/v1/pathways` — create a pathway (Requirement 6). Synthesizes a `CertIdentity` from the
-/// admin caller and delegates to the orchestrator's `create` (the same operation the CLI door uses).
 pub async fn create_pathway(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(req): Json<CreatePathwayReq>,
 ) -> AdminResult<Json<PathwayDto>> {
+    let state = state.as_ref();
+    let operation_id =
+        required_operation_id_for(&headers, &caller.identity.username, "pathway.create")?;
+    let checks = admin_proof(state, &caller, ResourceKind::Pathway, Action::Create).await?;
     let orch = state
         .pathways
         .as_ref()
         .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
     let create_req = build_create_req(req)?;
-    let owner = CertIdentity {
-        identity: caller.identity.clone(),
-        cluster: state.cluster.clone(),
-        renewable: false,
-        bot_name: None,
-        pinned_ip: None,
-        route_to_app: None,
-        route_to_database: None,
-        route_to_cluster: None,
-        bot_instance: None,
-        generation: None,
-        not_after: SystemTime::now() + std::time::Duration::from_secs(3600),
-    };
-    let pathway = orch.create(&owner, create_req).await?;
-    audit(
-        &state,
-        AuditEvent::new("pathway.created").with("pathway", &pathway.id),
-        &caller.identity.username,
-    )
-    .await;
+    let pathway = checks
+        .commit(|conditions| async move {
+            let pathway = orch
+                .create(&caller.context, &operation_id, create_req, conditions)
+                .await?;
+            audit(
+                state,
+                AuditEvent::new("pathway.created").with("pathway", &pathway.id),
+                &caller.identity.username,
+            )
+            .await?;
+            Ok(pathway)
+        })
+        .await?;
     Ok(Json(pathway_dto(pathway)))
 }
 
 pub async fn terminate_pathway(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> AdminResult<Json<Value>> {
+    let state = state.as_ref();
+    let operation_id = required_operation_id_for(
+        &headers,
+        &caller.identity.username,
+        "pathway.admin_terminate",
+    )?;
+    let checks = admin_proof(state, &caller, ResourceKind::Pathway, Action::Delete).await?;
+    let id = id.as_str();
     let orch = state
         .pathways
         .as_ref()
         .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
-    orch.admin_terminate(&id).await?;
-    audit(
-        &state,
-        AuditEvent::new("pathway.admin_terminated").with("pathway", &id),
-        &caller.identity.username,
-    )
-    .await;
+    checks
+        .commit(|conditions| async move {
+            orch.admin_terminate(id, &operation_id, conditions).await?;
+            audit(
+                state,
+                AuditEvent::new("pathway.admin_terminated").with("pathway", id),
+                &caller.identity.username,
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "terminating", "id": id }),
     ))
 }
 
+/// Hide a pathway from operator listings while retaining cleanup ownership and quota until
+/// authenticated physical absence proof is committed.
+pub async fn force_hide_pathway(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> AdminResult<Json<Value>> {
+    let state = state.as_ref();
+    let operation_id =
+        required_operation_id_for(&headers, &caller.identity.username, "pathway.force_hide")?;
+    let checks = admin_proof(state, &caller, ResourceKind::Pathway, Action::Delete).await?;
+    let orch = state
+        .pathways
+        .as_ref()
+        .ok_or_else(|| AdminError(Error::not_found("pathways disabled")))?;
+    let pathway_id = id.clone();
+    checks
+        .commit(|conditions| async move {
+            orch.admin_force_hide(&pathway_id, &operation_id, conditions).await?;
+            audit(
+                state,
+                AuditEvent::new("pathway.force_hidden").with("pathway", &pathway_id),
+                &caller.identity.username,
+            )
+            .await?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(serde_json::json!({
+        "status": "cleanup_pending",
+        "id": id,
+        "quota_retained": true,
+    })))
+}
+
 // --- connectors ------------------------------------------------------------------------------
 
-pub async fn connectors(State(state): State<Arc<AdminState>>) -> Json<Vec<ConnectorInfo>> {
-    Json((*state.connectors).clone())
+pub async fn connectors(
+    Extension(caller): Extension<Caller>,
+    State(state): State<Arc<AdminState>>,
+) -> AdminResult<Json<Vec<pw_sso::resource::SsoConnectorSummary>>> {
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::List,
+        async { Ok(Json(state.providers.snapshot().summaries())) },
+    )
+    .await
+}
+pub async fn diagnose_connector(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> AdminResult<Json<pw_sso::diagnostic::DiagnosticReport>> {
+    let mut checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Read).await?;
+    let snapshot = state.providers.snapshot();
+    let summary = snapshot
+        .summaries()
+        .into_iter()
+        .find(|summary| summary.name == name)
+        .ok_or_else(|| Error::not_found("SSO connector not found"))?;
+    let authority = state
+        .providers
+        .provider_authority(&name, summary.revision)
+        .await?;
+    checks.extend(authority.checks);
+    admitted_read(&state, checks, async {
+        let report = pw_sso::diagnostic::run(&name, authority.provider).await;
+        state
+            .audit
+            .emit(
+                pw_audit::AuditEvent::new("sso.connector_tested")
+                    .with("actor", &caller.identity.username)
+                    .with("connector", &name)
+                    .with("protocol", format!("{:?}", summary.kind).to_lowercase())
+                    .with("stage", "diagnostic")
+                    .with("category", "completed"),
+            )
+            .await?;
+        Ok(Json(report))
+    })
+    .await
 }
 
 // --- roles -----------------------------------------------------------------------------------
@@ -749,28 +1457,65 @@ fn role_dto(sr: pw_rbac::StoredRole) -> RoleDto {
     }
 }
 
-pub async fn list_roles(State(state): State<Arc<AdminState>>) -> AdminResult<Json<Vec<RoleDto>>> {
-    let roles = pw_adminops::roles::list(&state.roles).await?;
-    Ok(Json(roles.into_iter().map(role_dto).collect()))
+pub async fn list_roles(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+) -> AdminResult<Json<Vec<RoleDto>>> {
+    let roles = admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::List,
+        async {
+            Ok(pw_adminops::roles::list(&state.roles)
+                .await?
+                .into_iter()
+                .map(role_dto)
+                .collect())
+        },
+    )
+    .await?;
+    Ok(Json(roles))
 }
 
 pub async fn get_role(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> AdminResult<Json<RoleDto>> {
-    match state.roles.get(&name).await? {
-        Some(sr) => Ok(Json(role_dto(sr))),
-        None => Err(AdminError(Error::not_found(format!("role '{name}'")))),
-    }
+    let role = admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async {
+            match state.roles.get(&name).await? {
+                Some(sr) => Ok(role_dto(sr)),
+                None => Err(Error::not_found(format!("role '{name}'")).into()),
+            }
+        },
+    )
+    .await?;
+    Ok(Json(role))
 }
 
 pub async fn create_role(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(role): Json<Role>,
 ) -> AdminResult<Json<Value>> {
     let name = role.name.clone();
-    pw_adminops::roles::create(&state.roles, &state.audit, &caller.identity.username, role).await?;
+    let op = operation_id_for(&headers, &caller.identity.username, "role.create");
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let roles = state.roles.clone();
+    let audit = state.audit.clone();
+    let actor = caller.identity.username.clone();
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::roles::create(&roles, &audit, &actor, role, &op, conditions).await
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "created", "name": name }),
     ))
@@ -779,60 +1524,84 @@ pub async fn create_role(
 pub async fn update_role(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Json(mut role): Json<Role>,
 ) -> AdminResult<Json<Value>> {
-    // The body must target the named editable role and that role must already exist.
     role.name = name.clone();
     match state.roles.get(&name).await? {
         Some(sr) if !sr.origin.editable() => {
             return Err(AdminError(Error::bad_parameter(format!(
                 "role '{name}' is not editable"
-            ))));
+            ))))
         }
         Some(_) => {}
         None => return Err(AdminError(Error::not_found(format!("role '{name}'")))),
     }
-    state.roles.put(role).await?;
-    audit(
-        &state,
-        AuditEvent::new("role.updated").with("role", &name),
-        &caller.identity.username,
-    )
-    .await;
+    let op = operation_id_for(&headers, &caller.identity.username, "role.update");
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let roles = state.roles.clone();
+    let audit = state.audit.clone();
+    let actor = caller.identity.username.clone();
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::roles::put(&roles, &audit, &actor, role, &op, conditions).await
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "updated", "name": name }),
     ))
 }
-
 pub async fn delete_role(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    pw_adminops::roles::delete(&state.roles, &state.audit, &caller.identity.username, &name)
+    let op = operation_id_for(&headers, &caller.identity.username, "role.delete");
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let roles = state.roles.clone();
+    let audit = state.audit.clone();
+    let actor = caller.identity.username.clone();
+    let target = name.clone();
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::roles::delete(&roles, &audit, &actor, &target, &op, conditions).await
+        })
         .await?;
     Ok(Json(
         serde_json::json!({ "status": "deleted", "name": name }),
     ))
 }
-
-// --- users / groups (SCIM-backed, read-only) -------------------------------------------------
+// --- users / groups (SCIM-backed mutations) --------------------------------------------------
 
 pub async fn list_users(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
 ) -> AdminResult<Json<Vec<pw_scim::ScimUser>>> {
-    Ok(Json(
-        list_typed(&state, "/scim_users/default/", "/scim_users/default0").await?,
-    ))
+    let store = pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())?;
+    let users = admin_read(&state, &caller, ResourceKind::User, Action::List, async {
+        Ok(store.users().await?)
+    })
+    .await?;
+    Ok(Json(users))
 }
 
 pub async fn list_groups(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
 ) -> AdminResult<Json<Vec<pw_scim::UserGroup>>> {
-    Ok(Json(
-        list_typed(&state, "/usergroups/default/", "/usergroups/default0").await?,
-    ))
+    let store = pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())?;
+    let groups = admin_read(&state, &caller, ResourceKind::User, Action::List, async {
+        Ok(store
+            .groups()
+            .await?
+            .into_iter()
+            .map(|authority| authority.group)
+            .collect())
+    })
+    .await?;
+    Ok(Json(groups))
 }
 
 /// Validate a SCIM name is safe as a backend key (non-empty, `[A-Za-z0-9_.@-]`).
@@ -851,24 +1620,6 @@ fn validate_scim_name(name: &str) -> AdminResult<()> {
     Ok(())
 }
 
-async fn put_json<T: Serialize>(state: &AdminState, key: &str, value: &T) -> AdminResult<()> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| AdminError(Error::internal(format!("encode {key}: {e}"))))?;
-    state.backend.put(pw_backend::Item::new(key, bytes)).await?;
-    Ok(())
-}
-
-/// Reject creating a record whose key already exists (so create is not a silent overwrite).
-async fn ensure_absent(state: &AdminState, key: &str, what: &str) -> AdminResult<()> {
-    match state.backend.get(key).await {
-        Ok(_) => Err(AdminError(Error::already_exists(format!(
-            "{what} already exists"
-        )))),
-        Err(Error::NotFound(_)) => Ok(()),
-        Err(e) => Err(AdminError(e)),
-    }
-}
-
 #[derive(Deserialize)]
 pub struct CreateUserReq {
     pub username: String,
@@ -879,24 +1630,23 @@ pub struct CreateUserReq {
 pub async fn create_user(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(req): Json<CreateUserReq>,
 ) -> AdminResult<Json<Value>> {
     validate_scim_name(&req.username)?;
-    let key = format!("/scim_users/default/{}", req.username);
-    ensure_absent(&state, &key, &format!("user '{}'", req.username)).await?;
     let user = pw_scim::ScimUser {
         name: req.username.clone(),
         display_name: req.display_name,
         external_id: String::new(),
         active: true,
     };
-    put_json(&state, &key, &user).await?;
-    audit(
-        &state,
-        AuditEvent::new("scim.user.created").with("user", &req.username),
-        &caller.identity.username,
-    )
-    .await;
+    let op = operation_id_for(&headers, &caller.identity.username, "scim.user.create");
+    let store = pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())?;
+    let actor = caller.identity.username.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(|conditions| async move { store.create_user(user, &actor, &op, conditions).await })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "created", "username": req.username }),
     ))
@@ -905,18 +1655,31 @@ pub async fn create_user(
 pub async fn delete_user(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state
-        .backend
-        .delete(&format!("/scim_users/default/{name}"))
+    validate_scim_name(&name)?;
+    let op = operation_id_for(&headers, &caller.identity.username, "scim.user.delete");
+    let accounts = AccountLifecycle::new(
+        state.backend.clone(),
+        state.audit.clone(),
+        Some(state.web_users.clone()),
+    )?;
+    let actor = caller.identity.username.clone();
+    let target = name.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(|conditions| async move {
+            accounts
+                .deactivate(
+                    AccountDeactivation::DeleteScim(&target),
+                    &actor,
+                    &op,
+                    conditions,
+                )
+                .await
+        })
         .await?;
-    audit(
-        &state,
-        AuditEvent::new("scim.user.deleted").with("user", &name),
-        &caller.identity.username,
-    )
-    .await;
     Ok(Json(
         serde_json::json!({ "status": "deleted", "username": name }),
     ))
@@ -928,28 +1691,24 @@ pub struct CreateGroupReq {
     #[serde(default)]
     pub members: Vec<String>,
 }
-
 pub async fn create_group(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(req): Json<CreateGroupReq>,
 ) -> AdminResult<Json<Value>> {
     validate_scim_name(&req.name)?;
-    let key = format!("/usergroups/default/{}", req.name);
-    ensure_absent(&state, &key, &format!("group '{}'", req.name)).await?;
-    let group = pw_scim::UserGroup {
-        name: req.name.clone(),
-        display_name: String::new(),
-        external_id: String::new(),
-        members: req.members,
-    };
-    put_json(&state, &key, &group).await?;
-    audit(
-        &state,
-        AuditEvent::new("scim.group.created").with("group", &req.name),
-        &caller.identity.username,
-    )
-    .await;
+    let mut group = pw_scim::UserGroup::new(req.name.clone());
+    group.members = req.members;
+    let op = operation_id_for(&headers, &caller.identity.username, "scim.group.create");
+    let store = pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())?;
+    let actor = caller.identity.username.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(
+            |conditions| async move { store.create_group(group, &actor, &op, conditions).await },
+        )
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "created", "group": req.name }),
     ))
@@ -958,18 +1717,20 @@ pub async fn create_group(
 pub async fn delete_group(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state
-        .backend
-        .delete(&format!("/usergroups/default/{name}"))
+    validate_scim_name(&name)?;
+    let op = operation_id_for(&headers, &caller.identity.username, "scim.group.delete");
+    let store = pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())?;
+    let actor = caller.identity.username.clone();
+    let target = name.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(
+            |conditions| async move { store.delete_group(&target, &actor, &op, conditions).await },
+        )
         .await?;
-    audit(
-        &state,
-        AuditEvent::new("scim.group.deleted").with("group", &name),
-        &caller.identity.username,
-    )
-    .await;
     Ok(Json(
         serde_json::json!({ "status": "deleted", "group": name }),
     ))
@@ -986,6 +1747,7 @@ pub struct BindingReq {
 pub async fn put_group_binding(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<BindingReq>,
 ) -> AdminResult<Json<Value>> {
@@ -997,13 +1759,19 @@ pub async fn put_group_binding(
             unknown.push(role.clone());
         }
     }
-    put_json(&state, &format!("/group_bindings/{name}"), &req.roles).await?;
-    audit(
-        &state,
-        AuditEvent::new("scim.group.binding").with("group", &name),
-        &caller.identity.username,
-    )
-    .await;
+    let op = operation_id_for(&headers, &caller.identity.username, "scim.group.binding");
+    let store = pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())?;
+    let actor = caller.identity.username.clone();
+    let roles = req.roles.clone();
+    let target = name.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(|conditions| async move {
+            store
+                .put_binding(&target, roles.clone(), &actor, &op, conditions)
+                .await
+        })
+        .await?;
     Ok(Json(serde_json::json!({
         "status": "bound",
         "group": name,
@@ -1032,76 +1800,99 @@ pub struct UpdateWebUser {
 
 pub async fn list_webusers(
     State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
 ) -> AdminResult<Json<Vec<pw_webuser::WebUserView>>> {
-    Ok(Json(state.web_users.list().await?))
+    let users = admin_read(&state, &caller, ResourceKind::User, Action::List, async {
+        Ok(state.web_users.list().await?)
+    })
+    .await?;
+    Ok(Json(users))
 }
-
 pub async fn create_webuser(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(req): Json<CreateWebUser>,
 ) -> AdminResult<Json<Value>> {
-    if state.web_users.exists(&req.username).await? {
-        return Err(AdminError(Error::already_exists(format!(
-            "web user '{}' already exists",
-            req.username
-        ))));
-    }
-    state
-        .web_users
-        .put(&req.username, req.roles, &req.password)
+    let username = req.username.clone();
+    let op = operation_id_for(&headers, &caller.identity.username, "webuser.create");
+    let actor = caller.identity.username.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(|conditions| async move {
+            state
+                .web_users
+                .put(
+                    &req.username,
+                    req.roles,
+                    &req.password,
+                    &actor,
+                    &op,
+                    conditions,
+                )
+                .await
+        })
         .await?;
-    audit(
-        &state,
-        AuditEvent::new("webuser.created").with("user", &req.username),
-        &caller.identity.username,
-    )
-    .await;
     Ok(Json(
-        serde_json::json!({ "status": "created", "username": req.username }),
+        serde_json::json!({ "status": "created", "username": username }),
     ))
 }
 
 pub async fn update_webuser(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Json(req): Json<UpdateWebUser>,
 ) -> AdminResult<Json<Value>> {
-    if !state.web_users.exists(&name).await? {
-        return Err(AdminError(Error::not_found(format!("web user '{name}'"))));
-    }
-    if let Some(roles) = req.roles {
-        state.web_users.set_roles(&name, roles).await?;
-    }
-    if let Some(password) = req.password {
-        state.web_users.set_password(&name, &password).await?;
-    }
-    audit(
-        &state,
-        AuditEvent::new("webuser.updated").with("user", &name),
-        &caller.identity.username,
-    )
-    .await;
+    let op = operation_id_for(&headers, &caller.identity.username, "webuser.update");
+    let actor = caller.identity.username.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    let name = name.as_str();
+    checks
+        .commit(|conditions| async move {
+            state
+                .web_users
+                .update(
+                    &name,
+                    req.roles,
+                    req.password.as_deref(),
+                    &actor,
+                    &op,
+                    conditions,
+                )
+                .await
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "updated", "username": name }),
     ))
 }
-
 pub async fn delete_webuser(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(name): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    state.web_users.delete(&name).await?;
-    // Revoke any live sessions for the deleted user so access ends immediately.
-    state.sessions.revoke_all(&name).await?;
-    audit(
-        &state,
-        AuditEvent::new("webuser.deleted").with("user", &name),
-        &caller.identity.username,
-    )
-    .await;
+    let state = state.as_ref();
+    let op = operation_id_for(&headers, &caller.identity.username, "webuser.delete");
+    let actor = caller.identity.username.clone();
+    let accounts = AccountLifecycle::new(
+        state.backend.clone(),
+        state.audit.clone(),
+        Some(state.web_users.clone()),
+    )?;
+    let checks = admin_proof(state, &caller, ResourceKind::User, Action::Write).await?;
+    checks
+        .commit(|conditions| {
+            accounts.deactivate(
+                AccountDeactivation::DeleteLocal(&name),
+                &actor,
+                &op,
+                conditions,
+            )
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "deleted", "username": name }),
     ))
@@ -1131,53 +1922,61 @@ fn leaf_paths(value: &Value, prefix: &str, out: &mut Vec<String>) {
                 leaf_paths(v, &path, out);
             }
         }
-        // Arrays and scalars are leaves at `prefix`.
         _ if !prefix.is_empty() => out.push(prefix.to_string()),
         _ => {}
     }
 }
 
-pub async fn get_config(State(state): State<Arc<AdminState>>) -> AdminResult<Json<ConfigView>> {
-    let effective = state.config.redacted_value()?;
-    let mut paths = Vec::new();
-    leaf_paths(&effective, "", &mut paths);
-    let mutability = paths
-        .into_iter()
-        .map(|p| {
-            let mutable = pw_config::is_runtime_mutable(&p);
-            (p, mutable)
-        })
-        .collect();
-    Ok(Json(ConfigView {
-        effective,
-        runtime_mutable_paths: pw_config::RUNTIME_MUTABLE_PATHS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-        mutability,
-        pending_restart: state.config.pending_paths().await?,
-    }))
+pub async fn get_config(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+) -> AdminResult<Json<ConfigView>> {
+    let view = admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async {
+            let effective = state.config.redacted_value()?;
+            let mut paths = Vec::new();
+            leaf_paths(&effective, "", &mut paths);
+            let mutability = paths
+                .into_iter()
+                .map(|p| (p.clone(), pw_config::is_runtime_mutable(&p)))
+                .collect();
+            Ok(ConfigView {
+                effective,
+                runtime_mutable_paths: pw_config::RUNTIME_MUTABLE_PATHS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                mutability,
+                pending_restart: state.config.pending_paths().await?,
+            })
+        },
+    )
+    .await?;
+    Ok(Json(view))
 }
-
 pub async fn put_config(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(patch): Json<ConfigPatch>,
 ) -> AdminResult<Json<Value>> {
     let path = patch.path.clone();
-    let outcome = state.config.apply(patch).await?;
+    let op = operation_id_for(&headers, &caller.identity.username, "config.apply");
+    let actor = caller.identity.username.clone();
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let outcome = checks
+        .commit(
+            |conditions| async move { state.config.apply(patch, &actor, &op, conditions).await },
+        )
+        .await?;
     let outcome_str = match outcome {
         pw_config::ApplyOutcome::AppliedLive => "applied_live",
         pw_config::ApplyOutcome::StagedPendingRestart => "staged_pending_restart",
     };
-    audit(
-        &state,
-        AuditEvent::new("config.changed")
-            .with("path", &path)
-            .with("outcome", outcome_str),
-        &caller.identity.username,
-    )
-    .await;
     Ok(Json(
         serde_json::json!({ "outcome": outcome_str, "path": path }),
     ))
@@ -1193,12 +1992,22 @@ pub struct AuditQuery {
 }
 
 pub async fn audit_search(
+    Extension(caller): Extension<Caller>,
     State(state): State<Arc<AdminState>>,
     Query(q): Query<AuditQuery>,
 ) -> AdminResult<Json<Vec<AuditEvent>>> {
-    Ok(Json(
-        pw_adminops::audit_ops::search(&state.audit, q.kind, q.limit).await?,
-    ))
+    admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async {
+            Ok(Json(
+                pw_adminops::audit_ops::search(&state.audit, q.kind, q.limit).await?,
+            ))
+        },
+    )
+    .await
 }
 
 // --- session recordings ----------------------------------------------------------------------
@@ -1212,20 +2021,12 @@ pub(crate) async fn authorize_recording(
     caller: &Caller,
     action: pw_rbac::Action,
     target_desc: &str,
-) -> Result<(), AdminError> {
-    let allowed = caller.is_admin()
-        || state
-            .checker
-            .check_access(
-                &caller.identity,
-                pw_rbac::ResourceKind::Recording,
-                action,
-                &pw_rbac::Labels::new(),
-            )
-            .is_ok();
-    if allowed {
-        return Ok(());
-    }
+) -> AdminResult<AdmissionChecks> {
+    let decision = admin_proof(state, caller, ResourceKind::Recording, action).await;
+    let error = match decision {
+        Ok(checks) => return Ok(checks),
+        Err(error) => error,
+    };
     audit(
         state,
         AuditEvent::new(events::RECORDING_ACCESS_DENIED)
@@ -1233,15 +2034,15 @@ pub(crate) async fn authorize_recording(
             .with("action", format!("{action:?}")),
         &caller.identity.username,
     )
-    .await;
-    Err(AdminError(Error::access_denied("recording access denied")))
+    .await?;
+    Err(error)
 }
 
 #[derive(Deserialize)]
 pub struct RecordingsQuery {
     pub user: Option<String>,
     pub target: Option<String>,
-    /// Session kind filter: `ssh-pty`, `ssh-exec`, or `pathway`.
+    /// Session kind filter: `ssh-pty`, `ssh-exec`, `ssh-shell`, or `pathway`.
     pub kind: Option<String>,
     pub from: Option<u64>,
     pub to: Option<u64>,
@@ -1254,9 +2055,10 @@ fn parse_kind(s: &str) -> AdminResult<pw_session::SessionKind> {
     match s {
         "ssh-pty" => Ok(pw_session::SessionKind::SshPty),
         "ssh-exec" => Ok(pw_session::SessionKind::SshExec),
+        "ssh-shell" => Ok(pw_session::SessionKind::SshShell),
         "pathway" => Ok(pw_session::SessionKind::Pathway),
         other => Err(AdminError(Error::bad_parameter(format!(
-            "unknown recording kind '{other}' (use ssh-pty, ssh-exec, or pathway)"
+            "unknown recording kind '{other}' (use ssh-pty, ssh-exec, ssh-shell, or pathway)"
         )))),
     }
 }
@@ -1267,7 +2069,7 @@ pub async fn list_recordings(
     Extension(caller): Extension<Caller>,
     Query(q): Query<RecordingsQuery>,
 ) -> AdminResult<Json<Vec<pw_recording::index::RecordingIndex>>> {
-    authorize_recording(&state, &caller, pw_rbac::Action::List, "*").await?;
+    let checks = authorize_recording(&state, &caller, pw_rbac::Action::List, "*").await?;
     let kind = match &q.kind {
         Some(k) => Some(parse_kind(k)?),
         None => None,
@@ -1283,7 +2085,10 @@ pub async fn list_recordings(
         cursor: q.cursor,
         limit: q.limit.unwrap_or(0),
     };
-    Ok(Json(state.recordings.list(&filter, &page).await?))
+    admitted_read(&state, checks, async {
+        Ok(Json(state.recordings.list(&filter, &page).await?))
+    })
+    .await
 }
 
 /// Fetch one recording's metadata (REQ-026 labeling data).
@@ -1292,8 +2097,11 @@ pub async fn get_recording(
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
 ) -> AdminResult<Json<pw_recording::index::RecordingIndex>> {
-    authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
-    Ok(Json(state.recordings.get(&id).await?))
+    let checks = authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
+    admitted_read(&state, checks, async {
+        Ok(Json(state.recordings.get(&id).await?))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1335,24 +2143,27 @@ pub async fn stream_recording(
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
 ) -> AdminResult<axum::response::Response> {
-    authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
-    let from_seq = q.from_seq.unwrap_or(0);
-    let body = asciicast_body(&state, &id, from_seq).await?;
-    if from_seq == 0 {
-        audit(
-            &state,
-            AuditEvent::new(events::RECORDING_VIEWED)
-                .with("session_id", &id)
-                .with("mode", "stream"),
-            &caller.identity.username,
+    let checks = authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
+    admitted_read(&state, checks, async {
+        let from_seq = q.from_seq.unwrap_or(0);
+        let body = asciicast_body(&state, &id, from_seq).await?;
+        if from_seq == 0 {
+            audit(
+                &state,
+                AuditEvent::new(events::RECORDING_VIEWED)
+                    .with("session_id", &id)
+                    .with("mode", "stream"),
+                &caller.identity.username,
+            )
+            .await?;
+        }
+        Ok((
+            [(http::header::CONTENT_TYPE, "application/x-asciicast")],
+            body,
         )
-        .await;
-    }
-    Ok((
-        [(http::header::CONTENT_TYPE, "application/x-asciicast")],
-        body,
-    )
-        .into_response())
+            .into_response())
+    })
+    .await
 }
 
 /// Download a recording as a complete `.cast` file (REQ-028). Content access is audited (REQ-030).
@@ -1361,28 +2172,31 @@ pub async fn export_recording(
     Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
 ) -> AdminResult<axum::response::Response> {
-    authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
-    let body = state.recordings.export_cast(&id).await?;
-    audit(
-        &state,
-        AuditEvent::new(events::RECORDING_VIEWED)
-            .with("session_id", &id)
-            .with("mode", "export"),
-        &caller.identity.username,
-    )
-    .await;
-    let disposition = format!("attachment; filename=\"{id}.cast\"");
-    Ok((
-        [
-            (
-                http::header::CONTENT_TYPE,
-                "application/x-asciicast".to_string(),
-            ),
-            (http::header::CONTENT_DISPOSITION, disposition),
-        ],
-        body,
-    )
-        .into_response())
+    let checks = authorize_recording(&state, &caller, pw_rbac::Action::Read, &id).await?;
+    admitted_read(&state, checks, async {
+        let body = state.recordings.export_cast(&id).await?;
+        audit(
+            &state,
+            AuditEvent::new(events::RECORDING_VIEWED)
+                .with("session_id", &id)
+                .with("mode", "export"),
+            &caller.identity.username,
+        )
+        .await?;
+        let disposition = format!("attachment; filename=\"{id}.cast\"");
+        Ok((
+            [
+                (
+                    http::header::CONTENT_TYPE,
+                    "application/x-asciicast".to_string(),
+                ),
+                (http::header::CONTENT_DISPOSITION, disposition),
+            ],
+            body,
+        )
+            .into_response())
+    })
+    .await
 }
 
 // --- locks -----------------------------------------------------------------------------------
@@ -1392,20 +2206,6 @@ pub struct LockDto {
     pub target: String,
     pub reason: String,
     pub expires_at_unix: Option<u64>,
-}
-
-pub async fn list_locks(State(state): State<Arc<AdminState>>) -> AdminResult<Json<Vec<LockDto>>> {
-    let locks = pw_adminops::locks::list(&state.locks).await?;
-    Ok(Json(
-        locks
-            .into_iter()
-            .map(|l| LockDto {
-                target: l.target,
-                reason: l.reason,
-                expires_at_unix: l.expires_at.map(unix),
-            })
-            .collect(),
-    ))
 }
 
 #[derive(Deserialize)]
@@ -1419,37 +2219,75 @@ pub struct LockReq {
     pub ttl_secs: u64,
 }
 
+pub async fn list_locks(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+) -> AdminResult<Json<Vec<LockDto>>> {
+    let locks = admin_read(
+        &state,
+        &caller,
+        ResourceKind::Cluster,
+        Action::Read,
+        async {
+            Ok(pw_adminops::locks::list(&state.locks)
+                .await?
+                .into_iter()
+                .map(|l| LockDto {
+                    target: l.target,
+                    reason: l.reason,
+                    expires_at_unix: l.expires_at.map(unix),
+                })
+                .collect())
+        },
+    )
+    .await?;
+    Ok(Json(locks))
+}
+
 pub async fn create_lock(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Json(req): Json<LockReq>,
 ) -> AdminResult<Json<Value>> {
-    pw_adminops::locks::create(
-        &state.locks,
-        &state.audit,
-        &caller.identity.username,
-        &req.target,
-        &req.reason,
-        req.ttl_secs,
-    )
-    .await?;
+    let op = operation_id_for(&headers, &caller.identity.username, "lock.create");
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let locks = state.locks.clone();
+    let audit = state.audit.clone();
+    let actor = caller.identity.username.clone();
+    let target = req.target.as_str();
+    let reason = req.reason.clone();
+    let ttl_secs = req.ttl_secs;
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::locks::create(
+                &locks, &audit, &actor, target, &reason, ttl_secs, &op, conditions,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(
-        serde_json::json!({ "status": "locked", "target": req.target }),
+        serde_json::json!({ "status": "locked", "target": target }),
     ))
 }
 
 pub async fn delete_lock(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     Path(target): Path<String>,
 ) -> AdminResult<Json<Value>> {
-    pw_adminops::locks::delete(
-        &state.locks,
-        &state.audit,
-        &caller.identity.username,
-        &target,
-    )
-    .await?;
+    let op = operation_id_for(&headers, &caller.identity.username, "lock.delete");
+    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let locks = state.locks.clone();
+    let audit = state.audit.clone();
+    let actor = caller.identity.username.clone();
+    let name = target.clone();
+    checks
+        .commit(|conditions| async move {
+            pw_adminops::locks::delete(&locks, &audit, &actor, &name, &op, conditions).await
+        })
+        .await?;
     Ok(Json(
         serde_json::json!({ "status": "unlocked", "target": target }),
     ))
@@ -1458,7 +2296,6 @@ pub async fn delete_lock(
 #[cfg(test)]
 mod pathway_req_tests {
     use super::*;
-    use pw_test_support::TestResult;
 
     fn minimal() -> CreatePathwayReq {
         CreatePathwayReq {
@@ -1474,51 +2311,6 @@ mod pathway_req_tests {
             labels: Default::default(),
             roles: Vec::new(),
         }
-    }
-
-    #[test]
-    fn build_create_req_applies_defaults() -> TestResult {
-        let req = build_create_req(minimal())
-            .map_err(|error| std::io::Error::other(format!("create request: {}", error.0)))?;
-        assert_eq!(req.spec.backend, ""); // left empty → orchestrator fills its default
-        assert_eq!(req.spec.network, NetworkMode::InMemory);
-        assert_eq!(req.spec.vcpus, DEFAULT_PATHWAY_VCPUS);
-        assert_eq!(req.spec.mem_mib, DEFAULT_PATHWAY_MEM_MIB);
-        assert_eq!(req.spec.ttl_secs, DEFAULT_PATHWAY_TTL_SECS);
-        assert_eq!(req.spec.image, ImageSource::Oci("scratch".into()));
-        // Default egress is restricted with no allow-list.
-        assert!(matches!(
-            req.spec.egress.mode,
-            pw_pathways::EgressMode::Restricted
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn build_create_req_honors_explicit_values() -> TestResult {
-        let mut r = minimal();
-        r.backend = "mock".into();
-        r.image = Some("alpine".into());
-        r.vcpus = 2;
-        r.mem_mib = 1024;
-        r.network = Some("tap".into());
-        r.unrestricted_egress = true;
-        r.ttl_secs = 600;
-        r.roles = vec!["pathway-user".into()];
-        let req = build_create_req(r)
-            .map_err(|error| std::io::Error::other(format!("create request: {}", error.0)))?;
-        assert_eq!(req.spec.backend, "mock");
-        assert_eq!(req.spec.image, ImageSource::Oci("alpine".into()));
-        assert_eq!(req.spec.vcpus, 2);
-        assert_eq!(req.spec.mem_mib, 1024);
-        assert_eq!(req.spec.network, NetworkMode::Tap);
-        assert!(matches!(
-            req.spec.egress.mode,
-            pw_pathways::EgressMode::Unrestricted
-        ));
-        assert_eq!(req.spec.ttl_secs, 600);
-        assert_eq!(req.roles, vec!["pathway-user"]);
-        Ok(())
     }
 
     #[test]

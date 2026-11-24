@@ -10,10 +10,13 @@ pw-errs = { path = "../errs" }
 pw-backend = { path = "../backend" }
 pw-backend-sql = { path = "../backend-sql" }
 async-trait = { workspace = true }
+futures = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

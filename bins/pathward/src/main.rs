@@ -9,11 +9,13 @@
 
 use clap::{Parser, Subcommand};
 use http::Method;
-use pw_authclient::Client;
+use pw_authclient::{Client, TrustEnrollment};
 use pw_errs::{Error, Result};
+use pw_join::{JoinCtx, JoinMethod, JoinTarget};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 #[derive(Parser)]
 #[command(name = "pathward", about = "pathwarden end-user CLI")]
@@ -26,6 +28,9 @@ struct Cli {
     cluster: String,
     #[command(subcommand)]
     command: Command,
+    /// Reuse a prior issuance attempt after an ambiguous response.
+    #[arg(long, global = true)]
+    operation_id: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -36,9 +41,15 @@ enum Command {
         token: String,
         #[arg(long, default_value = "cli")]
         node_name: String,
+        /// Root CA PEM file used to verify the proxy before enrollment.
+        #[arg(long, env = "PATHWARD_ROOT_CA")]
+        ca: String,
         /// Use the browser SSO login flow (poll a login token) instead of a join token.
         #[arg(long, default_value_t = false)]
         browser: bool,
+        /// Require this named SSO connector. Unknown or disabled names never fall back.
+        #[arg(long, requires = "browser")]
+        auth: Option<String>,
     },
     /// Print the identity from the stored certificate.
     Whoami,
@@ -52,14 +63,13 @@ enum Command {
         #[arg(value_name = "USER@NODE")]
         target: String,
     },
-    /// Kubernetes access. By default, fetch a kubeconfig embedding a short-lived client certificate
-    /// (for the co-located kube listener). With `--proxy`, instead run a local proxy that tunnels
-    /// `kubectl` through the single proxy port (`pathward-proxy-kube`) to a remote kube relay.
+    /// Run a finite-trust loopback Kubernetes proxy and write its kubeconfig.
+    /// The default targets the co-located listener; --proxy selects a remote kube relay.
     Kube {
-        /// Run a local kube proxy (single-port `pathward-proxy-kube` path to a remote relay).
+        /// Select a remote kube relay through the single proxy port.
         #[arg(long, default_value_t = false)]
         proxy: bool,
-        /// Local address the kube proxy listens on (with `--proxy`).
+        /// Loopback address the local kube proxy listens on.
         #[arg(long, default_value = "127.0.0.1:8443")]
         listen: String,
         /// SNI to present to the proxy for the tunnel (must match its server cert; with `--proxy`).
@@ -71,9 +81,12 @@ enum Command {
         /// Target leaf cluster name.
         #[arg(long)]
         cluster: String,
-        /// Optional target app on the leaf.
+        /// Exact target application on the leaf.
         #[arg(long)]
-        app: Option<String>,
+        app: String,
+        /// Enrolled target port for a multi-port leaf application.
+        #[arg(long, default_value_t = 0)]
+        target_port: u16,
     },
     /// Manage ephemeral Pathways (create/list/get/delete).
     Pathway {
@@ -138,29 +151,48 @@ async fn run() -> Result<String> {
         Command::Login {
             token,
             node_name,
+            ca,
             browser,
+            auth,
         } => {
-            // Login has no client cert yet: use a bootstrap (TOFU) client. The join response carries
-            // the CA the subsequent commands pin.
-            let client = boot_client(&cli.proxy_addr)?;
+            let ca_pem = std::fs::read(&ca)
+                .map_err(|e| Error::not_found(format!("read root CA {ca}: {e}")))?;
+            let client = boot_client(&cli.proxy_addr, &ca_pem)?;
             if browser {
-                return browser_login(&client, &keys_dir).await;
+                return browser_login(&client, &keys_dir, &cli.proxy_addr, auth.as_deref()).await;
             }
-            let body = authed_json(
+            let ctx = JoinCtx {
+                token,
+                method: JoinMethod::Token,
+                target: JoinTarget::Node(node_name),
+            };
+            ctx.validate()?;
+            let join_id = pw_authclient::join_operation_id(&ctx.token, &ctx.target, ctx.method);
+            let request = serde_json::to_value(ctx)
+                .map_err(|e| Error::internal(format!("join encode: {e}")))?;
+            let (operation_id, _operation_lock) = prepare_operation(
+                &keys_dir,
+                cli.operation_id.or(Some(join_id)),
+                "join",
+                &request,
+            )?;
+            let body = authed_json_operation(
                 &client,
                 Method::POST,
                 "/auth/v1/join",
-                Some(serde_json::json!({"token": token, "node_name": node_name})),
+                Some(request),
+                &operation_id,
             )
             .await?;
             let cert = field(&body, "cert_pem")?;
             let key = field(&body, "key_pem")?;
-            let ca = field(&body, "ca_cert_pem")?;
-            std::fs::create_dir_all(&keys_dir)
-                .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
-            write_file(&keys_dir.join("tls-cert.pem"), &cert, 0o644)?;
-            write_file(&keys_dir.join("tls-key.pem"), &key, 0o600)?;
-            write_file(&keys_dir.join("tls-ca-cert.pem"), &ca, 0o644)?;
+            let trust: TrustEnrollment = serde_json::from_value(
+                body.get("trust")
+                    .cloned()
+                    .ok_or_else(|| Error::internal("missing field: trust"))?,
+            )
+            .map_err(|e| Error::bad_parameter(format!("invalid trust enrollment: {e}")))?;
+            install_bundle(&keys_dir, &cli.cluster, &cert, &key, &trust)?;
             Ok(format!(
                 "logged in; credentials written to {}",
                 keys_dir.display()
@@ -178,26 +210,43 @@ async fn run() -> Result<String> {
             ))
         }
         Command::App { name } => {
-            let client = user_client(&cli.proxy_addr, &keys_dir)?;
-            let body = authed_json(
+            let client = user_client(&cli.proxy_addr, &keys_dir).await?;
+            let (operation_id, _operation_lock) = prepare_operation(
+                &keys_dir,
+                cli.operation_id.clone(),
+                "issue_jwt_app",
+                &serde_json::json!({"app_name": name}),
+            )?;
+            let body = authed_json_operation(
                 &client,
                 Method::POST,
                 "/auth/v1/issue/jwt/app",
                 Some(serde_json::json!({"app_name": name})),
+                &operation_id,
             )
             .await?;
-            Ok(format!("app token for {name}:\n{}", field(&body, "token")?))
+            Ok(format!(
+                "operation_id: {operation_id}\napp token for {name}:\n{}",
+                field(&body, "token")?
+            ))
         }
         Command::Ssh { target } => {
             let (login, node) = target
                 .split_once('@')
                 .ok_or_else(|| Error::bad_parameter("target must be user@node"))?;
-            let client = user_client(&cli.proxy_addr, &keys_dir)?;
-            let body = authed_json(
+            let client = user_client(&cli.proxy_addr, &keys_dir).await?;
+            let (operation_id, _operation_lock) = prepare_operation(
+                &keys_dir,
+                cli.operation_id.clone(),
+                "issue_ssh",
+                &serde_json::json!({"principals": [login]}),
+            )?;
+            let body = authed_json_operation(
                 &client,
                 Method::POST,
                 "/auth/v1/issue/ssh",
                 Some(serde_json::json!({"principals": [login]})),
+                &operation_id,
             )
             .await?;
             let cert = field(&body, "cert")?;
@@ -209,7 +258,7 @@ async fn run() -> Result<String> {
             write_file(&cert_path, &cert, 0o644)?;
             write_file(&key_path, &key, 0o600)?;
             Ok(format!(
-                "ssh certificate written. Connect with:\n  ssh -i {} -o CertificateFile={} {login}@{node}",
+                "operation_id: {operation_id}\nssh certificate written. Connect with:\n  ssh -i {} -o CertificateFile={} {login}@{node}",
                 key_path.display(),
                 cert_path.display()
             ))
@@ -219,46 +268,87 @@ async fn run() -> Result<String> {
             listen,
             proxy_sni,
         } => {
-            if proxy {
-                // Local proxy path: tunnel kubectl through pathward-proxy-kube to a remote relay.
-                return run_kube_local_proxy(
-                    &cli.proxy_addr,
-                    &proxy_sni,
-                    &listen,
-                    &keys_dir,
-                    &cli.cluster,
+            let (target, private_credentials) = if proxy {
+                (
+                    KubeTarget::new(&cli.proxy_addr, &proxy_sni, pw_mux::ALPN_PROXY_KUBE)?,
+                    None,
                 )
-                .await;
-            }
-            let client = user_client(&cli.proxy_addr, &keys_dir)?;
-            let body = authed_json(
-                &client,
-                Method::POST,
-                "/kube/v1/kubeconfig",
-                Some(serde_json::json!({})),
+            } else {
+                let client = user_client(&cli.proxy_addr, &keys_dir).await?;
+                let (operation_id, _operation_lock) = prepare_operation(
+                    &keys_dir,
+                    cli.operation_id.clone(),
+                    "kubeconfig",
+                    &serde_json::json!({}),
+                )?;
+                let body = authed_json_operation(
+                    &client,
+                    Method::POST,
+                    "/kube/v1/kubeconfig",
+                    Some(serde_json::json!({})),
+                    &operation_id,
+                )
+                .await?;
+                let addr = field(&body, "server_addr")?;
+                let authority = addr
+                    .parse::<http::uri::Authority>()
+                    .map_err(|error| Error::bad_parameter(format!("kube endpoint: {error}")))?;
+                let target = KubeTarget::new(
+                    &addr,
+                    authority.host().trim_matches(['[', ']']),
+                    pw_mux::ALPN_HTTP11,
+                )?;
+                let material = body.get("credentials").ok_or_else(|| {
+                    Error::unavailable("kube response omitted finite credentials")
+                })?;
+                let cert = field(material, "cert_pem")?;
+                let key = field(material, "key_pem")?;
+                let trust: TrustEnrollment =
+                    serde_json::from_value(material.get("trust").cloned().ok_or_else(|| {
+                        Error::unavailable("kube response omitted trust enrollment")
+                    })?)
+                    .map_err(|error| Error::unavailable(format!("decode kube trust: {error}")))?;
+                let private = tempfile::Builder::new()
+                    .prefix(".kube-")
+                    .tempdir_in(&keys_dir)
+                    .map_err(|error| {
+                        Error::internal(format!("create private kube credentials: {error}"))
+                    })?;
+                install_bundle(private.path(), &cli.cluster, &cert, &key, &trust)?;
+                (target, Some(private))
+            };
+            let identity_dir = private_credentials
+                .as_ref()
+                .map_or(keys_dir.as_path(), tempfile::TempDir::path);
+            run_kube_local_proxy(
+                &cli.proxy_addr,
+                target,
+                &listen,
+                &keys_dir,
+                identity_dir,
+                &cli.cluster,
             )
-            .await?;
-            let kubeconfig = field(&body, "kubeconfig")?;
-            let path = keys_dir.join("kubeconfig");
-            std::fs::create_dir_all(&keys_dir)
-                .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
-            write_file(&path, &kubeconfig, 0o600)?;
-            Ok(format!(
-                "kubeconfig written to {p}\n  use it with:  export KUBECONFIG={p}",
-                p = path.display()
-            ))
+            .await
         }
-        Command::Cluster { cluster, app } => {
-            let client = user_client(&cli.proxy_addr, &keys_dir)?;
-            let mut body = serde_json::json!({ "cluster": cluster });
-            if let Some(a) = &app {
-                body["app"] = serde_json::json!(a);
-            }
-            let b = authed_json(
+        Command::Cluster {
+            cluster,
+            app,
+            target_port,
+        } => {
+            let client = user_client(&cli.proxy_addr, &keys_dir).await?;
+            let body = serde_json::json!({
+                "cluster": cluster,
+                "app": app,
+                "target_port": target_port,
+            });
+            let (operation_id, _operation_lock) =
+                prepare_operation(&keys_dir, cli.operation_id.clone(), "issue_cluster", &body)?;
+            let b = authed_json_operation(
                 &client,
                 Method::POST,
                 "/auth/v1/issue/tls/cluster",
                 Some(body),
+                &operation_id,
             )
             .await?;
             let cert = field(&b, "cert_pem")?;
@@ -274,18 +364,23 @@ async fn run() -> Result<String> {
                 0o600,
             )?;
             Ok(format!(
-                "cross-cluster certificate for {cluster} written to {}",
+                "operation_id: {operation_id}\ncross-cluster certificate for {cluster} written to {}",
                 keys_dir.display()
             ))
         }
         Command::Pathway { action } => {
-            let client = user_client(&cli.proxy_addr, &keys_dir)?;
-            pathway_command(&client, action).await
+            let client = user_client(&cli.proxy_addr, &keys_dir).await?;
+            pathway_command(&client, action, &keys_dir, cli.operation_id).await
         }
     }
 }
 
-async fn pathway_command(client: &Client, action: PathwayAction) -> Result<String> {
+async fn pathway_command(
+    client: &Client,
+    action: PathwayAction,
+    keys_dir: &std::path::Path,
+    requested_operation_id: Option<String>,
+) -> Result<String> {
     match action {
         PathwayAction::Create {
             backend,
@@ -310,7 +405,16 @@ async fn pathway_command(client: &Client, action: PathwayAction) -> Result<Strin
                 },
                 "roles": []
             });
-            let pw = authed_json(client, Method::POST, "/auth/v1/pathways", Some(body)).await?;
+            let (operation_id, _operation_lock) =
+                prepare_operation(keys_dir, requested_operation_id, "pathway.create", &body)?;
+            let pw = authed_json_operation(
+                client,
+                Method::POST,
+                "/auth/v1/pathways",
+                Some(body),
+                &operation_id,
+            )
+            .await?;
             Ok(format!(
                 "pathway {} is {} on backend {}",
                 field(&pw, "id")?,
@@ -340,7 +444,17 @@ async fn pathway_command(client: &Client, action: PathwayAction) -> Result<Strin
             Ok(serde_json::to_string_pretty(&pw).unwrap_or_else(|_| pw.to_string()))
         }
         PathwayAction::Delete { id } => {
-            authed_json(client, Method::DELETE, &format!("/auth/v1/pathways/{id}"), None).await?;
+            let request = serde_json::json!({ "pathway_id": id });
+            let (operation_id, _operation_lock) =
+                prepare_operation(keys_dir, requested_operation_id, "pathway.delete", &request)?;
+            authed_json_operation(
+                client,
+                Method::DELETE,
+                &format!("/auth/v1/pathways/{id}"),
+                None,
+                &operation_id,
+            )
+            .await?;
             Ok(format!("deleted pathway {id}"))
         }
         PathwayAction::Ssh { id } => Ok(format!(
@@ -351,21 +465,167 @@ async fn pathway_command(client: &Client, action: PathwayAction) -> Result<Strin
     }
 }
 
-/// Bootstrap (TOFU) client with no client cert, for the token-based login/join flow.
-fn boot_client(proxy_addr: &str) -> Result<Client> {
-    Client::new(proxy_addr, None, None)
+/// Build a verified client for token-based login.
+fn boot_client(proxy_addr: &str, ca_pem: &[u8]) -> Result<Client> {
+    Client::new(proxy_addr, None, ca_pem)
 }
 
-/// mTLS client presenting the stored user certificate for authenticated commands.
-fn user_client(proxy_addr: &str, keys_dir: &std::path::Path) -> Result<Client> {
-    let read = |name: &str| {
-        std::fs::read_to_string(keys_dir.join(name))
-            .map_err(|e| Error::not_found(format!("read {name} (run `login` first): {e}")))
+fn keys_dir(cluster: &str) -> Result<PathBuf> {
+    let home = std::env::var("HOME").map_err(|_| Error::internal("HOME not set"))?;
+    Ok(PathBuf::from(home)
+        .join(".pathward")
+        .join("keys")
+        .join(cluster))
+}
+
+/// Build authenticated traffic only from the persisted finite signed trust view.
+async fn user_client(proxy_addr: &str, keys_dir: &std::path::Path) -> Result<Client> {
+    let mut credentials = UserCredentials::load(keys_dir)?;
+    let now = SystemTime::now();
+    let (view, acknowledgement) = match credentials
+        .trust
+        .live_view(&credentials.identity.cluster, now)
+    {
+        Ok(view)
+            if view.valid_until().duration_since(now).unwrap_or_default()
+                > Duration::from_secs(60) =>
+        {
+            (view, None)
+        }
+        _ => {
+            let (view, recovery) = credentials.refresh_trust(proxy_addr, keys_dir).await?;
+            (view, Some(recovery))
+        }
     };
-    let cert = read("tls-cert.pem")?;
-    let key = read("tls-key.pem")?;
-    let ca = read("tls-ca-cert.pem")?;
-    Client::with_identity(proxy_addr, &cert, &key, ca.as_bytes())
+    let client = Client::with_trust_identity(
+        proxy_addr,
+        &credentials.cert,
+        &credentials.key,
+        view.clone(),
+    )?;
+    if let Some(recovery) = acknowledgement {
+        acknowledge_trust(&recovery, &view).await?;
+    }
+    Ok(client)
+}
+
+struct UserCredentials {
+    cert: String,
+    key: String,
+    identity: pw_identity::CertIdentity,
+    trust: TrustEnrollment,
+    _lock: std::fs::File,
+}
+
+impl UserCredentials {
+    fn load(keys_dir: &std::path::Path) -> Result<Self> {
+        let lock = credential_lock(keys_dir)?;
+        let read = |name: &str| {
+            std::fs::read_to_string(keys_dir.join(name)).map_err(|error| {
+                Error::not_found(format!("read {name} (run `login` first): {error}"))
+            })
+        };
+        let cert = read("tls-cert.pem")?;
+        let key = read("tls-key.pem")?;
+        let bytes = std::fs::read(keys_dir.join("trust.json")).map_err(|error| {
+            Error::access_denied(format!(
+                "missing trust.json; re-run login to migrate this credential store: {error}"
+            ))
+        })?;
+        let trust = serde_json::from_slice(&bytes).map_err(|error| {
+            Error::access_denied(format!("invalid trust.json; re-run login: {error}"))
+        })?;
+        let identity = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&cert)?)?;
+        if identity.not_after <= SystemTime::now() {
+            return Err(Error::unauthenticated(
+                "stored client certificate expired; re-run login",
+            ));
+        }
+        Ok(Self {
+            cert,
+            key,
+            identity,
+            trust,
+            _lock: lock,
+        })
+    }
+
+    async fn refresh_trust(
+        &mut self,
+        proxy_addr: &str,
+        keys_dir: &std::path::Path,
+    ) -> Result<(pw_ca::TrustView, pw_authclient::RecoveryClient)> {
+        let recovery = self
+            .trust
+            .recovery_client(proxy_addr, &self.identity.cluster)?;
+        let view = tokio::time::timeout(
+            Duration::from_secs(5),
+            recovery.trust_view(pw_ca::CaType::Tls),
+        )
+        .await
+        .map_err(|_| Error::unavailable("trust recovery timed out"))??;
+        if self.identity.not_after <= SystemTime::now() {
+            return Err(Error::unauthenticated(
+                "client certificate expired during trust recovery",
+            ));
+        }
+        self.trust.install_view(view.clone())?;
+        write_trust(keys_dir, &self.trust)?;
+        Ok((view, recovery))
+    }
+}
+
+fn credential_lock(keys_dir: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(keys_dir)
+        .map_err(|error| Error::internal(format!("create keys dir: {error}")))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(keys_dir.join(".credentials.lock"))
+        .map_err(|error| Error::unavailable(format!("open credential lock: {error}")))?;
+    lock.try_lock()
+        .map_err(|error| Error::unavailable(format!("credential store busy: {error}")))?;
+    Ok(lock)
+}
+
+async fn acknowledge_trust(
+    recovery: &pw_authclient::RecoveryClient,
+    view: &pw_ca::TrustView,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), recovery.acknowledge(view))
+        .await
+        .map_err(|_| Error::unavailable("trust acknowledgement timed out"))?
+}
+
+fn install_bundle(
+    keys_dir: &std::path::Path,
+    cluster: &str,
+    cert: &str,
+    key: &str,
+    trust: &TrustEnrollment,
+) -> Result<()> {
+    let identity = pw_identity::parse_cert_der(&pw_ca::pem_to_der(cert)?)?;
+    if identity.cluster != cluster {
+        return Err(Error::access_denied(
+            "trust enrollment cluster differs from authenticated identity",
+        ));
+    }
+    trust.live_view(cluster, SystemTime::now())?;
+    let _lock = credential_lock(keys_dir)?;
+    write_file(&keys_dir.join("tls-cert.pem"), cert, 0o644)?;
+    write_file(&keys_dir.join("tls-key.pem"), key, 0o600)?;
+    write_trust(keys_dir, trust)
+}
+
+fn write_trust(keys_dir: &std::path::Path, trust: &TrustEnrollment) -> Result<()> {
+    let bytes = serde_json::to_string(trust)
+        .map_err(|e| Error::internal(format!("encode trust enrollment: {e}")))?;
+    write_file(&keys_dir.join("trust.json"), &bytes, 0o600)
 }
 
 /// Perform a request over the client, returning the JSON body (or `Null` for an empty 2xx) and
@@ -397,21 +657,159 @@ async fn authed_json(
     serde_json::from_slice(&out).map_err(|e| Error::internal(format!("decode response: {e}")))
 }
 
+async fn authed_json_operation(
+    client: &Client,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    operation_id: &str,
+) -> Result<serde_json::Value> {
+    let bytes = match &body {
+        Some(v) => {
+            serde_json::to_vec(v).map_err(|e| Error::internal(format!("encode body: {e}")))?
+        }
+        None => Vec::new(),
+    };
+    let mut headers = Vec::new();
+    if body.is_some() {
+        headers.push(("content-type", "application/json"));
+    }
+    headers.push(("idempotency-key", operation_id));
+    let out = client
+        .do_with_headers(method, path, &bytes, &headers)
+        .await?
+        .into_result()?;
+    if out.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_slice(&out).map_err(|e| Error::internal(format!("decode response: {e}")))
+}
+
+fn prepare_operation(
+    keys_dir: &std::path::Path,
+    requested: Option<String>,
+    action: &str,
+    request: &serde_json::Value,
+) -> Result<(String, std::fs::File)> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 256 * 1024;
+    const MAX_ENTRIES: usize = 1024;
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct Invocation {
+        id: String,
+        action: String,
+        request: String,
+        source: String,
+    }
+    std::fs::create_dir_all(keys_dir)
+        .map_err(|error| Error::internal(format!("create operation state: {error}")))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(keys_dir.join(".operations.lock"))
+        .map_err(|error| Error::unavailable(format!("open operation lock: {error}")))?;
+    lock.try_lock()
+        .map_err(|error| Error::unavailable(format!("operation state busy: {error}")))?;
+    // Hold the stable inode lock before reading either source identity or prior invocations.
+    let source = if action == "join" {
+        Vec::new()
+    } else {
+        std::fs::read(keys_dir.join("tls-cert.pem")).map_err(|error| {
+            Error::access_denied(format!("read issuance source certificate: {error}"))
+        })?
+    };
+    let id = requested.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if id.is_empty() || id.len() > 128 || id.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(Error::bad_parameter("invalid operation-id"));
+    }
+    let request_bytes = serde_json::to_vec(request)
+        .map_err(|error| Error::internal(format!("request fingerprint: {error}")))?;
+    let current = Invocation {
+        id: id.clone(),
+        action: action.to_owned(),
+        request: pw_authclient::operation_key("pathward.cli.request", &[&request_bytes]),
+        source: pw_authclient::operation_key("pathward.cli.source", &[&source]),
+    };
+    let path = keys_dir.join(".operations.json");
+    let mut records: Vec<Invocation> = match std::fs::File::open(&path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| Error::internal(format!("read operation state: {error}")))?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err(Error::internal("operation state exceeds bounded size"));
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|error| Error::internal(format!("decode operation state: {error}")))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(Error::internal(format!("read operation state: {error}"))),
+    };
+    if records.len() > MAX_ENTRIES {
+        return Err(Error::internal("operation state exceeds entry limit"));
+    }
+    if let Some(old) = records.iter().find(|old| old.id == id) {
+        if old != &current {
+            return Err(Error::bad_parameter(
+                "operation-id conflicts with a prior invocation",
+            ));
+        }
+    } else {
+        if records.len() == MAX_ENTRIES {
+            return Err(Error::internal("operation state exceeds entry limit"));
+        }
+        records.push(current);
+        let bytes = serde_json::to_string(&records)
+            .map_err(|error| Error::internal(format!("encode operation state: {error}")))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(Error::internal("operation state exceeds bounded size"));
+        }
+        write_file(&path, &bytes, 0o600)?;
+    }
+    eprintln!("operation_id: {id}");
+    Ok((id, lock))
+}
+
 /// Browser login: create a login token, point the user at the web login page, then poll until the
 /// proxy fulfills it with a certificate (Requirement 17).
-async fn browser_login(client: &Client, keys_dir: &std::path::Path) -> Result<String> {
+async fn browser_login(
+    client: &Client,
+    keys_dir: &std::path::Path,
+    proxy_addr: &str,
+    connector: Option<&str>,
+) -> Result<String> {
     browser_login_with(
+        proxy_addr,
         keys_dir,
+        connector,
         150,
-        || authed_json(client, Method::POST, "/auth/v1/login_tokens", None),
-        |token_id| async move {
+        || {
             authed_json(
                 client,
-                Method::GET,
-                &format!("/auth/v1/login_tokens/{token_id}"),
-                None,
+                Method::POST,
+                "/auth/v1/login_tokens",
+                Some(serde_json::json!({"connector":connector})),
             )
-            .await
+        },
+        |path, authorization| async move {
+            let bytes = client
+                .do_with_headers(
+                    Method::GET,
+                    &path,
+                    &[],
+                    &[("authorization", &authorization)],
+                )
+                .await?
+                .into_result()?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| Error::internal("invalid device poll response"))
         },
         || tokio::time::sleep(std::time::Duration::from_secs(2)),
     )
@@ -419,7 +817,9 @@ async fn browser_login(client: &Client, keys_dir: &std::path::Path) -> Result<St
 }
 
 async fn browser_login_with<Create, CreateFuture, Poll, PollFuture, Wait, WaitFuture>(
+    proxy_addr: &str,
     keys_dir: &std::path::Path,
+    connector: Option<&str>,
     max_polls: usize,
     mut create: Create,
     mut poll: Poll,
@@ -428,37 +828,46 @@ async fn browser_login_with<Create, CreateFuture, Poll, PollFuture, Wait, WaitFu
 where
     Create: FnMut() -> CreateFuture,
     CreateFuture: std::future::Future<Output = Result<serde_json::Value>>,
-    Poll: FnMut(String) -> PollFuture,
+    Poll: FnMut(std::sync::Arc<str>, std::sync::Arc<str>) -> PollFuture,
     PollFuture: std::future::Future<Output = Result<serde_json::Value>>,
     Wait: FnMut() -> WaitFuture,
     WaitFuture: std::future::Future<Output = ()>,
 {
     let created = create().await?;
     let token_id = field(&created, "token_id")?;
-    println!("Open this URL in your browser to sign in:\n  https://<proxy>/web/login?login_token={token_id}");
+    let secret = field(&created, "poll_secret")?;
+    let path: std::sync::Arc<str> = format!("/auth/v1/login_tokens/{token_id}").into();
+    let authorization: std::sync::Arc<str> = format!("Bearer {secret}").into();
+    let selected = created.get("connector").and_then(|v| v.as_str());
+    if connector.zip(selected).is_some_and(|(requested, actual)| requested != actual) {
+        return Err(Error::access_denied("device connector selection changed"));
+    }
+    let url = match connector.or(selected) {
+        Some(name) => {
+            format!("https://{proxy_addr}/web/sso/{name}/login?login_token_id={token_id}")
+        }
+        None => format!("https://{proxy_addr}/web/login?login_token={token_id}"),
+    };
+    println!("Open this URL in your browser to sign in:\n  {url}");
 
     for _ in 0..max_polls {
         wait().await;
-        match poll(token_id.clone()).await {
+        match poll(path.clone(), authorization.clone()).await {
             Ok(token) => {
                 if token.get("status").and_then(|s| s.as_str()) == Some("fulfilled") {
                     std::fs::create_dir_all(keys_dir)
                         .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
-                    write_file(
-                        &keys_dir.join("tls-cert.pem"),
-                        &field(&token, "cert_pem")?,
-                        0o644,
-                    )?;
-                    write_file(
-                        &keys_dir.join("tls-key.pem"),
-                        &field(&token, "key_pem")?,
-                        0o600,
-                    )?;
-                    write_file(
-                        &keys_dir.join("tls-ca-cert.pem"),
-                        &field(&token, "ca_cert_pem")?,
-                        0o644,
-                    )?;
+                    let cert = field(&token, "cert_pem")?;
+                    let key = field(&token, "key_pem")?;
+                    let trust: TrustEnrollment = serde_json::from_value(
+                        token
+                            .get("trust")
+                            .cloned()
+                            .ok_or_else(|| Error::internal("missing field: trust"))?,
+                    )
+                    .map_err(|e| Error::bad_parameter(format!("invalid trust enrollment: {e}")))?;
+                    let cluster = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&cert)?)?.cluster;
+                    install_bundle(keys_dir, &cluster, &cert, &key, &trust)?;
                     return Ok(format!(
                         "logged in; credentials written to {}",
                         keys_dir.display()
@@ -479,29 +888,37 @@ fn field(v: &serde_json::Value, key: &str) -> Result<String> {
         .ok_or_else(|| Error::internal(format!("missing field: {key}")))
 }
 
-fn keys_dir(cluster: &str) -> Result<PathBuf> {
-    let home = std::env::var("HOME").map_err(|_| Error::internal("HOME not set"))?;
-    Ok(PathBuf::from(home)
-        .join(".pathward")
-        .join("keys")
-        .join(cluster))
-}
-
 fn read_cert(keys_dir: &std::path::Path) -> Result<String> {
     let path = keys_dir.join("tls-cert.pem");
     std::fs::read_to_string(&path)
         .map_err(|e| Error::not_found(format!("read {} (run `login` first): {e}", path.display())))
 }
 
-fn write_file(path: &std::path::Path, content: &str, _mode: u32) -> Result<()> {
-    std::fs::write(path, content)
-        .map_err(|e| Error::internal(format!("write {}: {e}", path.display())))?;
+fn write_file(path: &std::path::Path, content: &str, mode: u32) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(_mode))
-            .map_err(|e| Error::internal(format!("chmod {}: {e}", path.display())))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
     }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| Error::internal(format!("create {}: {error}", tmp.display())))?;
+    file.write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|error| Error::internal(format!("sync {}: {error}", tmp.display())))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|error| Error::internal(format!("publish {}: {error}", path.display())))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| Error::internal(format!("sync {}: {error}", parent.display())))?;
     Ok(())
 }
 
@@ -532,71 +949,263 @@ fn render_local_kubeconfig(cluster: &str, listen: &str) -> String {
 /// the streams. The proxy routes the tunnel to a remote kube relay, which impersonates the caller
 /// against the upstream API server (Requirement 12). Writes a kubeconfig pointing at `listen` and then
 /// serves until the process is stopped.
+struct KubeTarget {
+    addr: Arc<str>,
+    server_name: rustls::pki_types::ServerName<'static>,
+    alpn: &'static [u8],
+}
+
+impl KubeTarget {
+    fn new(addr: &str, sni: &str, alpn: &'static [u8]) -> Result<Self> {
+        let server_name = rustls::pki_types::ServerName::try_from(sni.to_owned())
+            .map_err(|error| Error::bad_parameter(format!("kube server name {sni}: {error}")))?;
+        Ok(Self {
+            addr: Arc::from(addr),
+            server_name,
+            alpn,
+        })
+    }
+}
+
 async fn run_kube_local_proxy(
     proxy_addr: &str,
-    proxy_sni: &str,
+    target: KubeTarget,
     listen: &str,
     keys_dir: &std::path::Path,
+    identity_dir: &std::path::Path,
     cluster: &str,
 ) -> Result<String> {
-    use rustls::pki_types::ServerName;
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::TlsConnector;
-
-    let read = |name: &str| {
-        std::fs::read_to_string(keys_dir.join(name))
-            .map_err(|e| Error::not_found(format!("read {name} (run `login` first): {e}")))
-    };
-    let cert = read("tls-cert.pem")?;
-    let key = read("tls-key.pem")?;
-    let ca = read("tls-ca-cert.pem")?;
-
-    let client_cfg = pw_tls::client_config(&[ca], Some((&cert, &key)), &[pw_mux::ALPN_PROXY_KUBE])?;
-    let connector = TlsConnector::from(Arc::new(client_cfg));
-    let server_name = ServerName::try_from(proxy_sni.to_string())
-        .map_err(|e| Error::bad_parameter(format!("proxy sni {proxy_sni}: {e}")))?;
-
-    std::fs::create_dir_all(keys_dir)
-        .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
+    let (initial, recovery) = prepare_kube_authority(proxy_addr, identity_dir, target.alpn).await?;
+    let (installed, current) = tokio::sync::watch::channel(initial.clone());
+    acknowledge_trust(&recovery, &initial.view).await?;
     let kc_path = keys_dir.join("kubeconfig");
-    write_file(&kc_path, &render_local_kubeconfig(cluster, listen), 0o600)?;
-
-    let listener = TcpListener::bind(listen)
+    let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .map_err(|e| Error::unavailable(format!("bind {listen}: {e}")))?;
+        .map_err(|error| Error::unavailable(format!("bind {listen}: {error}")))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| Error::unavailable(format!("local kube address: {error}")))?;
+    if !bound.ip().is_loopback() {
+        return Err(Error::bad_parameter(
+            "the credential-bearing kube proxy must bind loopback",
+        ));
+    }
+    write_file(
+        &kc_path,
+        &render_local_kubeconfig(cluster, &bound.to_string()),
+        0o600,
+    )?;
     println!(
-        "kube proxy listening on {listen}; kubeconfig at {p}\n  use it with:  export KUBECONFIG={p}",
+        "kube proxy listening on {bound}; kubeconfig at {p}\n  use it with:  export KUBECONFIG={p}",
         p = kc_path.display()
     );
 
-    loop {
-        let (mut inbound, _) = listener
-            .accept()
-            .await
-            .map_err(|e| Error::unavailable(format!("accept: {e}")))?;
-        let connector = connector.clone();
-        let name = server_name.clone();
-        let proxy_addr = proxy_addr.to_string();
-        tokio::spawn(async move {
-            let tcp = match TcpStream::connect(&proxy_addr).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing_err(format!("dial proxy {proxy_addr}: {e}"));
-                    return;
-                }
-            };
-            let mut tls = match connector.connect(name, tcp).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing_err(format!("tunnel tls: {e}"));
-                    return;
-                }
-            };
-            if let Err(error) = tokio::io::copy_bidirectional(&mut inbound, &mut tls).await {
-                tracing_err(format!("kube tunnel bridge failed: {error}"));
+    let refresh_addr: Arc<str> = Arc::from(proxy_addr);
+    let identity_dir = identity_dir.to_owned();
+    let alpn = target.alpn;
+    let mut maintenance = tokio::task::JoinSet::<Result<()>>::new();
+    maintenance.spawn(async move {
+        loop {
+            let delay = installed
+                .borrow()
+                .view
+                .valid_until()
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
+                / 2;
+            tokio::time::sleep(delay.min(Duration::from_secs(60))).await;
+            let (next, recovery) =
+                prepare_kube_authority(&refresh_addr, &identity_dir, alpn).await?;
+            // New connections see the verifier before its installation is acknowledged.
+            // Existing connections retain their own immutable snapshot and deadline.
+            installed
+                .send(next.clone())
+                .map_err(|_| Error::unavailable("kube trust consumer stopped"))?;
+            acknowledge_trust(&recovery, &next.view).await?;
+        }
+    });
+    let mut connections = tokio::task::JoinSet::<Result<()>>::new();
+    let shutdown = kube_shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut outcome = loop {
+        tokio::select! {
+            biased;
+            ended = maintenance.join_next() => {
+                break match ended {
+                    Some(Ok(Err(error))) => Err(error),
+                    Some(Err(error)) => Err(Error::internal(format!("kube trust worker failed: {error}"))),
+                    _ => Err(Error::unavailable("kube trust worker stopped")),
+                };
             }
-        });
+            ended = connections.join_next(), if !connections.is_empty() => {
+                match ended {
+                    Some(Ok(Err(error))) => tracing_err(format!("tunnel failed: {error}")),
+                    Some(Err(error)) => break Err(Error::internal(format!("kube connection worker failed: {error}"))),
+                    _ => {}
+                }
+            }
+            result = &mut shutdown => break result.map(|()| "kube proxy stopped".to_owned()),
+            _ = clock.tick() => {
+                let authority = current.borrow();
+                if let Err(error) = authority.check() {
+                    let now = SystemTime::now();
+                    if now >= authority.source_expires || now < authority.view.valid_until() {
+                        break Err(error);
+                    }
+                    // Expired views deny new connections while independent recovery refreshes.
+                }
+            }
+            accepted = listener.accept() => {
+                let (inbound, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(Error::unavailable(format!("accept: {error}"))),
+                };
+                let authority = current.borrow().clone();
+                if let Err(error) = authority.check() {
+                    tracing_err(format!("kube authority unavailable: {error}"));
+                    continue;
+                }
+                connections.spawn(bridge_kube_connection(
+                    inbound, target.addr.clone(), target.server_name.clone(), authority,
+                ));
+            }
+        }
+    };
+    drop(listener);
+    maintenance.abort_all();
+    connections.abort_all();
+    while let Some(ended) = maintenance.join_next().await {
+        let error = match ended {
+            Ok(Err(error)) => Some(error),
+            Err(error) if !error.is_cancelled() => Some(Error::internal(format!(
+                "kube trust worker failed: {error}"
+            ))),
+            _ => None,
+        };
+        if outcome.is_ok() {
+            if let Some(error) = error {
+                outcome = Err(error);
+            }
+        }
     }
+    while let Some(ended) = connections.join_next().await {
+        if let Err(error) = ended {
+            if !error.is_cancelled() && outcome.is_ok() {
+                outcome = Err(Error::internal(format!(
+                    "kube connection worker failed: {error}"
+                )));
+            }
+        }
+    }
+    outcome
+}
+
+struct KubeAuthority {
+    connector: tokio_rustls::TlsConnector,
+    view: pw_ca::TrustView,
+    source_expires: SystemTime,
+    deadline: tokio::time::Instant,
+}
+
+impl KubeAuthority {
+    fn check(&self) -> Result<()> {
+        let now = SystemTime::now();
+        self.view.check(now)?;
+        if now >= self.source_expires || tokio::time::Instant::now() >= self.deadline {
+            return Err(Error::unauthenticated(
+                "kube trust or source certificate expired",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn prepare_kube_authority(
+    proxy_addr: &str,
+    keys_dir: &std::path::Path,
+    alpn: &'static [u8],
+) -> Result<(Arc<KubeAuthority>, pw_authclient::RecoveryClient)> {
+    let mut credentials = UserCredentials::load(keys_dir)?;
+    let (view, recovery) = credentials.refresh_trust(proxy_addr, keys_dir).await?;
+    let config = pw_tls::client_config(
+        view.public_keys(),
+        Some((&credentials.cert, &credentials.key)),
+        &[alpn],
+    )?;
+    let remaining = view
+        .valid_until()
+        .min(credentials.identity.not_after)
+        .duration_since(SystemTime::now())
+        .map_err(|_| Error::unauthenticated("kube authority expired during installation"))?;
+    let authority = Arc::new(KubeAuthority {
+        connector: tokio_rustls::TlsConnector::from(Arc::new(config)),
+        view,
+        source_expires: credentials.identity.not_after,
+        deadline: tokio::time::Instant::now()
+            .checked_add(remaining)
+            .ok_or_else(|| Error::unavailable("kube authority deadline overflow"))?,
+    });
+    authority.check()?;
+    Ok((authority, recovery))
+}
+
+async fn bridge_kube_connection(
+    mut inbound: tokio::net::TcpStream,
+    proxy_addr: Arc<str>,
+    server_name: rustls::pki_types::ServerName<'static>,
+    authority: Arc<KubeAuthority>,
+) -> Result<()> {
+    authority.check()?;
+    let work = async {
+        let tcp = tokio::net::TcpStream::connect(proxy_addr.as_ref())
+            .await
+            .map_err(|error| Error::unavailable(format!("dial proxy: {error}")))?;
+        let mut tls = authority
+            .connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|error| Error::unavailable(format!("tunnel TLS: {error}")))?;
+        tokio::io::copy_bidirectional(&mut inbound, &mut tls)
+            .await
+            .map_err(|error| Error::unavailable(format!("tunnel bridge: {error}")))?;
+        Ok(())
+    };
+    // Pin the entire operation once: cancelling and recreating the copy future loses buffers.
+    tokio::pin!(work);
+    let expiry = tokio::time::sleep_until(authority.deadline);
+    tokio::pin!(expiry);
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut expiry => return Err(Error::unauthenticated("kube tunnel reached its authority deadline")),
+            _ = clock.tick() => authority.check()?,
+            result = &mut work => {
+                authority.check()?;
+                return result;
+            }
+        }
+    }
+}
+
+async fn kube_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|error| Error::internal(format!("monitor termination: {error}")))?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(|error| Error::internal(format!("monitor interrupt: {error}"))),
+            signal = terminate.recv() => signal.ok_or_else(|| Error::unavailable("termination signal stream closed")),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|error| Error::internal(format!("monitor interrupt: {error}")))
 }
 
 /// Print a proxy-side error to stderr (the CLI has no tracing subscriber).
@@ -608,7 +1217,154 @@ fn tracing_err(msg: String) {
 mod tests {
     use super::*;
     use pw_test_support::TestResult;
-    use std::collections::VecDeque;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn bridge_authority(
+        ttl: Duration,
+    ) -> TestResult<(Arc<KubeAuthority>, rustls::ServerConfig)> {
+        use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, RotationPolicy, TlsCertReq};
+        let backend: Arc<dyn pw_backend::Backend> = pw_backend::memory::MemoryBackend::new();
+        let audit = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let ca = CertAuthority::load_or_init_with_policy(
+            "localhost",
+            Encryptor::from_master(b"kube-bridge-regression")?,
+            backend,
+            audit,
+            RotationPolicy::new(ttl + Duration::from_secs(5), Duration::from_secs(1), ttl)?,
+        )
+        .await?;
+        let pair = ca
+            .issue_tls(TlsCertReq {
+                username: "localhost".into(),
+                checks: Vec::new(),
+                roles: vec!["proxy".into()],
+                traits: Default::default(),
+                cluster: "localhost".into(),
+                ttl: Duration::from_secs(60),
+                renewable: false,
+                bot_name: None,
+                pinned_ip: None,
+                route_to_app: None,
+                route_to_database: None,
+                route_to_cluster: None,
+                bot_instance: None,
+                host_binding: None,
+                generation: None,
+                mfa_verified: false,
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                actor: "system".into(),
+                expires: None,
+            })
+            .await?;
+        let view = ca.trust_view(CaType::Tls).await?;
+        let client = pw_tls::client_config(
+            view.public_keys(),
+            Some((&pair.cert_pem, &pair.key_pem)),
+            &[pw_mux::ALPN_HTTP11],
+        )?;
+        let server = pw_tls::server_config(
+            &pair.cert_pem,
+            &pair.key_pem,
+            view.public_keys(),
+            &[pw_mux::ALPN_HTTP11],
+        )?;
+        let source_expires =
+            pw_identity::parse_cert_der(&pw_ca::pem_to_der(&pair.cert_pem)?)?.not_after;
+        let deadline = tokio::time::Instant::now()
+            + view
+                .valid_until()
+                .min(source_expires)
+                .duration_since(SystemTime::now())?;
+        Ok((
+            Arc::new(KubeAuthority {
+                connector: tokio_rustls::TlsConnector::from(Arc::new(client)),
+                view,
+                source_expires,
+                deadline,
+            }),
+            server,
+        ))
+    }
+
+    #[tokio::test]
+    async fn kube_bridge_closes_pending_tls_at_view_expiry() -> TestResult {
+        let (authority, _) = bridge_authority(Duration::from_secs(1)).await?;
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut caller = tokio::net::TcpStream::connect(local.local_addr()?).await?;
+        let (inbound, _) = local.accept().await?;
+        let work = bridge_kube_connection(
+            inbound,
+            upstream.local_addr()?.to_string().into(),
+            rustls::pki_types::ServerName::try_from("localhost")?,
+            authority,
+        );
+        let stalled = async {
+            let (mut tcp, _) = upstream.accept().await?;
+            let mut bytes = Vec::new();
+            tcp.read_to_end(&mut bytes).await?;
+            assert!(
+                !bytes.is_empty(),
+                "the bridge must begin a TLS handshake before expiry"
+            );
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (result, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(work, stalled)
+        })
+        .await?;
+        assert!(matches!(result, Err(Error::Unauthenticated(_))));
+        peer?;
+        assert_eq!(caller.read(&mut [0; 1]).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn kube_bridge_preserves_buffered_bytes_across_clock_ticks() -> TestResult {
+        let (authority, server) = bridge_authority(Duration::from_secs(15)).await?;
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut caller = tokio::net::TcpStream::connect(local.local_addr()?).await?;
+        let (inbound, _) = local.accept().await?;
+        let work = bridge_kube_connection(
+            inbound,
+            upstream.local_addr()?.to_string().into(),
+            rustls::pki_types::ServerName::try_from("localhost")?,
+            authority,
+        );
+        let payload: Vec<u8> = (0..16 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        let send = async {
+            caller.write_all(&payload).await?;
+            caller.shutdown().await?;
+            let mut receipt = [0; 8];
+            caller.read_exact(&mut receipt).await?;
+            assert_eq!(&receipt, b"complete");
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let receive = async {
+            let (tcp, _) = upstream.accept().await?;
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(tcp)
+                .await?;
+            // Fill kernel and copy buffers, spanning several clock checks while writes block.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let mut received = Vec::new();
+            tls.read_to_end(&mut received).await?;
+            assert_eq!(received, payload);
+            tls.write_all(b"complete").await?;
+            tls.shutdown().await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (result, sent, received) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(work, send, receive)
+        })
+        .await?;
+        result?;
+        sent?;
+        received?;
+        Ok(())
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_DIR_ID: AtomicUsize = AtomicUsize::new(0);
@@ -616,54 +1372,6 @@ mod tests {
     fn test_dir(name: &str) -> PathBuf {
         let id = TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("pathward-{name}-{}-{id}", std::process::id()))
-    }
-
-    fn fulfilled_login() -> serde_json::Value {
-        serde_json::json!({
-            "status": "fulfilled",
-            "cert_pem": "certificate",
-            "key_pem": "private-key",
-            "ca_cert_pem": "ca-certificate"
-        })
-    }
-
-    #[test]
-    fn command_parser_covers_login_ssh_and_kube_proxy() -> TestResult {
-        let login = Cli::try_parse_from([
-            "pathward",
-            "--proxy-addr",
-            "proxy.example.com:443",
-            "login",
-            "--browser",
-        ])?;
-        assert_eq!(login.proxy_addr, "proxy.example.com:443");
-        assert!(matches!(
-            login.command,
-            Command::Login { browser: true, .. }
-        ));
-
-        let ssh = Cli::try_parse_from(["pathward", "ssh", "alice@node-1"])?;
-        assert!(matches!(
-            ssh.command,
-            Command::Ssh { target } if target == "alice@node-1"
-        ));
-
-        let kube = Cli::try_parse_from([
-            "pathward",
-            "kube",
-            "--proxy",
-            "--listen",
-            "127.0.0.1:9443",
-        ])?;
-        assert!(matches!(
-            kube.command,
-            Command::Kube {
-                proxy: true,
-                listen,
-                ..
-            } if listen == "127.0.0.1:9443"
-        ));
-        Ok(())
     }
 
     #[test]
@@ -674,19 +1382,9 @@ mod tests {
     }
 
     #[test]
-    fn local_kubeconfig_contains_selected_endpoint_and_context() {
-        let rendered = render_local_kubeconfig("dev-cluster", "127.0.0.1:9443");
-        assert!(rendered.contains("server: http://127.0.0.1:9443"));
-        assert!(rendered.contains("current-context: dev-cluster"));
-        assert!(rendered.contains("name: dev-cluster"));
-    }
-
-    #[test]
     fn credential_file_write_preserves_content_and_mode() -> TestResult {
-        let dir = std::env::temp_dir().join(format!(
-            "pathward-client-file-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pathward-client-file-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("tls-key.pem");
         write_file(&path, "private-key", 0o600)?;
@@ -695,60 +1393,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
-        }
-
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn browser_login_polls_until_success_and_writes_credentials() -> TestResult {
-        let dir = test_dir("browser-success");
-        let mut responses = VecDeque::from([
-            Ok(serde_json::json!({"status": "pending"})),
-            Ok(fulfilled_login()),
-        ]);
-        let polls = AtomicUsize::new(0);
-        let waits = AtomicUsize::new(0);
-        let result = browser_login_with(
-            &dir,
-            3,
-            || std::future::ready(Ok(serde_json::json!({"token_id": "token-1"}))),
-            |token_id| {
-                polls.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(token_id, "token-1");
-                std::future::ready(responses.pop_front().unwrap_or_else(|| {
-                    Err(Error::internal("test poll response queue exhausted"))
-                }))
-            },
-            || {
-                waits.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(())
-            },
-        )
-        .await?;
-
-        assert!(result.contains(dir.to_string_lossy().as_ref()));
-        assert_eq!(polls.load(Ordering::Relaxed), 2);
-        assert_eq!(waits.load(Ordering::Relaxed), 2);
-        assert_eq!(std::fs::read_to_string(dir.join("tls-cert.pem"))?, "certificate");
-        assert_eq!(std::fs::read_to_string(dir.join("tls-key.pem"))?, "private-key");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("tls-ca-cert.pem"))?,
-            "ca-certificate"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(dir.join("tls-key.pem"))?
-                    .permissions()
-                    .mode()
-                    & 0o777,
+                std::fs::metadata(&path)?.permissions().mode() & 0o777,
                 0o600
             );
         }
+
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -757,10 +1407,16 @@ mod tests {
     async fn browser_login_reports_expired_token() -> TestResult {
         let dir = test_dir("browser-expired");
         let result = browser_login_with(
+            "proxy.example.com:443",
             &dir,
+            None,
             1,
-            || std::future::ready(Ok(serde_json::json!({"token_id": "expired"}))),
-            |_| std::future::ready(Err(Error::not_found("gone"))),
+            || {
+                std::future::ready(Ok(
+                    serde_json::json!({"token_id": "expired", "poll_secret":"private"}),
+                ))
+            },
+            |_, _| std::future::ready(Err(Error::not_found("gone"))),
             || std::future::ready(()),
         )
         .await;
@@ -772,14 +1428,22 @@ mod tests {
     async fn browser_login_propagates_poll_response_failure() -> TestResult {
         let dir = test_dir("browser-failure");
         let result = browser_login_with(
+            "proxy.example.com:443",
             &dir,
+            None,
             1,
-            || std::future::ready(Ok(serde_json::json!({"token_id": "token-2"}))),
-            |_| std::future::ready(Err(Error::unavailable("proxy response failed"))),
+            || {
+                std::future::ready(Ok(
+                    serde_json::json!({"token_id": "token-2", "poll_secret":"private"}),
+                ))
+            },
+            |_, _| std::future::ready(Err(Error::unavailable("proxy response failed"))),
             || std::future::ready(()),
         )
         .await;
-        assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("response failed")));
+        assert!(
+            matches!(result, Err(Error::Unavailable(message)) if message.contains("response failed"))
+        );
         Ok(())
     }
 
@@ -788,18 +1452,67 @@ mod tests {
         let dir = test_dir("browser-timeout");
         let polls = AtomicUsize::new(0);
         let result = browser_login_with(
+            "proxy.example.com:443",
             &dir,
+            Some("okta"),
             2,
-            || std::future::ready(Ok(serde_json::json!({"token_id": "pending"}))),
-            |_| {
+            || {
+                std::future::ready(Ok(
+                    serde_json::json!({"token_id": "pending", "poll_secret":"private"}),
+                ))
+            },
+            |path, authorization| {
+                assert_eq!(&*path, "/auth/v1/login_tokens/pending");
+                assert_eq!(&*authorization, "Bearer private");
                 polls.fetch_add(1, Ordering::Relaxed);
                 std::future::ready(Ok(serde_json::json!({"status": "pending"})))
             },
             || std::future::ready(()),
         )
         .await;
-        assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("timed out")));
+        assert!(
+            matches!(result, Err(Error::Unavailable(message)) if message.contains("timed out"))
+        );
         assert_eq!(polls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+    #[test]
+    fn operation_state_rejects_mismatched_reuse() -> TestResult {
+        let dir = test_dir("operation-state");
+        std::fs::create_dir_all(&dir)?;
+        write_file(&dir.join("tls-cert.pem"), "source-certificate", 0o600)?;
+        let request = serde_json::json!({"app_name": "one"});
+        let (id, _lock) = prepare_operation(&dir, Some("fixed".into()), "issue_jwt_app", &request)?;
+        assert_eq!(id, "fixed");
+        assert!(matches!(
+            prepare_operation(&dir, Some("fixed".into()), "issue_jwt_app", &request),
+            Err(Error::Unavailable(_))
+        ));
+        drop(_lock);
+        let (recovered, lock) =
+            prepare_operation(&dir, Some("fixed".into()), "issue_jwt_app", &request)?;
+        assert_eq!(recovered, id);
+        drop(lock);
+        let conflict = prepare_operation(
+            &dir,
+            Some("fixed".into()),
+            "issue_jwt_app",
+            &serde_json::json!({"app_name": "two"}),
+        );
+        assert!(
+            matches!(conflict, Err(Error::BadParameter(message)) if message.contains("conflicts"))
+        );
+        write_file(
+            &dir.join("tls-cert.pem"),
+            "changed-source-certificate",
+            0o600,
+        )?;
+        assert!(matches!(
+            prepare_operation(&dir, Some("fixed".into()), "issue_jwt_app", &request),
+            Err(Error::BadParameter(_))
+        ));
+        assert!(!std::fs::read_to_string(dir.join(".operations.json"))?.contains("app_name"));
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

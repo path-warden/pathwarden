@@ -1,14 +1,11 @@
 //! Signed agent/service auto-upgrade primitives (Requirement 15).
 //!
-//! The cluster advertises an approved [`TargetVersion`] per agent kind and makes a signed
-//! [`ArtifactMeta`] available. An agent (or a leaf service) decides whether to upgrade
-//! ([`should_upgrade`]), retrieves the artifact bytes, and **verifies the cluster signature against
-//! the CA's JWT public key it already pins** ([`verify_artifact`]) before applying it — fail closed,
-//! so a tampered or unsigned artifact is never applied. Signatures are detached ES256 JWTs over the
-//! artifact's SHA-256, reusing the CA's existing JWT signing material (no new key class).
+//! The cluster advertises an approved [`TargetVersion`] and publishes immutable [`ArtifactMeta`]
+//! records. Detached JWT signing is owned by `pw_ca::JwtSigner`; this crate only owns the canonical
+//! claims schema and the deliberately offline operator signing primitive. Verification remains
+//! fail-closed against pinned public keys.
 //!
-//! This crate owns the security-critical, unit-testable core (records, decision, sign/verify). The
-//! retrieval transport and the OS-level swap-and-restart are the caller's (agent) responsibility.
+//! Retrieval transport and the OS-level swap-and-restart are the caller's responsibility.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -33,8 +30,7 @@ pub struct TargetVersion {
 pub struct ArtifactMeta {
     pub kind: String,
     pub version: String,
-    /// Detached cluster signature (an ES256 JWT over the artifact's SHA-256), verifiable with the CA
-    /// JWT public key an agent already pins.
+    /// Detached cluster signature, verifiable with the pinned CA public keys.
     pub signature: String,
     pub size: u64,
     /// Where the bytes live (object-store URL or backend key); opaque to this crate.
@@ -132,38 +128,72 @@ pub fn should_upgrade(auto_upgrade: bool, current: &str, target: &str) -> bool {
         )
 }
 
-/// Detached-signature JWT claims: the artifact's SHA-256 (hex). `exp` is present for JWT well-formedness
-/// but not enforced — artifacts are immutable, so a signature does not expire.
-#[derive(Serialize, Deserialize)]
-struct SigClaims {
-    sha256: String,
-    exp: usize,
+fn sha256_hex(artifact: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, artifact).as_ref())
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, data);
-    hex::encode(digest.as_ref())
+/// Canonical detached artifact claims. The hash/expiry fields preserve the original offline format;
+/// the optional binding fields are populated for cluster publications.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactClaims {
+    pub sha256: String,
+    pub exp: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
-/// Sign an artifact with the CA JWT **private** key PEM, producing a detached cluster signature
-/// (Requirement 15.4). Callers pass `ca.jwt_signing_material().0`.
+/// Build claims in the legacy offline form.
+pub fn artifact_claims(artifact: &[u8]) -> ArtifactClaims {
+    ArtifactClaims {
+        sha256: sha256_hex(artifact),
+        exp: 4_102_444_800,
+        actor: None,
+        resource: None,
+        kind: None,
+        version: None,
+    }
+}
+
+/// Build claims for a cluster publication, binding identity and artifact coordinates.
+pub fn bound_artifact_claims(
+    artifact: &[u8],
+    actor: &str,
+    resource: &str,
+    kind: &str,
+    version: &str,
+) -> ArtifactClaims {
+    ArtifactClaims {
+        sha256: sha256_hex(artifact),
+        exp: 4_102_444_800,
+        actor: Some(actor.into()),
+        resource: Some(resource.into()),
+        kind: Some(kind.into()),
+        version: Some(version.into()),
+    }
+}
+
+/// Sign an artifact with an *offline operator* ES256 private key PEM. This primitive is deliberately
+/// separate from cluster signing: it has no access to a CA or backend and cannot mint a cluster
+/// authorization.
 pub fn sign_artifact(jwt_priv_pem: &str, artifact: &[u8]) -> Result<String> {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-    let claims = SigClaims {
-        sha256: sha256_hex(artifact),
-        // Far future (year ~2100); artifacts are immutable so the signature does not expire.
-        exp: 4_102_444_800,
-    };
     let key = EncodingKey::from_ec_pem(jwt_priv_pem.as_bytes())
         .map_err(|e| Error::internal(format!("artifact sign key: {e}")))?;
-    encode(&Header::new(Algorithm::ES256), &claims, &key)
-        .map_err(|e| Error::internal(format!("artifact sign: {e}")))
+    encode(
+        &Header::new(Algorithm::ES256),
+        &artifact_claims(artifact),
+        &key,
+    )
+    .map_err(|e| Error::internal(format!("artifact sign: {e}")))
 }
 
-/// Verify an artifact against a detached `signature` using any currently-active CA JWT public key PEM
-/// (newest-first, honoring rotation). Fails **closed** (Requirement 15.4): an unsigned, tampered, or
-/// unverifiable artifact is rejected. Returns `Ok(())` only when a pinned key validates the signature
-/// AND the signed SHA-256 matches the artifact bytes.
+/// Verify an offline detached artifact signature against a set of pinned operator keys.
 pub fn verify_artifact(jwt_pub_pems: &[String], artifact: &[u8], signature: &str) -> Result<()> {
     use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
     let want = sha256_hex(artifact);
@@ -174,7 +204,7 @@ pub fn verify_artifact(jwt_pub_pems: &[String], artifact: &[u8], signature: &str
         let Ok(key) = DecodingKey::from_ec_pem(pem.as_bytes()) else {
             continue;
         };
-        if let Ok(data) = decode::<SigClaims>(signature, &key, &validation) {
+        if let Ok(data) = decode::<ArtifactClaims>(signature, &key, &validation) {
             if data.claims.sha256 == want {
                 return Ok(());
             }
@@ -182,7 +212,7 @@ pub fn verify_artifact(jwt_pub_pems: &[String], artifact: &[u8], signature: &str
         }
     }
     Err(Error::access_denied(
-        "artifact signature not verifiable against any active CA key",
+        "artifact signature not verifiable against any pinned key",
     ))
 }
 
@@ -290,8 +320,6 @@ mod tests {
 
     #[test]
     fn declared_product_version_is_valid_semver() {
-        // crates/upgrade inherits the workspace version, so this guards the declared product
-        // version: a future bump that breaks the MAJOR.MINOR.PATCH format fails the build.
         assert!(
             Version::parse(env!("CARGO_PKG_VERSION")).is_ok(),
             "CARGO_PKG_VERSION {:?} must be valid semver",
@@ -299,15 +327,14 @@ mod tests {
         );
     }
 
-    fn jwt_material() -> TestResult<(String, Vec<String>)> {
-        let enc = pw_ca::Encryptor::from_master(b"upgrade-test-key")?;
-        let ca = pw_ca::CertAuthority::new("test", enc)?;
-        Ok(ca.jwt_signing_material()?)
+    fn offline_keypair() -> TestResult<(String, Vec<String>)> {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        Ok((key.serialize_pem(), vec![key.public_key_pem()]))
     }
 
     #[test]
-    fn sign_then_verify_roundtrips() -> TestResult {
-        let (priv_pem, pub_pems) = jwt_material()?;
+    fn offline_sign_then_verify_roundtrips() -> TestResult {
+        let (priv_pem, pub_pems) = offline_keypair()?;
         let artifact = b"pathward-relay-binary-v1.1.0";
         let sig = sign_artifact(&priv_pem, artifact)?;
         verify_artifact(&pub_pems, artifact, &sig)?;
@@ -316,9 +343,8 @@ mod tests {
 
     #[test]
     fn tampered_artifact_is_rejected() -> TestResult {
-        let (priv_pem, pub_pems) = jwt_material()?;
+        let (priv_pem, pub_pems) = offline_keypair()?;
         let sig = sign_artifact(&priv_pem, b"original-bytes")?;
-        // A different artifact with the original signature must not verify (hash mismatch).
         assert!(matches!(
             verify_artifact(&pub_pems, b"tampered-bytes", &sig),
             Err(Error::AccessDenied(_))
@@ -328,19 +354,18 @@ mod tests {
 
     #[test]
     fn unsigned_or_foreign_signature_is_rejected() -> TestResult {
-        let (_priv, pub_pems) = jwt_material()?;
-        // Garbage signature.
+        let (priv_pem, pub_pems) = offline_keypair()?;
         assert!(matches!(
             verify_artifact(&pub_pems, b"x", "not-a-jwt"),
             Err(Error::AccessDenied(_))
         ));
-        // A signature from a DIFFERENT cluster CA must not verify against ours.
-        let (other_priv, _) = jwt_material()?;
-        let foreign = sign_artifact(&other_priv, b"x")?;
+        let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let foreign = sign_artifact(&other.serialize_pem(), b"x")?;
         assert!(matches!(
             verify_artifact(&pub_pems, b"x", &foreign),
             Err(Error::AccessDenied(_))
         ));
+        let _ = priv_pem;
         Ok(())
     }
 }

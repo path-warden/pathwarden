@@ -4,6 +4,7 @@
 import { browser } from '$app/environment';
 import { base } from '$app/paths';
 import { goto } from '$app/navigation';
+import type { OktaLifecycleProjection } from './types';
 import { buildHeaders, cookie } from './util';
 
 const API = '/admin/v1';
@@ -20,9 +21,15 @@ export class AuthError extends Error {
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
 	const csrf = browser ? cookie('csrf', document.cookie) : undefined;
+	const headers = buildHeaders(method, body !== undefined, csrf);
+	// Every mutation gets one client-generated identity, which remains stable for the
+	// lifetime of this request even if the transport is retried by the browser.
+	if (method !== 'GET' && method !== 'HEAD') {
+		headers['Idempotency-Key'] = globalThis.crypto.randomUUID();
+	}
 	const resp = await fetch(API + path, {
 		method,
-		headers: buildHeaders(method, body !== undefined, csrf),
+		headers,
 		body: body !== undefined ? JSON.stringify(body) : undefined,
 		credentials: 'same-origin'
 	});
@@ -55,4 +62,55 @@ export async function handleAuthError(e: unknown): Promise<void> {
 	if (e instanceof AuthError && e.status === 401) {
 		await goto(`${base}/login`);
 	}
+}
+
+
+/** Version-fenced governance policy command for the admin surface. */
+export function oktaPolicy(
+	tenant: string,
+	integration: string,
+	expected_revision: number,
+	command: Record<string, unknown>
+): Promise<unknown> {
+	return api.post<unknown>(
+		`/okta/${encodeURIComponent(tenant)}/${encodeURIComponent(integration)}/governance/policy`,
+		{ expected_revision, command }
+	);
+}
+export type OktaLifecycleOp = 'status' | 'pause' | 'drain' | 'disable' | 'resolve_references' | 'reenroll';
+export function oktaLifecycle(
+	tenant: string,
+	integration: string,
+	input: { expected_revision: number; command: Record<string, unknown> }
+): Promise<OktaLifecycleProjection> {
+	return api.post<OktaLifecycleProjection>(
+		`/okta/${encodeURIComponent(tenant)}/${encodeURIComponent(integration)}/lifecycle`,
+		input
+	);
+}
+
+
+
+export type WriteOperation = 'preview' | 'confirm' | 'reconcile';
+export interface WriteCommand {
+	expected_revision: number;
+	command: {
+		op: WriteOperation;
+		kind: 'app' | 'group';
+		id: string;
+		upstream_id: string;
+		preview_id?: string;
+	};
+}
+
+/** Exact-edge write-back command. Callers must issue preview and retain its immutable preview_id. */
+export function oktaWrites(
+	tenant: string,
+	integration: string,
+	input: WriteCommand
+): Promise<Record<string, unknown>> {
+	return api.post<Record<string, unknown>>(
+		`/okta/${encodeURIComponent(tenant)}/${encodeURIComponent(integration)}/governance/writes`,
+		input
+	);
 }

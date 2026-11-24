@@ -2,19 +2,21 @@
 resolver = "2"
 # backend-dynamo is excluded: the AWS SDK is heavy and its conformance suite needs a live DynamoDB.
 # Build it on demand: cargo build --manifest-path crates/backend-dynamo/Cargo.toml
-exclude = ["crates/backend-dynamo"]
+exclude = ["crates/backend-dynamo", "vendor/hyper", "vendor/saml-rs"]
 members = [
     "crates/test-support",
     "crates/errs",
+    "crates/lifecycle",
     "crates/config",
     "crates/backend",
     "crates/identity",
     "crates/database",
     "crates/database-client",
     "crates/ca",
+    "crates/credentials",
     "crates/rbac",
     "crates/join",
-    "crates/adminops",
+    "crates/okta-client",
     "crates/federation",
     "crates/locks",
     "crates/audit",
@@ -79,11 +81,13 @@ async-trait = "0.1"
 # serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 serde_yaml = "0.9"
 # errors / http status
 thiserror = "2"
 http = "1"
-# tls / crypto — pin to the ring provider (mandated) to avoid the aws-lc-rs C toolchain dependency
+httparse = "1"
+# TLS uses the mandated ring provider independently of the XML encryption backend.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "tls12", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls-pemfile = "2"
@@ -92,12 +96,16 @@ rcgen = "0.13"
 x509-parser = "0.16"
 bcrypt = "0.16"
 ciborium = "0.2"
+rustix = { version = "1", features = ["fs", "process"] }
+tempfile = "3"
 # ssh — keys live under `russh::keys` since 0.52 (the standalone russh-keys crate is folded in).
 russh = "0.62"
 # jwt / oidc
 jsonwebtoken = "9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 openidconnect = "3"
+# AWS-LC supports RSA-OAEP assertion decryption without an insecure compatibility opt-in.
+opensaml = { version = "=0.8.0", default-features = false, features = ["crypto-aws-lc"] }
 # concurrency helpers
 arc-swap = "1"
 dashmap = "6"
@@ -110,6 +118,14 @@ base64 = "0.22"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
+zeroize = "1"
+
+
+[patch.crates-io]
+# Hyper 1.10.1 vendored for strict HTTP/1 request framing validation.
+hyper = { path = "vendor/hyper" }
+# Preserve inherited namespaces on decrypted SAML elements before signature verification.
+saml-rs = { path = "vendor/saml-rs" }
 
 [profile.release]
 opt-level = 3

@@ -16,7 +16,7 @@ moment a lock appears.
     active lock exists, `Unavailable` if the store errors.
   - `async fn create(&self, lock: Lock) -> Result<()>`
   - `async fn delete(&self, target: &str) -> Result<()>`
-  - `async fn watch(&self, principal: &str) -> Result<Box<dyn Watcher>>`
+  - `async fn subscribe_after(&self, principal: &str, cursor: Option<ChangeCursor>) -> Result<PositionedWatch>`
   - `async fn list(&self) -> Result<Vec<Lock>>` — all currently-active locks
     (specs/admin-console-completion; Requirement 9), used by the admin console to enumerate
     revocations.
@@ -43,8 +43,10 @@ crate cycle.)
 `delete`: `backend.delete(lock_key(target))`, treating `NotFound` as success (idempotent); other errors
 propagate.
 
-`watch`: delegates to `backend.watch(lock_key(principal))`, returning the backend's `Box<dyn Watcher>`.
-Callers loop on `Watcher::next()` and tear down sessions when a `Put` arrives for the principal.
+`subscribe_after`: delegates to `backend.subscribe_after(lock_key(principal), cursor)`. A reset
+atomically positions the lock snapshot and tail. Callers inspect exact committed changes and must
+invalidate admission/cancel protected sessions on setup failure or terminal continuity loss; an
+incomplete stream never proves that a principal is unlocked.
 
 `list`: range-scans every key under `LOCK_PREFIX` (`lock_range` computes the half-open `[start, end)`
 covering all lock keys), JSON-decodes each item into a `Lock` (decode failure → `Error::internal`),
@@ -70,13 +72,14 @@ expired record still reads as unlocked.
 
 ## Dependencies
 - Internal: `pw-errs` (`Error`, `Result`, `access_denied`, `unavailable`, `internal`; matches
-  `NotFound`), `pw-backend` (`Backend`, `Item`, `Watcher`).
+  `NotFound`), `pw-backend` (`Backend`, `Item`, `ChangeCursor`, `PositionedWatch`).
 - External: `async-trait` (the trait), `serde` + `serde_json` (encode/decode `Lock`). Dev: `tokio`.
 
 ## Testing
 Inline tests over `MemoryBackend`: an unlocked principal passes; a locked principal is denied with
 `AccessDenied`; deleting a lock restores access; an expired lock reads as inactive (put directly to
-avoid the backend TTL sweep, then asserted `Ok`); `watch` observes a lock creation as an `Event::Put`.
+avoid the backend TTL sweep, then asserted `Ok`); `subscribe_after` observes a lock creation as a
+`WatchEvent::Change` carrying `Event::Put` after the atomic reset snapshot.
 `list_returns_active_locks` confirms `list` enumerates both created locks and drops a target after it
 is deleted. A `FailingBackend` whose every operation returns `Unavailable` proves `check` fails closed
 with a 503 (`Error::Unavailable`) rather than allowing access.

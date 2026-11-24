@@ -117,8 +117,8 @@ impl RecordingStore {
 mod tests {
     use super::*;
     use crate::BackendRecorder;
-    use pw_audit::BufferLog;
-    use pw_backend::MemoryBackend;
+    use pw_audit::BackendLog;
+    use pw_backend::{Backend, MemoryBackend};
     use pw_session::{Recorder, SessionKind, SessionMeta};
     use pw_test_support::{required, TestResult};
 
@@ -138,7 +138,8 @@ mod tests {
     }
 
     fn recorder(backend: Arc<dyn Backend>) -> BackendRecorder {
-        BackendRecorder::new(backend, Arc::new(BufferLog::new(64)), 1 << 20).with_flush_bytes(4)
+        BackendRecorder::new(backend.clone(), Arc::new(BackendLog::new(backend)), 1 << 20)
+            .with_flush_bytes(4)
     }
 
     #[tokio::test]

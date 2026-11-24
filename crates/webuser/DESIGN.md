@@ -21,20 +21,19 @@ Data model:
   safe to return from the admin API. Has no `password_hash` field at all.
 
 Store and operations:
-- `pub struct WebUserStore` — holds an `Arc<dyn Backend>` and the bcrypt `cost: u32`.
-  - `pub fn new(backend: Arc<dyn Backend>, cost: u32) -> Self` — the cost is chosen by the caller
-    (production uses 12; tests use 4).
+- `WebUserStore::new(backend, cost, audit) -> Result<Self>` requires the audit log to use the
+  same backend. The caller chooses bcrypt cost (production 12; tests 4).
   - `pub async fn verify(&self, username: &str, password: &str) -> Result<Option<Vec<String>>>` —
     returns the user's roles on a correct login, `None` on any mismatch (unknown user or wrong
     password).
-  - `pub async fn put(&self, username: &str, roles: Vec<String>, password: &str) -> Result<()>` —
-    create or replace a user with a freshly hashed password.
-  - `pub async fn set_password(&self, username: &str, password: &str) -> Result<()>` — reset an
-    existing user's password; `NotFound` if absent.
-  - `pub async fn set_roles(&self, username: &str, roles: Vec<String>) -> Result<()>` — replace an
-    existing user's roles; `NotFound` if absent.
-  - `pub async fn exists(&self, username: &str) -> Result<bool>`.
-  - `pub async fn delete(&self, username: &str) -> Result<()>` — `NotFound` if absent.
+  - `verify_authority(username, password)` returns accepted roles with their revision guard for
+    conditional session admission; password material is not part of that projection.
+  - `put(username, roles, password, actor, operation_id, checks)` creates or replaces a user.
+  - `update(username, roles, password, actor, operation_id, checks)` changes selected fields.
+    Both mutations retain the caller's authority predicates and require an absent account tombstone.
+  - `exists(username)` reports accepted local-user presence.
+  - `prepare_delete(username, release) -> Result<Batch>` prepares, but never commits, deletion.
+    `AccountLifecycle` owns publication with account revocation; there is no standalone delete API.
   - `pub async fn list(&self) -> Result<Vec<WebUserView>>` — all users as secret-free views, sorted by
     username.
   - `pub async fn ensure_admin_bootstrap(&self, env_admin: Option<(String, String)>) -> Result<Option<String>>`
@@ -49,9 +48,9 @@ and is itself shareable across tasks behind an `Arc`.
   the end bound increments the last byte of the prefix (`'/'` → `'0'`) so the range covers exactly the
   keys under the prefix. The backend yields keys in sorted order, so `list` is sorted by username with
   no extra work.
-- **Internal helpers.** `load(username)` does a `Backend::get`, mapping `Error::NotFound` to
-  `Ok(None)` and a decode failure to `Error::internal`. `store(user)` JSON-encodes the `WebUser` and
-  `Backend::put`s it. `hash(password)` calls `bcrypt::hash(password, self.cost)`.
+- **Accepted storage.** Reads validate the user envelope's audit release. Mutations retain stable
+  operation identity and publish conditional, audit-gated batches. Lifecycle deletion shares that
+  backend with the subject epoch and account tombstone.
 - **Hashing.** Passwords are hashed with `bcrypt` using the caller-supplied cost. The stored value
   always begins with `$2` (the bcrypt format prefix) and never contains the plaintext.
 - **Validation** (applied on writes that accept new input):
@@ -65,6 +64,9 @@ and is itself shareable across tasks behind an `Arc`.
     security surprise.
 - **Lint posture.** `#![forbid(unsafe_code)]` and `#![deny(clippy::unwrap_used, clippy::expect_used,
   clippy::panic)]` — a credential store must surface failures as error values, never panic.
+- **Reactivation.** Local password/role writes cannot clear a deactivation tombstone. Explicit SCIM
+  reactivation preserves the subject epoch: old browser sessions and descendant credentials remain
+  revoked even when the same username can authenticate again.
 
 ## Data / Control Flow
 **Constant-work verify (anti-enumeration).** `verify` deliberately does equivalent work on both the
@@ -110,8 +112,7 @@ The generated bootstrap password (`generate_password`) is 18 cryptographically r
   printed password, and already-provisioned stores are never clobbered.
 
 ## Dependencies
-- Internal: `pw-errs` (`Error`, `Result`, and the `BadParameter`/`NotFound`/`internal` constructors),
-  `pw-backend` (`Backend`, `Item`, and `MemoryBackend` in tests).
+- Internal: `pw-errs`, `pw-backend`, `pw-audit`, and the shared `pw-locks` account namespace.
 - External: `bcrypt` (password hashing/verification), `ring` (`SystemRandom` for bootstrap password
   bytes), `hex` (encoding the bootstrap password), `serde` + `serde_json` (record (de)serialization).
 - Dev: `tokio` (async test runtime).
@@ -123,10 +124,9 @@ Inline `#[cfg(test)]` tests (`#[tokio::test]`, over a `MemoryBackend` at cost 4)
   `None`.
 - `list_never_exposes_hashes` — serializing the `WebUserView` list contains neither a hash nor the
   string `"password"`, and views carry username + roles in sorted order.
-- `set_password_and_set_roles_roundtrip` — password reset invalidates the old password and accepts the
-  new one; role updates take effect; both mutations on a missing user return `NotFound`.
-- `delete_removes_login` — delete removes the user and its login; deleting a missing user returns
-  `NotFound`.
+- Local updates replace selected roles/passwords under accepted audit authority.
+- Lifecycle integration tests in `pw-webadmin` verify deletion failure semantics and that SCIM
+  deletion invalidates a local browser session permanently across account reactivation.
 - `invalid_username_or_password_rejected_with_no_write` — empty username, traversal-style `"../etc"`,
   empty password, and a 73-byte password all fail `BadParameter` with no write; a 72-byte password is
   accepted.

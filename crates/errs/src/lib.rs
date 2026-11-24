@@ -32,6 +32,13 @@ pub enum Error {
     /// A create conflicted with an existing key (409).
     #[error("already exists: {0}")]
     AlreadyExists(String),
+    /// An effect may have completed, but its generated secret cannot safely be recovered (409).
+    /// The payload is the secret-free operation ID, not an underlying dependency error.
+    #[error("indeterminate operation: {0}; fresh authenticated authorization required")]
+    Indeterminate(String),
+    /// A change cursor's generation or retained history is unavailable; reset the snapshot (410).
+    #[error("history unavailable: {0}")]
+    HistoryUnavailable(String),
     /// A required dependency is unavailable; fail closed (503).
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -53,6 +60,8 @@ impl Error {
             Error::MfaRequired(_) => StatusCode::FORBIDDEN,
             Error::BadParameter(_) => StatusCode::BAD_REQUEST,
             Error::AlreadyExists(_) => StatusCode::CONFLICT,
+            Error::Indeterminate(_) => StatusCode::CONFLICT,
+            Error::HistoryUnavailable(_) => StatusCode::GONE,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
             Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -75,6 +84,12 @@ impl Error {
     }
     pub fn already_exists(m: impl std::fmt::Display) -> Self {
         Error::AlreadyExists(m.to_string())
+    }
+    pub fn indeterminate(operation_id: impl std::fmt::Display) -> Self {
+        Error::Indeterminate(operation_id.to_string())
+    }
+    pub fn history_unavailable(m: impl std::fmt::Display) -> Self {
+        Error::HistoryUnavailable(m.to_string())
     }
     pub fn unavailable(m: impl std::fmt::Display) -> Self {
         Error::Unavailable(m.to_string())
@@ -113,6 +128,14 @@ mod tests {
         assert_eq!(
             Error::already_exists("x").http_status(),
             StatusCode::CONFLICT
+        );
+        assert_eq!(
+            Error::indeterminate("operation-1").http_status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            Error::history_unavailable("reset").http_status(),
+            StatusCode::GONE
         );
         assert_eq!(
             Error::unavailable("x").http_status(),

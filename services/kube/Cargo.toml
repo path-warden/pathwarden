@@ -7,11 +7,15 @@ rust-version.workspace = true
 
 [dependencies]
 pw-errs = { path = "../../crates/errs" }
+pw-lifecycle = { path = "../../crates/lifecycle" }
 pw-identity = { path = "../../crates/identity" }
+pw-session = { path = "../../crates/session" }
 pw-rbac = { path = "../../crates/rbac" }
 pw-audit = { path = "../../crates/audit" }
 pw-tls = { path = "../../crates/tls" }
 pw-tunnel = { path = "../../crates/tunnel" }
+pw-backend = { path = "../../crates/backend" }
+pw-locks = { path = "../../crates/locks" }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -22,6 +26,9 @@ rustls-pemfile = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }
 
 [dev-dependencies]
+pw-adminops = { path = "../../crates/adminops" }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 pw-ca = { path = "../../crates/ca" }
+rcgen = { workspace = true }
 pw-test-support = { path = "../../crates/test-support" }

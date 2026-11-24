@@ -1,34 +1,65 @@
-//! The real userspace-TUN packet source (design.md §3.7; Requirement 10.3).
+//! Owned, non-blocking TAP queue adapter.
 //!
-//! **Linux-only and operationally heavy.** This is the platform-specific surface deliberately kept
-//! behind the [`crate::interceptor::PacketSource`] seam so the policy/forward logic stays portable and
-//! fully testable. Opening the device and owning the guest default route happens here; full TCP/IP
-//! reassembly of captured packets into [`crate::interceptor::Flow`]s (a `smoltcp`-style stack) is the
-//! remaining Linux-gated work, exercised under `PATHWAYS_TUN_TEST=1` with a real TUN device.
+//! The queue is created by the namespace helper and transferred with `SCM_RIGHTS`.
+//! This module deliberately does not create interfaces or alter host networking.
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use pw_errs::{Error, Result};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 
-    /// Open the guest TUN device. The agent then installs it as the default route so all egress is
-    /// captured (no guest reconfiguration of apps).
-    pub fn open_tun(name: &str) -> Result<tun::platform::Device> {
-        let mut config = tun::Configuration::default();
-        config.name(name).up();
-        tun::create(&config).map_err(|e| Error::unavailable(format!("open tun {name}: {e}")))
+use tokio::io::unix::AsyncFd;
+
+/// A single TAP queue.  Each read and write is one complete Ethernet frame.
+pub struct Tap {
+    io: AsyncFd<File>,
+}
+
+impl std::fmt::Debug for Tap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tap").finish_non_exhaustive()
+    }
+}
+
+impl Tap {
+    /// Adopt a queue descriptor received from the namespace helper.
+    ///
+    /// Packet information must be disabled (`IFF_NO_PI`). Adoption sets non-blocking mode.
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let file = File::from(fd);
+        let flags = rustix::fs::fcntl_getfl(&file)?;
+        rustix::fs::fcntl_setfl(&file, flags | rustix::fs::OFlags::NONBLOCK)?;
+        AsyncFd::new(file).map(|io| Self { io })
     }
 
-    // NOTE: the captured IP packets are reassembled into per-connection `Flow`s by a userspace
-    // TCP/IP stack (smoltcp) and yielded via `PacketSource::next_flow`. That reassembly is the
-    // Linux-only data path and is integration-tested under `PATHWAYS_TUN_TEST=1` against a live TUN.
+    /// Read one frame, clearing readiness only after the kernel reports WouldBlock.
+    pub async fn read_frame(&self, frame: &mut [u8]) -> io::Result<usize> {
+        self.io.async_io(tokio::io::Interest::READABLE, |mut file| file.read(frame)).await
+    }
+
+    /// Write one complete frame. Partial writes are treated as an error: TAP
+    /// writes are packet operations, and splitting one packet is unsafe.
+    pub async fn write_frame(&self, frame: &[u8]) -> io::Result<()> {
+        self.write_checked(frame, || Ok(())).await
+    }
+
+    /// Keep the caller's ownership lock through the nonblocking syscall. Revocation and
+    /// adapter destruction cannot acknowledge stop while a checked write is still running.
+    pub(crate) async fn write_checked<F, G>(&self, frame: &[u8], acquire: F) -> io::Result<()>
+    where F: Fn() -> io::Result<G> {
+        if frame.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty TAP frame"));
+        }
+        self.io.async_io(tokio::io::Interest::WRITABLE, |mut file| {
+            let _ownership = acquire()?;
+            match file.write(frame) {
+                Ok(n) if n == frame.len() => Ok(()),
+                Ok(n) => Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("partial TAP frame write: {n}/{}", frame.len()),
+                )),
+                Err(e) => Err(e),
+            }
+        }).await
+    }
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::open_tun;
-
-/// On non-Linux platforms the TUN data path is unavailable; the interceptor policy core remains fully
-/// usable and tested via [`crate::interceptor::MockPacketSource`].
-#[cfg(not(target_os = "linux"))]
-pub fn tun_unavailable() -> pw_errs::Error {
-    pw_errs::Error::unavailable("transparent TUN egress is only available on Linux")
-}

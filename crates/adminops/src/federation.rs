@@ -4,7 +4,7 @@
 //! copy-pasted `random_token` helper and default-TTL constant now live here once.
 
 use crate::random_token;
-use pw_audit::{events, AuditEvent, Log};
+use pw_audit::{events, AuditEvent, AuditIntent, Log};
 use pw_errs::{Error, Result};
 use pw_federation::{FederationTokens, RemoteCluster, TrustStore, TrustedCluster};
 use std::sync::Arc;
@@ -21,6 +21,8 @@ pub async fn mint_token(
     actor: &str,
     persistent_ca: bool,
     ttl_secs: u64,
+    operation_id: &str,
+    checks: Vec<pw_backend::Condition>,
 ) -> Result<String> {
     if !persistent_ca {
         return Err(Error::bad_parameter(
@@ -34,11 +36,17 @@ pub async fn mint_token(
         ttl_secs
     };
     let token = random_token()?;
+    let event = AuditEvent::new(events::FEDERATION_TOKEN_CREATED)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    let intent = AuditIntent::new(event, checks, None);
     fed_tokens
-        .mint(&token, Some(SystemTime::now() + Duration::from_secs(ttl)))
-        .await?;
-    audit
-        .emit(AuditEvent::new(events::FEDERATION_TOKEN_CREATED).with("actor", actor))
+        .mint_audited(
+            &token,
+            Some(SystemTime::now() + Duration::from_secs(ttl)),
+            audit.clone(),
+            intent,
+        )
         .await?;
     Ok(token)
 }
@@ -59,14 +67,15 @@ pub async fn delete_remote(
     audit: &Arc<dyn Log>,
     actor: &str,
     name: &str,
+    operation_id: &str,
+    checks: Vec<pw_backend::Condition>,
 ) -> Result<()> {
-    trust.delete_remote(name).await?;
-    audit
-        .emit(
-            AuditEvent::new(events::FEDERATION_REMOTE_DELETED)
-                .with("leaf", name)
-                .with("actor", actor),
-        )
+    let event = AuditEvent::new(events::FEDERATION_REMOTE_DELETED)
+        .with("leaf", name)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    trust
+        .delete_remote_audited(name, audit.clone(), AuditIntent::new(event, checks, None))
         .await?;
     Ok(())
 }
@@ -77,14 +86,15 @@ pub async fn delete_trusted(
     audit: &Arc<dyn Log>,
     actor: &str,
     name: &str,
+    operation_id: &str,
+    checks: Vec<pw_backend::Condition>,
 ) -> Result<()> {
-    trust.delete_trusted(name).await?;
-    audit
-        .emit(
-            AuditEvent::new(events::FEDERATION_TRUSTED_DELETED)
-                .with("root", name)
-                .with("actor", actor),
-        )
+    let event = AuditEvent::new(events::FEDERATION_TRUSTED_DELETED)
+        .with("root", name)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    trust
+        .delete_trusted_audited(name, audit.clone(), AuditIntent::new(event, checks, None))
         .await?;
     Ok(())
 }

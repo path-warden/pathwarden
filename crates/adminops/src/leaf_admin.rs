@@ -9,12 +9,13 @@
 
 use crate::{locks, roles, sso};
 use pw_audit::Log;
-use pw_backend::Backend;
+use pw_backend::{Backend, Condition};
 use pw_errs::{Error, Result};
 use pw_federation::admin::{authorize_root_admin, LeafAdminOp, LeafAdminRequest};
 use pw_federation::TrustedCluster;
 use pw_locks::LockStore;
 use pw_rbac::{Role, RoleStore, Rule};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Authorize (fail-closed) then execute a root-originated admin op against the leaf's own stores.
@@ -27,6 +28,8 @@ pub async fn execute_leaf_admin(
     roles_store: &Arc<dyn RoleStore>,
     locks_store: &Arc<dyn LockStore>,
     audit: &Arc<dyn Log>,
+    operation_id: &str,
+    checks: Vec<Condition>,
 ) -> Result<()> {
     authorize_root_admin(trusted_root, &req.from_cluster)?;
     let actor = format!("root:{}", req.from_cluster);
@@ -47,38 +50,87 @@ pub async fn execute_leaf_admin(
                     session_ttl: None,
                     require_mfa: false,
                 },
+                &operation_id,
+                checks.clone(),
             )
             .await
         }
-        LeafAdminOp::DeleteRole { name } => roles::delete(roles_store, audit, &actor, name).await,
+        LeafAdminOp::DeleteRole { name } => {
+            roles::delete(
+                roles_store,
+                audit,
+                &actor,
+                name,
+                &operation_id,
+                checks.clone(),
+            )
+            .await
+        }
         LeafAdminOp::CreateLock {
             target,
             reason,
             ttl_secs,
-        } => locks::create(locks_store, audit, &actor, target, reason, *ttl_secs).await,
-        LeafAdminOp::DeleteLock { target } => {
-            locks::delete(locks_store, audit, &actor, target).await
+        } => {
+            locks::create(
+                locks_store,
+                audit,
+                &actor,
+                target,
+                reason,
+                *ttl_secs,
+                &operation_id,
+                checks.clone(),
+            )
+            .await
         }
-        LeafAdminOp::PutSsoConnector { name, config_json } => {
-            sso::put_connector(backend, name, config_json).await?;
-            audit
-                .emit(
-                    pw_audit::AuditEvent::new("sso.connector_provisioned")
-                        .with("actor", &actor)
-                        .with("connector", name),
-                )
-                .await?;
+        LeafAdminOp::DeleteLock { target } => {
+            locks::delete(
+                locks_store,
+                audit,
+                &actor,
+                target,
+                &operation_id,
+                checks.clone(),
+            )
+            .await
+        }
+        LeafAdminOp::PutSsoConnector { resource } => {
+            let role_names = roles_store
+                .list()
+                .await?
+                .into_iter()
+                .map(|stored| stored.role.name)
+                .collect::<BTreeSet<_>>();
+            sso::put_connector(
+                backend,
+                resource,
+                &role_names,
+                audit,
+                &actor,
+                &operation_id,
+                checks.clone(),
+            )
+            .await?;
             Ok(())
         }
-        LeafAdminOp::DeleteSsoConnector { name } => {
-            sso::delete_connector(backend, name).await?;
-            audit
-                .emit(
-                    pw_audit::AuditEvent::new("sso.connector_removed")
-                        .with("actor", &actor)
-                        .with("connector", name),
-                )
-                .await?;
+        LeafAdminOp::DeleteSsoConnector { name, revision } => {
+            let role_names = roles_store
+                .list()
+                .await?
+                .into_iter()
+                .map(|stored| stored.role.name)
+                .collect::<BTreeSet<_>>();
+            sso::delete_connector(
+                backend,
+                name,
+                *revision,
+                &role_names,
+                audit,
+                &actor,
+                &operation_id,
+                checks,
+            )
+            .await?;
             Ok(())
         }
     }
@@ -87,7 +139,7 @@ pub async fn execute_leaf_admin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pw_audit::BufferLog;
+    use pw_audit::BackendLog;
     use pw_backend::MemoryBackend;
     use pw_federation::{admin::LeafAdminRequest, RoleMap};
     use pw_locks::BackendLockStore;
@@ -95,17 +147,25 @@ mod tests {
     use pw_test_support::TestResult;
     use std::time::SystemTime;
 
-    fn trusted(name: &str) -> TrustedCluster {
-        TrustedCluster {
+    async fn trusted(name: &str) -> TestResult<TrustedCluster> {
+        let backend = MemoryBackend::new();
+        let ca = pw_ca::CertAuthority::load_or_init(
+            name,
+            pw_ca::Encryptor::from_master(b"leaf-admin")?,
+            backend.clone(),
+            Arc::new(BackendLog::new(backend)),
+        )
+        .await?;
+        Ok(TrustedCluster {
             name: name.to_string(),
             root_proxy_addr: "root:443".into(),
             tunnel_addr: "root:3024".into(),
             enabled: true,
             role_map: RoleMap(Vec::new()),
-            root_user_ca_pems: Vec::new(),
-            root_host_ca_pems: Vec::new(),
+            root_trust: ca.trust_view(pw_ca::CaType::Tls).await?.into_signed(),
+            root_recovery_ca_pem: ca.recovery_anchor().await?,
             created_at: SystemTime::UNIX_EPOCH,
-        }
+        })
     }
 
     async fn stores() -> TestResult<(
@@ -115,33 +175,128 @@ mod tests {
         Arc<dyn Log>,
     )> {
         let backend = MemoryBackend::new();
-        let roles: Arc<dyn RoleStore> = BackendRoleStore::new(backend.clone(), Vec::new()).await?;
-        let locks: Arc<dyn LockStore> = Arc::new(BackendLockStore::new(backend.clone()));
-        let audit: Arc<dyn Log> = Arc::new(BufferLog::new(64));
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+        let roles: Arc<dyn RoleStore> =
+            BackendRoleStore::new(backend.clone(), audit.clone(), Vec::new()).await?;
+        let locks: Arc<dyn LockStore> = Arc::new(BackendLockStore::new(backend.clone()).await?);
         Ok((backend, roles, locks, audit))
     }
 
     #[tokio::test]
-    async fn root_can_put_and_replace_a_role_on_the_leaf() -> TestResult {
+    async fn root_role_retries_do_not_reapply_superseded_policy() -> TestResult {
         let (backend, roles, locks, audit) = stores().await?;
-        let root = trusted("hq");
+        let root = trusted("hq").await?;
         let req = LeafAdminRequest {
             from_cluster: "hq".into(),
+            operation_id: "role-put".into(),
             op: LeafAdminOp::PutRole {
                 name: "svc".into(),
                 allow_json: r#"[{"resources":["app"],"actions":["read"]}]"#.into(),
             },
         };
-        execute_leaf_admin(&req, Some(&root), &backend, &roles, &locks, &audit).await?;
+        execute_leaf_admin(
+            &req,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "role-put",
+            Vec::new(),
+        )
+        .await?;
         assert!(roles.get("svc").await?.is_some());
-        // Re-push is idempotent (atomic upsert), not an AlreadyExists error.
-        execute_leaf_admin(&req, Some(&root), &backend, &roles, &locks, &audit).await?;
+        // Retrying the same operation reuses its accepted audit evidence.
+        execute_leaf_admin(
+            &req,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "role-put",
+            Vec::new(),
+        )
+        .await?;
         // Audited with the root as actor.
         let upserted = audit.search(Some("role.upserted".into()), 10).await?;
-        assert_eq!(upserted.len(), 2, "both pushes audited");
+        assert_eq!(upserted.len(), 1, "one accepted event per operation");
         assert_eq!(
             upserted[0].fields.get("actor").map(|s| s.as_str()),
             Some("root:hq")
+        );
+        let mut changed = LeafAdminRequest {
+            from_cluster: "hq".into(),
+            operation_id: "role-put".into(),
+            op: LeafAdminOp::PutRole {
+                name: "svc".into(),
+                allow_json: "[]".into(),
+            },
+        };
+        assert!(matches!(
+            execute_leaf_admin(
+                &changed,
+                Some(&root),
+                &backend,
+                &roles,
+                &locks,
+                &audit,
+                &changed.operation_id,
+                Vec::new(),
+            )
+            .await,
+            Err(Error::AlreadyExists(_))
+        ));
+        changed.operation_id = "role-replace".into();
+        execute_leaf_admin(
+            &changed,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            &changed.operation_id,
+            Vec::new(),
+        )
+        .await?;
+        let replacement = roles.get("svc").await?;
+        execute_leaf_admin(
+            &req,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            &req.operation_id,
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            roles.get("svc").await?,
+            replacement,
+            "retry cannot restore old grants"
+        );
+        roles::delete(&roles, &audit, "root:hq", "svc", "role-delete", Vec::new()).await?;
+        roles::delete(&roles, &audit, "root:hq", "svc", "role-delete", Vec::new()).await?;
+        assert_eq!(roles.get("svc").await?, None);
+        changed.operation_id = "role-recreate".into();
+        execute_leaf_admin(
+            &changed,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            &changed.operation_id,
+            Vec::new(),
+        )
+        .await?;
+        let recreated = roles.get("svc").await?;
+        roles::delete(&roles, &audit, "root:hq", "svc", "role-delete", Vec::new()).await?;
+        assert_eq!(
+            roles.get("svc").await?,
+            recreated,
+            "retry cannot delete a later role"
         );
         Ok(())
     }
@@ -149,19 +304,27 @@ mod tests {
     #[tokio::test]
     async fn a_foreign_cluster_is_denied_before_any_mutation() -> TestResult {
         let (backend, roles, locks, audit) = stores().await?;
-        let root = trusted("hq");
+        let root = trusted("hq").await?;
         let req = LeafAdminRequest {
             from_cluster: "evil".into(),
+            operation_id: "foreign".into(),
             op: LeafAdminOp::PutRole {
                 name: "backdoor".into(),
                 allow_json: "[]".into(),
             },
         };
-        assert!(
-            execute_leaf_admin(&req, Some(&root), &backend, &roles, &locks, &audit)
-                .await
-                .is_err()
-        );
+        assert!(execute_leaf_admin(
+            &req,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "foreign",
+            Vec::new()
+        )
+        .await
+        .is_err());
         // Fail-closed: the role was never created.
         assert!(roles.get("backdoor").await?.is_none());
         Ok(())
@@ -170,24 +333,46 @@ mod tests {
     #[tokio::test]
     async fn root_can_manage_leaf_locks() -> TestResult {
         let (backend, roles, locks, audit) = stores().await?;
-        let root = trusted("hq");
+        let root = trusted("hq").await?;
         let lock = LeafAdminRequest {
             from_cluster: "hq".into(),
+            operation_id: "lock".into(),
             op: LeafAdminOp::CreateLock {
                 target: "mallory".into(),
                 reason: "abuse".into(),
                 ttl_secs: 0,
             },
         };
-        execute_leaf_admin(&lock, Some(&root), &backend, &roles, &locks, &audit).await?;
+        execute_leaf_admin(
+            &lock,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "lock",
+            Vec::new(),
+        )
+        .await?;
         assert_eq!(locks.list().await?.len(), 1);
         let unlock = LeafAdminRequest {
             from_cluster: "hq".into(),
+            operation_id: "unlock".into(),
             op: LeafAdminOp::DeleteLock {
                 target: "mallory".into(),
             },
         };
-        execute_leaf_admin(&unlock, Some(&root), &backend, &roles, &locks, &audit).await?;
+        execute_leaf_admin(
+            &unlock,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "unlock",
+            Vec::new(),
+        )
+        .await?;
         assert_eq!(locks.list().await?.len(), 0);
         Ok(())
     }
@@ -195,33 +380,84 @@ mod tests {
     #[tokio::test]
     async fn root_provisions_an_sso_connector_to_the_leaf() -> TestResult {
         let (backend, roles, locks, audit) = stores().await?;
-        let root = trusted("hq");
+        crate::roles::create(
+            &roles,
+            &audit,
+            "fixture",
+            Role {
+                name: "viewer".into(),
+                allow: Vec::new(),
+                deny: Vec::new(),
+                session_ttl: None,
+                require_mfa: false,
+            },
+            "fixture-viewer",
+            Vec::new(),
+        )
+        .await?;
+        let root = trusted("hq").await?;
+        let resource: pw_sso::resource::SsoConnectorResource = serde_json::from_str(
+            r#"{
+                "schema_version":1,
+                "name":"okta",
+                "revision":0,
+                "kind":"oidc",
+                "issuer":"https://okta.example.com",
+                "client_id":"client",
+                "client_secret":"secret/okta",
+                "redirect_uri":"https://proxy.example.com/callback",
+                "mappings":[{"claim":"groups","value":"readers","roles":["viewer"]}]
+            }"#,
+        )?;
         let req = LeafAdminRequest {
             from_cluster: "hq".into(),
+            operation_id: "sso-put".into(),
             op: LeafAdminOp::PutSsoConnector {
-                name: "okta".into(),
-                config_json: r#"{"issuer":"https://okta.example.com","client_id":"c","client_secret":"s","roles":["viewer"]}"#.into(),
+                resource: Box::new(resource),
             },
         };
-        execute_leaf_admin(&req, Some(&root), &backend, &roles, &locks, &audit).await?;
+        execute_leaf_admin(
+            &req,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "sso-put",
+            Vec::new(),
+        )
+        .await?;
         assert_eq!(
-            crate::sso::list_connectors(&backend).await?,
-            vec!["okta".to_string()]
+            crate::sso::list_connectors(&backend, &audit, &BTreeSet::from(["viewer".into()]))
+                .await?
+                .len(),
+            1
         );
         // A foreign cluster cannot provision an SSO connector.
         let evil = LeafAdminRequest {
             from_cluster: "evil".into(),
+            operation_id: "evil".into(),
             op: LeafAdminOp::DeleteSsoConnector {
                 name: "okta".into(),
+                revision: 1,
             },
         };
-        assert!(
-            execute_leaf_admin(&evil, Some(&root), &backend, &roles, &locks, &audit)
-                .await
-                .is_err()
-        );
+        assert!(execute_leaf_admin(
+            &evil,
+            Some(&root),
+            &backend,
+            &roles,
+            &locks,
+            &audit,
+            "evil",
+            Vec::new()
+        )
+        .await
+        .is_err());
         assert_eq!(
-            crate::sso::list_connectors(&backend).await?.len(),
+            crate::sso::list_connectors(&backend, &audit, &BTreeSet::from(["viewer".into()]))
+                .await?
+                .len(),
             1,
             "foreign delete denied"
         );

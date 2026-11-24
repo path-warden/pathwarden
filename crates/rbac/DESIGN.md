@@ -2,10 +2,9 @@
 
 ## Purpose
 Role-based access control as a pure, dependency-light decision function. Given an `Identity` (roles +
-traits) and a target resource, it answers "is this action allowed?" with a `Result<()>`. Evaluation is
-deny-by-default and deny-precedence. The crate deliberately has no audit dependency: it returns errors,
-and the calling service emits the `access.denied` audit event on `Err`, avoiding a crate cycle
-(`rbac -> audit -> ...`).
+traits) and a target resource, it evaluates deny-by-default, deny-precedence policy. Pure policy
+evaluation is separate from authority: `DynamicChecker` returns retained `AdmissionChecks`, and
+`BackendRoleStore` publishes mutations through accepted audit commits. Callers own denial events.
 
 ## Public API
 Type aliases and core data model:
@@ -21,18 +20,15 @@ Type aliases and core data model:
 
 Traits and the decision contract:
 - `pub trait Labeled { fn labels(&self) -> &Labels; }` — implemented for `Node`, `App`, `KubeCluster`.
-- `pub trait Checker: Send + Sync` — **object-safe** (usable as `Arc<dyn Checker>`). Only
-  `check_access` is required; the convenience checks are **defaulted in terms of it** so every
-  implementation shares one decision algorithm:
-  - `fn check_access(&self, id: &Identity, kind: ResourceKind, action: Action, labels: &Labels) -> Result<()>`
-    (the only required method)
-  - `fn check_login(&self, id: &Identity, node: &Node, login: &str) -> Result<()>` (default)
-  - `fn check_kube_access(&self, id: &Identity, cluster: &KubeCluster, groups: &[String]) -> Result<()>` (default)
-  - `fn check_app_access(&self, id: &Identity, app: &App) -> Result<()>` (default)
-  - `fn filter_resources<'a, T: Labeled>(&self, id: &Identity, kind: ResourceKind, rs: &'a [T]) -> Vec<&'a T>`
-    `where Self: Sized` — the generic method carries `where Self: Sized` so it does not break object
-    safety; the rest of the trait remains callable through `dyn Checker`, which the admin console
-    relies on (specs/admin-web-ui).
+- `pub trait Checker: Send + Sync` — object-safe for `Arc<dyn Checker>`. Final checks return
+  `Result<AdmissionChecks>`; callers must consume the returned predicates through their existing
+  atomic commit boundary.
+  - `check_access(...) -> Result<AdmissionChecks>`
+  - `check_login(...) -> Result<AdmissionChecks>` (default; preserves the access proof after login validation)
+  - `check_kube_access(...) -> Result<AdmissionChecks>` (default)
+  - `check_app_access(...) -> Result<AdmissionChecks>` (default)
+- `RoleChecker` is not a `Checker`; it is a pure synchronous evaluator exposing `prefilter_access`,
+  `prefilter_login`, `prefilter_kube`, `prefilter_app`, and `prefilter_resources`.
 
 Implementation and helpers:
 - `pub struct RoleChecker` with `pub fn new(roles: Vec<Role>) -> Self`.
@@ -48,20 +44,16 @@ Runtime-editable role catalog (specs/admin-web-ui; Requirements 7, 8):
 - `pub trait RoleStore: Send + Sync` (`#[async_trait]`):
   - `async fn list(&self) -> Result<Vec<StoredRole>>` / `async fn get(&self, name: &str) -> Result<Option<StoredRole>>`
     expose every role (immutable and editable).
-  - `async fn put(&self, role: Role) -> Result<()>` / `async fn delete(&self, name: &str) -> Result<()>`
-    affect only editable roles and reject shadowing or mutating an immutable one.
-- `pub struct DynamicChecker` — a `Checker` whose catalog can be swapped atomically at runtime:
-  - `pub fn new(roles: Vec<Role>) -> Self`, `pub fn replace(&self, roles: Vec<Role>)`,
-    `pub fn role_names(&self) -> Vec<String>`.
+  - `put_audited(role, audit, intent)` / `delete_audited(name, audit, intent)` return an accepted
+    receipt, affect only editable roles, and reject shadowing or mutating an immutable role.
+- `pub struct DynamicChecker` — a `Checker` created through `BackendRoleStore::checker`, retaining
+  accepted runtime role authority rather than accepting a caller-provided catalog as authority.
 - `pub struct BackendRoleStore` (a `RoleStore`):
-  - `pub async fn new(backend: Arc<dyn Backend>, config_roles: Vec<Role>) -> Result<Arc<Self>>`.
-  - `pub fn checker(&self) -> Arc<DynamicChecker>` — the owned checker whose catalog tracks this store;
-    share it as the cluster's `Checker`.
-
-## Architecture & Implementation
-`RoleChecker` holds `roles: BTreeMap<String, Role>`. `new` calls `into_catalog`, inserting each role by
-name so later definitions win on collision. Its `check_access` simply delegates to the shared
-`decide_access` free function.
+  - `pub async fn new(backend: Arc<dyn Backend>, audit: Arc<dyn Log>, config_roles: Vec<Role>) -> Result<Arc<Self>>`.
+  - `pub fn checker(self: &Arc<Self>) -> Arc<DynamicChecker>` — creates a checker retaining the
+    store while its monitor remains independently owned.
+The pure `RoleChecker` evaluator is intentionally not an authority source. `DynamicChecker` obtains
+fresh role rows and returns their `AdmissionChecks`; the caller must fence its operation with them.
 
 Decision flow (`decide_access(roles, id, kind, action, labels)` — shared by every `Checker`):
 1. Walk `id.roles`, look each up in the catalog, and concatenate all `allow` and all `deny` rules into
@@ -70,9 +62,8 @@ Decision flow (`decide_access(roles, id, kind, action, labels)` — shared by ev
 3. Otherwise, if any allow rule matches, return `Ok(())`.
 4. Otherwise default-deny: `Error::access_denied("no allow rule grants ...")`.
 
-Factoring the algorithm into `decide_access` (taking the catalog by reference) is what lets both the
-static `RoleChecker` and the hot-swappable `DynamicChecker` decide **identically** over the same
-catalog.
+Factoring the algorithm into `decide_access` keeps synchronous prefilters and the dynamic authority
+decision identical while ensuring only the latter can grant with fresh evidence.
 
 Rule matching (`rule_matches`) requires all three: `rule.resources.contains(&kind)` AND
 `rule.actions.contains(&action)` AND `selector_matches(&rule.labels, labels, traits)`.
@@ -116,25 +107,22 @@ Pathway-granting role.
 The admin console can create, edit, and delete roles and have those changes affect authorization
 **without a restart**. Three pieces make that work:
 
-- **`DynamicChecker`** holds the catalog in an `arc_swap::ArcSwap<BTreeMap<String, Role>>`.
-  `check_access` reads a lock-free `snapshot` and runs the same `decide_access`, so the hot path
-  matches `RoleChecker`. `replace(roles)` atomically stores a new catalog, so the very next decision
-  sees it; `role_names` snapshots the current names.
+- **`DynamicChecker`** retains its role authority store. It obtains accepted current roles and
+  continuity guards for each decision; a pure evaluator or stale snapshot is not authority.
 - **`RoleOrigin` / `StoredRole`** classify each role as `Builtin`, `Config`, or `Editable`. Only
   `Editable` roles (created through the console, persisted in the backend) may be changed or deleted;
   built-in and config-derived roles are immutable and cannot be shadowed.
 - **`BackendRoleStore`** seeds an in-memory `immutable` map from `builtin_roles()` then `config_roles`
   (config overrides built-ins by name) and persists editable roles in the backend under
-  `ROLE_PREFIX = "/roles/"`. It owns a `DynamicChecker`; `new` calls `refresh` to build the initial
-  snapshot (immutable ∪ editable), and **every successful `put`/`delete` calls `refresh` again**,
-  rebuilding the catalog and `replace`-ing it on the owned checker so edits take effect live. This is
-  what makes console role edits affect authorization without restart: services share the store's
-  `checker()` as their `Arc<dyn Checker>`.
-  - `put` runs `validate_role_name` (non-empty; only `[A-Za-z0-9_-]`, so a name can never escape
-    `ROLE_PREFIX`) and rejects any name already present in `immutable` with `AlreadyExists` (no
-    shadowing a built-in/config role).
-  - `delete` rejects an immutable name with `BadParameter`; a missing editable role surfaces the
-    backend `NotFound`.
+  `ROLE_PREFIX = "/roles/"`. Each accepted mutation conditionally changes the role and authority
+  generation in one batch. Cached authority is invalidated before publication; consumers retain
+  the original role and generation predicates through their own effect.
+  - `put_audited` validates names and role policy and rejects immutable names with `AlreadyExists`.
+  - `delete_audited` rejects immutable names with `BadParameter`; a new operation against a
+    missing editable role returns `NotFound`.
+  - A scope hash binds immutable role/name, event kind, actor/fields, and expiry. Accepted retries
+    recover the same receipt before rebuilding commit-time revision predicates. Changed payloads
+    conflict. Retrying an old put/delete cannot restore old grants or delete a later replacement.
   - `get` checks `immutable` first, then the backend; `list` returns immutable ∪ editable sorted by
     name. `role_range` computes the half-open `[start, end)` prefix scan over `ROLE_PREFIX`.
 
@@ -142,8 +130,8 @@ The admin console can create, edit, and delete roles and have those changes affe
 - **Default-deny + deny-precedence**: the only path to `Ok` is an explicit allow with no overriding
   deny. Unknown roles, missing rules, and empty catalogs all fail closed. Deny rules let an operator
   carve exceptions (e.g. allow App reads generally, deny `env=prod`).
-- **No audit dependency**: keeping RBAC a pure function returning `Result` avoids a crate cycle and
-  makes decisions trivially testable; the caller owns audit emission on denial.
+- **Evaluation and audited authority are distinct**: policy evaluation stays pure; runtime role
+  authority requires accepted, revision-fenced mutations. The caller owns audit emission on denial.
 - **Trait interpolation by last path segment**: `{{internal.X}}`/`{{external.X}}` collapse to trait
   `X`, so the same selector works regardless of trait origin namespace.
 - **`#![forbid(unsafe_code)]` and `deny(unwrap/expect/panic)`**: a security decision point must not

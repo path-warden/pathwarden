@@ -26,38 +26,42 @@ on a fatal error. The contract: cooperative shutdown via the token; no service r
   (`DEFAULT_SHUTDOWN_TIMEOUT`).
 - `with_shutdown_timeout(Duration) -> Self` — builder override of the drain timeout.
 - `register(Box<dyn Service>)` — add a service before running.
+- `register_started(Box<dyn Service>)` — register an owner whose maintenance work already runs
+  during construction; its `run` method supervises and joins that work.
+- `shutdown_started()` — cancel and join those startup owners without starting listeners or other
+  not-yet-started services. Used on configuration failure and successful inspection-only exits.
+- `health()` — shared, secret-free ownership readiness. Terminal failure is sticky.
+  `SupervisorHealth::request_shutdown` withdraws readiness before cancelling the shared token.
 - `async run(self, shutdown: CancellationToken) -> Result<()>` — start everything, supervise, and
   drain. Consumes `self`.
 
 ## Architecture & Implementation
-`run()` spawns every registered service onto a `tokio::task::JoinSet`, each task receiving a clone of
-the shared `CancellationToken` and returning `(name, Result<()>)`. The supervisor then enters a
-`tokio::select!` that completes on whichever happens first:
-- the shutdown token is cancelled (logs "shutdown requested"), or
-- any service task finishes (`join_next`) — its outcome is logged (error / clean exit / panic), and
-  the supervisor cancels the token so the remaining services begin stopping.
+`run()` starts each registered owner in a `JoinSet`, tracks its stable name by task ID, and records
+whether cancellation had happened when that owner returned. An error, panic, unexpected abort, or
+successful return before cancellation is a causal failure, not a successful process exit.
 
-After the select, `shutdown.cancel()` is called unconditionally (idempotent) to guarantee all
-services have been signalled. The supervisor then drains the remaining `JoinSet` inside a
-`tokio::time::timeout(self.shutdown_timeout, …)`. If the drain completes in time, shutdown is clean;
-if the timeout elapses, it logs a warning and calls `set.shutdown().await` to abort the stragglers.
+On failure or requested shutdown, readiness is withdrawn before cancellation. Every remaining
+owner is joined and its result inspected; cleanup errors cannot overwrite an earlier cause or
+become a clean signal exit. The default drain deadline is 30 seconds. Exceeding it names the
+remaining owners, aborts and joins them, and returns an error. Recoverable dependency retry belongs
+inside the affected service, with its dependency readiness false, rather than in a process restart
+loop.
 
 Key properties:
 - **Concurrent start:** all services start in parallel; ordering is not assumed.
-- **Fail-fast:** any service returning (error or clean exit) triggers global shutdown — there is no
-  per-service restart; the binary as a whole stops.
-- **Bounded drain (~30s default):** graceful stop is given a deadline, after which tasks are aborted
-  so the process cannot hang on a stuck service.
+- **Causal failure:** unexpected service completion makes ownership health terminal and reaches the
+  binary's nonzero exit result, including failures discovered during cancellation.
+- **Bounded drain (30s default):** deadline expiry is a named ownership failure, never silent success.
 
 ## Key Design Decisions & Rationale
 - **Single shared `CancellationToken` for cooperative shutdown.** One signal fans out to all
   services; the binary wires it to SIGINT/SIGTERM. Cooperative (not abort-first) so services can
   flush/close cleanly.
-- **Any exit triggers full shutdown.** A failed or unexpectedly-exited service should not leave a
-  half-running process; the whole unit goes down so an external supervisor (systemd, k8s) can
-  restart it cleanly. No internal restart logic keeps the manager simple and predictable.
-- **Bounded drain with abort fallback.** Guarantees the process eventually exits even if a service
-  ignores cancellation, trading a hard 30s ceiling for liveness.
+- **Preserve the first cause.** Cancellation cannot normalize a child failure into success.
+  Dependency outages recover inside their owner while readiness remains false; permanent identity
+  rejection and malformed authority are not implicitly retried or rejoined.
+- **Bounded drain with explicit abort failure.** A service ignoring cancellation cannot leave the
+  process indefinitely waiting or claim a clean shutdown.
 - **No inter-service coupling.** Services only know their own token; the supervisor knows only the
   `Service` trait, keeping components independently testable and composable.
 

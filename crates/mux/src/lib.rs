@@ -11,18 +11,21 @@ pub const ALPN_TUNNEL_TLS: &[u8] = b"pathward-tunnel-tls";
 pub const ALPN_PROXY_SSH: &[u8] = b"pathward-proxy-ssh";
 pub const ALPN_PROXY_KUBE: &[u8] = b"pathward-proxy-kube";
 pub const ALPN_PROXY_APP: &[u8] = b"pathward-proxy-app";
+/// Dedicated recovery transport. This ALPN is never accepted by normal user routes.
+pub const ALPN_CA_RECOVERY: &[u8] = b"pathward-ca-recovery";
 /// Database protocol proxy handler.
 pub const ALPN_PROXY_DB: &[u8] = b"pathward-proxy-db";
 pub const ALPN_H2: &[u8] = b"h2";
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
-/// Where a connection should be handled, by negotiated ALPN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     /// TCP-proxy to the auth service.
     Auth,
     /// Reverse-tunnel ingress (mTLS required).
     Tunnel,
+    /// Dedicated CA recovery control plane (mTLS required).
+    CaRecovery,
     /// SSH proxy handler.
     ProxySsh,
     /// Kubernetes proxy handler.
@@ -45,6 +48,7 @@ pub fn route_for(alpn: &[u8]) -> Option<Route> {
     match alpn {
         ALPN_AUTH => Some(Route::Auth),
         ALPN_TUNNEL | ALPN_TUNNEL_TLS => Some(Route::Tunnel),
+        ALPN_CA_RECOVERY => Some(Route::CaRecovery),
         ALPN_PROXY_SSH => Some(Route::ProxySsh),
         ALPN_PROXY_KUBE => Some(Route::ProxyKube),
         ALPN_PROXY_APP => Some(Route::ProxyApp),
@@ -52,6 +56,15 @@ pub fn route_for(alpn: &[u8]) -> Option<Route> {
         ALPN_H2 | ALPN_HTTP11 => Some(Route::Web),
         _ => None,
     }
+}
+
+/// ALPN values that require mutual TLS (tunnel and recovery ingress).
+pub fn mtls_alpns() -> Vec<Vec<u8>> {
+    vec![
+        ALPN_TUNNEL_TLS.to_vec(),
+        ALPN_TUNNEL.to_vec(),
+        ALPN_CA_RECOVERY.to_vec(),
+    ]
 }
 
 /// ALPN values that require mutual TLS (tunnel ingress).

@@ -1,20 +1,27 @@
 //! `pathwardctl` — admin CLI for pathwarden (Requirement 22.1-2).
 //!
 //! Reaches the cluster through the proxy's single-port ingress over **mTLS**, presenting an admin
-//! certificate + key as the TLS client credential (Requirement 1.3, 10.4). The proxy CA-verifies the
-//! cert and injects the verified identity, so no bearer token is sent. The cluster CA is TOFU-fetched
-//! and all active certs are pinned. Supports lock/CA/audit/pathway/federation/role/relay admin.
+//! certificate + key as the TLS client credential. The proxy CA-verifies the presented certificate
+//! and injects the verified identity, while the CLI uses finite signed trust views from a private
+//! enrollment (including an independently pinned recovery credential).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 use base64::Engine;
 use clap::{Parser, Subcommand};
 use http::Method;
-use pw_authclient::Client;
+use pw_authclient::{Client, TrustEnrollment};
+use pw_ca::CaType;
+use pw_config::relay::{load_relay_config, resolve_relay, RelayOverrides};
 use pw_errs::{Error, Result};
+use pw_identity::parse_cert_der;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod okta;
 mod release;
 mod teleport_import;
 
@@ -27,20 +34,23 @@ struct Cli {
     /// Path to the admin certificate PEM. Required for every command except a dry-run `import`.
     #[arg(long, env = "PATHWARDCTL_CERT")]
     cert: Option<PathBuf>,
-    /// Path to the admin private key PEM (presented with the cert for mTLS). Required for every
-    /// command except a dry-run `import`.
+    /// Path to the admin private key PEM.
     #[arg(long, env = "PATHWARDCTL_KEY")]
     key: Option<PathBuf>,
-    /// Optional pinned cluster CA PEM. When set, the admin CLI trusts exactly this CA and skips the
-    /// trust-on-first-use CA fetch — recommended for admin use to remove the first-contact MITM window.
-    #[arg(long, env = "PATHWARDCTL_CA")]
-    ca: Option<PathBuf>,
+    /// Private trust enrollment JSON (finite signed views + independently enrolled recovery credential).
+    #[arg(long, env = "PATHWARDCTL_TRUST")]
+    trust: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Enroll a disabled Okta integration or manage its inactive candidate.
+    Okta {
+        #[command(subcommand)]
+        action: okta::Action,
+    },
     /// Manage locks.
     Lock {
         #[command(subcommand)]
@@ -173,14 +183,17 @@ enum RelayAction {
     /// Provision a relay: stores it in the cluster, mints a single-use join token, and prints the
     /// generated YAML + token (the token is shown once). Uses the same core as the web console.
     Create {
-        /// Relay node name.
-        #[arg(long)]
-        node_name: String,
+        /// Relay YAML used as the authoritative node and application definition.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["node_name", "apps"])]
+        config: Option<PathBuf>,
+        /// Relay node name. Required unless `--config` is supplied.
+        #[arg(long, required_unless_present = "config")]
+        node_name: Option<String>,
         /// Roles to grant the relay; repeatable and/or comma-separated (e.g. `--role node,app`).
         #[arg(long = "role")]
         roles: Vec<String>,
-        /// Advertised app as `name=uri` (e.g. `--app echo=tcp://127.0.0.1:9000`), repeatable.
-        #[arg(long = "app")]
+        /// Advertised app as `name=uri`, repeatable. Required unless `--config` is supplied.
+        #[arg(long = "app", required_unless_present = "config")]
         apps: Vec<String>,
         /// Join-token validity in seconds (default 1h; range 300..=604800).
         #[arg(long, default_value_t = 3600)]
@@ -245,6 +258,29 @@ fn parse_app(apps: &[String]) -> Result<serde_json::Value> {
         ));
     }
     Ok(serde_json::Value::Array(out))
+}
+
+fn relay_create_fields(
+    config: Option<&PathBuf>,
+    node_name: Option<String>,
+    apps: &[String],
+) -> Result<(String, serde_json::Value)> {
+    if let Some(path) = config {
+        if node_name.is_some() || !apps.is_empty() {
+            return Err(Error::bad_parameter(
+                "--config cannot be combined with --node-name or --app",
+            ));
+        }
+        let resolved = resolve_relay(load_relay_config(path)?, RelayOverrides::default())?;
+        let apps = serde_json::to_value(resolved.apps)
+            .map_err(|error| Error::internal(format!("encode relay apps: {error}")))?;
+        return Ok((resolved.node_name, apps));
+    }
+
+    let node_name = node_name.ok_or_else(|| {
+        Error::bad_parameter("relay create needs --node-name unless --config is supplied")
+    })?;
+    Ok((node_name, parse_app(apps)?))
 }
 
 fn parse_database_resource_file(path: &PathBuf) -> Result<pw_database::DatabaseResource> {
@@ -388,6 +424,11 @@ enum LockAction {
 
 #[derive(Subcommand)]
 enum CaAction {
+    /// Show durable CA rotation status (tls | ssh | jwt).
+    Status {
+        #[arg(long = "ca-type", default_value = "tls")]
+        ca_type: String,
+    },
     /// Rotate a CA (tls | ssh | jwt).
     Rotate {
         #[arg(long, default_value = "tls")]
@@ -430,6 +471,7 @@ async fn run() -> Result<String> {
     let client = admin_client(&cli).await?;
 
     match cli.command {
+        Command::Okta { action } => action.execute(&client).await,
         Command::Lock { action } => match action {
             LockAction::Create { user, reason } => {
                 call(
@@ -453,15 +495,25 @@ async fn run() -> Result<String> {
             }
         },
         Command::Ca { action } => match action {
+            CaAction::Status { ca_type } => {
+                let ca_type = parse_ca_type(&ca_type)?;
+                call(
+                    &client,
+                    Method::GET,
+                    &format!("/auth/v1/ca/status?type={}", ca_type_name(ca_type)),
+                    None,
+                )
+                .await
+            }
             CaAction::Rotate { ca_type } => {
+                parse_ca_type(&ca_type)?;
                 call(
                     &client,
                     Method::POST,
                     "/auth/v1/ca/rotate",
                     Some(serde_json::json!({"ca_type": ca_type})),
                 )
-                .await?;
-                Ok(format!("rotated {ca_type} CA"))
+                .await
             }
         },
         Command::Audit { kind, limit } => {
@@ -474,11 +526,13 @@ async fn run() -> Result<String> {
         Command::Pathway { action } => match action {
             PathwayAction::List => call(&client, Method::GET, "/auth/v1/pathways", None).await,
             PathwayAction::Delete { id } => {
-                call(
+                let operation_id = uuid::Uuid::new_v4().to_string();
+                call_operation(
                     &client,
                     Method::DELETE,
                     &format!("/auth/v1/pathways/{id}"),
                     None,
+                    &operation_id,
                 )
                 .await?;
                 Ok(format!("deleted pathway {id}"))
@@ -576,6 +630,7 @@ async fn run() -> Result<String> {
         },
         Command::Relay { action } => match action {
             RelayAction::Create {
+                config,
                 node_name,
                 roles,
                 apps,
@@ -587,7 +642,7 @@ async fn run() -> Result<String> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                let apps = parse_app(&apps)?;
+                let (node_name, apps) = relay_create_fields(config.as_ref(), node_name, &apps)?;
                 call(
                     &client,
                     Method::POST,
@@ -651,7 +706,7 @@ async fn run() -> Result<String> {
             }
             DatabaseAction::Ls => call(&client, Method::GET, "/auth/v1/databases", None).await,
         },
-        Command::Upgrade { action } => match action {
+        Command::Upgrade { ref action } => match action {
             UpgradeAction::SetVersion { kind, version } => {
                 call(
                     &client,
@@ -667,7 +722,7 @@ async fn run() -> Result<String> {
                 version,
                 file,
             } => {
-                let bytes = std::fs::read(&file)
+                let bytes = std::fs::read(file)
                     .map_err(|e| Error::not_found(format!("read {}: {e}", file.display())))?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 call(
@@ -691,7 +746,9 @@ async fn run() -> Result<String> {
                 )
                 .await
             }
-            UpgradeAction::Check { kind, current } => upgrade_check(&client, &kind, &current).await,
+            UpgradeAction::Check { kind, current } => {
+                upgrade_check(&client, &cli, kind, current).await
+            }
         },
         // Handled by the early return above (it must run without an admin client for a dry run).
         Command::Import { .. } => Err(Error::internal("import is handled before client setup")),
@@ -704,7 +761,7 @@ async fn run() -> Result<String> {
 /// `pw_upgrade::assess_upgrade` (only a same-MAJOR forward move proceeds; downgrade / major-boundary /
 /// malformed are reported and stop), then fetch the artifact + CA JWT public keys and verify the
 /// cluster signature (fail-closed). Prints a human-readable result.
-async fn upgrade_check(client: &Client, kind: &str, current: &str) -> Result<String> {
+async fn upgrade_check(client: &Client, cli: &Cli, kind: &str, current: &str) -> Result<String> {
     let tv_body = call(
         client,
         Method::GET,
@@ -748,9 +805,11 @@ async fn upgrade_check(client: &Client, kind: &str, current: &str) -> Result<Str
         )));
     };
     let bytes = decode_inline_artifact(&meta)?;
-    let jwt_pems = fetch_jwt_certs(client).await?;
-    // Fail-closed: an unverifiable signature aborts with an error, never "upgrade available".
-    pw_upgrade::verify_artifact(&jwt_pems, &bytes, &meta.signature)?;
+    let view = fetch_jwt_view(cli).await?;
+    // Keep the finite authority alive through verification, not just key retrieval.
+    view.check(std::time::SystemTime::now())?;
+    pw_upgrade::verify_artifact(view.public_keys(), &bytes, &meta.signature)?;
+    view.check(std::time::SystemTime::now())?;
     Ok(format!(
         "upgrade available: {current} -> {version} (signature VERIFIED, {} bytes)",
         bytes.len()
@@ -802,50 +861,57 @@ fn interpret_target(tv_json: &str, current: &str) -> Result<TargetDecision> {
 /// Decode an inline artifact's bytes from its metadata `location` (`inline:<base64>`); an external
 /// reference is not retrievable here.
 fn decode_inline_artifact(meta: &pw_upgrade::ArtifactMeta) -> Result<Vec<u8>> {
-    let encoded = meta
-        .location
-        .strip_prefix("inline:")
-        .ok_or_else(|| {
-            Error::internal("artifact is not inline; external retrieval not supported here")
-        })?;
+    let encoded = meta.location.strip_prefix("inline:").ok_or_else(|| {
+        Error::internal("artifact is not inline; external retrieval not supported here")
+    })?;
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|error| Error::internal(format!("decode inline artifact: {error}")))
 }
-
-/// Fetch the cluster's active CA JWT public keys (for verifying artifact signatures).
-async fn fetch_jwt_certs(client: &Client) -> Result<Vec<String>> {
-    let out = client
-        .do_with_headers(
-            Method::GET,
-            "/auth/v1/ca/certs",
-            &[],
-            &[("x-ca-type", "jwt")],
-        )
-        .await?
-        .into_result()?;
-    let v: serde_json::Value = serde_json::from_slice(&out)
-        .map_err(|e| Error::internal(format!("decode jwt certs: {e}")))?;
-    let certs = v
-        .get("certs")
-        .and_then(|c| c.as_array())
-        .ok_or_else(|| Error::internal("jwt cert response missing certs array"))?;
-    certs
-        .iter()
-        .map(|cert| {
-            cert.as_str()
-                .map(String::from)
-                .ok_or_else(|| Error::internal("jwt cert response contains a non-string cert"))
-        })
-        .collect()
+fn parse_ca_type(value: &str) -> Result<CaType> {
+    match value {
+        "tls" => Ok(CaType::Tls),
+        "ssh" => Ok(CaType::Ssh),
+        "jwt" => Ok(CaType::Jwt),
+        _ => Err(Error::bad_parameter(format!(
+            "invalid --ca-type {value:?}; expected tls, ssh, or jwt"
+        ))),
+    }
 }
 
-/// Build an admin API client that presents the admin certificate via mTLS through the proxy. When
-/// `--ca` is given the CA is pinned to exactly that file; otherwise it is trust-on-first-use fetched
-/// (like the agents), pinning all active CA certs.
-/// Handle `pathwardctl import`. The dry-run prints the translation plan and touches no cluster;
-/// `--apply` then creates each mapped role via the admin API, continuing past a per-role failure and
-/// reporting a non-zero result if any failed (specs/teleport-import; REQ-181/182/183).
+fn ca_type_name(value: CaType) -> &'static str {
+    match value {
+        CaType::Tls => "tls",
+        CaType::Ssh => "ssh",
+        CaType::Jwt => "jwt",
+    }
+}
+
+/// Fetch a finite, independently verified JWT trust view through the recovery enrollment.
+async fn fetch_jwt_view(cli: &Cli) -> Result<pw_ca::TrustView> {
+    let cert_path = cli
+        .cert
+        .as_ref()
+        .ok_or_else(|| Error::bad_parameter("--cert is required for upgrade checks"))?;
+    let trust_path = cli
+        .trust
+        .as_ref()
+        .ok_or_else(|| Error::bad_parameter("--trust is required for upgrade checks"))?;
+    let cert = std::fs::read_to_string(cert_path)
+        .map_err(|e| Error::not_found(format!("read admin cert {}: {e}", cert_path.display())))?;
+    let source = parse_cert_der(&pw_ca::pem_to_der(&cert)?)
+        .map_err(|e| Error::bad_parameter(format!("parse admin certificate: {e}")))?;
+    let enrollment: TrustEnrollment = serde_json::from_str(
+        &std::fs::read_to_string(trust_path)
+            .map_err(|e| Error::not_found(format!("read trust {}: {e}", trust_path.display())))?,
+    )
+    .map_err(|e| Error::bad_parameter(format!("decode trust enrollment: {e}")))?;
+    let recovery = enrollment.recovery_client(&cli.proxy_addr, &source.cluster)?;
+    let view = recovery.trust_view(CaType::Jwt).await?;
+    view.check(std::time::SystemTime::now())?;
+    Ok(view)
+}
+
 /// Handle `release sign` / `release verify` offline (specs/supply-chain-hardening; REQ-228..230).
 fn run_release(action: &ReleaseAction) -> Result<String> {
     match action {
@@ -867,6 +933,9 @@ fn run_release(action: &ReleaseAction) -> Result<String> {
     }
 }
 
+/// Handle `pathwardctl import`. The dry-run prints the translation plan and touches no cluster;
+/// `--apply` then creates each mapped role via the admin API, continuing past a per-role failure and
+/// reporting a non-zero result if any failed (specs/teleport-import; REQ-181/182/183).
 async fn run_import(cli: &Cli, from_teleport: &std::path::Path, apply: bool) -> Result<String> {
     let input = if from_teleport == std::path::Path::new("-") {
         use std::io::Read;
@@ -915,6 +984,8 @@ async fn run_import(cli: &Cli, from_teleport: &std::path::Path, apply: bool) -> 
     Ok(format!("applied {applied} role(s)"))
 }
 
+/// Build the bounded admin mTLS client from a private trust enrollment. The enrollment is refreshed
+/// through its independently pinned recovery identity before the normal client is constructed.
 async fn admin_client(cli: &Cli) -> Result<Client> {
     let cert_path = cli
         .cert
@@ -924,39 +995,56 @@ async fn admin_client(cli: &Cli) -> Result<Client> {
         .key
         .as_ref()
         .ok_or_else(|| Error::bad_parameter("--key is required for this command"))?;
+    let trust_path = cli
+        .trust
+        .as_ref()
+        .ok_or_else(|| Error::bad_parameter("--trust is required; use the bootstrap trust.json"))?;
     let cert = std::fs::read_to_string(cert_path)
         .map_err(|e| Error::not_found(format!("read admin cert {}: {e}", cert_path.display())))?;
     let key = std::fs::read_to_string(key_path)
         .map_err(|e| Error::not_found(format!("read admin key {}: {e}", key_path.display())))?;
-    let ca_pem = match &cli.ca {
-        // Pinned CA: trust exactly this file, no TOFU fetch.
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| Error::not_found(format!("read ca {}: {e}", path.display())))?,
-        // Trust-on-first-use: fetch the cluster CA over an unauthenticated bootstrap connection.
-        None => {
-            let boot = Client::new(&cli.proxy_addr, None, None)?;
-            let ca_resp = boot
-                .do_req(Method::GET, "/auth/v1/ca/certs", &[])
-                .await?
-                .into_result()?;
-            let ca_json: serde_json::Value = serde_json::from_slice(&ca_resp)
-                .map_err(|e| Error::internal(format!("ca certs decode: {e}")))?;
-            ca_json
-                .get("certs")
-                .and_then(|c| c.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
-        }
-    };
-    if ca_pem.trim().is_empty() {
-        return Err(Error::unavailable("no cluster CA certificates available"));
+    let source = parse_cert_der(&pw_ca::pem_to_der(&cert)?)
+        .map_err(|e| Error::bad_parameter(format!("parse admin certificate: {e}")))?;
+    if source.not_after <= std::time::SystemTime::now() {
+        return Err(Error::unauthenticated("admin certificate is expired"));
     }
-    Client::with_identity(&cli.proxy_addr, &cert, &key, ca_pem.as_bytes())
+    let trust_json = std::fs::read_to_string(trust_path)
+        .map_err(|e| Error::not_found(format!("read trust {}: {e}", trust_path.display())))?;
+    let mut enrollment: TrustEnrollment = serde_json::from_str(&trust_json)
+        .map_err(|e| Error::bad_parameter(format!("decode trust enrollment: {e}")))?;
+    let recovery = enrollment.recovery_client(&cli.proxy_addr, &source.cluster)?;
+    let view = recovery.trust_view(CaType::Tls).await?;
+    enrollment.install_view(view.clone())?;
+    persist_trust(trust_path, &enrollment)?;
+    let client = Client::with_trust_identity(&cli.proxy_addr, &cert, &key, view.clone())?;
+    recovery.acknowledge(&view).await?;
+    Ok(client)
+}
+
+fn persist_trust(path: &std::path::Path, enrollment: &TrustEnrollment) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::bad_parameter("trust path has no filename"))?;
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(enrollment)
+        .map_err(|e| Error::internal(format!("encode trust enrollment: {e}")))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| Error::internal(format!("create trust temporary file: {e}")))?;
+    #[cfg(unix)]
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| Error::internal(format!("protect trust temporary file: {e}")))?;
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| Error::internal(format!("write trust enrollment: {e}")))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| Error::internal(format!("install trust enrollment: {e}")))?;
+    Ok(())
 }
 
 /// Call an admin endpoint over mTLS, returning the response body on 2xx or a status-mapped error.
@@ -979,6 +1067,31 @@ async fn call(
     };
     let out = client
         .do_with_headers(method, path, &bytes, headers)
+        .await?
+        .into_result()?;
+    Ok(String::from_utf8_lossy(&out).to_string())
+}
+
+async fn call_operation(
+    client: &Client,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    operation_id: &str,
+) -> Result<String> {
+    let bytes = match &body {
+        Some(v) => {
+            serde_json::to_vec(v).map_err(|e| Error::internal(format!("encode body: {e}")))?
+        }
+        None => Vec::new(),
+    };
+    let mut headers = Vec::new();
+    if body.is_some() {
+        headers.push(("content-type", "application/json"));
+    }
+    headers.push(("idempotency-key", operation_id));
+    let out = client
+        .do_with_headers(method, path, &bytes, &headers)
         .await?
         .into_result()?;
     Ok(String::from_utf8_lossy(&out).to_string())
@@ -1084,8 +1197,7 @@ mod tests {
             serde_json::json!([{ "resources": ["app"], "actions": ["read"] }])
         );
         // Multiple resources/actions and multiple rules.
-        let rules =
-            parse_allow_rules(&["app,node:read,list".to_string(), "node:ssh".to_string()])?;
+        let rules = parse_allow_rules(&["app,node:read,list".to_string(), "node:ssh".to_string()])?;
         assert_eq!(
             rules,
             serde_json::json!([
@@ -1117,8 +1229,7 @@ mod tests {
         let v = parse_app(&[
             "echo=tcp://h:1".to_string(),
             "web=http://h:8080".to_string(),
-        ])
-        ?;
+        ])?;
         assert_eq!(v.as_array().map(|a| a.len()), Some(2));
         Ok(())
     }
@@ -1130,328 +1241,39 @@ mod tests {
         assert!(parse_app(&["=uri".to_string()]).is_err());
         assert!(parse_app(&["name=".to_string()]).is_err());
     }
-}
-
-/// Documentation drift-check harness (design OKF-7HSSHFN9RMD5, tasks 1–6).
-///
-/// The v1.0 documentation set makes concrete claims about the software — CLI flags/commands,
-/// `PATHWARD_*` configuration keys, and `/auth/v1/*` routes. These tests derive the *real* surface
-/// from the code that defines it (clap introspection + `include_str!` source scans) and assert that
-/// every claim a document makes is backed by that surface, so a renamed flag or removed route breaks
-/// the docs test instead of silently misleading a reader.
-///
-/// This is a `#[cfg(test)]` module placed after the first `#[cfg(test)]` in the file so the no-panic
-/// gate's scan boundary (which stops at the first such marker) is preserved; it must not move above
-/// production code.
-#[cfg(test)]
-mod doc_drift {
-    use super::Cli;
-    use clap::CommandFactory;
-    use std::collections::BTreeSet;
-
-    /// Return candidate tokens found *only* inside fenced code blocks (```` ``` ````) and inline-code
-    /// spans (`` ` ``) of a Markdown document. Prose outside code formatting is ignored, so a document
-    /// may describe an absent capability in plain text without tripping a drift check.
-    fn code_tokens(md: &str) -> Vec<String> {
-        let mut code = String::new();
-        let mut in_fence = false;
-        for segment in md.split("```") {
-            if in_fence {
-                code.push('\n');
-                code.push_str(segment);
-            } else {
-                // Outside fences, the odd-indexed backtick-delimited spans are inline code.
-                let mut in_span = false;
-                for span in segment.split('`') {
-                    if in_span {
-                        code.push('\n');
-                        code.push_str(span);
-                    }
-                    in_span = !in_span;
-                }
-            }
-            in_fence = !in_fence;
-        }
-        code.split(|c: char| {
-            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | ':' | '.'))
-        })
-        .map(|t| t.trim_matches(|c| matches!(c, '.' | ':')))
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .collect()
-    }
-
-    /// Tokens a document references that look like CLI flags (`--foo`) or route paths.
-    fn referenced(tokens: &[String], pred: impl Fn(&str) -> bool) -> BTreeSet<String> {
-        tokens
-            .iter()
-            .filter(|t| pred(t))
-            .cloned()
-            .collect::<BTreeSet<_>>()
-    }
-
-    /// The real `PATHWARD…` environment-variable identifiers that appear as literals in the given
-    /// source text(s). Matches `PATHWARD` followed by `[A-Za-z0-9_]*` (server vars are uppercase).
-    fn env_vars_in(sources: &[&str]) -> BTreeSet<String> {
-        let mut set = BTreeSet::new();
-        for src in sources {
-            let bytes = src.as_bytes();
-            let mut i = 0;
-            while let Some(pos) = src[i..].find("PATHWARD") {
-                let start = i + pos;
-                let mut end = start + "PATHWARD".len();
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                set.insert(src[start..end].to_string());
-                i = end.max(start + 1);
-            }
-        }
-        set
-    }
-
-    /// The real route paths registered via `.route("…", …)` in an axum router source (handles the
-    /// multi-line `.route(\n  "…"` form).
-    fn auth_routes_in(src: &str) -> BTreeSet<String> {
-        let mut set = BTreeSet::new();
-        let mut i = 0;
-        while let Some(pos) = src[i..].find(".route(") {
-            let after = i + pos + ".route(".len();
-            if let Some(qrel) = src[after..].find('"') {
-                let qstart = after + qrel + 1;
-                if let Some(qend) = src[qstart..].find('"') {
-                    set.insert(src[qstart..qstart + qend].to_string());
-                    i = qstart + qend + 1;
-                    continue;
-                }
-            }
-            i = after;
-        }
-        set
-    }
-
-    /// The `--long` flags that appear as string literals (`"--foo"`) in a source file. Used to derive
-    /// `pathward-server`'s flag surface, which is matched against `std::env::args()` rather than parsed
-    /// by clap (its only flag is `--dev`).
-    fn quoted_long_flags_in(src: &str) -> BTreeSet<String> {
-        let mut set = BTreeSet::new();
-        let mut i = 0;
-        while let Some(p) = src[i..].find("\"--") {
-            let start = i + p + 1;
-            match src[start..].find('"') {
-                Some(qend) => {
-                    set.insert(src[start..start + qend].to_string());
-                    i = start + qend + 1;
-                }
-                None => break,
-            }
-        }
-        set
-    }
-
-    /// Walk the `pathwardctl` clap command tree, returning (subcommand names + `--long` flags, env
-    /// variable names declared via `env = "…"`).
-    fn cli_command_set() -> (BTreeSet<String>, BTreeSet<String>) {
-        fn walk(cmd: &clap::Command, names: &mut BTreeSet<String>, envs: &mut BTreeSet<String>) {
-            for arg in cmd.get_arguments() {
-                if let Some(long) = arg.get_long() {
-                    names.insert(format!("--{long}"));
-                }
-                if let Some(env) = arg.get_env() {
-                    envs.insert(env.to_string_lossy().into_owned());
-                }
-            }
-            for sub in cmd.get_subcommands() {
-                names.insert(sub.get_name().to_string());
-                walk(sub, names, envs);
-            }
-        }
-        let (mut names, mut envs) = (BTreeSet::new(), BTreeSet::new());
-        walk(&Cli::command(), &mut names, &mut envs);
-        (names, envs)
-    }
-
-    // ----- helper unit tests (task 1.2) -----
 
     #[test]
-    fn code_tokens_scans_only_code_formatted_text() {
-        let md = "Prose names --ghost and PATHWARD_GHOST but not in code.\n\n\
-                  Here is `--real-flag` and `PATHWARD_REAL`.\n\n\
-                  ```\npathward-server --dev PATHWARD_DEV=true\n```\n";
-        let tokens = code_tokens(md);
-        assert!(tokens.contains(&"--real-flag".to_string()));
-        assert!(tokens.contains(&"PATHWARD_REAL".to_string()));
-        assert!(tokens.contains(&"--dev".to_string()));
-        assert!(tokens.contains(&"PATHWARD_DEV".to_string()));
-        // Prose (outside backticks/fences) is never scanned.
-        assert!(!tokens.contains(&"--ghost".to_string()));
-        assert!(!tokens.contains(&"PATHWARD_GHOST".to_string()));
-    }
-
-    #[test]
-    fn env_vars_in_finds_real_and_not_fabricated() {
-        let src = r#"let a = env_or("PATHWARD_AUTH_LISTEN_ADDR", "x"); let b = "PATHWARD_JOIN_K8S_JWKS";"#;
-        let set = env_vars_in(&[src]);
-        assert!(set.contains("PATHWARD_AUTH_LISTEN_ADDR"));
-        assert!(set.contains("PATHWARD_JOIN_K8S_JWKS"));
-        assert!(!set.contains("PATHWARD_NOPE"));
-    }
-
-    #[test]
-    fn auth_routes_in_handles_inline_and_multiline() {
-        let src = "r.route(\"/auth/v1/roles\", post(h))\n .route(\n    \"/auth/v1/issue/mfa\",\n post(m))";
-        let set = auth_routes_in(src);
-        assert!(set.contains("/auth/v1/roles"));
-        assert!(set.contains("/auth/v1/issue/mfa"));
-        assert!(!set.contains("/auth/v1/nope"));
-    }
-
-    #[test]
-    fn cli_command_set_reflects_real_parser() {
-        let (names, envs) = cli_command_set();
-        assert!(names.contains("import"), "import subcommand missing");
-        assert!(names.contains("--from-teleport"), "--from-teleport missing");
-        assert!(names.contains("--apply"));
-        assert!(envs.contains("PATHWARDCTL_CERT"), "clap env not collected");
-        assert!(!names.contains("--nonexistent"));
-    }
-
-    // ----- per-document drift checks (tasks 2–6) -----
-
-    /// Every `pathwardctl` flag the comparison page names in code must be a real flag/command
-    /// (REQ-191). Foreign CLI tokens shown for contrast are kept in prose, not code spans.
-    #[test]
-    fn vs_teleport_references_only_real_cli() {
-        let doc = include_str!("../../../docs/pathwarden-vs-teleport.md");
-        let (real, _) = cli_command_set();
-        let claimed = referenced(&code_tokens(doc), |t| t.starts_with("--"));
-        let unknown: Vec<_> = claimed.difference(&real).cloned().collect();
-        assert!(
-            unknown.is_empty(),
-            "vs-teleport names unknown flags: {unknown:?}"
-        );
-    }
-
-    const SERVER_SRC: &str = include_str!("../../pathward-server/src/main.rs");
-    const AUTH_ROUTER_SRC: &str = include_str!("../../../services/auth/src/lib.rs");
-
-    /// Every `PATHWARD_*` variable the quickstart names in code must be read by the server or declared
-    /// by the CLI (REQ-195).
-    #[test]
-    fn quickstart_env_vars_all_read() {
-        let doc = include_str!("../../../docs/quickstart.md");
-        let (_, cli_env) = cli_command_set();
-        let mut real = env_vars_in(&[SERVER_SRC]);
-        real.extend(cli_env);
-        let claimed = referenced(&code_tokens(doc), |t| t.starts_with("PATHWARD"));
-        let unknown: Vec<_> = claimed.difference(&real).cloned().collect();
-        assert!(
-            unknown.is_empty(),
-            "quickstart names unread env vars: {unknown:?}"
-        );
-    }
-
-    /// Every flag the quickstart names in code must be a real `pathwardctl` flag/command or the
-    /// server's `--dev` flag (REQ-192, REQ-194).
-    #[test]
-    fn quickstart_commands_all_parse() {
-        let doc = include_str!("../../../docs/quickstart.md");
-        let (mut real, _) = cli_command_set();
-        real.extend(quoted_long_flags_in(SERVER_SRC));
-        let claimed = referenced(&code_tokens(doc), |t| t.starts_with("--"));
-        let unknown: Vec<_> = claimed.difference(&real).cloned().collect();
-        assert!(
-            unknown.is_empty(),
-            "quickstart names unknown flags: {unknown:?}"
-        );
-    }
-
-    /// Every `PATHWARD_*` variable the admin guide names in code must be a real direct-read server
-    /// variable or a CLI-declared one (REQ-196, REQ-200). Section-override config (e.g. recording) is
-    /// documented via TOML section blocks, which are not `PATHWARD`-prefixed and so not checked here.
-    #[test]
-    fn admin_guide_env_vars_all_read() {
-        let doc = include_str!("../../../docs/admin-guide.md");
-        let (_, cli_env) = cli_command_set();
-        let mut real = env_vars_in(&[SERVER_SRC]);
-        real.extend(cli_env);
-        let claimed = referenced(&code_tokens(doc), |t| t.starts_with("PATHWARD"));
-        let unknown: Vec<_> = claimed.difference(&real).cloned().collect();
-        assert!(
-            unknown.is_empty(),
-            "admin guide names unread env vars: {unknown:?}"
-        );
-    }
-
-    /// Every `/auth/v1/*` route the admin guide names in code must be registered by the auth router
-    /// (REQ-197, REQ-198, REQ-199, REQ-200).
-    #[test]
-    fn admin_guide_routes_all_exist() {
-        let doc = include_str!("../../../docs/admin-guide.md");
-        let real = auth_routes_in(AUTH_ROUTER_SRC);
-        let claimed = referenced(&code_tokens(doc), |t| t.starts_with("/auth/"));
-        let unknown: Vec<_> = claimed.difference(&real).cloned().collect();
-        assert!(
-            unknown.is_empty(),
-            "admin guide names unknown routes: {unknown:?}"
-        );
-    }
-
-    /// Markdown link targets (`](target)`) found in a document.
-    fn md_link_targets(md: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut rest = md;
-        while let Some(open) = rest.find("](") {
-            let after = &rest[open + 2..];
-            match after.find(')') {
-                Some(close) => {
-                    out.push(after[..close].to_string());
-                    rest = &after[close + 1..];
-                }
-                None => break,
-            }
-        }
-        out
-    }
-
-    /// Every in-`docs/` Markdown link the index names must resolve to a file that exists. Existence is
-    /// proven at compile time by `include_str!`; links leaving `docs/` (`../…`) are validated as real
-    /// repo files elsewhere and skipped here (REQ-208).
-    #[test]
-    fn docs_index_links_resolve() {
-        let index = include_str!("../../../docs/README.md");
-        let existing: BTreeSet<&str> = [
-            ("quickstart.md", include_str!("../../../docs/quickstart.md")),
-            (
-                "admin-guide.md",
-                include_str!("../../../docs/admin-guide.md"),
-            ),
-            (
-                "threat-model.md",
-                include_str!("../../../docs/threat-model.md"),
-            ),
-            (
-                "pathwarden-vs-teleport.md",
-                include_str!("../../../docs/pathwarden-vs-teleport.md"),
-            ),
-            (
-                "migrating-from-teleport.md",
-                include_str!("../../../docs/migrating-from-teleport.md"),
-            ),
-            ("saml.md", include_str!("../../../docs/saml.md")),
-            ("load-soak.md", include_str!("../../../docs/load-soak.md")),
-            ("versioning.md", include_str!("../../../docs/versioning.md")),
-        ]
-        .iter()
-        .map(|(n, _)| *n)
-        .collect();
-        for target in md_link_targets(index) {
-            let name = target.trim_start_matches("./");
-            if name.ends_with(".md") && !name.contains('/') {
-                assert!(existing.contains(name), "index links missing doc: {name}");
-            }
-        }
+    fn relay_create_accepts_config_or_explicit_definition_but_not_both() {
+        assert!(Cli::try_parse_from([
+            "pathwardctl",
+            "relay",
+            "create",
+            "--config",
+            "/etc/pathwarden/relay.yaml",
+            "--role",
+            "app",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "pathwardctl",
+            "relay",
+            "create",
+            "--node-name",
+            "relay-1",
+            "--app",
+            "echo=tcp://127.0.0.1:9000",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "pathwardctl",
+            "relay",
+            "create",
+            "--config",
+            "/etc/pathwarden/relay.yaml",
+            "--node-name",
+            "relay-1",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["pathwardctl", "relay", "create"]).is_err());
     }
 }

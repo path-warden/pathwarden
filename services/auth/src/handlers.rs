@@ -1,26 +1,72 @@
 //! Auth API handlers (Requirements 2, 3, 5, 6, 8, 10, 13).
 
 use crate::dto::*;
-use crate::{bot_instance_key, bot_key, token_hash, AuthState};
-use axum::extract::{Path, State};
+use crate::{token_hash, AuthState};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use http::{HeaderMap, StatusCode};
-use pw_audit::{events, AuditEvent};
-use pw_backend::Item;
-use pw_ca::{CaType, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
+use pw_adminops::accounts::{AccountDeactivation, AccountLifecycle};
+use pw_adminops::okta;
+use pw_audit::{events, AuditEvent, AuditIntent};
+use pw_backend::{authority::AdmissionChecks, Batch, Condition, Item, Mutation};
+use pw_ca::{CaOperationState, CaType, CertPair, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
+use pw_credentials::{bot_instance_key, bot_key, BotInstance, BotRecord, Purpose};
 use pw_errs::Error;
 use pw_identity::{
-    cap_ttl, identity_from_trusted_header, CertIdentity, RouteToApp, RouteToDatabase,
-    HEADER_CLIENT_IP,
+    cap_ttl, AuthContext, CertIdentity, RouteToApp, RouteToDatabase, TransportContext,
 };
 use pw_inventory::Resource;
-use pw_join::JoinCtx;
+use pw_join::{
+    JoinCtx, JoinMethod, JoinOperation, JoinOperationState, JoinOperationStore, JoinPublicOutcome,
+    JoinTarget,
+};
 use pw_locks::Lock;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+#[path = "workforce_handlers.rs"]
+pub(crate) mod workforce;
+
+/// Request headers carry protocol inputs only. Identity and source binding come exclusively from
+/// the TLS adapter's in-process extension; neither reserved headers nor JSON can construct it.
+pub(crate) struct AuthRequest {
+    headers: HeaderMap,
+    transport: Option<TransportContext>,
+}
+
+impl AuthRequest {
+    fn context(&self) -> Result<&AuthContext, Error> {
+        self.transport
+            .as_ref()
+            .and_then(TransportContext::auth_context)
+            .ok_or_else(|| Error::unauthenticated("verified client certificate required"))
+    }
+}
+
+impl std::ops::Deref for AuthRequest {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.headers
+    }
+}
+
+#[axum::async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for AuthRequest {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            headers: parts.headers.clone(),
+            transport: parts.extensions.get::<TransportContext>().cloned(),
+        })
+    }
+}
 
 async fn emit(state: &AuthState, ev: AuditEvent) {
     if let Err(error) = state.audit.emit(ev).await {
@@ -28,99 +74,88 @@ async fn emit(state: &AuthState, ev: AuditEvent) {
     }
 }
 
-/// Audit event kind for an access denial: a per-session-MFA denial is recorded distinctly from an
-/// ordinary RBAC denial so an auditor can evidence MFA enforcement (specs/per-session-mfa-and-ttl;
-/// REQ-147).
-fn denial_audit_kind(err: &Error) -> &'static str {
-    if matches!(err, Error::MfaRequired(_)) {
-        events::ACCESS_MFA_REQUIRED
-    } else {
-        events::ACCESS_DENIED
-    }
-}
-
-#[cfg(test)]
-mod denial_kind_tests {
-    use super::*;
-
-    #[test]
-    fn mfa_denial_is_distinct_from_ordinary_denial() {
-        assert_eq!(
-            denial_audit_kind(&Error::mfa_required("x")),
-            events::ACCESS_MFA_REQUIRED
-        );
-        assert_eq!(
-            denial_audit_kind(&Error::access_denied("x")),
-            events::ACCESS_DENIED
-        );
-        assert_eq!(
-            denial_audit_kind(&Error::not_found("x")),
-            events::ACCESS_DENIED
-        );
-    }
-}
-
-/// The caller's source IP, read ONLY from the proxy-set trusted header (Requirement 2.2). The proxy
-/// strips any client-supplied copy, so this value cannot be spoofed by the caller.
-fn client_ip(headers: &HeaderMap) -> String {
-    match headers.get(HEADER_CLIENT_IP) {
-        Some(value) => match value.to_str() {
-            Ok(ip) => ip.to_string(),
-            Err(error) => {
-                tracing::warn!(%error, "trusted client IP header is not valid text");
-                "unknown".to_string()
+/// Scope retries to the authenticated actor and operation kind. The client key is hashed rather
+/// than persisted: even a mistakenly supplied credential cannot become audit metadata.
+fn audit_operation_id(headers: &HeaderMap, actor: &str, action: &str) -> Result<String, Error> {
+    use sha2::{Digest, Sha256};
+    let key = match headers.get("idempotency-key") {
+        Some(value) => {
+            let value = value
+                .to_str()
+                .map_err(|_| Error::bad_parameter("invalid idempotency key"))?;
+            if value.is_empty() || value.len() > 128 {
+                return Err(Error::bad_parameter("invalid idempotency key"));
             }
-        },
-        None => "unknown".to_string(),
+            std::borrow::Cow::Borrowed(value)
+        }
+        None => std::borrow::Cow::Owned(pw_adminops::random_token()?),
+    };
+    let mut digest = Sha256::new();
+    for part in ["auth-operation-v1", actor, action, key.as_ref()] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
     }
+    Ok(format!("auth:{:x}", digest.finalize()))
 }
 
-/// Enforce certificate source-IP pinning against the trusted, proxy-set client IP (Requirement
-/// 2.3-2.4). Fails **closed**: a pinned certificate whose observed source IP is unknown, unparseable,
-/// or different from the pin is denied. A certificate without a pin is unaffected.
-fn enforce_ip_pin(pinned: Option<IpAddr>, observed: &str) -> Result<(), ApiError> {
-    match pinned {
-        None => Ok(()),
-        Some(want) => match observed.parse::<IpAddr>() {
-            Ok(got) if got == want => Ok(()),
-            _ => Err(ApiError(Error::access_denied("source ip not permitted"))),
-        },
+fn required_operation_id(headers: &HeaderMap, actor: &str, action: &str) -> Result<String, Error> {
+    if !headers.contains_key("idempotency-key") {
+        return Err(Error::bad_parameter(
+            "Idempotency-Key is required for this operation",
+        ));
     }
+    audit_operation_id(headers, actor, action)
 }
 
-#[cfg(test)]
-mod ip_pin_tests {
-    use super::*;
-    use pw_test_support::TestResult;
-
-    fn ip(s: &str) -> TestResult<IpAddr> {
-        Ok(s.parse()?)
+/// Issuance recovery belongs to the possessed source, not merely its claimed username.
+fn issuance_operation_id(
+    request: &AuthRequest,
+    actor: &str,
+    action: &str,
+) -> Result<String, Error> {
+    use sha2::{Digest, Sha256};
+    let operation = required_operation_id(request, actor, action)?;
+    let context = request
+        .transport
+        .as_ref()
+        .and_then(TransportContext::auth_context)
+        .ok_or_else(|| Error::unauthenticated("verified client certificate required"))?;
+    if context.identity().username != actor {
+        return Err(Error::access_denied(
+            "issuance actor differs from verified source",
+        ));
     }
-
-    #[test]
-    fn no_pin_allows_any_source() {
-        assert!(enforce_ip_pin(None, "unknown").is_ok());
-        assert!(enforce_ip_pin(None, "203.0.113.9").is_ok());
+    let mut digest = Sha256::new();
+    for part in [
+        "auth-credential-operation-v1",
+        context.source_binding(),
+        &operation,
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
     }
+    Ok(format!("auth:{:x}", digest.finalize()))
+}
 
-    #[test]
-    fn pin_allows_matching_source() -> TestResult {
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "203.0.113.5").is_ok());
-        Ok(())
+fn join_context(ctx: JoinCtx) -> Result<JoinCtx, Error> {
+    ctx.validate()?;
+    if matches!(&ctx.target, JoinTarget::TrustedCluster(_)) {
+        return Err(Error::access_denied(
+            "trusted-cluster enrollment requires the federation endpoint",
+        ));
     }
+    Ok(ctx)
+}
 
-    #[test]
-    fn pin_denies_mismatched_source() -> TestResult {
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "203.0.113.6").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn pin_fails_closed_on_unknown_source() -> TestResult {
-        // Trusted client-IP header absent → `client_ip` returns "unknown" → a pinned cert is denied.
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "unknown").is_err());
-        assert!(enforce_ip_pin(Some(ip("203.0.113.5")?), "").is_err());
-        Ok(())
+/// Observed transport source for rate limiting and audit; never a caller-supplied header.
+fn client_ip(request: &AuthRequest) -> String {
+    match request
+        .transport
+        .as_ref()
+        .and_then(TransportContext::source_ip)
+    {
+        Some(ip) => ip.to_string(),
+        None => "unknown".to_owned(),
     }
 }
 
@@ -130,41 +165,130 @@ fn unix_secs(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolve and validate the caller's identity from the proxy-injected verified-certificate header.
-/// The proxy CA-verifies the client cert at TLS and strips any client-supplied copy, so this is the
-/// only trusted identity source; a request body or bearer token is never consulted (Requirement
-/// 1.1-1.5). Emits `auth.failure` on rejection.
-async fn authed_identity(state: &AuthState, headers: &HeaderMap) -> Result<CertIdentity, ApiError> {
-    match identity_from_trusted_header(headers) {
-        Ok(id) => {
-            if id.is_expired(SystemTime::now()) {
-                emit(
-                    state,
-                    AuditEvent::new(events::AUTH_FAILURE).with("reason", "cert_expired"),
-                )
-                .await;
-                return Err(ApiError(Error::access_denied("certificate expired")));
+/// Borrow possession-verified certificate facts from the immutable transport context. A long-lived
+/// connection must not retain authority after its certificate expires.
+async fn authed_identity<'a>(
+    state: &AuthState,
+    request: &'a AuthRequest,
+) -> Result<&'a CertIdentity, ApiError> {
+    let context = request
+        .transport
+        .as_ref()
+        .and_then(TransportContext::auth_context);
+    let Some(context) = context else {
+        emit(
+            state,
+            AuditEvent::new(events::AUTH_FAILURE).with("reason", "no_client_cert"),
+        )
+        .await;
+        return Err(ApiError(Error::unauthenticated(
+            "verified client certificate required",
+        )));
+    };
+    if context.expires_at() <= SystemTime::now() {
+        emit(
+            state,
+            AuditEvent::new(events::AUTH_FAILURE).with("reason", "cert_expired"),
+        )
+        .await;
+        return Err(ApiError(Error::access_denied("certificate expired")));
+    }
+    let certificate = context.certificate().ok_or_else(|| {
+        ApiError(Error::unauthenticated(
+            "verified client certificate required",
+        ))
+    })?;
+    if certificate.cluster != state.cluster {
+        return Err(ApiError(Error::access_denied(
+            "certificate is not a local Auth authority",
+        )));
+    }
+    state
+        .backend
+        .watermark(certificate.account_authority()?)
+        .await
+        .map_err(|error| match error {
+            Error::AlreadyExists(_) | Error::NotFound(_) => {
+                Error::access_denied("certificate account authority changed")
             }
-            // Enforce source-IP pinning against the trusted, proxy-set client IP (fail closed).
-            if let Err(e) = enforce_ip_pin(id.pinned_ip, &client_ip(headers)) {
-                emit(
-                    state,
-                    AuditEvent::new(events::AUTH_FAILURE).with("reason", "ip_pin_mismatch"),
-                )
-                .await;
-                return Err(e);
+            error => error,
+        })?;
+    Ok(certificate)
+}
+
+async fn certificate_checks(
+    state: &AuthState,
+    certificate: &CertIdentity,
+) -> Result<AdmissionChecks, Error> {
+    let authority = certificate.account_authority()?;
+    let mut checks = state
+        .locks
+        .check_guarded(&certificate.identity.username)
+        .await?;
+    checks.add_conditions(authority.to_vec());
+    Ok(checks)
+}
+
+/// Session operations accept a possession-verified caller or a currently valid, source-bound
+/// browser session. The manager rechecks policy and subject/admin scope for the requested action.
+fn session_source_binding(request: &AuthRequest) -> Result<std::borrow::Cow<'_, str>, ApiError> {
+    let transport = request
+        .transport
+        .as_ref()
+        .ok_or_else(|| ApiError(Error::unauthenticated("verified transport required")))?;
+    let mut nonce = None;
+    for header in request.get_all(http::header::COOKIE) {
+        let header = header
+            .to_str()
+            .map_err(|_| ApiError(Error::unauthenticated("invalid browser binding cookie")))?;
+        for pair in header.split(';') {
+            if let Some((name, value)) = pair.trim().split_once('=') {
+                if name == pw_identity::BROWSER_BINDING_COOKIE && nonce.replace(value).is_some() {
+                    return Err(ApiError(Error::unauthenticated(
+                        "ambiguous browser binding cookie",
+                    )));
+                }
             }
-            Ok(id)
-        }
-        Err(e) => {
-            emit(
-                state,
-                AuditEvent::new(events::AUTH_FAILURE).with("reason", "no_client_cert"),
-            )
-            .await;
-            Err(ApiError(e))
         }
     }
+    match nonce {
+        Some(nonce) => transport
+            .browser_binding(nonce)
+            .map(std::borrow::Cow::Owned)
+            .map_err(ApiError),
+        None if transport.auth_context().is_some() => {
+            Ok(std::borrow::Cow::Borrowed(transport.source_binding()))
+        }
+        None => Err(ApiError(Error::unauthenticated(
+            "initiating browser binding required",
+        ))),
+    }
+}
+
+async fn session_context(
+    state: &AuthState,
+    request: &AuthRequest,
+) -> Result<AuthContext, ApiError> {
+    let transport = request
+        .transport
+        .as_ref()
+        .ok_or_else(|| ApiError(Error::unauthenticated("verified transport required")))?;
+    if let Some(context) = transport.auth_context() {
+        return Ok(context.clone());
+    }
+    let token = request
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError(Error::unauthenticated("session credential required")))?;
+    let validated = state.web_sessions.validate(token).await?;
+    if validated.context.source_binding() != session_source_binding(request)?.as_ref() {
+        return Err(ApiError(Error::access_denied(
+            "session source binding mismatch",
+        )));
+    }
+    Ok(validated.context)
 }
 
 fn req_ttl(secs: u64, max: Duration) -> Duration {
@@ -181,9 +305,10 @@ async fn effective_ttl(
     roles: &[String],
     secs: u64,
     global: Duration,
-) -> Result<Duration, ApiError> {
-    let cap = pw_rbac::effective_session_cap(roles, state.roles.as_ref(), global).await?;
-    Ok(cap_ttl(Duration::from_secs(secs), cap, cap))
+) -> Result<(Duration, AdmissionChecks), ApiError> {
+    let (cap, checks) = pw_rbac::effective_session_cap(roles, state.roles.as_ref(), global).await?;
+    let cap = cap.unwrap_or(global);
+    Ok((cap_ttl(Duration::from_secs(secs), cap, cap), checks))
 }
 
 // --- join ------------------------------------------------------------------------------------
@@ -191,10 +316,261 @@ async fn effective_ttl(
 // Axum's concrete response is the handler error contract; boxing it would add an allocation to
 // every rejected join solely to reduce the Result enum's stack size.
 #[allow(clippy::result_large_err)]
+pub async fn enroll_host(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<HostEnrollReq>,
+) -> Result<Json<JoinResp>, Response> {
+    let ip = client_ip(&headers);
+    if !state.rate.check(&ip) {
+        emit(
+            &state,
+            AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", "rate_limited"),
+        )
+        .await;
+        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
+    }
+    if req.host_id.is_empty() || req.backend.is_empty() {
+        return Err(ApiError(Error::bad_parameter("invalid host enrollment")).into_response());
+    }
+    let binding = pw_identity::HostBinding {
+        host_id: req.host_id.clone(),
+        backend: req.backend,
+        labels: req.labels,
+        profile_sha256: req.profile_sha256,
+        generation: 1,
+        lease_id: pw_adminops::random_token().map_err(|e| ApiError(e).into_response())?,
+    };
+    binding
+        .validate(&req.host_id)
+        .map_err(|e| ApiError(e).into_response())?;
+    let ctx = join_context(JoinCtx {
+        token: req.token,
+        method: JoinMethod::Token,
+        target: JoinTarget::Node(req.host_id.clone()),
+    })
+    .map_err(|e| ApiError(e).into_response())?;
+    let operation_id = required_operation_id(&headers, &req.host_id, "host-enroll")
+        .map_err(|e| ApiError(e).into_response())?;
+    join_with_operation(&state, &ctx, &operation_id, &ip, Some(binding))
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(e).into_response())
+}
+
+async fn current_host(
+    state: &AuthState,
+    certificate: &CertIdentity,
+) -> Result<(pw_identity::HostBinding, Item, pw_identity::HostLease, Item), Error> {
+    let binding = certificate.validate_host_identity()?;
+    let binding_item = state
+        .backend
+        .get(&pw_identity::host_binding_key(&binding.host_id))
+        .await?;
+    let current: pw_identity::HostBinding = serde_json::from_slice(&binding_item.value)
+        .map_err(|_| Error::access_denied("invalid current host binding"))?;
+    let lease_item = state
+        .backend
+        .get(&pw_identity::host_lease_key(&binding.host_id))
+        .await?;
+    let lease: pw_identity::HostLease = serde_json::from_slice(&lease_item.value)
+        .map_err(|_| Error::access_denied("invalid current host lease"))?;
+    if &current != binding || lease.binding != current {
+        return Err(Error::access_denied("host generation is no longer current"));
+    }
+    Ok((current, binding_item, lease, lease_item))
+}
+
+pub async fn renew_host_lease(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+) -> ApiResult<pw_authclient::HostLeaseResponse> {
+    let id = authed_identity(&state, &headers).await?;
+    let (binding, binding_item, previous, lease_item) = current_host(&state, id).await?;
+    let now = SystemTime::now();
+    if now >= previous.expires_at || previous.expires_at > id.not_after {
+        return Err(ApiError(Error::access_denied(
+            "expired host lease requires a new management generation",
+        )));
+    }
+    let lease = pw_identity::HostLease {
+        binding,
+        expires_at: (now + Duration::from_secs(15)).min(id.not_after),
+    };
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "host-lease")?;
+    let mut checks = certificate_checks(&state, id).await?;
+    checks.add_conditions(vec![
+        Condition::Revision {
+            key: binding_item.key,
+            revision: binding_item.revision,
+        },
+        Condition::Revision {
+            key: lease_item.key.clone(),
+            revision: lease_item.revision,
+        },
+    ]);
+    let encoded = serde_json::to_vec(&lease).map_err(|_| Error::internal("host lease encode"))?;
+    let event = AuditEvent::new("pathways.host.lease")
+        .for_operation(&operation_id, "commit")
+        .with("host", &id.identity.username)
+        .with("generation", lease.binding.generation.to_string());
+    checks
+        .commit(|conditions| async {
+            state
+                .audit
+                .commit(
+                    AuditIntent::new(
+                        event,
+                        conditions,
+                        Some(previous.expires_at.min(id.not_after)),
+                    ),
+                    Batch {
+                        operation_id,
+                        checks: Vec::new(),
+                        writes: vec![
+                            Mutation::Put(
+                                Item::new(
+                                    pw_identity::host_lease_live_key(
+                                        &lease.binding.host_id,
+                                        &lease.binding.lease_id,
+                                    ),
+                                    Vec::new(),
+                                )
+                                .with_expiry(lease.expires_at),
+                            ),
+                            Mutation::Put(Item::new(lease_item.key, encoded)),
+                        ],
+                    },
+                )
+                .await
+        })
+        .await?;
+    Ok(Json(pw_authclient::HostLeaseResponse { lease }))
+}
+
+pub async fn renew_host(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<HostRenewReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    let (mut binding, binding_item, previous, lease_item) = current_host(&state, id).await?;
+    let now = SystemTime::now();
+    if !req.advance_generation && now >= previous.expires_at {
+        return Err(ApiError(Error::access_denied(
+            "expired host lease cannot be revived",
+        )));
+    }
+    if req.advance_generation {
+        binding.generation = binding
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::access_denied("host generation exhausted"))?;
+        binding.lease_id = pw_adminops::random_token()?;
+    }
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "host-renew")?;
+    let ttl = state.credentials.caps().renewal.min(state.join_cert_ttl);
+    let expires = now
+        .checked_add(ttl)
+        .ok_or_else(|| Error::internal("host certificate clock range"))?;
+    let mut checks = certificate_checks(&state, id).await?;
+    checks.add_conditions(vec![
+        Condition::Revision {
+            key: binding_item.key.clone(),
+            revision: binding_item.revision,
+        },
+        Condition::Revision {
+            key: lease_item.key.clone(),
+            revision: lease_item.revision,
+        },
+    ]);
+    let pair = checks
+        .commit(|conditions| async {
+            let pair = state
+                .ca
+                .issue_tls(TlsCertReq {
+                    operation_id: operation_id.clone(),
+                    actor: id.identity.username.clone(),
+                    username: id.identity.username.clone(),
+                    roles: vec!["pathways-host".to_string()],
+                    traits: id.identity.traits.clone(),
+                    cluster: state.cluster.clone(),
+                    ttl,
+                    expires: Some(expires),
+                    renewable: true,
+                    bot_name: None,
+                    pinned_ip: None,
+                    route_to_app: None,
+                    route_to_cluster: None,
+                    bot_instance: None,
+                    generation: Some(binding.generation),
+                    mfa_verified: false,
+                    host_binding: Some(binding.clone()),
+                    route_to_database: None,
+                    checks: conditions.clone(),
+                })
+                .await?;
+            state.audit.check_release(&pair.release_ref).await?;
+            let lease = pw_identity::HostLease {
+                binding: binding.clone(),
+                expires_at: (SystemTime::now() + Duration::from_secs(15)).min(expires),
+            };
+            let mut writes = vec![
+                Mutation::Put(
+                    Item::new(
+                        pw_identity::host_lease_live_key(
+                            &lease.binding.host_id,
+                            &lease.binding.lease_id,
+                        ),
+                        Vec::new(),
+                    )
+                    .with_expiry(lease.expires_at),
+                ),
+                Mutation::Put(Item::new(
+                    lease_item.key,
+                    serde_json::to_vec(&lease).map_err(|_| Error::internal("host lease encode"))?,
+                )),
+            ];
+            if req.advance_generation {
+                writes.push(Mutation::Put(Item::new(
+                    binding_item.key,
+                    serde_json::to_vec(&binding)
+                        .map_err(|_| Error::internal("host binding encode"))?,
+                )));
+            }
+            let event = AuditEvent::new("pathways.host.renew")
+                .for_operation(&operation_id, "host-commit")
+                .with("host", &id.identity.username)
+                .with("generation", binding.generation.to_string());
+            state
+                .audit
+                .commit(
+                    AuditIntent::new(
+                        event,
+                        conditions,
+                        Some(if req.advance_generation {
+                            id.not_after
+                        } else {
+                            id.not_after.min(previous.expires_at)
+                        }),
+                    ),
+                    Batch {
+                        operation_id: format!("{operation_id}:host-commit"),
+                        checks: Vec::new(),
+                        writes,
+                    },
+                )
+                .await?;
+            Ok::<_, Error>(pair)
+        })
+        .await?;
+    certificate_response(&state, pair).await
+}
+
 pub async fn join(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
-    Json(req): Json<JoinReq>,
+    headers: AuthRequest,
+    Json(req): Json<JoinCtx>,
 ) -> Result<Json<JoinResp>, Response> {
     let ip = client_ip(&headers);
     if !state.rate.check(&ip) {
@@ -206,172 +582,406 @@ pub async fn join(
         return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
     }
 
-    // Method routing: `"kubernetes"` verifies the SA JWT carried in `token`; anything else (absent or
-    // `"token"`) is the existing secret-token path, unchanged (specs/kubernetes-serviceaccount-join;
-    // REQ-161). Both lanes converge on a `Granted` and share the cert-issuance path below.
-    let granted = if req.method.as_deref() == Some("kubernetes") {
-        match &state.k8s_join {
-            None => {
-                // The method was requested but the cluster does not offer it (REQ-162).
-                state.rate.record_failure(&ip);
-                emit(
-                    &state,
-                    AuditEvent::new(events::BOT_JOIN_FAILURE)
-                        .with("reason", "k8s_join_not_configured"),
-                )
-                .await;
-                return Err(
-                    ApiError(Error::access_denied("k8s_join_not_configured")).into_response()
-                );
-            }
-            Some(k8s) => match k8s.validate(&req.token, SystemTime::now()) {
-                Ok(grant) => {
-                    // Success audit records the method and the verified ServiceAccount subject, never
-                    // the JWT (REQ-164).
+    let ctx = join_context(req).map_err(|error| ApiError(error).into_response())?;
+    let actor = ctx.actor();
+    let operation_id = required_operation_id(&headers, &actor, "join")
+        .map_err(|error| ApiError(error).into_response())?;
+    join_with_operation(&state, &ctx, &operation_id, &ip, None)
+        .await
+        .map(Json)
+        .map_err(|error| ApiError(error).into_response())
+}
+async fn join_with_operation(
+    state: &AuthState,
+    ctx: &JoinCtx,
+    operation_id: &str,
+    ip: &str,
+    host_binding: Option<pw_identity::HostBinding>,
+) -> Result<JoinResp, Error> {
+    let operations = JoinOperationStore::new(state.backend.clone(), state.audit.clone())?;
+    let operation = match operations.lookup(operation_id, ctx).await? {
+        Some(operation) => {
+            authorize_join_recovery(state, ctx, &operation).await?;
+            operation
+        }
+        None => {
+            let prepared = match ctx.method {
+                JoinMethod::Token => state.validator.prepare(ctx).await,
+                JoinMethod::Kubernetes => match &state.k8s_join {
+                    Some(k8s) => k8s
+                        .validate(&ctx.token, SystemTime::now())
+                        .and_then(|grant| grant.into_prepared(ctx)),
+                    None => Err(Error::access_denied("k8s_join_not_configured")),
+                },
+            };
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    state.rate.record_failure(ip);
                     emit(
-                        &state,
-                        AuditEvent::new(events::DELEGATED_JOIN)
-                            .with("method", "kubernetes")
-                            .with("subject", &grant.subject),
+                        state,
+                        AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", error.to_string()),
                     )
                     .await;
-                    grant.granted
+                    return Err(error);
                 }
-                Err(e) => {
-                    // `e` is a fixed reason token, never the JWT (REQ-165).
-                    state.rate.record_failure(&ip);
-                    emit(
-                        &state,
-                        AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", e.to_string()),
+            };
+            let authority =
+                join_account_authority(state, ctx, prepared.delegated_subject()).await?;
+            authority
+                .commit(|checks| {
+                    operations.begin(
+                        operation_id,
+                        ctx,
+                        prepared.with_authority(checks),
+                        state.join_cert_ttl,
                     )
-                    .await;
-                    return Err(ApiError(e).into_response());
-                }
-            },
-        }
-    } else {
-        let ctx = JoinCtx {
-            token: req.token.clone(),
-            node_name: req.node_name.clone(),
-            bot_name: req.bot_name.clone(),
-        };
-        match state.validator.validate(ctx).await {
-            Ok(g) => g,
-            Err(e) => {
-                state.rate.record_failure(&ip);
-                emit(
-                    &state,
-                    AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", e.to_string()),
-                )
-                .await;
-                return Err(ApiError(e).into_response());
-            }
+                })
+                .await?
         }
     };
-    state.rate.record_success(&ip);
-
-    let is_bot = req.bot_name.is_some();
-    let username = req
-        .bot_name
-        .clone()
-        .or_else(|| req.node_name.clone())
-        .unwrap_or_else(|| "instance".to_string());
-
-    // Persist the bot record (authority for permitted impersonation roles, Req 8.1) and establish a
-    // fresh bot-instance at generation 1. The join cert is bound to that instance so every later
-    // renewal can compare-and-swap the generation and detect a cloned credential
-    // (teleport-parity-hardening Req 1.2). A non-bot join has no instance.
-    let bot_instance = if let Some(bot_name) = &req.bot_name {
-        let record = BotRecord {
-            name: bot_name.clone(),
-            permitted_roles: granted.impersonate_roles.clone(),
-            last_join_time: SystemTime::now(),
-        };
-        let value = match serde_json::to_vec(&record) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(ApiError(Error::internal(format!("bot record: {e}"))).into_response())
-            }
-        };
-        if let Err(e) = state.backend.put(Item::new(bot_key(bot_name), value)).await {
-            return Err(ApiError(e).into_response());
+    state.rate.record_success(ip);
+    match operation.state() {
+        JoinOperationState::Committed | JoinOperationState::Indeterminate => {
+            return Err(Error::indeterminate(operation_id));
         }
-
-        // 256-bit instance id; fail closed if the RNG fails rather than reuse a constant.
-        let instance_id = match pw_adminops::random_token() {
-            Ok(id) => id,
-            Err(e) => return Err(ApiError(e).into_response()),
-        };
-        let instance = BotInstance {
-            bot_name: bot_name.clone(),
-            instance_id: instance_id.clone(),
-            generation: 1,
-            created: SystemTime::now(),
-            last_renewal: SystemTime::now(),
-        };
-        let ivalue = match serde_json::to_vec(&instance) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(ApiError(Error::internal(format!("bot instance: {e}"))).into_response())
-            }
-        };
-        // `create` is insert-if-absent: a fresh instance id must not already exist.
-        if let Err(e) = state
-            .backend
-            .create(Item::new(bot_instance_key(bot_name, &instance_id), ivalue))
-            .await
-        {
-            return Err(ApiError(e).into_response());
-        }
-        Some(instance_id)
-    } else {
-        None
-    };
-
+        JoinOperationState::Failed => return Err(Error::access_denied("join operation failed")),
+        JoinOperationState::Pending | JoinOperationState::EffectStarted => {}
+    }
+    let operation = operations.consume(&operation).await?;
+    let is_host = host_binding.is_some();
+    if is_host && operation.granted().roles.as_slice() != ["pathways-host"] {
+        return Err(Error::access_denied(
+            "host enrollment requires pathways-host authorization",
+        ));
+    }
+    let username = ctx.target.name();
     let pair = match state
         .ca
         .issue_tls(TlsCertReq {
-            username: username.clone(),
-            roles: granted.roles.clone(),
+            operation_id: operation_id.to_string(),
+            actor: operation.actor().to_string(),
+            username: username.to_string(),
+            roles: if is_host {
+                vec!["pathways-host".to_owned()]
+            } else {
+                operation.granted().roles.clone()
+            },
             traits: Default::default(),
             cluster: state.cluster.clone(),
-            ttl: state.join_cert_ttl,
-            renewable: is_bot,
-            bot_name: req.bot_name.clone(),
+            ttl: operation.ttl(),
+            expires: Some(operation.expires()),
+            renewable: true,
+            bot_name: if is_host {
+                None
+            } else {
+                Some(username.to_string())
+            },
             pinned_ip: None,
             route_to_app: None,
             route_to_cluster: None,
-            bot_instance: bot_instance.clone(),
-            generation: bot_instance.as_ref().map(|_| 1),
+            bot_instance: if is_host {
+                None
+            } else {
+                operation.instance_id().map(str::to_string)
+            },
+            generation: if is_host {
+                host_binding.as_ref().map(|binding| binding.generation)
+            } else {
+                operation.instance_id().map(|_| 1)
+            },
             mfa_verified: false,
+            host_binding: host_binding.clone(),
             route_to_database: None,
+            checks: operation.authority_checks().to_vec(),
         })
         .await
     {
-        Ok(p) => p,
-        Err(e) => return Err(ApiError(e).into_response()),
+        Ok(pair) => Some(pair),
+        Err(Error::Indeterminate(_)) => None,
+        Err(error) => {
+            if let Ok(status) = state
+                .ca
+                .operation_status(operation_id, operation.actor())
+                .await
+            {
+                if matches!(status.state, CaOperationState::Failed) {
+                    operations.mark_failed(&operation).await?;
+                }
+            }
+            return Err(error);
+        }
     };
-
-    let ca_certs = match state.ca.ca_certs(CaType::Tls).await {
-        Ok(c) => c,
-        Err(e) => return Err(ApiError(e).into_response()),
+    let status = state
+        .ca
+        .operation_status(operation_id, operation.actor())
+        .await?;
+    match status.state {
+        CaOperationState::Committed => {}
+        CaOperationState::Failed => {
+            operations.mark_failed(&operation).await?;
+            return Err(Error::access_denied("join signing operation failed"));
+        }
+        CaOperationState::Indeterminate => {
+            operations.mark_indeterminate(&operation).await?;
+            return Err(Error::indeterminate(operation_id));
+        }
+        CaOperationState::Pending | CaOperationState::EffectStarted => {
+            return Err(Error::indeterminate(operation_id));
+        }
+    }
+    let cert_pem = status
+        .public_certificate
+        .ok_or_else(|| Error::access_denied("join signing outcome has no public certificate"))?;
+    let signing_release = status
+        .release_ref
+        .ok_or_else(|| Error::access_denied("join signing outcome has no accepted release"))?;
+    if let Some(pair) = &pair {
+        if pair.cert_pem != cert_pem
+            || pair.release_ref != signing_release
+            || pair.key_pem.is_empty()
+        {
+            return Err(Error::access_denied(
+                "join signing result does not match its receipt",
+            ));
+        }
+    }
+    use sha2::{Digest, Sha256};
+    if status.result_hash.as_deref()
+        != Some(format!("{:x}", Sha256::digest(cert_pem.as_bytes())).as_str())
+    {
+        return Err(Error::access_denied(
+            "join public certificate fingerprint mismatch",
+        ));
+    }
+    let recovery = state
+        .ca
+        .issue_recovery_tls(pw_ca::RecoveryTlsReq {
+            operation_id: format!("recovery:{operation_id}"),
+            actor: operation.actor().to_owned(),
+            name: username.to_owned(),
+            dns_names: Vec::new(),
+            // Independently enrolled phase-recovery transport, not a renewable user grant.
+            ttl: Duration::from_secs(365 * 24 * 3600),
+            checks: operation.authority_checks().to_vec(),
+        })
+        .await?;
+    let view = state.ca.trust_view(CaType::Tls).await?;
+    let ca_cert_pem = view.public_keys().concat();
+    let trust = pw_authclient::TrustEnrollment::new(
+        view,
+        state.ca.recovery_anchor().await?,
+        recovery.cert_pem,
+        recovery.key_pem,
+    )?;
+    if ca_cert_pem.is_empty() {
+        return Err(Error::unavailable("join trust bundle is unavailable"));
+    }
+    let outcome = JoinPublicOutcome {
+        cert_pem,
+        ca_cert_pem,
+        credential_id: status
+            .credential_id
+            .ok_or_else(|| Error::access_denied("join signing credential identity is missing"))?,
+        expires: status
+            .expires
+            .ok_or_else(|| Error::access_denied("join signing expiration is missing"))?,
+        signing_release,
+        release_checks: status.release_checks,
     };
-    let ca_cert_pem = ca_certs.into_iter().next().unwrap_or_default();
-
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &username)
-            .with("cert_type", "tls"),
-    )
-    .await;
-
-    Ok(Json(JoinResp {
+    let batch = join_identity_batch(&operation, username, host_binding.as_ref())?;
+    let committed = operations.commit(&operation, outcome, batch).await?;
+    let outcome = committed
+        .outcome()
+        .ok_or_else(|| Error::access_denied("committed join outcome is missing"))?;
+    let pair = pair.ok_or_else(|| Error::indeterminate(operation_id))?;
+    Ok(JoinResp {
         cert_pem: pair.cert_pem,
         key_pem: pair.key_pem,
-        ca_cert_pem,
-        token_hash: token_hash(&req.token),
-        roles: granted.roles,
+        token_hash: token_hash(&ctx.token),
+        roles: committed.granted().roles.clone(),
+        operation_id: operation_id.to_string(),
+        credential_id: outcome.credential_id.clone(),
+        trust,
+    })
+}
+
+fn join_identity_batch(
+    operation: &JoinOperation,
+    name: &str,
+    host_binding: Option<&pw_identity::HostBinding>,
+) -> Result<Batch, Error> {
+    if let Some(binding) = host_binding {
+        let binding_key = pw_identity::host_binding_key(name);
+        let lease_key = pw_identity::host_lease_key(name);
+        let lease = pw_identity::HostLease {
+            binding: binding.clone(),
+            expires_at: (SystemTime::now() + Duration::from_secs(15)).min(operation.expires()),
+        };
+        return Ok(Batch {
+            operation_id: operation.operation_id().to_string(),
+            checks: vec![
+                Condition::Absent {
+                    key: binding_key.clone(),
+                },
+                Condition::Absent {
+                    key: lease_key.clone(),
+                },
+            ],
+            writes: vec![
+                Mutation::Put(
+                    Item::new(
+                        pw_identity::host_lease_live_key(&binding.host_id, &binding.lease_id),
+                        Vec::new(),
+                    )
+                    .with_expiry(lease.expires_at),
+                ),
+                Mutation::Put(Item::new(
+                    binding_key,
+                    serde_json::to_vec(binding)
+                        .map_err(|_| Error::internal("host binding encode"))?,
+                )),
+                Mutation::Put(Item::new(
+                    lease_key,
+                    serde_json::to_vec(&lease).map_err(|_| Error::internal("host lease encode"))?,
+                )),
+            ],
+        });
+    }
+    let instance_id = operation
+        .instance_id()
+        .ok_or_else(|| Error::access_denied("join instance identity is missing"))?;
+    let record = BotRecord {
+        name: name.to_string(),
+        permitted_roles: operation.granted().impersonate_roles.clone(),
+        last_join_time: operation.created(),
+    };
+    let instance = BotInstance {
+        bot_name: name.to_string(),
+        instance_id: instance_id.to_string(),
+        generation: 1,
+        created: operation.created(),
+        last_renewal: operation.created(),
+        last_operation_id: None,
+    };
+    let bot = bot_key(name);
+    let instance_key = bot_instance_key(name, instance_id);
+    let batch = Batch {
+        operation_id: operation.operation_id().to_string(),
+        checks: vec![
+            Condition::Absent { key: bot.clone() },
+            Condition::Absent {
+                key: instance_key.clone(),
+            },
+        ],
+        writes: vec![
+            Mutation::Put(Item::new(
+                bot,
+                serde_json::to_vec(&record)
+                    .map_err(|_| Error::internal("join bot record encode"))?,
+            )),
+            Mutation::Put(Item::new(
+                instance_key,
+                serde_json::to_vec(&instance)
+                    .map_err(|_| Error::internal("join instance record encode"))?,
+            )),
+        ],
+    };
+    Ok(batch)
+}
+
+async fn join_account_authority(
+    state: &AuthState,
+    ctx: &JoinCtx,
+    delegated_subject: Option<&str>,
+) -> Result<AdmissionChecks, Error> {
+    let scim = scim_store(state)?;
+    let target = ctx.target.name();
+    let mut checks = state.locks.check_guarded(target).await?;
+    checks.add_conditions(scim.check_active(target).await?);
+    if let Some(subject) = delegated_subject {
+        if subject != target {
+            checks.extend(state.locks.check_guarded(subject).await?);
+            checks.add_conditions(scim.check_active(subject).await?);
+        }
+    }
+    Ok(checks)
+}
+
+async fn authorize_join_recovery(
+    state: &AuthState,
+    ctx: &JoinCtx,
+    operation: &pw_join::JoinOperation,
+) -> Result<(), Error> {
+    match ctx.method {
+        JoinMethod::Token => state.validator.authorize_recovery(ctx, operation).await,
+        JoinMethod::Kubernetes => {
+            state
+                .k8s_join
+                .as_ref()
+                .ok_or_else(|| Error::access_denied("k8s_join_not_configured"))?
+                .authorize_recovery(ctx, operation)
+                .await
+        }
+    }?;
+    join_account_authority(state, ctx, operation.delegated_subject())
+        .await?
+        .commit(|conditions| async move { state.backend.watermark(&conditions).await.map(|_| ()) })
+        .await
+}
+
+pub async fn join_status(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<JoinCtx>,
+) -> ApiResult<JoinStatusResp> {
+    let ctx = join_context(req)?;
+    let operation_id = required_operation_id(&headers, &ctx.actor(), "join")?;
+    let operations = JoinOperationStore::new(state.backend.clone(), state.audit.clone())?;
+    let operation = operations
+        .lookup(&operation_id, &ctx)
+        .await?
+        .ok_or_else(|| Error::not_found("join operation"))?;
+    authorize_join_recovery(&state, &ctx, &operation).await?;
+    let outcome = operation.outcome();
+    Ok(Json(JoinStatusResp {
+        operation_id,
+        state: operation.state(),
+        credential_id: outcome.map(|outcome| outcome.credential_id.clone()),
+        cert_pem: outcome.map(|outcome| outcome.cert_pem.clone()),
+        expires: operation.expires(),
+    }))
+}
+
+pub async fn operation_status(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<OperationStatusReq>,
+) -> ApiResult<OperationStatusResp> {
+    let id = authed_identity(&state, &headers).await?;
+    let _ = certificate_checks(&state, id).await?;
+    match req.action.as_str() {
+        "issue_tls" | "issue_tls_mfa" | "issue_ssh" | "issue_ssh_host" | "kubeconfig"
+        | "issue_jwt_app" | "impersonate" | "issue_app" | "issue_database" | "delegated"
+        | "issue_cluster" => {}
+        _ => {
+            return Err(ApiError(Error::bad_parameter(
+                "unsupported issuance action",
+            )))
+        }
+    }
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, &req.action)?;
+    let status = state
+        .ca
+        .operation_status(&operation_id, &id.identity.username)
+        .await?;
+    Ok(Json(OperationStatusResp {
+        operation_id,
+        state: status.state,
+        credential_id: status.credential_id,
+        expires: status.expires,
+        result_hash: status.result_hash,
+        public_certificate: status.public_certificate,
     }))
 }
 
@@ -379,7 +989,7 @@ pub async fn join(
 
 pub async fn ca_certs(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<CaCertsResp> {
     let requested_type = match headers.get("x-ca-type") {
         Some(value) => value.to_str().map_err(|error| {
@@ -398,69 +1008,99 @@ pub async fn ca_certs(
 
 // --- issuance --------------------------------------------------------------------------------
 
+async fn certificate_response(state: &AuthState, pair: pw_ca::CertPair) -> ApiResult<CertResp> {
+    let trust = pw_authclient::TrustEnrollment::issue_for_certificate(
+        state.ca.as_ref(),
+        &pair.cert_pem,
+        &format!("recovery:{}", pair.release_ref.operation_id),
+    )
+    .await?;
+    Ok(Json(CertResp {
+        cert_pem: pair.cert_pem,
+        key_pem: pair.key_pem,
+        trust,
+    }))
+}
+
 pub async fn issue_tls(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     body: Option<Json<IssueTlsReq>>,
 ) -> ApiResult<CertResp> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
-    if req.renew && !id.renewable {
+    if id.host_binding.is_some() {
         return Err(ApiError(Error::access_denied(
-            "certificate is not renewable",
+            "enrolled host requires dedicated host renewal",
         )));
     }
-    state.locks.check(&id.identity.username).await?;
+    if req.renew && !id.renewable {
+        return Err(ApiError(Error::access_denied(
+            "non-renewable credential cannot renew",
+        )));
+    }
+    let mut checks = certificate_checks(&state, id).await?;
 
     // A renewable (bot) certificate advances its generation counter on every re-issue; a stale
     // generation means the credential was cloned, which locks the bot (teleport-parity-hardening
     // Req 1.3-1.6). Non-renewable certs carry no generation (Req 1.7).
-    let generation = if id.renewable {
-        Some(advance_generation(&state, &id).await?)
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_tls")?;
+    let (ttl, role_checks) = effective_ttl(
+        &state,
+        &id.identity.roles,
+        req.ttl_secs,
+        state.credentials.caps().renewal,
+    )
+    .await?;
+    checks.extend(role_checks);
+    let (generation, expires) = if id.renewable {
+        let renewal = advance_generation(&state, &headers, &id, &req, ttl, &operation_id).await?;
+        (Some(renewal.generation), renewal.expires)
     } else {
-        None
+        (None, id.not_after)
     };
-
-    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.renewal).await?;
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: id.renewable,
-            bot_name: id.bot_name.clone(),
-            pinned_ip: id.pinned_ip,
-            route_to_app: None,
-            route_to_cluster: None,
-            bot_instance: if id.renewable {
-                id.bot_instance.clone()
-            } else {
-                None
-            },
-            generation,
-            mfa_verified: false,
-            route_to_database: None,
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_tls(
+                    Purpose::Tls,
+                    TlsCertReq {
+                        operation_id: operation_id.clone(),
+                        actor: id.identity.username.clone(),
+                        expires: Some(expires),
+                        username: id.identity.username.clone(),
+                        roles: id.identity.roles.clone(),
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: id.renewable,
+                        bot_name: id.bot_name.clone(),
+                        pinned_ip: id.pinned_ip,
+                        route_to_app: id.route_to_app.clone(),
+                        route_to_cluster: id.route_to_cluster.clone(),
+                        bot_instance: if id.renewable {
+                            id.bot_instance.clone()
+                        } else {
+                            None
+                        },
+                        generation,
+                        mfa_verified: false,
+                        host_binding: id.host_binding.clone(),
+                        route_to_database: id.route_to_database.clone(),
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "tls"),
-    )
-    .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
 }
 
-/// Step-up MFA issuance request: a single-use WebAuthn assertion plus the desired TTL. The username
-/// is never taken from the body — it is the authenticated caller's (REQ-139-style binding).
+/// Step-up MFA issuance request: a single-use WebAuthn assertion plus the desired TTL.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MfaIssueReq {
     pub challenge_id: String,
     pub response: pw_webauthn::AssertionResponse,
@@ -468,132 +1108,313 @@ pub struct MfaIssueReq {
     pub ttl_secs: u64,
 }
 
-/// `POST /auth/v1/issue/mfa` — per-session MFA step-up issuance (specs/per-session-mfa-and-ttl). The
-/// caller, authenticated by their existing certificate, proves presence with a single-use WebAuthn
-/// assertion; on success a fresh, short-lived, non-renewable TLS user certificate carrying the
-/// `MFAVerified` claim is issued for the SAME identity (REQ-133). A failed / expired / reused
-/// challenge denies and emits `auth.failure` without leaking assertion material (REQ-134/148); the
-/// claim is never emitted on the ordinary path (REQ-137).
+fn ceremony_binding(
+    source: &str,
+    actor: &str,
+    ttl: Duration,
+    requested_ttl_secs: u64,
+    purpose: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for part in [
+        "auth-mfa-ceremony-binding-v1",
+        source,
+        actor,
+        purpose,
+        &ttl.as_secs().to_string(),
+        &requested_ttl_secs.to_string(),
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    format!("mfa:{:x}", digest.finalize())
+}
+
+/// `POST /auth/v1/issue/mfa` — per-session MFA step-up issuance.
 pub async fn issue_tls_mfa(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<MfaIssueReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
-    // Delegate the assertion check to the WebAuthn manager, which enforces signature, challenge match,
-    // single-use consumption, and expiry (verified exhaustively in pw-webauthn).
-    if let Err(e) = state
+    let mut checks = certificate_checks(&state, id).await?;
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_tls_mfa")?;
+    let (ttl, role_checks) = effective_ttl(
+        &state,
+        &id.identity.roles,
+        req.ttl_secs,
+        state.credentials.caps().renewal,
+    )
+    .await?;
+    checks.extend(role_checks);
+    let now = SystemTime::now();
+    let expires_at = (now + ttl).min(id.not_after);
+    let source = headers
+        .transport
+        .as_ref()
+        .and_then(TransportContext::auth_context)
+        .map(|context| context.source_binding())
+        .ok_or_else(|| {
+            ApiError(Error::unauthenticated(
+                "verified client certificate required",
+            ))
+        })?;
+    let ceremony = pw_webauthn::Ceremony {
+        operation_id: operation_id.clone(),
+        request_binding: ceremony_binding(source, &id.identity.username, ttl, req.ttl_secs, "mfa"),
+        expires_at,
+        checks: checks.conditions().to_vec(),
+    };
+    let receipt = match state
         .webauthn
-        .verify(&id.identity.username, &req.challenge_id, req.response)
+        .verify_and_consume(
+            &id.identity.username,
+            &req.challenge_id,
+            req.response,
+            ceremony,
+        )
         .await
     {
-        emit(
-            &state,
-            AuditEvent::new(events::AUTH_FAILURE)
-                .with("reason", "mfa_step_up_failed")
-                .with("user", &id.identity.username),
-        )
-        .await;
-        return Err(ApiError(e));
-    }
-    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.renewal).await?;
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            // A step-up cert is a fresh short-lived credential, never a renewable/bot cert.
-            renewable: false,
-            bot_name: None,
-            pinned_ip: id.pinned_ip,
-            route_to_app: None,
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: true,
-            route_to_database: None,
+        Ok(receipt) => receipt,
+        Err(error) => {
+            emit(
+                &state,
+                AuditEvent::new(events::AUTH_FAILURE)
+                    .with("reason", "mfa_step_up_failed")
+                    .with("user", &id.identity.username),
+            )
+            .await;
+            return Err(ApiError(error));
+        }
+    };
+    let state = state.as_ref();
+    let signing_id = operation_id.clone();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_tls(
+                    Purpose::Mfa,
+                    TlsCertReq {
+                        operation_id: signing_id,
+                        actor: id.identity.username.clone(),
+                        expires: Some(receipt.expires_at),
+                        username: id.identity.username.clone(),
+                        roles: id.identity.roles.clone(),
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: id.pinned_ip,
+                        route_to_app: id.route_to_app.clone(),
+                        route_to_cluster: id.route_to_cluster.clone(),
+                        bot_instance: None,
+                        generation: None,
+                        mfa_verified: true,
+                        host_binding: None,
+                        route_to_database: id.route_to_database.clone(),
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
     emit(
-        &state,
-        AuditEvent::new(events::MFA_VERIFIED).with("user", &id.identity.username),
+        state,
+        AuditEvent::new(events::MFA_VERIFIED)
+            .for_operation(&operation_id, "verified")
+            .with("user", &id.identity.username),
     )
     .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
 }
 
-/// Compare-and-swap the bot-instance generation on a renewable-cert renewal, detecting a cloned
-/// credential (teleport-parity-hardening Req 1.3-1.6). Returns the new generation to embed in the
-/// renewed certificate. Fails closed: a missing instance binding or an unreadable record denies.
-async fn advance_generation(state: &AuthState, id: &CertIdentity) -> Result<u64, Error> {
-    let bot = id.identity.username.clone();
+/// Immutable renewal authorization, retained so a response-loss retry cannot advance twice or
+/// reinterpret an already accepted generation change as credential theft.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RenewalIntent {
+    operation_id: String,
+    actor: String,
+    request_hash: String,
+    instance_id: String,
+    predecessor_revision: String,
+    generation: u64,
+    created: SystemTime,
+    expires: SystemTime,
+}
+
+async fn advance_generation(
+    state: &AuthState,
+    headers: &AuthRequest,
+    id: &CertIdentity,
+    req: &IssueTlsReq,
+    ttl: Duration,
+    operation_id: &str,
+) -> Result<RenewalIntent, Error> {
+    use sha2::{Digest, Sha256};
+    let bot = &id.identity.username;
     let instance = id
         .bot_instance
-        .clone()
+        .as_deref()
         .ok_or_else(|| Error::access_denied("renewable certificate is missing a bot instance"))?;
-    let key = bot_instance_key(&bot, &instance);
-
-    // Fail closed: an unreadable instance record denies the renewal rather than issuing (Req 1.6).
-    let item = state
-        .backend
-        .get(&key)
-        .await
-        .map_err(|e| Error::access_denied(format!("bot instance unavailable: {e}")))?;
-    let stored: BotInstance = serde_json::from_slice(&item.value)
-        .map_err(|e| Error::internal(format!("bot instance decode: {e}")))?;
-
-    // A generation that does not match the stored value is a credential renewed from a stale/cloned
-    // generation: lock the bot and audit the suspected theft, then deny (Req 1.3, 1.5).
-    if id.generation != Some(stored.generation) {
-        lock_and_audit_theft(state, &bot, &instance, stored.generation, id.generation).await;
-        return Err(Error::access_denied(
-            "credential generation mismatch; bot locked",
-        ));
-    }
-
-    let next = stored.generation + 1;
-    let updated = BotInstance {
-        generation: next,
-        last_renewal: SystemTime::now(),
-        ..stored
+    let generation = id
+        .generation
+        .and_then(|generation| generation.checked_add(1))
+        .ok_or_else(|| Error::access_denied("renewable certificate generation is invalid"))?;
+    let source = headers
+        .transport
+        .as_ref()
+        .ok_or_else(|| Error::unauthenticated("verified transport required"))?
+        .source_binding();
+    let mut hash = Sha256::new();
+    hash.update(b"auth-renewal-request-v1\0");
+    hash.update((source.as_bytes().len() as u64).to_be_bytes());
+    hash.update(source.as_bytes());
+    hash.update([u8::from(req.renew)]);
+    hash.update(req.ttl_secs.to_be_bytes());
+    hash.update(ttl.as_nanos().to_be_bytes());
+    let request_hash = format!("{:x}", hash.finalize());
+    let ca_state = match state.ca.operation_status(operation_id, bot).await {
+        Ok(status) => Some(status.state),
+        Err(Error::NotFound(_)) => None,
+        Err(error) => return Err(error),
     };
-    let replace = Item::new(
-        key.clone(),
-        serde_json::to_vec(&updated)
-            .map_err(|e| Error::internal(format!("bot instance encode: {e}")))?,
-    );
-
-    // Atomic CAS on the read revision: two concurrent renewals of the same generation cannot both
-    // succeed (Req 1.4).
-    match state.backend.compare_and_swap(item, replace).await {
-        Ok(_) => Ok(next),
-        Err(_) => {
-            // Lost the race. If the current stored generation no longer matches this cert, a second
-            // renewal of the same generation happened — a clone: lock + deny. Otherwise transient.
-            let cur_item = state
-                .backend
-                .get(&key)
-                .await
-                .map_err(|e| Error::unavailable(format!("bot instance unavailable: {e}")))?;
-            let cur: BotInstance = serde_json::from_slice(&cur_item.value)
-                .map_err(|e| Error::internal(format!("bot instance decode: {e}")))?;
-            if id.generation != Some(cur.generation) {
-                lock_and_audit_theft(state, &bot, &instance, cur.generation, id.generation).await;
-                Err(Error::access_denied(
+    let key = bot_instance_key(bot, instance);
+    let intent_key = format!("/auth/renewals/{operation_id}");
+    let mut predecessor = None;
+    let intent_item = match state.backend.get(&intent_key).await {
+        Ok(item) => item,
+        Err(Error::NotFound(_)) => {
+            if ca_state.is_some() {
+                return Err(Error::indeterminate(operation_id));
+            }
+            let item = state.backend.get(&key).await?;
+            let stored: BotInstance = serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid bot instance record"))?;
+            if stored.bot_name != *bot || stored.instance_id != instance {
+                return Err(Error::access_denied("bot instance binding changed"));
+            }
+            if id.generation != Some(stored.generation) {
+                lock_and_audit_theft(
+                    state,
+                    bot,
+                    instance,
+                    stored.generation,
+                    id.generation,
+                    operation_id,
+                )
+                .await;
+                return Err(Error::access_denied(
                     "credential generation mismatch; bot locked",
-                ))
-            } else {
-                Err(Error::unavailable("generation update conflict; retry"))
+                ));
+            }
+            let created = SystemTime::now();
+            let expires = created
+                .checked_add(ttl)
+                .filter(|expires| *expires > created)
+                .ok_or_else(|| Error::access_denied("renewal authorization expired"))?;
+            let intent = RenewalIntent {
+                operation_id: operation_id.to_string(),
+                actor: bot.clone(),
+                request_hash: request_hash.clone(),
+                instance_id: instance.to_string(),
+                predecessor_revision: item.revision.clone(),
+                generation,
+                created,
+                expires,
+            };
+            predecessor = Some(item);
+            let bytes = serde_json::to_vec(&intent)
+                .map_err(|_| Error::internal("renewal intent encode"))?;
+            match state.backend.create(Item::new(&intent_key, bytes)).await {
+                Ok(item) => item,
+                Err(Error::AlreadyExists(_)) => state.backend.get(&intent_key).await?,
+                Err(error) => return Err(error),
             }
         }
+        Err(error) => return Err(error),
+    };
+    let intent: RenewalIntent = serde_json::from_slice(&intent_item.value)
+        .map_err(|_| Error::access_denied("invalid renewal intent"))?;
+    if intent.actor != *bot || intent.instance_id != instance || intent.operation_id != operation_id
+    {
+        return Err(Error::access_denied("renewal operation is not authorized"));
     }
+    if intent.request_hash != request_hash || intent.generation != generation {
+        return Err(Error::already_exists("renewal operation request changed"));
+    }
+    if intent.expires <= SystemTime::now() {
+        return Err(Error::access_denied("renewal operation expired"));
+    }
+    // The signer already owns the effect. Re-enter it with the original request; do not touch a
+    // newer generation or lock the bot merely because the original response was lost.
+    if matches!(
+        ca_state,
+        Some(
+            CaOperationState::EffectStarted
+                | CaOperationState::Committed
+                | CaOperationState::Failed
+                | CaOperationState::Indeterminate
+        )
+    ) {
+        return Ok(intent);
+    }
+    let item = match predecessor {
+        Some(item) => item,
+        None => state.backend.get(&key).await?,
+    };
+    let stored: BotInstance = serde_json::from_slice(&item.value)
+        .map_err(|_| Error::access_denied("invalid bot instance record"))?;
+    let event = AuditEvent::new("bot.generation_advanced")
+        .for_operation(operation_id, "generation")
+        .with("bot", bot)
+        .with("instance", instance)
+        .with("generation", generation.to_string())
+        .with("scope_hash", &request_hash);
+    if stored.last_operation_id.as_deref() == Some(operation_id) && stored.generation == generation
+    {
+        let receipt = state.audit.check_release(&event.release_ref()).await?;
+        if receipt.committed_revision != item.revision
+            || receipt.scope_hash.as_deref() != Some(&request_hash)
+        {
+            return Err(Error::access_denied("renewal generation receipt changed"));
+        }
+        return Ok(intent);
+    }
+    if item.revision != intent.predecessor_revision || id.generation != Some(stored.generation) {
+        return Err(Error::access_denied("renewal predecessor changed"));
+    }
+    let updated = BotInstance {
+        generation,
+        last_renewal: intent.created,
+        last_operation_id: Some(operation_id.to_string()),
+        ..stored
+    };
+    let value = serde_json::to_vec(&updated).map_err(|_| Error::internal("bot instance encode"))?;
+    state
+        .audit
+        .commit(
+            AuditIntent::new(
+                event,
+                vec![Condition::Revision {
+                    key: intent_key,
+                    revision: intent_item.revision,
+                }],
+                Some(intent.expires),
+            ),
+            Batch {
+                operation_id: format!("{operation_id}:generation"),
+                checks: vec![Condition::Revision {
+                    key: key.clone(),
+                    revision: item.revision,
+                }],
+                writes: vec![Mutation::Put(Item::new(key, value))],
+            },
+        )
+        .await?;
+    Ok(intent)
 }
 
 /// Lock the bot and emit a durable `CREDENTIAL_THEFT` audit event (Req 1.5). Best-effort lock create;
@@ -604,13 +1425,25 @@ async fn lock_and_audit_theft(
     instance: &str,
     expected: u64,
     observed: Option<u64>,
+    operation_id: &str,
 ) {
     if let Err(error) = state
         .locks
-        .create(Lock::new(
-            bot,
-            "credential theft suspected: bot certificate generation mismatch",
-        ))
+        .create_audited(
+            Lock::new(
+                bot,
+                "credential theft suspected: bot certificate generation mismatch",
+            ),
+            state.audit.clone(),
+            AuditIntent::new(
+                AuditEvent::new("lock.created")
+                    .for_operation(operation_id, "commit")
+                    .with("target", bot)
+                    .with("reason", "credential theft suspected"),
+                vec![],
+                None,
+            ),
+        )
         .await
     {
         tracing::error!(%error, bot, instance, "failed to persist credential-theft lock");
@@ -618,6 +1451,7 @@ async fn lock_and_audit_theft(
     emit(
         state,
         AuditEvent::new(events::CREDENTIAL_THEFT)
+            .for_operation(operation_id, "denied")
             .with("bot", bot)
             .with("instance", instance)
             .with("expected_generation", expected.to_string())
@@ -633,39 +1467,43 @@ async fn lock_and_audit_theft(
 
 pub async fn issue_ssh(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     body: Option<Json<IssueSshReq>>,
 ) -> ApiResult<SshResp> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
+    let mut checks = certificate_checks(&state, id).await?;
+    let (ttl, role_checks) = effective_ttl(
+        &state,
+        &id.identity.roles,
+        req.ttl_secs,
+        state.credentials.caps().ssh_user,
+    )
+    .await?;
+    checks.extend(role_checks);
     let principals = if req.principals.is_empty() {
         vec![id.identity.username.clone()]
     } else {
         req.principals
     };
-    let ttl = effective_ttl(
-        &state,
-        &id.identity.roles,
-        req.ttl_secs,
-        state.caps.ssh_user,
-    )
-    .await?;
-    let pair = state
-        .ca
-        .issue_ssh_user(SshUserReq {
-            username: id.identity.username.clone(),
-            principals,
-            ttl,
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_ssh")?;
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_ssh_user(SshUserReq {
+                    operation_id,
+                    actor: id.identity.username.clone(),
+                    expires: Some(id.not_after),
+                    username: id.identity.username.clone(),
+                    principals,
+                    ttl,
+                    checks: conditions,
+                })
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "ssh_user"),
-    )
-    .await;
     Ok(Json(SshResp {
         cert: pair.cert_pem,
         key: pair.key_pem,
@@ -674,194 +1512,252 @@ pub async fn issue_ssh(
 
 pub async fn issue_ssh_host(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     body: Option<Json<IssueSshReq>>,
 ) -> ApiResult<SshResp> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
+    let checks = certificate_checks(&state, id).await?;
     let principals = if req.principals.is_empty() {
         vec![id.identity.username.clone()]
     } else {
         req.principals
     };
-    let ttl = req_ttl(req.ttl_secs, state.caps.ssh_host);
-    let pair = state
-        .ca
-        .issue_ssh_host(SshHostReq {
-            node_name: id.identity.username.clone(),
-            principals,
-            ttl,
+    let ttl = req_ttl(req.ttl_secs, state.credentials.caps().ssh_host);
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_ssh_host")?;
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_ssh_host(SshHostReq {
+                    operation_id,
+                    actor: id.identity.username.clone(),
+                    expires: Some(id.not_after),
+                    node_name: id.identity.username.clone(),
+                    principals,
+                    ttl,
+                    checks: conditions,
+                })
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("node", &id.identity.username)
-            .with("cert_type", "ssh_host"),
-    )
-    .await;
     Ok(Json(SshResp {
         cert: pair.cert_pem,
         key: pair.key_pem,
     }))
 }
 
-/// Render a kubeconfig (YAML) embedding the client certificate, its key, and the cluster CA, targeting
-/// the kube access listener at `server` (Requirement 12.3). Pure, so it is unit-testable.
-fn render_kubeconfig(
-    cluster: &str,
-    server: &str,
-    ca_pem: &str,
-    cert_pem: &str,
-    key_pem: &str,
-    username: &str,
-) -> String {
-    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
-    format!(
-        "apiVersion: v1
-kind: Config
-clusters:
-- name: {cluster}
-  cluster:
-    server: https://{server}
-    certificate-authority-data: {ca}
-contexts:
-- name: {cluster}
-  context:
-    cluster: {cluster}
-    user: {username}
-current-context: {cluster}
-users:
-- name: {username}
-  user:
-    client-certificate-data: {cert}
-    client-key-data: {key}
-",
-        ca = b64(ca_pem),
-        cert = b64(cert_pem),
-        key = b64(key_pem),
-    )
-}
-
-/// `POST /kube/v1/kubeconfig` — issue a short-lived client certificate for the authenticated caller
-/// and return a ready-to-use kubeconfig embedding it (Requirement 12.3). The certificate carries the
-/// caller's roles, so the kube access listener's RBAC check + impersonation apply. Returns `503` when
-/// the kube access service is not configured on this cluster.
+/// Issue a short-lived Kubernetes identity and finite enrollment for the CLI's
+/// loopback adapter. Never export an unbounded verifier to kubectl.
 pub async fn kube_kubeconfig(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     body: Option<Json<KubeconfigReq>>,
 ) -> ApiResult<KubeconfigResp> {
+    let state = state.as_ref();
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
     let server = state.kube_public_addr.clone().ok_or_else(|| {
         ApiError(Error::unavailable(
             "kube access is not configured on this cluster",
         ))
     })?;
-    let ttl = req_ttl(req.ttl_secs, state.caps.renewal);
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: false,
-            bot_name: None,
-            pinned_ip: None,
-            route_to_app: None,
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: false,
-            route_to_database: None,
+    let mut checks = certificate_checks(&state, id).await?;
+    let (ttl, role_checks) = effective_ttl(
+        state,
+        &id.identity.roles,
+        req.ttl_secs,
+        state.credentials.caps().renewal,
+    )
+    .await?;
+    checks.extend(role_checks);
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "kubeconfig")?;
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_tls(
+                    Purpose::Kubernetes,
+                    TlsCertReq {
+                        operation_id,
+                        actor: id.identity.username.clone(),
+                        expires: Some(id.not_after),
+                        username: id.identity.username.clone(),
+                        roles: id.identity.roles.clone(),
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: id.pinned_ip,
+                        route_to_app: None,
+                        route_to_cluster: None,
+                        bot_instance: None,
+                        generation: None,
+                        mfa_verified: false,
+                        host_binding: None,
+                        route_to_database: None,
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
-    let ca_pem = state
-        .ca
-        .ca_certs(CaType::Tls)
-        .await?
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let kubeconfig = render_kubeconfig(
-        &state.cluster,
-        &server,
-        &ca_pem,
-        &pair.cert_pem,
-        &pair.key_pem,
-        &id.identity.username,
-    );
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "kube"),
-    )
-    .await;
-    Ok(Json(KubeconfigResp { kubeconfig }))
-}
-
-#[cfg(test)]
-mod kubeconfig_tests {
-    use super::*;
-
-    #[test]
-    fn render_embeds_server_context_and_b64_material() {
-        let yaml = render_kubeconfig(
-            "prod",
-            "kube.example:3026",
-            "CA-PEM",
-            "CERT-PEM",
-            "KEY-PEM",
-            "alice",
-        );
-        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
-        assert!(yaml.contains("server: https://kube.example:3026"), "{yaml}");
-        assert!(yaml.contains("current-context: prod"));
-        assert!(yaml.contains("user: alice"));
-        assert!(yaml.contains(&format!("client-certificate-data: {}", b64("CERT-PEM"))));
-        assert!(yaml.contains(&format!("client-key-data: {}", b64("KEY-PEM"))));
-        assert!(yaml.contains(&format!("certificate-authority-data: {}", b64("CA-PEM"))));
-    }
+    let credentials = certificate_response(state, pair).await?.0;
+    Ok(Json(KubeconfigResp {
+        server_addr: server,
+        credentials,
+    }))
 }
 
 pub async fn issue_jwt_app(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<IssueJwtReq>,
 ) -> ApiResult<JwtResp> {
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
-    let ttl = effective_ttl(&state, &id.identity.roles, req.ttl_secs, state.caps.app_jwt).await?;
+    let mut checks = certificate_checks(&state, id).await?;
+    let (ttl, role_checks) = effective_ttl(
+        &state,
+        &id.identity.roles,
+        req.ttl_secs,
+        state.credentials.caps().app_jwt,
+    )
+    .await?;
+    checks.extend(role_checks);
     let audience = if req.audience.is_empty() {
         req.app_name.clone()
     } else {
         req.audience.clone()
     };
-    let (token, exp) = state
-        .ca
-        .issue_jwt_app(JwtAppReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            app_name: req.app_name,
-            session_id: req.session_id,
-            audience,
-            ttl,
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_jwt_app")?;
+    let session_id = if req.session_id.is_empty() {
+        id.route_to_app
+            .as_ref()
+            .ok_or_else(|| Error::access_denied("application JWT requires an app-scoped source"))?
+            .session_id
+            .clone()
+    } else {
+        req.session_id
+    };
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let (token, exp) = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_app_jwt(JwtAppReq {
+                    operation_id,
+                    actor: id.identity.username.clone(),
+                    expires: Some(id.not_after),
+                    username: id.identity.username.clone(),
+                    roles: id.identity.roles.clone(),
+                    traits: id.identity.traits.clone(),
+                    app_name: req.app_name,
+                    session_id,
+                    audience,
+                    ttl,
+                    checks: conditions,
+                })
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "jwt_app"),
+    Ok(Json(JwtResp {
+        token,
+        expires_at: unix_secs(exp),
+    }))
+}
+
+/// Issue an app JWT from a possession-verified proxy attestation. The proxy certificate is pinned
+/// by fingerprint in AuthState; all user authority is reconstructed from independently decoded
+/// certificate facts, never from request identity fields.
+pub async fn issue_jwt_app_proxy(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<IssueJwtAppProxyReq>,
+) -> ApiResult<JwtResp> {
+    let proxy = authed_identity(&state, &headers).await?;
+    let expected = state
+        .app_proxy_peers
+        .as_deref()
+        .ok_or_else(|| ApiError(Error::access_denied("proxy assertion authority disabled")))?;
+    let actual = headers
+        .transport
+        .as_ref()
+        .and_then(TransportContext::auth_context)
+        .and_then(AuthContext::certificate_fingerprint)
+        .ok_or_else(|| ApiError(Error::unauthenticated("proxy certificate required")))?;
+    if !expected.allows(actual)?
+        || proxy.cluster != state.cluster
+        || !proxy.identity.roles.iter().any(|role| role == "proxy")
+        || proxy.renewable
+        || proxy.bot_name.is_some()
+        || proxy.route_to_app.is_some()
+        || proxy.route_to_database.is_some()
+        || proxy.route_to_cluster.is_some()
+    {
+        return Err(ApiError(Error::access_denied(
+            "unauthorized proxy assertion peer",
+        )));
+    }
+    let view = state.ca.trust_view(CaType::Tls).await?;
+    view.check(SystemTime::now())?;
+    let transport = TransportContext::from_verified_der(
+        &req.user_der,
+        &[view.public_keys().concat()],
+        req.source_ip,
     )
-    .await;
+    .and_then(|transport| transport.shorten_trust_cutoff(view.valid_until()))
+    .map_err(ApiError)?;
+    let context = transport
+        .auth_context()
+        .ok_or_else(|| ApiError(Error::unauthenticated("attested user context unavailable")))?;
+    let user = context
+        .certificate()
+        .ok_or_else(|| ApiError(Error::unauthenticated("attested certificate unavailable")))?;
+    if user.cluster != state.cluster
+        || user.route_to_app.as_ref() != Some(&req.route_to_app)
+        || user.route_to_app.is_none()
+    {
+        return Err(ApiError(Error::access_denied("attested route mismatch")));
+    }
+    let now = SystemTime::now();
+    let requested_expiry = SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(req.expires_at))
+        .ok_or_else(|| ApiError(Error::bad_parameter("attested expiry exceeds clock range")))?;
+    let expiry = user.not_after.min(proxy.not_after).min(requested_expiry);
+    if expiry <= now {
+        return Err(ApiError(Error::access_denied("attested authority expired")));
+    }
+    let ttl_secs = expiry
+        .duration_since(now)
+        .map_err(|_| ApiError(Error::access_denied("attested authority expired")))?
+        .as_secs()
+        .max(1);
+    let mut checks = certificate_checks(&state, user).await?;
+    checks.add_conditions(view.authority_checks());
+    let operation_id =
+        issuance_operation_id(&headers, &proxy.identity.username, "issue_jwt_app_proxy")?;
+    let authority = state.credentials.bind(context)?;
+    let (token, exp) = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_app_jwt(JwtAppReq {
+                    operation_id,
+                    actor: user.identity.username.clone(),
+                    expires: Some(expiry),
+                    username: user.identity.username.clone(),
+                    roles: user.identity.roles.clone(),
+                    traits: user.identity.traits.clone(),
+                    app_name: req.route_to_app.name.clone(),
+                    session_id: req.route_to_app.session_id.clone(),
+                    audience: req.route_to_app.name.clone(),
+                    ttl: Duration::from_secs(ttl_secs),
+                    checks: conditions,
+                })
+                .await
+        })
+        .await?;
     Ok(Json(JwtResp {
         token,
         expires_at: unix_secs(exp),
@@ -875,7 +1771,7 @@ pub async fn issue_jwt_app(
 /// no `bot_name`, so it cannot recurse into impersonation again.
 pub async fn issue_tls_impersonate(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<ImpersonateReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
@@ -889,8 +1785,7 @@ pub async fn issue_tls_impersonate(
         .bot_name
         .clone()
         .ok_or_else(|| ApiError(Error::access_denied("bot cert missing bot_name")))?;
-    state.locks.check(&bot_name).await?;
-
+    let mut checks = state.locks.check_guarded(&bot_name).await?;
     // The bot record is the server-side authority for permitted roles.
     let item = state
         .backend
@@ -906,44 +1801,135 @@ pub async fn issue_tls_impersonate(
         )));
     }
 
-    let ttl = req_ttl(0, state.caps.impersonated);
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: bot_name.clone(),
-            roles: req.roles,
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: false,
-            bot_name: None,
-            pinned_ip: None,
-            route_to_app: None,
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: false,
-            route_to_database: None,
+    let ttl = req_ttl(0, state.credentials.caps().impersonated);
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "impersonate")?;
+    checks.add_conditions(vec![Condition::Revision {
+        key: item.key.clone(),
+        revision: item.revision.clone(),
+    }]);
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_tls(
+                    Purpose::Impersonate,
+                    TlsCertReq {
+                        operation_id,
+                        actor: id.identity.username.clone(),
+                        expires: Some(id.not_after),
+                        username: bot_name.clone(),
+                        roles: req.roles,
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: id.pinned_ip,
+                        route_to_app: None,
+                        route_to_cluster: None,
+                        bot_instance: None,
+                        generation: None,
+                        mfa_verified: false,
+                        host_binding: None,
+                        route_to_database: None,
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("bot", &bot_name)
-            .with("cert_type", "impersonated"),
-    )
-    .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
+}
+
+/// Issue one ephemeral, app-scoped credential for a trusted egress connector.
+///
+/// This is intentionally not an HTTP handler: the source [`AuthContext`] is retained in-process
+/// by the pathway authority and cannot be reconstructed from owner text. Callers must have already
+/// performed pathway/generation/policy admission; this function still repeats account locks and
+/// certificate authority checks before the audited signing gate.
+pub async fn issue_app_for_egress(
+    state: &AuthState,
+    source: &AuthContext,
+    route: RouteToApp,
+    expires_at: SystemTime,
+    route_checks: AdmissionChecks,
+    connection: &tokio::net::TcpStream,
+) -> Result<CertPair, Error> {
+    if route.name.is_empty()
+        || route.target_port == 0
+        || route.session_id.is_empty()
+        || route.cluster != state.cluster
+    {
+        return Err(Error::bad_parameter(
+            "invalid trusted app egress issuance request",
+        ));
+    }
+    let identity = source
+        .certificate()
+        .ok_or_else(|| Error::unauthenticated("trusted egress source certificate required"))?;
+    if identity.cluster != state.cluster
+        || source.expires_at() <= SystemTime::now()
+        || source.source_expires_at() <= SystemTime::now()
+        || expires_at <= SystemTime::now()
+    {
+        return Err(Error::access_denied(
+            "trusted app egress source expired or foreign",
+        ));
+    }
+    if identity.identity.roles.iter().any(|role| role == "bot") || identity.renewable {
+        return Err(Error::access_denied(
+            "trusted app egress requires a non-renewable impersonated source",
+        ));
+    }
+    let mut checks = certificate_checks(state, identity).await?;
+    checks.extend(route_checks);
+    let ttl = expires_at
+        .duration_since(SystemTime::now())
+        .map_err(|_| Error::access_denied("trusted app egress expiry elapsed"))?
+        .min(state.credentials.caps().app_cert);
+    let authority = state.credentials.bind(source)?;
+    checks
+        .commit(|conditions| async move {
+            authority
+                .derive_app_for_connection(
+                    TlsCertReq {
+                        operation_id: route.session_id.clone(),
+                        actor: identity.identity.username.clone(),
+                        username: identity.identity.username.clone(),
+                        roles: identity.identity.roles.clone(),
+                        traits: identity.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        expires: Some(
+                            expires_at
+                                .min(source.expires_at())
+                                .min(source.source_expires_at()),
+                        ),
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: None,
+                        route_to_app: Some(route),
+                        route_to_cluster: None,
+                        bot_instance: None,
+                        generation: None,
+                        host_binding: None,
+                        mfa_verified: identity.identity.mfa_verified,
+                        route_to_database: None,
+                        checks: conditions,
+                    },
+                    connection,
+                )
+                .await
+        })
+        .await
 }
 
 /// Issue an app-scoped certificate. Requires an **impersonated** certificate (not a bot cert and not
 /// renewable), preventing a bot cert from being used directly for app access.
 pub async fn issue_tls_app(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<IssueAppReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
@@ -952,33 +1938,12 @@ pub async fn issue_tls_app(
             "impersonated cert required for app access",
         )));
     }
-    state.locks.check(&id.identity.username).await?;
-
-    // Optional cluster-wide RBAC: when enabled, app access is decided by the shared dynamic checker,
-    // so a role edited in the admin console takes effect here live (Requirement 11).
-    if state.enforce_app_rbac {
-        if let Err(e) = state.checker.check_app_access(
-            &id.identity,
-            &pw_rbac::App {
-                name: req.app_name.clone(),
-                labels: Default::default(),
-            },
-        ) {
-            // Distinguish an MFA-required denial from an ordinary RBAC denial in the audit log
-            // (specs/per-session-mfa-and-ttl; REQ-147).
-            emit(
-                &state,
-                AuditEvent::new(denial_audit_kind(&e))
-                    .with("user", &id.identity.username)
-                    .with("app", &req.app_name),
-            )
-            .await;
-            return Err(ApiError(e));
-        }
-    }
-
+    let checks = certificate_checks(&state, id).await?;
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_app")?;
     let session_id = if req.session_id.is_empty() {
-        random_id()
+        id.route_to_app
+            .as_ref()
+            .map_or_else(|| operation_id.clone(), |route| route.session_id.clone())
     } else {
         req.session_id
     };
@@ -988,67 +1953,68 @@ pub async fn issue_tls_app(
         target_port: req.target_port,
         cluster: state.cluster.clone(),
     };
-    let ttl = req_ttl(req.ttl_secs, state.caps.app_cert);
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: false,
-            bot_name: None,
-            pinned_ip: None,
-            route_to_app: Some(route),
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: false,
-            route_to_database: None,
+    let ttl = req_ttl(req.ttl_secs, state.credentials.caps().app_cert);
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_tls(
+                    Purpose::App,
+                    TlsCertReq {
+                        operation_id,
+                        actor: id.identity.username.clone(),
+                        expires: Some(id.not_after),
+                        username: id.identity.username.clone(),
+                        roles: id.identity.roles.clone(),
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: id.pinned_ip,
+                        route_to_app: Some(route),
+                        route_to_cluster: None,
+                        bot_instance: None,
+                        generation: None,
+                        mfa_verified: id.identity.mfa_verified,
+                        host_binding: None,
+                        route_to_database: None,
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "app"),
-    )
-    .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
 }
 
 /// Issue a database-scoped certificate from the current reviewed resource policy.
 ///
-/// Resource resolution, lock and RBAC checks happen before the admission record is persisted or a
-/// certificate is minted. The certificate carries no mapped upstream username or credential.
+/// Resource resolution, locks, and RBAC precede durable admission and the shared signing gate.
 pub async fn issue_database(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<IssueDatabaseReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
+    let mut checks = certificate_checks(&state, id).await?;
+    let role_authority = state.roles.authority(&id.identity.roles).await?;
+    checks.extend(role_authority.check_access(
+        &id.identity,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::Connect,
+        &pw_rbac::Labels::new(),
+    )?);
     let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
     let stored = store.get(&req.resource).await?;
+    checks.add_conditions(vec![stored.authority_condition()]);
     let resource = stored.resource;
     if !resource.enabled {
         return Err(ApiError(Error::access_denied(
             "database resource is disabled",
         )));
     }
-    state
-        .checker
-        .check_access(
-            &id.identity,
-            pw_rbac::ResourceKind::Database,
-            pw_rbac::Action::Connect,
-            &pw_rbac::Labels::new(),
-        )
-        .map_err(ApiError)?;
     let traits: Vec<(&str, &str)> = id
         .identity
         .traits
@@ -1060,8 +2026,9 @@ pub async fn issue_database(
             "database identity mapping does not authorize this user",
         )));
     }
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_database")?;
     let session_id = if req.session_id.is_empty() {
-        random_id()
+        operation_id.clone()
     } else {
         req.session_id
     };
@@ -1073,135 +2040,104 @@ pub async fn issue_database(
         pw_database::DatabaseProtocol::PostgreSql => "postgresql",
         pw_database::DatabaseProtocol::MySql => "mysql",
     };
+    let admission_key = format!("/database_admissions/{session_id}");
+    use sha2::{Digest, Sha256};
+    let source = headers
+        .transport
+        .as_ref()
+        .ok_or_else(|| Error::unauthenticated("verified transport required"))?
+        .source_binding();
     let admission = serde_json::json!({
         "user": id.identity.username,
         "resource": resource.name,
         "protocol": protocol,
+        "operation_id": operation_id,
+        "phase": "admission",
+        "release_authorized": true,
+        "source_hash": format!("{:x}", Sha256::digest(source.as_bytes())),
+        "policy_revision": stored.revision,
+        "ttl_secs": ttl.as_secs(),
     });
-    state
-        .backend
-        .create(
-            Item::new(
-                format!("/database_admissions/{session_id}"),
-                serde_json::to_vec(&admission)
-                    .map_err(|e| Error::internal(format!("database admission encode: {e}")))?,
-            )
-            .with_expiry(SystemTime::now() + ttl),
-        )
-        .await?;
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: false,
-            bot_name: None,
-            pinned_ip: None,
-            route_to_app: None,
-            route_to_database: Some(RouteToDatabase {
-                resource: resource.name,
-                protocol: protocol.into(),
-                session_id,
-            }),
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: id.identity.mfa_verified,
+    let admission_value = serde_json::to_vec(&admission)
+        .map_err(|e| Error::internal(format!("database admission encode: {e}")))?;
+    let event = AuditEvent::new("database.admission")
+        .for_operation(&operation_id, "admission")
+        .with("user", &id.identity.username)
+        .with("resource", &resource.name)
+        .with("session_id", &session_id);
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            state
+                .audit
+                .commit(
+                    AuditIntent::new(event, conditions.clone(), Some(id.not_after)),
+                    Batch {
+                        operation_id: format!("{operation_id}:admission"),
+                        checks: vec![pw_backend::Condition::Absent {
+                            key: admission_key.clone(),
+                        }],
+                        writes: vec![Mutation::Put(
+                            Item::new(admission_key, admission_value).with_expiry(id.not_after),
+                        )],
+                    },
+                )
+                .await?;
+            authority
+                .derive_tls(
+                    Purpose::Database,
+                    TlsCertReq {
+                        operation_id: operation_id.clone(),
+                        actor: id.identity.username.clone(),
+                        expires: Some(id.not_after),
+                        username: id.identity.username.clone(),
+                        roles: id.identity.roles.clone(),
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: id.pinned_ip,
+                        route_to_app: None,
+                        route_to_database: Some(RouteToDatabase {
+                            resource: resource.name.clone(),
+                            protocol: protocol.into(),
+                            session_id: session_id.clone(),
+                        }),
+                        route_to_cluster: None,
+                        bot_instance: None,
+                        generation: None,
+                        mfa_verified: id.identity.mfa_verified,
+                        host_binding: None,
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "database"),
-    )
-    .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
 }
 
-/// The role the Pathways orchestrator's service identity carries; only it may mint delegated
-/// Pathway certs (specs/pathways §3.8).
-const ROLE_PATHWAYS_ORCHESTRATOR: &str = "pathways-orchestrator";
-
-/// Issue a Pathway's **delegated** certificate (specs/pathways §3.8; Requirement 9.1, 9.2).
-///
-/// Admitted only to the privileged orchestrator identity. Unlike `issue_tls_impersonate`, this sets
-/// `username = owner` (so the Pathway is attributed to its owner) and binds the cert to the Pathway
-/// via `route_to_app`. It is **non-renewable** and carries **no** `bot_name`, so it cannot recurse
-/// into impersonation. The orchestrator is responsible for having constrained `roles` to a subset of
-/// the owner's roles before calling (defense in depth lives there; this route trusts the privileged
-/// caller). A locked owner is refused so revocation takes effect on the next mint.
+/// Issue only the identity captured by an accepted, still-live Pathway delegation grant.
 pub async fn issue_tls_delegated(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<DelegatedReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
-    if !id
-        .identity
-        .roles
-        .iter()
-        .any(|r| r == ROLE_PATHWAYS_ORCHESTRATOR)
-    {
-        return Err(ApiError(Error::access_denied(
-            "pathways-orchestrator role required",
-        )));
-    }
-    // A delegated identity may never carry control-plane authority, bounding the blast radius even if
-    // the orchestrator is compromised (defense in depth; the orchestrator also enforces this).
-    const DENIED: &[&str] = &["admin", "bot", "pathways-orchestrator", "proxy"];
-    if let Some(privileged) = req.roles.iter().find(|r| DENIED.contains(&r.as_str())) {
-        return Err(ApiError(Error::access_denied(format!(
-            "role '{privileged}' may not be delegated"
-        ))));
-    }
-    // A locked owner cannot obtain a fresh delegated identity.
-    state.locks.check(&req.owner).await?;
-
-    let route = pw_identity::RouteToApp {
-        name: format!("pathway/{}", req.pathway_id),
-        session_id: req.pathway_id.clone(),
-        target_port: 0,
-        cluster: state.cluster.clone(),
-    };
-    let ttl = req_ttl(req.ttl_secs, state.caps.impersonated);
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: req.owner.clone(),
-            roles: req.roles,
-            traits: req.traits,
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: false,
-            bot_name: None,
-            pinned_ip: None,
-            route_to_app: Some(route),
-            route_to_cluster: None,
-            bot_instance: None,
-            generation: None,
-            mfa_verified: false,
-            route_to_database: None,
+    let checks = certificate_checks(&state, id).await?;
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "delegated")?;
+    let ttl = req_ttl(req.ttl_secs, state.credentials.caps().pathway);
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_delegated(&req.pathway_id, ttl, &operation_id, conditions)
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &req.owner)
-            .with("cert_type", "delegated")
-            .with("pathway", &req.pathway_id),
-    )
-    .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
 }
 
 // --- Pathways lifecycle API (specs/pathways §3.9; Requirement 1) ------------------------------
@@ -1216,45 +2152,90 @@ fn orchestrator(state: &AuthState) -> Result<&Arc<pw_pathways_svc::Orchestrator>
 /// `POST /auth/v1/pathways` — create a Pathway and block until it is `Ready` (Requirement 1.1, 1.2).
 pub async fn create_pathway(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<pw_pathways_svc::CreateReq>,
 ) -> ApiResult<pw_pathways_svc::Pathway> {
     let id = authed_identity(&state, &headers).await?;
+    let operation_id = required_operation_id(&headers, &id.identity.username, "pathway.create")?;
+    let checks = certificate_checks(&state, id).await?;
+    let context = headers.context()?;
     let orch = orchestrator(&state)?;
-    let pathway = orch.create(&id, req).await?;
+    let pathway = checks
+        .commit(|conditions| orch.create(context, &operation_id, req, conditions))
+        .await?;
     Ok(Json(pathway))
 }
 
 /// `GET /auth/v1/pathways` — list the caller's Pathways (admin sees all).
 pub async fn list_pathways(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<Vec<pw_pathways_svc::Pathway>> {
     let id = authed_identity(&state, &headers).await?;
     let orch = orchestrator(&state)?;
-    Ok(Json(orch.list(&id).await?))
+    Ok(Json(orch.list(id).await?))
 }
 
 /// `GET /auth/v1/pathways/:id` — fetch one Pathway (generic denial for non-owners, Requirement 1.6).
 pub async fn get_pathway(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(id): Path<String>,
 ) -> ApiResult<pw_pathways_svc::Pathway> {
     let caller = authed_identity(&state, &headers).await?;
     let orch = orchestrator(&state)?;
-    Ok(Json(orch.get(&caller, &id).await?))
+    Ok(Json(orch.get(caller, &id).await?))
+}
+
+/// Read the accepted policy; readiness requires the update operation's joined host ACK.
+pub async fn get_pathway_egress(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Path(id): Path<String>,
+) -> ApiResult<pw_pathways_svc::EgressPolicyView> {
+    let caller = authed_identity(&state, &headers).await?;
+    Ok(Json(
+        orchestrator(&state)?.get_egress_policy(caller, &id).await?,
+    ))
+}
+
+pub async fn update_pathway_egress(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Path(id): Path<String>,
+    Json(req): Json<pw_pathways_svc::UpdateEgressReq>,
+) -> ApiResult<pw_pathways::EgressStatus> {
+    let caller = authed_identity(&state, &headers).await?;
+    let operation_id =
+        required_operation_id(&headers, &caller.identity.username, "pathway.egress.update")?;
+    let checks = certificate_checks(&state, caller).await?;
+    let orch = orchestrator(&state)?;
+    let status = checks
+        .commit(|conditions| {
+            orch.update_egress_policy(
+                caller,
+                &id,
+                &operation_id,
+                &req.expected_revision,
+                req.policy,
+                conditions,
+            )
+        })
+        .await?;
+    Ok(Json(status))
 }
 
 /// `DELETE /auth/v1/pathways/:id` — tear down and remove a Pathway (Requirement 1.4).
 pub async fn delete_pathway(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let caller = authed_identity(&state, &headers).await?;
+    let operation_id =
+        required_operation_id(&headers, &caller.identity.username, "pathway.delete")?;
     let orch = orchestrator(&state)?;
-    orch.delete(&caller, &id).await?;
+    orch.delete(caller, &id, &operation_id).await?;
     Ok(StatusCode::OK)
 }
 
@@ -1262,18 +2243,17 @@ pub async fn delete_pathway(
 
 pub async fn create_web_session(
     State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
     Json(req): Json<WebSessionReq>,
 ) -> ApiResult<WebSessionResp> {
-    let ttl = if req.ttl_secs == 0 {
-        Duration::from_secs(12 * 3600)
-    } else {
-        Duration::from_secs(req.ttl_secs)
-    };
-    // Merge roles granted by SCIM group membership (Requirement 19.3).
-    let roles = merge_group_roles(&state, &req.username, req.roles).await?;
+    let source_binding = session_source_binding(&headers)?;
+    let context = state
+        .web_sessions
+        .redeem_grant(&req.grant, source_binding.as_ref())
+        .await?;
     let (token, session) = state
         .web_sessions
-        .issue(&req.username, roles, req.traits, ttl, &req.connector_id)
+        .issue(context.flow_id(), &context)
         .await?;
     Ok(Json(WebSessionResp {
         token,
@@ -1283,91 +2263,84 @@ pub async fn create_web_session(
 
 pub async fn get_web_session(
     State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
     Path(id): Path<String>,
 ) -> ApiResult<pw_websession::Session> {
-    let session = state.web_sessions.get_by_id(&id).await?;
+    let context = session_context(&state, &headers).await?;
+    let session = state.web_sessions.get_by_id(&context, &id).await?;
     Ok(Json(session))
 }
 
 pub async fn revoke_web_session(
     State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.web_sessions.revoke(&id).await?;
+    let context = session_context(&state, &headers).await?;
+    state.web_sessions.revoke(&context, &id).await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn revoke_web_sessions(
     State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
     axum::extract::Query(q): axum::extract::Query<RevokeQuery>,
 ) -> Result<StatusCode, ApiError> {
     let username = q
         .username
         .ok_or_else(|| ApiError(Error::bad_parameter("username query param required")))?;
-    state.web_sessions.revoke_all(&username).await?;
+    let context = session_context(&state, &headers).await?;
+    state.web_sessions.revoke_all(&context, &username).await?;
     Ok(StatusCode::OK)
 }
 
 // --- login tokens (CLI browser login) --------------------------------------------------------
 
-fn login_token_key(id: &str) -> String {
-    format!("/login_tokens/{id}")
+fn device_logins(
+    state: &AuthState,
+) -> Result<pw_websession::device_login::DeviceLoginStore, ApiError> {
+    Ok(pw_websession::device_login::DeviceLoginStore::new(
+        state.backend.clone(),
+        state.audit.clone(),
+    )?)
 }
 
-pub async fn create_login_token(State(state): State<Arc<AuthState>>) -> ApiResult<LoginTokenResp> {
-    let id = random_id();
-    let token = LoginToken {
-        id: id.clone(),
-        status: "pending".to_string(),
-        cert_pem: None,
-        key_pem: None,
-        ca_cert_pem: None,
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSelection {
+    connector: Option<String>,
+}
+
+pub async fn create_login_token(
+    State(state): State<Arc<AuthState>>,
+    Json(selection): Json<DeviceSelection>,
+) -> ApiResult<pw_websession::device_login::PendingLogin> {
+    let connector = match selection.connector {
+        Some(name) => Some(name),
+        None => match pw_adminops::okta::login_default(&state.backend, &state.audit, &state.cluster)
+            .await?
+        {
+            Some((name, revision)) => {
+                state.providers.provider_authority(&name, revision).await?;
+                Some(name)
+            }
+            None => None,
+        },
     };
-    let value = serde_json::to_vec(&token)
-        .map_err(|e| ApiError(Error::internal(format!("login token: {e}"))))?;
-    let expires_at = SystemTime::now() + Duration::from_secs(300);
-    let item = Item::new(login_token_key(&id), value).with_expiry(expires_at);
-    state.backend.put(item).await?;
-    Ok(Json(LoginTokenResp {
-        token_id: id,
-        expires_at: unix_secs(expires_at),
-    }))
+    Ok(Json(device_logins(&state)?.create_for(connector).await?))
 }
 
 pub async fn get_login_token(
     State(state): State<Arc<AuthState>>,
     Path(id): Path<String>,
-) -> ApiResult<LoginToken> {
-    let item = state.backend.get(&login_token_key(&id)).await?;
-    let token: LoginToken = serde_json::from_slice(&item.value)
-        .map_err(|e| ApiError(Error::internal(format!("login token decode: {e}"))))?;
-    // Consume-on-read once fulfilled: delete to minimize private-key exposure.
-    if token.status == "fulfilled" {
-        state.backend.delete(&login_token_key(&id)).await?;
-    }
-    Ok(Json(token))
-}
-
-pub async fn fulfill_login_token(
-    State(state): State<Arc<AuthState>>,
-    Path(id): Path<String>,
-    Json(req): Json<FulfillReq>,
-) -> Result<StatusCode, ApiError> {
-    // Must still exist (not expired).
-    let _existing = state.backend.get(&login_token_key(&id)).await?;
-    let token = LoginToken {
-        id: id.clone(),
-        status: "fulfilled".to_string(),
-        cert_pem: Some(req.cert_pem),
-        key_pem: Some(req.key_pem),
-        ca_cert_pem: Some(req.ca_cert_pem),
-    };
-    let value = serde_json::to_vec(&token)
-        .map_err(|e| ApiError(Error::internal(format!("login token: {e}"))))?;
-    let expires_at = SystemTime::now() + Duration::from_secs(300);
-    let item = Item::new(login_token_key(&id), value).with_expiry(expires_at);
-    state.backend.put(item).await?;
-    Ok(StatusCode::OK)
+    headers: HeaderMap,
+) -> ApiResult<pw_websession::device_login::LoginToken> {
+    let proof = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| Error::unauthenticated("device polling proof required"))?;
+    Ok(Json(device_logins(&state)?.poll(&id, proof).await?))
 }
 
 // --- auto-upgrade registry (Requirement 15) -------------------------------------------------
@@ -1381,23 +2354,32 @@ pub struct SetVersionReq {
 /// Advertise the approved target version for an agent kind (admin only, Requirement 15.3).
 pub async fn upgrade_set_version(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<SetVersionReq>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    pw_adminops::upgrades::set_target_version(&state.backend, &req.kind, &req.version).await?;
-    if let Err(error) = state
-        .audit
-        .emit(
-            pw_audit::AuditEvent::new("upgrade.version_set")
-                .with("actor", &admin.identity.username)
-                .with("kind", &req.kind)
-                .with("version", &req.version),
-        )
-        .await
-    {
-        tracing::warn!(%error, "upgrade version audit emission failed");
-    }
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Node,
+        pw_rbac::Action::Write,
+    )
+    .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "upgrade_version")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::upgrades::set_target_version(
+                &state.backend,
+                &state.audit,
+                &admin.identity.username,
+                &req.kind,
+                &req.version,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::OK)
 }
 
@@ -1413,47 +2395,66 @@ pub struct RegisterArtifactReq {
 /// with the CA JWT key before persistence.
 pub async fn upgrade_register_artifact(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<RegisterArtifactReq>,
 ) -> ApiResult<pw_upgrade::ArtifactMeta> {
-    let admin = require_admin(&state, &headers).await?;
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Node,
+        pw_rbac::Action::Create,
+    )
+    .await?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.artifact_b64.as_bytes())
         .map_err(|e| ApiError(Error::bad_parameter(format!("artifact base64: {e}"))))?;
-    let (jwt_priv, _) = state.ca.jwt_keys()?;
-    let meta = pw_adminops::upgrades::register_artifact(
-        &state.backend,
-        &jwt_priv,
-        &req.kind,
-        &req.version,
-        &bytes,
-    )
-    .await?;
-    if let Err(error) = state
-        .audit
-        .emit(
-            pw_audit::AuditEvent::new("upgrade.artifact_registered")
-                .with("actor", &admin.identity.username)
-                .with("kind", &req.kind)
-                .with("version", &req.version),
-        )
-        .await
-    {
-        tracing::warn!(%error, "upgrade artifact audit emission failed");
-    }
+    let signer = state.ca.jwt_signer().await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "upgrade_artifact")?;
+    let meta = admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::upgrades::register_artifact(
+                &state.backend,
+                &state.audit,
+                &admin.identity.username,
+                &signer,
+                &req.kind,
+                &req.version,
+                &bytes,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(meta))
 }
-
 /// The advertised target version for a kind — any authenticated identity (an agent) may read its
 /// own target so it can decide whether to upgrade.
 pub async fn upgrade_get_version(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(kind): Path<String>,
 ) -> ApiResult<Option<pw_upgrade::TargetVersion>> {
-    authed_identity(&state, &headers).await?;
-    let tv = pw_adminops::upgrades::get_target_version(&state.backend, &kind).await?;
-    Ok(Json(tv))
+    let caller = authed_identity(&state, &headers).await?;
+    let checks = certificate_checks(&state, caller).await?;
+    admitted_response(
+        &state,
+        checks,
+        pw_adminops::upgrades::get_target_version(&state.backend, &state.audit, &kind),
+    )
+    .await
+}
+
+/// The release reference is data only; authentication supplies the caller identity.
+pub async fn audit_release_check(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(release): Json<pw_audit::ReleaseRef>,
+) -> ApiResult<pw_audit::AuditReceipt> {
+    let caller = authed_identity(&state, &headers).await?;
+    let checks = certificate_checks(&state, caller).await?;
+    admitted_response(&state, checks, state.audit.check_release(&release)).await
 }
 
 /// The signed metadata for a specific artifact. Any authenticated identity (not only agents of that
@@ -1462,22 +2463,178 @@ pub async fn upgrade_get_version(
 /// by the signature the agent verifies against the pinned CA JWT key before applying.
 pub async fn upgrade_get_artifact(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path((kind, version)): Path<(String, String)>,
 ) -> ApiResult<Option<pw_upgrade::ArtifactMeta>> {
-    authed_identity(&state, &headers).await?;
-    let meta = pw_adminops::upgrades::get_artifact(&state.backend, &kind, &version).await?;
-    Ok(Json(meta))
+    let caller = authed_identity(&state, &headers).await?;
+    let checks = certificate_checks(&state, caller).await?;
+    admitted_response(
+        &state,
+        checks,
+        pw_adminops::upgrades::get_artifact(&state.backend, &state.audit, &kind, &version),
+    )
+    .await
+}
+
+async fn okta_operator(state: &AuthState, request: &AuthRequest) -> Result<okta::OktaAuthority, ApiError> {
+    let cert = authed_identity(state, request).await?;
+    let checks = certificate_checks(state, cert).await?;
+    Ok(okta::OktaAuthority::from_request(
+        state.backend.clone(), cert.identity.clone(), state.roles.clone(), checks,
+    )?)
+}
+
+pub async fn okta_status(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest, Path((tenant, id)): Path<(String, String)>,
+) -> ApiResult<okta::Projection> {
+    let operator = okta_operator(&s, &headers).await?;
+    Ok(Json(okta::status(&s.backend, &s.audit, &operator, &s.cluster, &tenant, &id).await?))
+}
+
+pub async fn okta_enroll(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest, Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<okta::NewEnrollment>,
+) -> ApiResult<okta::Projection> {
+    let operator = okta_operator(&s, &headers).await?;
+    let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.enroll")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: 0 };
+    Ok(Json(okta::enroll(&s.backend, &s.audit, &operator, target, input, &op).await?))
+}
+
+pub async fn okta_draft(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest, Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<okta::DraftUpdate>,
+) -> ApiResult<okta::Projection> {
+    let operator = okta_operator(&s, &headers).await?;
+    let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.draft")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    Ok(Json(okta::candidate::save(&s.backend, &s.audit, &operator, target, input.resource, &op).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestHandoff {
+    pub expected_revision: u64,
+    pub candidate_revision: u64,
+}
+
+pub async fn okta_test_handoff(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest,
+    Path((tenant, id)): Path<(String, String)>, Json(input): Json<TestHandoff>,
+) -> ApiResult<serde_json::Value> {
+    let operator = okta_operator(&s, &headers).await?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    let ticket = okta::handoff::issue(&s.backend, &s.audit, &operator, target, input.candidate_revision).await?;
+    Ok(Json(serde_json::json!({"ticket": ticket})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateActivation {
+    pub expected_revision: u64,
+    pub candidate_revision: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultSelection {
+    #[serde(default)]
+    pub clear: bool,
+    pub expected_revision: u64,
+    pub expected_pointer_revision: Option<String>,
+}
+
+pub async fn okta_publish(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest, Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<CandidateActivation>,
+) -> ApiResult<okta::Projection> {
+    let operator = okta_operator(&s, &headers).await?;
+    let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.publish")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, false, &op).await?))
+}
+
+pub async fn okta_rollback(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest, Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<CandidateActivation>,
+) -> ApiResult<okta::Projection> {
+    let operator = okta_operator(&s, &headers).await?;
+    let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.rollback")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, true, &op).await?))
+}
+
+pub async fn okta_default(
+    State(s): State<Arc<AuthState>>, headers: AuthRequest, Path((tenant, id)): Path<(String, String)>,
+    Json(input): Json<DefaultSelection>,
+) -> ApiResult<okta::Projection> {
+    let operator = okta_operator(&s, &headers).await?;
+    let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.default")?;
+    let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
+    let integration = if input.clear {
+        okta::clear_default_verified(&s.backend, &s.audit, target, input.expected_pointer_revision.as_deref().unwrap_or(""), &operator, &op).await?
+    } else {
+        okta::set_default_verified(&s.backend, &s.audit, target, input.expected_pointer_revision.as_deref(), &operator, &op).await?
+    };
+    Ok(Json(integration.projection()))
 }
 
 // --- admin operations (locks, CA rotation, audit search) ------------------------------------
 
-async fn require_admin(state: &AuthState, headers: &HeaderMap) -> Result<CertIdentity, ApiError> {
+struct AdminProof<'a> {
+    identity: &'a pw_identity::Identity,
+    checks: AdmissionChecks,
+}
+
+async fn require_admin<'a>(
+    state: &AuthState,
+    headers: &'a AuthRequest,
+) -> Result<AdminProof<'a>, ApiError> {
+    require_admin_for(
+        state,
+        headers,
+        pw_rbac::ResourceKind::Role,
+        pw_rbac::Action::Read,
+    )
+    .await
+}
+
+async fn require_admin_for<'a>(
+    state: &AuthState,
+    headers: &'a AuthRequest,
+    kind: pw_rbac::ResourceKind,
+    action: pw_rbac::Action,
+) -> Result<AdminProof<'a>, ApiError> {
     let id = authed_identity(state, headers).await?;
     if !id.identity.roles.iter().any(|r| r == "admin") {
         return Err(ApiError(Error::access_denied("admin role required")));
     }
-    Ok(id)
+    let mut checks = state
+        .checker
+        .check_access(&id.identity, kind, action, &pw_rbac::Labels::new())
+        .await?;
+    checks.extend(certificate_checks(&state, id).await?);
+    Ok(AdminProof {
+        identity: &id.identity,
+        checks,
+    })
+}
+
+/// Hold continuity through response preparation and recheck before disclosure.
+/// Authority writers must also pass predicates into their conditional publication.
+async fn admitted_response<T>(
+    state: &AuthState,
+    checks: AdmissionChecks,
+    response: impl std::future::Future<Output = pw_errs::Result<T>>,
+) -> ApiResult<T> {
+    let value = checks
+        .commit(|conditions| async move {
+            let value = response.await?;
+            state.backend.watermark(&conditions).await?;
+            Ok(value)
+        })
+        .await?;
+    Ok(Json(value))
 }
 
 /// Authorize a SCIM provisioning caller by a shared bearer token, compared **constant-time**. SCIM
@@ -1487,7 +2644,7 @@ async fn require_admin(state: &AuthState, headers: &HeaderMap) -> Result<CertIde
 /// `Authorization`, so this header reaches the auth service intact.
 /// Constant-time byte-slice equality (unequal lengths return false; only the length may leak). Used
 /// so SCIM token verification does not leak the secret via timing.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1498,7 +2655,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn require_scim(state: &AuthState, headers: &HeaderMap) -> Result<(), ApiError> {
+async fn require_scim(state: &AuthState, headers: &HeaderMap) -> Result<AdmissionChecks, ApiError> {
     let configured = state.scim_token.as_deref().filter(|t| !t.is_empty());
     let presented = match headers.get(http::header::AUTHORIZATION) {
         Some(value) => match value.to_str() {
@@ -1524,221 +2681,399 @@ async fn require_scim(state: &AuthState, headers: &HeaderMap) -> Result<(), ApiE
             "scim provisioning token required",
         )));
     }
-    Ok(())
+    Ok(state.locks.check_guarded("scim:provisioner").await?)
 }
 
 pub async fn create_lock(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<LockReq>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    // NOTE: when the websession Manager is wired into AuthState, also revoke_all(req.target) here so
-    // active browser sessions die synchronously (Requirement 5.6).
-    pw_adminops::locks::create(
-        &state.locks,
-        &state.audit,
-        &admin.identity.username,
-        &req.target,
-        &req.reason,
-        req.ttl_secs,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Lock,
+        pw_rbac::Action::Create,
     )
     .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "lock_create")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::locks::create(
+                &state.locks,
+                &state.audit,
+                &admin.identity.username,
+                &req.target,
+                &req.reason,
+                req.ttl_secs,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn delete_lock(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(target): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    pw_adminops::locks::delete(
-        &state.locks,
-        &state.audit,
-        &admin.identity.username,
-        &target,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Lock,
+        pw_rbac::Action::Delete,
     )
     .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "lock_delete")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::locks::delete(
+                &state.locks,
+                &state.audit,
+                &admin.identity.username,
+                &target,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::OK)
 }
 
-/// `POST /auth/v1/roles` — create an editable RBAC role (admin only). Mirrors the console's
-/// create-role so the same role catalog can be managed from `pathwardctl`.
 pub async fn create_role(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(role): Json<pw_rbac::Role>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    pw_adminops::roles::create(&state.roles, &state.audit, &admin.identity.username, role).await?;
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Role,
+        pw_rbac::Action::Create,
+    )
+    .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "role_create")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::roles::create(
+                &state.roles,
+                &state.audit,
+                &admin.identity.username,
+                role,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::CREATED)
 }
 
-/// `GET /auth/v1/roles` — list every role (admin only).
 pub async fn list_roles(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> Result<Json<Vec<pw_rbac::Role>>, ApiError> {
-    require_admin(&state, &headers).await?;
-    let roles = pw_adminops::roles::list(&state.roles).await?;
-    Ok(Json(roles.into_iter().map(|sr| sr.role).collect()))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Role,
+        pw_rbac::Action::List,
+    )
+    .await?;
+    admitted_response(&state, admin.checks, async {
+        Ok(pw_adminops::roles::list(&state.roles)
+            .await?
+            .into_iter()
+            .map(|stored| stored.role)
+            .collect())
+    })
+    .await
 }
 
-/// `DELETE /auth/v1/roles/:name` — delete an editable role (admin only). The store rejects deleting
-/// an immutable (built-in/config) role.
 pub async fn delete_role(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    pw_adminops::roles::delete(&state.roles, &state.audit, &admin.identity.username, &name).await?;
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Role,
+        pw_rbac::Action::Delete,
+    )
+    .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "role_delete")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::roles::delete(
+                &state.roles,
+                &state.audit,
+                &admin.identity.username,
+                &name,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /auth/v1/relays` — provision a relay (the CLI door). Identical logic to the web console's
-/// `POST /admin/v1/relays`: both delegate to the shared `adminops::relays::provision_relay` core
-/// (Requirement 4, 9). Admin only.
 pub async fn provision_relay(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<RelayProvisionReq>,
 ) -> ApiResult<RelayProvisionResp> {
-    let admin = require_admin(&state, &headers).await?;
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Node,
+        pw_rbac::Action::Create,
+    )
+    .await?;
     let proxy = pw_adminops::relays::ProxyParams {
         proxy_addr: state.proxy_public_addr.clone(),
         proxy_sni: state.proxy_sni.clone(),
     };
-    // Shared core audits (relay.created + relay.token_minted) with the `actor` field, identical to
-    // the web console door.
-    let out = pw_adminops::relays::provision_relay(
-        &state.backend,
-        &state.audit,
-        &admin.identity.username,
-        pw_adminops::relays::ProvisionRelayReq {
-            node_name: req.node_name,
-            roles: req.roles,
-            apps: req.apps,
-            ttl_secs: req.ttl_secs,
-            multi_use: req.multi_use,
-        },
-        &proxy,
-    )
-    .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "relay_provision")?;
+    let out = admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::relays::provision_relay(
+                &state.backend,
+                &state.audit,
+                &admin.identity.username,
+                pw_adminops::relays::ProvisionRelayReq {
+                    node_name: req.node_name,
+                    roles: req.roles,
+                    apps: req.apps,
+                    ttl_secs: req.ttl_secs,
+                },
+                &proxy,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(RelayProvisionResp {
         token: out.token,
         yaml: out.yaml,
     }))
 }
-
 /// `GET /auth/v1/relays/defs` — list stored relay definitions (admin only).
 pub async fn list_relay_defs(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<Vec<pw_adminops::relays::RelayDef>> {
-    require_admin(&state, &headers).await?;
-    Ok(Json(
-        pw_adminops::relays::list_relay_defs(&state.backend).await?,
-    ))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Node,
+        pw_rbac::Action::List,
+    )
+    .await?;
+    admitted_response(
+        &state,
+        admin.checks,
+        pw_adminops::relays::list_relay_defs(&state.backend),
+    )
+    .await
 }
 
 /// `POST /auth/v1/databases` — create a validated database resource. Admin only.
 pub async fn create_database_resource(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(resource): Json<pw_database::DatabaseResource>,
 ) -> ApiResult<DatabaseResourceResp> {
-    let admin = require_admin(&state, &headers).await?;
-    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
-    let created = pw_adminops::database_resources::create(
-        &store,
-        &state.audit,
-        &admin.identity.username,
-        resource,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::Create,
     )
     .await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "database_create")?;
+    let created = admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::database_resources::create(
+                &store,
+                &state.audit,
+                &admin.identity.username,
+                resource,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(created.into()))
 }
-
-/// `GET /auth/v1/databases` — list configured database resources. Admin only.
 pub async fn list_database_resources(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<Vec<DatabaseResourceResp>> {
-    require_admin(&state, &headers).await?;
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::List,
+    )
+    .await?;
     let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
-    let resources = pw_adminops::database_resources::list(&store).await?;
-    Ok(Json(resources.into_iter().map(Into::into).collect()))
+    admitted_response(&state, admin.checks, async {
+        Ok(pw_adminops::database_resources::list(&store)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    })
+    .await
 }
-
-/// `PUT /auth/v1/databases/:name` — replace a resource if the caller's revision is current.
 pub async fn update_database_resource(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
     Json(request): Json<DatabaseResourceUpdateReq>,
 ) -> ApiResult<DatabaseResourceResp> {
-    let admin = require_admin(&state, &headers).await?;
-    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
-    let updated = pw_adminops::database_resources::update(
-        &store,
-        &state.audit,
-        &admin.identity.username,
-        &name,
-        &request.revision,
-        request.resource,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::Write,
     )
     .await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "database_update")?;
+    let updated = admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::database_resources::update(
+                &store,
+                &state.audit,
+                &admin.identity.username,
+                &name,
+                &request.revision,
+                request.resource,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(updated.into()))
 }
 
-/// `POST /auth/v1/databases/:name/disable` — disable a resource at the reviewed revision.
 pub async fn disable_database_resource(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
     Json(request): Json<DatabaseResourceDeleteReq>,
 ) -> ApiResult<DatabaseResourceResp> {
-    let admin = require_admin(&state, &headers).await?;
-    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
-    let disabled = pw_adminops::database_resources::disable(
-        &store,
-        &state.audit,
-        &admin.identity.username,
-        &name,
-        &request.revision,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::Write,
     )
     .await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "database_disable")?;
+    let disabled = admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::database_resources::disable(
+                &store,
+                &state.audit,
+                &admin.identity.username,
+                &name,
+                &request.revision,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(disabled.into()))
 }
 
-/// `DELETE /auth/v1/databases/:name` — tombstone a reviewed resource. Admin only.
 pub async fn delete_database_resource(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
     Json(request): Json<DatabaseResourceDeleteReq>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
-    pw_adminops::database_resources::delete(
-        &store,
-        &state.audit,
-        &admin.identity.username,
-        &name,
-        &request.revision,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::Delete,
     )
     .await?;
+    let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "database_delete")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::database_resources::delete(
+                &store,
+                &state.audit,
+                &admin.identity.username,
+                &name,
+                &request.revision,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn ca_status(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    axum::extract::Query(query): axum::extract::Query<CaStatusQuery>,
+) -> ApiResult<pw_ca::RotationStatus> {
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::CertAuthority,
+        pw_rbac::Action::Read,
+    )
+    .await?;
+    admitted_response(
+        &state,
+        admin.checks,
+        state.ca.rotation_status(query.ca_type),
+    )
+    .await
 }
 
 pub async fn rotate_ca(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<RotateReq>,
-) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
+) -> ApiResult<pw_ca::RotationStatus> {
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::CertAuthority,
+        pw_rbac::Action::Write,
+    )
+    .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "ca_rotate")?;
     let ca_type = match req.ca_type.as_str() {
         "ssh" => CaType::Ssh,
         "jwt" => CaType::Jwt,
@@ -1749,23 +3084,31 @@ pub async fn rotate_ca(
             ))))
         }
     };
-    state.ca.rotate(ca_type).await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CA_ROTATION).with("ca_type", &req.ca_type),
-    )
-    .await;
-    Ok(StatusCode::OK)
+    let status = admin
+        .checks
+        .commit(|checks| async move {
+            state
+                .ca
+                .rotate(ca_type, &operation_id, &admin.identity.username, checks)
+                .await?;
+            state.ca.rotation_status(ca_type).await
+        })
+        .await?;
+    Ok(Json(status))
 }
 
 pub async fn search_audit(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     axum::extract::Query(query): axum::extract::Query<AuditQuery>,
 ) -> ApiResult<Vec<pw_audit::AuditEvent>> {
-    require_admin(&state, &headers).await?;
-    let events = pw_adminops::audit_ops::search(&state.audit, query.kind, query.limit).await?;
-    Ok(Json(events))
+    let admin = require_admin(&state, &headers).await?;
+    admitted_response(
+        &state,
+        admin.checks,
+        pw_adminops::audit_ops::search(&state.audit, query.kind, query.limit),
+    )
+    .await
 }
 
 /// Role a caller must bear to ship audit events over `POST /auth/v1/audit` (the REMOTE kube relay).
@@ -1783,14 +3126,14 @@ fn is_shippable_kube_kind(kind: &str) -> bool {
 /// `POST /auth/v1/audit` — a REMOTE kube relay ships an exec/port-forward audit event into the durable
 /// cluster audit log, so remote-path access records land alongside co-located access (Requirement
 /// 12.4). Authenticated by the relay's proxy-verified certificate: only a caller bearing the
-/// `kube-relay` role may ingest, and only the kube exec/port-forward event kinds are accepted. The
-/// event's id is cleared (the store assigns the authoritative one) and it is tagged with the
-/// authenticated relay identity (`relay` field) for provenance.
+/// `kube-relay` role may ingest, and only the kube exec/port-forward event kinds are accepted.
+/// Stable event/operation identity is preserved; authenticated relay provenance is bound before
+/// persistence. A response contains a durable receipt, never an enqueue acknowledgement.
 pub async fn ingest_audit(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(mut event): Json<AuditEvent>,
-) -> Result<StatusCode, ApiError> {
+) -> ApiResult<pw_audit::AuditReceipt> {
     let id = authed_identity(&state, &headers).await?;
     if !id.identity.roles.iter().any(|r| r == KUBE_RELAY_ROLE) {
         return Err(ApiError(Error::access_denied("kube-relay role required")));
@@ -1801,12 +3144,27 @@ pub async fn ingest_audit(
             event.kind
         ))));
     }
-    event.id = None;
     event
         .fields
         .insert("relay".to_string(), id.identity.username.clone());
-    emit(&state, event).await;
-    Ok(StatusCode::ACCEPTED)
+    let checks = certificate_checks(&state, id).await?;
+    let operation_id = event.operation_id.clone();
+    let receipt = checks
+        .commit(|conditions| async move {
+            state
+                .audit
+                .commit(
+                    AuditIntent::new(event, conditions, Some(id.not_after)),
+                    Batch {
+                        operation_id,
+                        checks: Vec::new(),
+                        writes: Vec::new(),
+                    },
+                )
+                .await
+        })
+        .await?;
+    Ok(Json(receipt))
 }
 
 // --- trusted clusters (federation) -----------------------------------------------------------
@@ -1816,19 +3174,34 @@ pub async fn ingest_audit(
 /// Shares the `adminops::federation::mint_token` core with the web console.
 pub async fn federation_mint_token(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     body: Option<Json<FederationTokenReq>>,
 ) -> ApiResult<FederationTokenResp> {
-    let admin = require_admin(&state, &headers).await?;
-    let req = body.map(|Json(b)| b).unwrap_or_default();
-    let token = pw_adminops::federation::mint_token(
-        &state.fed_tokens,
-        &state.audit,
-        &admin.identity.username,
-        state.persistent_ca,
-        req.ttl_secs,
+    let state = state.as_ref();
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Cluster,
+        pw_rbac::Action::Create,
     )
     .await?;
+    let req = body.map(|Json(req)| req).unwrap_or_default();
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "federation_mint")?;
+    let token = admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::federation::mint_token(
+                &state.fed_tokens,
+                &state.audit,
+                &admin.identity.username,
+                state.persistent_ca,
+                req.ttl_secs,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(Json(FederationTokenResp {
         token,
         cluster_name: state.cluster.clone(),
@@ -1839,14 +3212,13 @@ pub async fn federation_mint_token(
 
 /// `POST /auth/v1/federation/join` — a leaf joins this root. The token is taken from the
 /// `x-federation-token` header (kept out of the request body), validated single-use, then the root
-/// records the remote cluster and returns its public CAs (Requirement 2.3–2.5). Fail-closed and
-/// generic on token errors (Requirement 1.5).
+/// records the remote cluster and returns its signed finite trust view plus recovery anchor.
 // Axum's concrete response is the handler error contract; boxing it would add an allocation to
 // every rejected join solely to reduce the Result enum's stack size.
 #[allow(clippy::result_large_err)]
 pub async fn federation_join(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<pw_federation::JoinRequest>,
 ) -> Result<Json<pw_federation::JoinAccepted>, Response> {
     let ip = client_ip(&headers);
@@ -1859,65 +3231,48 @@ pub async fn federation_join(
         ))
         .into_response());
     }
-    // Validate the leaf's claimed name and CA bundle *before* consuming the single-use token, so an
-    // ill-formed request cannot burn a valid token without establishing trust (Requirement 2.6).
     if let Err(e) = pw_federation::validate_cluster_name(&req.leaf_name) {
         return Err(ApiError(e).into_response());
     }
-    if req.leaf_host_ca_pems.is_empty()
-        || req.leaf_host_ca_pems.len() > pw_federation::MAX_PEER_CA_PEMS
-    {
-        return Err(ApiError(Error::bad_parameter("invalid leaf host CA bundle")).into_response());
-    }
     let token = match headers.get("x-federation-token") {
         Some(value) => match value.to_str() {
-            Ok(token) if !token.is_empty() => Some(token),
-            Ok(_) => None,
-            Err(error) => {
-                tracing::warn!(%error, "federation token header is not valid text");
-                None
+            Ok(token) if !token.is_empty() => token,
+            _ => {
+                state.rate.record_failure(&ip);
+                return Err(ApiError(Error::access_denied("invalid join token")).into_response());
             }
         },
-        None => None,
-    };
-    let token = match token {
-        Some(t) => t,
         None => {
             state.rate.record_failure(&ip);
-            emit(
-                &state,
-                AuditEvent::new(events::FEDERATION_JOIN_FAILURE).with("reason", "missing_token"),
-            )
-            .await;
             return Err(ApiError(Error::access_denied("invalid join token")).into_response());
         }
     };
-    if let Err(e) = state.fed_tokens.consume(token, SystemTime::now()).await {
-        state.rate.record_failure(&ip);
-        emit(
-            &state,
-            AuditEvent::new(events::FEDERATION_JOIN_FAILURE).with("reason", "invalid_token"),
-        )
-        .await;
-        return Err(ApiError(e).into_response());
-    }
     state.rate.record_success(&ip);
-
-    // In pathwarden the TLS CA signs both user and host certificates, so it serves as both the
-    // user CA (validate routed user certs) and host CA (authenticate the root proxy) for the leaf.
-    let ca_pems = match state.ca.ca_certs(CaType::Tls).await {
-        Ok(c) => c,
-        Err(e) => return Err(ApiError(e).into_response()),
-    };
+    let root_trust = state
+        .ca
+        .trust_view(CaType::Tls)
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
+    let root_recovery_ca_pem = state
+        .ca
+        .recovery_anchor()
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
     let leaf_name = req.leaf_name.clone();
-    let accepted = match pw_federation::accept_leaf(
-        &state.trust,
-        req,
-        ca_pems.clone(),
-        ca_pems,
-        SystemTime::now(),
-    )
-    .await
+    let accepted = match state
+        .fed_tokens
+        .consume_and_accept_leaf(
+            &state.trust,
+            token,
+            pw_federation::JoinAcceptanceRequest {
+                request: req,
+                root_trust: root_trust.into_signed(),
+                root_recovery_ca_pem,
+            },
+            SystemTime::now(),
+            state.audit.clone(),
+        )
+        .await
     {
         Ok(a) => a,
         Err(e) => {
@@ -1929,234 +3284,279 @@ pub async fn federation_join(
             return Err(ApiError(e).into_response());
         }
     };
-    emit(
-        &state,
-        AuditEvent::new(events::FEDERATION_JOINED).with("leaf", &leaf_name),
-    )
-    .await;
     Ok(Json(accepted))
 }
 
 /// `POST /auth/v1/issue/tls/cluster` — a user requests a certificate to reach a resource in a leaf
 /// cluster. The root applies its cluster-access gate (Requirement 8.2) before issuing a cert that
-/// carries `route_to_cluster` (and an optional `route_to_app` for the leaf resource).
+/// carries both `route_to_cluster` and the exact leaf application route.
 pub async fn issue_tls_cluster(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<IssueClusterReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
-    state.locks.check(&id.identity.username).await?;
-    if req.cluster.is_empty() {
-        return Err(ApiError(Error::bad_parameter("cluster must not be empty")));
-    }
-    // Root-side gate: may this user route to the named leaf at all (Requirement 8.2)?
-    pw_federation::cluster_route_allowed(&*state.checker, &id.identity, &req.cluster)?;
+    let checks = certificate_checks(&state, id).await?;
 
-    let ttl = req_ttl(req.ttl_secs, state.caps.app_cert);
-    let route_to_app = match req.app.as_ref() {
-        Some(app) => {
-            let session_id = pw_adminops::random_token()?;
-            Some(RouteToApp {
-                name: app.clone(),
-                session_id: session_id[..16.min(session_id.len())].to_string(),
-                target_port: 0,
-                cluster: req.cluster.clone(),
-            })
-        }
-        None => None,
-    };
-    let pair = state
-        .ca
-        .issue_tls(TlsCertReq {
-            username: id.identity.username.clone(),
-            roles: id.identity.roles.clone(),
-            traits: id.identity.traits.clone(),
-            cluster: state.cluster.clone(),
-            ttl,
-            renewable: false,
-            bot_name: None,
-            pinned_ip: id.pinned_ip,
-            route_to_app,
-            route_to_cluster: Some(req.cluster.clone()),
-            bot_instance: None,
-            generation: None,
-            mfa_verified: false,
-            route_to_database: None,
+    let ttl = req_ttl(req.ttl_secs, state.credentials.caps().app_cert);
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_cluster")?;
+    let route_to_app = Some(RouteToApp {
+        name: req.app,
+        session_id: operation_id.clone(),
+        target_port: req.target_port,
+        cluster: req.cluster.clone(),
+    });
+    let state = state.as_ref();
+    let authority = state.credentials.bind(headers.context()?)?;
+    let pair = checks
+        .commit(|conditions| async move {
+            authority
+                .derive_tls(
+                    Purpose::Cluster,
+                    TlsCertReq {
+                        operation_id,
+                        actor: id.identity.username.clone(),
+                        expires: Some(id.not_after),
+                        username: id.identity.username.clone(),
+                        roles: id.identity.roles.clone(),
+                        traits: id.identity.traits.clone(),
+                        cluster: state.cluster.clone(),
+                        ttl,
+                        renewable: false,
+                        bot_name: None,
+                        pinned_ip: id.pinned_ip,
+                        route_to_app,
+                        route_to_cluster: Some(req.cluster.clone()),
+                        bot_instance: None,
+                        generation: None,
+                        mfa_verified: id.identity.mfa_verified,
+                        host_binding: None,
+                        route_to_database: None,
+                        checks: conditions,
+                    },
+                )
+                .await
         })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new(events::CERT_ISSUED)
-            .with("user", &id.identity.username)
-            .with("cert_type", "tls")
-            .with("route_to_cluster", &req.cluster),
-    )
-    .await;
-    Ok(Json(CertResp {
-        cert_pem: pair.cert_pem,
-        key_pem: pair.key_pem,
-    }))
+    certificate_response(&state, pair).await
 }
 
 /// `POST /auth/v1/federation/trusted` — leaf admin establishes trust with a root (the leaf side of
-/// the handshake, Requirement 2.1-2.5): TOFU-fetch the root CA, post the leaf host CA + token to the
-/// root's join endpoint, then persist the local `TrustedCluster` with the returned root CAs.
+/// the handshake): authenticate the configured root anchor, post the leaf host CA + scoped token,
+/// then persist the accepted `TrustedCluster` with its root public CAs.
 pub async fn federation_create_trusted(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<FederationTrustedReq>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
+    let admin = require_admin(&state, &headers).await?;
     if !state.persistent_ca {
         return Err(ApiError(Error::bad_parameter(
             "trusted clusters require a persistent CA: start without --dev and with a stable \
              PATHWARD_ENCRYPTION_KEY",
         )));
     }
-
-    // 1. TOFU-fetch the root's CA bundle so subsequent traffic is verified (Requirement 2.2).
-    let bootstrap =
-        pw_authclient::Client::new(&req.root_proxy_addr, None, None).map_err(ApiError)?;
-    let resp = bootstrap
-        .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
-        .await
-        .map_err(ApiError)?;
-    let root_ca: CaCertsResp = serde_json::from_slice(&resp.into_result().map_err(ApiError)?)
-        .map_err(|e| ApiError(Error::internal(format!("root ca decode: {e}"))))?;
-    if root_ca.certs.is_empty() {
-        return Err(ApiError(Error::unavailable(
-            "root returned no CA certificates",
-        )));
-    }
-    let root_ca_pem = root_ca.certs.join("\n");
-
-    // 2. Post the leaf's host CA + token to the root, verifying the root against its fetched CA.
-    let client =
-        pw_authclient::Client::new(&req.root_proxy_addr, None, Some(root_ca_pem.as_bytes()))
-            .map_err(ApiError)?;
-    let leaf_host_ca_pems = state.ca.ca_certs(CaType::Tls).await.map_err(ApiError)?;
-    let join_req = pw_federation::JoinRequest {
-        leaf_name: state.cluster.clone(),
-        leaf_host_ca_pems,
-    };
-    let body = serde_json::to_vec(&join_req)
-        .map_err(|e| ApiError(Error::internal(format!("join req encode: {e}"))))?;
-    let resp = client
-        .do_with_headers(
-            http::Method::POST,
-            "/auth/v1/federation/join",
-            &body,
-            &[
-                ("x-federation-token", req.token.as_str()),
-                ("content-type", "application/json"),
-            ],
-        )
-        .await
-        .map_err(ApiError)?;
-    let accepted: pw_federation::JoinAccepted =
-        serde_json::from_slice(&resp.into_result().map_err(ApiError)?)
-            .map_err(|e| ApiError(Error::internal(format!("join accepted decode: {e}"))))?;
-
-    // 3. Persist the trusted-cluster record locally (Requirement 2.4).
-    pw_federation::complete_trusted(
-        &state.trust,
-        pw_federation::TrustedClusterInput {
-            name: req.name.clone(),
-            root_proxy_addr: req.root_proxy_addr,
-            tunnel_addr: req.tunnel_addr,
-            role_map: req.role_map,
-        },
-        accepted,
-        SystemTime::now(),
+    let operation_id = audit_operation_id(
+        &headers,
+        &admin.identity.username,
+        "federation_create_trusted",
     )
-    .await
     .map_err(ApiError)?;
-    emit(
-        &state,
-        AuditEvent::new(events::FEDERATION_JOINED).with("root", &req.name),
-    )
-    .await;
-    Ok(StatusCode::OK)
+    let actor = admin.identity.username.clone();
+    admin
+        .checks
+        .commit(|conditions| async move {
+            // The configured anchor authenticates the root before the scoped join secret is sent.
+            // Admin conditions remain live through the outbound handshake and local publication.
+            let client =
+                pw_authclient::Client::new(&req.root_proxy_addr, None, req.root_ca_pem.as_bytes())?;
+            let leaf_trust = state.ca.trust_view(CaType::Tls).await?;
+            let leaf_recovery_ca_pem = state.ca.recovery_anchor().await?;
+            let join_req = pw_federation::JoinRequest {
+                leaf_name: state.cluster.clone(),
+                leaf_trust: leaf_trust.into_signed(),
+                leaf_recovery_ca_pem,
+            };
+            let body = serde_json::to_vec(&join_req)
+                .map_err(|e| Error::internal(format!("join req encode: {e}")))?;
+            let resp = client
+                .do_with_headers(
+                    http::Method::POST,
+                    "/auth/v1/federation/join",
+                    &body,
+                    &[
+                        ("x-federation-token", req.token.as_str()),
+                        ("content-type", "application/json"),
+                    ],
+                )
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
+            let accepted: pw_federation::JoinAccepted = serde_json::from_slice(
+                &resp
+                    .into_result()
+                    .map_err(|e| Error::internal(e.to_string()))?,
+            )
+            .map_err(|e| Error::internal(format!("join accepted decode: {e}")))?;
+
+            let event = AuditEvent::new(events::FEDERATION_JOINED)
+                .for_operation(&operation_id, "commit")
+                .with("root", &req.name)
+                .with("actor", &actor);
+            pw_federation::complete_trusted(
+                &state.trust,
+                pw_federation::TrustedClusterInput {
+                    name: req.name,
+                    root_proxy_addr: req.root_proxy_addr,
+                    tunnel_addr: req.tunnel_addr,
+                    role_map: req.role_map,
+                    root_recovery_ca_pem: accepted.root_recovery_ca_pem.clone(),
+                },
+                accepted,
+                SystemTime::now(),
+                state.audit.clone(),
+                AuditIntent::new(event, conditions, None),
+            )
+            .await
+            .map(|_| StatusCode::OK)
+        })
+        .await
+        .map_err(ApiError)
 }
 
 /// `GET /auth/v1/federation/remote_clusters` — admin lists connected leaves (records only; the
 /// console overlays live tunnel status from the relay pool).
 pub async fn list_remote_clusters(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<RemoteClustersResp> {
-    require_admin(&state, &headers).await?;
-    let clusters = state
-        .trust
-        .list_remote()
-        .await?
-        .into_iter()
-        .map(|rc| RemoteClusterInfo {
-            name: rc.name,
-            enabled: rc.enabled,
-            created_at: unix_secs(rc.created_at),
-        })
-        .collect();
-    Ok(Json(RemoteClustersResp { clusters }))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Cluster,
+        pw_rbac::Action::List,
+    )
+    .await?;
+    admitted_response(&state, admin.checks, async {
+        let clusters = state
+            .trust
+            .list_remote()
+            .await?
+            .into_iter()
+            .map(|cluster| RemoteClusterInfo {
+                name: cluster.name,
+                enabled: cluster.enabled,
+                created_at: unix_secs(cluster.created_at),
+                leaf_trust: cluster.leaf_trust,
+                leaf_recovery_ca_pem: cluster.leaf_recovery_ca_pem,
+            })
+            .collect();
+        Ok(RemoteClustersResp { clusters })
+    })
+    .await
 }
 
 /// `GET /auth/v1/federation/trusted` — leaf admin lists the roots this cluster trusts.
 pub async fn list_trusted_clusters(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<TrustedClustersResp> {
-    require_admin(&state, &headers).await?;
-    let clusters = state
-        .trust
-        .list_trusted()
-        .await?
-        .into_iter()
-        .map(|tc| TrustedClusterInfo {
-            name: tc.name,
-            enabled: tc.enabled,
-            tunnel_addr: tc.tunnel_addr,
-            created_at: unix_secs(tc.created_at),
-        })
-        .collect();
-    Ok(Json(TrustedClustersResp { clusters }))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Cluster,
+        pw_rbac::Action::List,
+    )
+    .await?;
+    admitted_response(&state, admin.checks, async {
+        let clusters = state
+            .trust
+            .list_trusted()
+            .await?
+            .into_iter()
+            .map(|cluster| TrustedClusterInfo {
+                name: cluster.name,
+                enabled: cluster.enabled,
+                created_at: unix_secs(cluster.created_at),
+                tunnel_addr: cluster.tunnel_addr,
+                root_trust: cluster.root_trust,
+                root_recovery_ca_pem: cluster.root_recovery_ca_pem,
+            })
+            .collect();
+        Ok(TrustedClustersResp { clusters })
+    })
+    .await
 }
 
-/// `DELETE /auth/v1/federation/trusted/:name` — leaf admin removes trust in a root (Requirement 7.1).
+/// `DELETE /auth/v1/federation/trusted/:name` — leaf admin removes trust in a root.
 pub async fn delete_trusted_cluster(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    pw_adminops::federation::delete_trusted(
-        &state.trust,
-        &state.audit,
-        &admin.identity.username,
-        &name,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Cluster,
+        pw_rbac::Action::Delete,
     )
     .await?;
+    let operation_id = audit_operation_id(
+        &headers,
+        &admin.identity.username,
+        "federation_delete_trusted",
+    )?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::federation::delete_trusted(
+                &state.trust,
+                &state.audit,
+                &admin.identity.username,
+                &name,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::OK)
 }
 
-/// `DELETE /auth/v1/federation/remote_clusters/:name` — admin revokes a leaf (Requirement 7.2).
 pub async fn delete_remote_cluster(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let admin = require_admin(&state, &headers).await?;
-    pw_adminops::federation::delete_remote(
-        &state.trust,
-        &state.audit,
-        &admin.identity.username,
-        &name,
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::Cluster,
+        pw_rbac::Action::Delete,
     )
     .await?;
+    let operation_id = audit_operation_id(
+        &headers,
+        &admin.identity.username,
+        "federation_delete_remote",
+    )?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            pw_adminops::federation::delete_remote(
+                &state.trust,
+                &state.audit,
+                &admin.identity.username,
+                &name,
+                &operation_id,
+                checks,
+            )
+            .await
+        })
+        .await?;
     Ok(StatusCode::OK)
 }
 
-// --- WebAuthn ---------------------------------------------------------------------------------
+// --- WebAuthn credentials and authenticated ceremonies ---------------------------------------
 
 #[derive(serde::Deserialize)]
 pub struct StoreCredReq {
@@ -2165,245 +3565,265 @@ pub struct StoreCredReq {
 }
 
 #[derive(serde::Deserialize)]
-pub struct ChallengeReq {
-    pub username: String,
-}
-
+#[serde(deny_unknown_fields)]
+pub struct ChallengeReq {}
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WaVerifyReq {
-    pub username: String,
     pub challenge_id: String,
     pub response: pw_webauthn::AssertionResponse,
 }
 
 pub async fn wa_store_credential(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<StoreCredReq>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
-    state
-        .webauthn
-        .store_credential(&req.username, req.credential)
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::User,
+        pw_rbac::Action::Write,
+    )
+    .await?;
+    let operation_id = audit_operation_id(&headers, &admin.identity.username, "webauthn_register")?;
+    admin
+        .checks
+        .commit(|checks| async move {
+            state
+                .webauthn
+                .store_credential_audited(
+                    &req.username,
+                    req.credential,
+                    state.audit.clone(),
+                    &operation_id,
+                    checks,
+                )
+                .await
+        })
         .await?;
     Ok(StatusCode::OK)
 }
-
 pub async fn wa_credential_ids(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(user): Path<String>,
 ) -> ApiResult<Vec<pw_webauthn::CredId>> {
-    // Authorized only — never an unauthenticated oracle for whether a user has a second factor (Req 3.4).
-    require_admin(&state, &headers).await?;
-    Ok(Json(state.webauthn.credential_ids(&user).await?))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::User,
+        pw_rbac::Action::Read,
+    )
+    .await?;
+    admitted_response(&state, admin.checks, state.webauthn.credential_ids(&user)).await
 }
-
 pub async fn wa_has_credentials(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(user): Path<String>,
 ) -> ApiResult<bool> {
-    require_admin(&state, &headers).await?;
-    Ok(Json(state.webauthn.has_credentials(&user).await?))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        pw_rbac::ResourceKind::User,
+        pw_rbac::Action::Read,
+    )
+    .await?;
+    admitted_response(&state, admin.checks, state.webauthn.has_credentials(&user)).await
 }
-
 pub async fn wa_new_challenge(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
-    Json(req): Json<ChallengeReq>,
+    headers: AuthRequest,
+    Json(_req): Json<ChallengeReq>,
 ) -> ApiResult<pw_webauthn::Challenge> {
-    require_admin(&state, &headers).await?;
-    Ok(Json(state.webauthn.new_challenge(&req.username).await?))
+    let id = authed_identity(&state, &headers).await?;
+    let checks = certificate_checks(&state, id).await?;
+    admitted_response(
+        &state,
+        checks,
+        state.webauthn.new_challenge(&id.identity.username),
+    )
+    .await
 }
 
 pub async fn wa_verify(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(req): Json<WaVerifyReq>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&state, &headers).await?;
+    let id = authed_identity(&state, &headers).await?;
+    let checks = certificate_checks(&state, id).await?;
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "webauthn_verify")?;
+    let source = headers
+        .transport
+        .as_ref()
+        .and_then(TransportContext::auth_context)
+        .map(|context| context.source_binding())
+        .ok_or_else(|| {
+            ApiError(Error::unauthenticated(
+                "verified client certificate required",
+            ))
+        })?;
+    let ceremony = pw_webauthn::Ceremony {
+        operation_id,
+        request_binding: ceremony_binding(
+            source,
+            &id.identity.username,
+            Duration::from_secs(120),
+            120,
+            "webauthn_verify",
+        ),
+        expires_at: (SystemTime::now() + Duration::from_secs(120)).min(id.not_after),
+        checks: checks.conditions().to_vec(),
+    };
     state
         .webauthn
-        .verify(&req.username, &req.challenge_id, req.response)
-        .await?;
+        .verify_and_consume(
+            &id.identity.username,
+            &req.challenge_id,
+            req.response,
+            ceremony,
+        )
+        .await
+        .map_err(ApiError)?;
     Ok(StatusCode::OK)
 }
 
 // --- SCIM user groups + users ----------------------------------------------------------------
 
-fn usergroup_key(name: &str) -> String {
-    format!("/usergroups/default/{name}")
-}
-fn scim_user_key(name: &str) -> String {
-    format!("/scim_users/default/{name}")
-}
-
-/// Merge roles a user gains from group membership into `base_roles` (Requirement 19.3).
-async fn merge_group_roles(
-    state: &AuthState,
-    username: &str,
-    base_roles: Vec<String>,
-) -> Result<Vec<String>, ApiError> {
-    let items = state
-        .backend
-        .get_range("/usergroups/default/", "/usergroups/default0", 0)
-        .await
-        .map_err(ApiError)?;
-    let groups: Vec<pw_scim::UserGroup> = items
-        .iter()
-        .map(|item| {
-            serde_json::from_slice(&item.value)
-                .map_err(|error| ApiError(Error::internal(format!("usergroup decode: {error}"))))
-        })
-        .collect::<Result<_, _>>()?;
-    // Static config bindings, overlaid with any runtime bindings the admin console has persisted at
-    // `/group_bindings/<group>`, so console edits take effect live (specs/admin-console-completion R10).
-    let mut bindings = state.group_role_bindings.clone();
-    let binding_items = state
-        .backend
-        .get_range("/group_bindings/", "/group_bindings0", 0)
-        .await
-        .map_err(ApiError)?;
-    for item in binding_items {
-        if let Some(group) = item.key.strip_prefix("/group_bindings/") {
-            let roles = serde_json::from_slice::<Vec<String>>(&item.value).map_err(|error| {
-                ApiError(Error::internal(format!("group binding decode: {error}")))
-            })?;
-            bindings.insert(group.to_string(), roles);
-        }
-    }
-    let group_roles = pw_scim::resolve_group_roles(&groups, username, &bindings);
-    Ok(pw_scim::merge_roles(&base_roles, &group_roles))
+fn scim_store(state: &AuthState) -> Result<pw_scim::ScimStore, Error> {
+    Ok(pw_scim::ScimStore::new(
+        state.backend.clone(),
+        state.audit.clone(),
+    )?)
 }
 
 pub async fn scim_create_user(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(user): Json<pw_scim::ScimUser>,
 ) -> ApiResult<pw_scim::ScimUser> {
-    require_scim(&state, &headers).await?;
-    let value = serde_json::to_vec(&user)
-        .map_err(|e| ApiError(Error::internal(format!("scim user: {e}"))))?;
-    state
-        .backend
-        .put(Item::new(scim_user_key(&user.name), value))
+    let admission = require_scim(&state, &headers).await?;
+    let operation = audit_operation_id(&headers, "scim:provisioner", "scim.user.put")?;
+    let accounts = AccountLifecycle::new(state.backend.clone(), state.audit.clone(), None)?;
+    let user = admission
+        .commit(|checks| async move {
+            accounts
+                .put_scim(user, "scim:provisioner", &operation, checks)
+                .await
+        })
         .await?;
     Ok(Json(user))
 }
 
 pub async fn scim_list_users(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<Vec<pw_scim::ScimUser>> {
-    require_scim(&state, &headers).await?;
-    let items = state
-        .backend
-        .get_range("/scim_users/default/", "/scim_users/default0", 0)
-        .await?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let user = serde_json::from_slice::<pw_scim::ScimUser>(&item.value)
-            .map_err(|error| ApiError(Error::internal(format!("scim user decode: {error}"))))?;
-        out.push(user);
-    }
-    Ok(Json(out))
+    let admission = require_scim(&state, &headers).await?;
+    let store = scim_store(&state)?;
+    admitted_response(&state, admission, store.users()).await
 }
 
 pub async fn scim_delete_user(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_scim(&state, &headers).await?;
-    match state.backend.delete(&scim_user_key(&name)).await {
-        Ok(()) | Err(Error::NotFound(_)) => Ok(StatusCode::OK),
-        Err(e) => Err(ApiError(e)),
-    }
+    let admission = require_scim(&state, &headers).await?;
+    let operation = audit_operation_id(&headers, "scim:provisioner", "scim.user.delete")?;
+    let accounts = AccountLifecycle::new(state.backend.clone(), state.audit.clone(), None)?;
+    admission
+        .commit(|checks| async move {
+            accounts
+                .deactivate(
+                    AccountDeactivation::DeleteScim(&name),
+                    "scim:provisioner",
+                    &operation,
+                    checks,
+                )
+                .await
+        })
+        .await?;
+    Ok(StatusCode::OK)
 }
 
 pub async fn scim_create_group(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Json(group): Json<pw_scim::UserGroup>,
 ) -> ApiResult<pw_scim::UserGroup> {
-    require_scim(&state, &headers).await?;
-    let value = serde_json::to_vec(&group)
-        .map_err(|e| ApiError(Error::internal(format!("usergroup: {e}"))))?;
-    state
-        .backend
-        .put(Item::new(usergroup_key(&group.name), value))
+    let admission = require_scim(&state, &headers).await?;
+    let operation = audit_operation_id(&headers, "scim:provisioner", "scim.group.put")?;
+    let store = scim_store(&state)?;
+    let group = admission
+        .commit(|checks| async move {
+            store
+                .put_group(group, "scim:provisioner", &operation, checks)
+                .await
+        })
         .await?;
-    emit(
-        &state,
-        AuditEvent::new("usergroup.updated").with("name", &group.name),
-    )
-    .await;
     Ok(Json(group))
 }
 
 pub async fn scim_list_groups(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
 ) -> ApiResult<Vec<pw_scim::UserGroup>> {
-    require_scim(&state, &headers).await?;
-    let items = state
-        .backend
-        .get_range("/usergroups/default/", "/usergroups/default0", 0)
-        .await?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let group = serde_json::from_slice::<pw_scim::UserGroup>(&item.value)
-            .map_err(|error| ApiError(Error::internal(format!("usergroup decode: {error}"))))?;
-        out.push(group);
-    }
-    Ok(Json(out))
+    let admission = require_scim(&state, &headers).await?;
+    let store = scim_store(&state)?;
+    admitted_response(&state, admission, async {
+        Ok(store
+            .groups()
+            .await?
+            .into_iter()
+            .map(|authority| authority.group)
+            .collect())
+    })
+    .await
 }
 
 pub async fn scim_get_group(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> ApiResult<pw_scim::UserGroup> {
-    require_scim(&state, &headers).await?;
-    let item = state.backend.get(&usergroup_key(&name)).await?;
-    let group = serde_json::from_slice(&item.value)
-        .map_err(|e| ApiError(Error::internal(format!("usergroup decode: {e}"))))?;
-    Ok(Json(group))
+    let admission = require_scim(&state, &headers).await?;
+    let store = scim_store(&state)?;
+    admitted_response(&state, admission, async {
+        Ok(store
+            .group(&name)
+            .await?
+            .ok_or_else(|| Error::not_found("SCIM group not found"))?
+            .group)
+    })
+    .await
 }
 
 pub async fn scim_delete_group(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    require_scim(&state, &headers).await?;
-    match state.backend.delete(&usergroup_key(&name)).await {
-        Ok(()) | Err(Error::NotFound(_)) => {}
-        Err(e) => return Err(ApiError(e)),
-    }
-    emit(
-        &state,
-        AuditEvent::new("usergroup.deleted").with("name", &name),
-    )
-    .await;
+    let admission = require_scim(&state, &headers).await?;
+    let operation = audit_operation_id(&headers, "scim:provisioner", "scim.group.delete")?;
+    let store = scim_store(&state)?;
+    admission
+        .commit(|checks| async move {
+            store
+                .delete_group(&name, "scim:provisioner", &operation, checks)
+                .await
+        })
+        .await?;
     Ok(StatusCode::OK)
-}
-
-fn random_id() -> String {
-    use ring::rand::SecureRandom;
-    let mut bytes = [0u8; 16];
-    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
-        return "session".to_string();
-    }
-    hex::encode(bytes)
 }
 
 // --- bot record ------------------------------------------------------------------------------
 
 pub async fn get_bot(
     State(state): State<Arc<AuthState>>,
-    headers: HeaderMap,
+    headers: AuthRequest,
     Path(name): Path<String>,
 ) -> ApiResult<BotResp> {
     let id = authed_identity(&state, &headers).await?;
@@ -2414,23 +3834,100 @@ pub async fn get_bot(
     if id.bot_name.as_deref() != Some(name.as_str()) {
         return Err(ApiError(Error::access_denied("bot name mismatch")));
     }
-    let item = state.backend.get(&bot_key(&name)).await?;
-    let record: BotRecord = serde_json::from_slice(&item.value)
-        .map_err(|e| ApiError(Error::internal(format!("bot record decode: {e}"))))?;
-    Ok(Json(BotResp {
-        name: record.name,
-        permitted_roles: record.permitted_roles,
-    }))
+    let checks = certificate_checks(&state, id).await?;
+    admitted_response(&state, checks, async {
+        let item = state.backend.get(&bot_key(&name)).await?;
+        let record: BotRecord = serde_json::from_slice(&item.value)
+            .map_err(|error| Error::internal(format!("bot record decode: {error}")))?;
+        Ok(BotResp {
+            name: record.name,
+            permitted_roles: record.permitted_roles,
+        })
+    })
+    .await
 }
 
 // --- resources -------------------------------------------------------------------------------
 
+fn require_inventory_namespace(namespace: &str) -> Result<(), ApiError> {
+    if namespace != "default" {
+        return Err(ApiError(Error::bad_parameter(
+            "unsupported inventory namespace",
+        )));
+    }
+    Ok(())
+}
+
+fn inventory_kind(kind: &str) -> Result<pw_rbac::ResourceKind, ApiError> {
+    <pw_rbac::ResourceKind as serde::Deserialize>::deserialize(serde::de::value::StrDeserializer::<
+        serde::de::value::Error,
+    >::new(kind))
+    .map_err(|_| ApiError(Error::bad_parameter("unsupported inventory resource kind")))
+}
+
 pub async fn put_resource(
     State(state): State<Arc<AuthState>>,
-    Path((kind, _ns, name)): Path<(String, String, String)>,
+    headers: AuthRequest,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
     body: Option<Json<PutResourceReq>>,
 ) -> Result<StatusCode, ApiError> {
-    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let caller = authed_identity(&state, &headers).await?;
+    require_inventory_namespace(&namespace)?;
+    let admin = caller.identity.roles.iter().any(|role| role == "admin");
+    let relay = caller.identity.roles.iter().any(|role| role == "node")
+        && caller.renewable
+        && caller.bot_instance.is_some()
+        && caller.generation.is_some()
+        && matches!(kind.as_str(), "app" | "kube_cluster");
+    if !admin && !relay {
+        emit(
+            &state,
+            AuditEvent::new(events::ACCESS_DENIED)
+                .with("user", &caller.identity.username)
+                .with("reason", "inventory_registration_requires_relay_or_admin"),
+        )
+        .await;
+        return Err(ApiError(Error::access_denied(
+            "inventory registration requires relay or admin authority",
+        )));
+    }
+    let mut checks = certificate_checks(&state, caller).await?;
+    if admin {
+        checks.extend(
+            state
+                .checker
+                .check_access(
+                    &caller.identity,
+                    inventory_kind(&kind)?,
+                    pw_rbac::Action::Write,
+                    &pw_rbac::Labels::new(),
+                )
+                .await?,
+        );
+    } else {
+        checks.extend(state.roles.authority(&caller.identity.roles).await?.checks);
+        let instance = caller
+            .bot_instance
+            .as_deref()
+            .ok_or_else(|| ApiError(Error::access_denied("relay instance missing")))?;
+        let key = bot_instance_key(&caller.identity.username, instance);
+        let item = state.backend.get(&key).await?;
+        let stored: BotInstance = serde_json::from_slice(&item.value)
+            .map_err(|_| ApiError(Error::access_denied("invalid relay instance")))?;
+        if stored.bot_name != caller.identity.username
+            || stored.instance_id != instance
+            || caller.generation != Some(stored.generation)
+        {
+            return Err(ApiError(Error::access_denied(
+                "relay instance authority changed",
+            )));
+        }
+        checks.add_conditions(vec![Condition::Revision {
+            key,
+            revision: item.revision,
+        }]);
+    }
+    let req = body.map(|Json(body)| body).unwrap_or_default();
     let ttl = if req.ttl_secs == 0 {
         Duration::from_secs(600)
     } else {
@@ -2443,22 +3940,46 @@ pub async fn put_resource(
         addr: req.addr,
         spec: req.spec,
     };
-    state.registry.register(resource, ttl).await?;
+    checks
+        .commit(
+            |conditions| async move { state.registry.register(resource, ttl, conditions).await },
+        )
+        .await?;
     Ok(StatusCode::OK)
 }
 
 pub async fn list_resources(
     State(state): State<Arc<AuthState>>,
-    Path((kind, _ns)): Path<(String, String)>,
+    headers: AuthRequest,
+    Path((kind, namespace)): Path<(String, String)>,
 ) -> ApiResult<Vec<Resource>> {
-    let resources = state.registry.list(&kind).await?;
-    Ok(Json(resources))
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        inventory_kind(&kind)?,
+        pw_rbac::Action::List,
+    )
+    .await?;
+    require_inventory_namespace(&namespace)?;
+    admitted_response(&state, admin.checks, state.registry.list(&kind)).await
 }
 
 pub async fn delete_resource(
     State(state): State<Arc<AuthState>>,
-    Path((kind, _ns, name)): Path<(String, String, String)>,
+    headers: AuthRequest,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    state.registry.deregister(&kind, &name).await?;
+    let admin = require_admin_for(
+        &state,
+        &headers,
+        inventory_kind(&kind)?,
+        pw_rbac::Action::Delete,
+    )
+    .await?;
+    require_inventory_namespace(&namespace)?;
+    admin
+        .checks
+        .commit(|checks| async move { state.registry.deregister(&kind, &name, checks).await })
+        .await?;
     Ok(StatusCode::OK)
 }

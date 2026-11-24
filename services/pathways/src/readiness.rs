@@ -14,6 +14,16 @@ use std::time::{Duration, Instant};
 /// Awaits the condition that a Pathway's tunnel is registered and reachable.
 #[async_trait]
 pub trait ReadinessProbe: Send + Sync {
+    /// Whether this probe verifies the guest's actual reverse tunnel rather than boot-only readiness.
+    fn is_tunnel(&self) -> bool {
+        false
+    }
+
+    /// Fresh, exact runtime ownership; probes without a monitored pool cannot attest it.
+    fn registered(&self, _tunnel_key: &str, _scope: &str) -> bool {
+        false
+    }
+
     /// Resolve once a tunnel is registered under `tunnel_key`, or error by `deadline`.
     async fn await_ready(&self, tunnel_key: &str, deadline: Instant) -> Result<()>;
 }
@@ -35,6 +45,14 @@ impl PoolReadiness {
 
 #[async_trait]
 impl ReadinessProbe for PoolReadiness {
+    fn is_tunnel(&self) -> bool {
+        true
+    }
+
+    fn registered(&self, tunnel_key: &str, scope: &str) -> bool {
+        self.pool.contains_registration(tunnel_key, scope)
+    }
+
     async fn await_ready(&self, tunnel_key: &str, deadline: Instant) -> Result<()> {
         loop {
             if self.pool.contains(tunnel_key) {

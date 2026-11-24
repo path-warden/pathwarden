@@ -1,8 +1,9 @@
 # Example relay configuration.
 #
-# Run with:  relay --config relay.yaml
+# Run with: relay --config relay.yaml --ca /etc/pathwarden/ca-cert.pem
 # The join token is a secret and is NOT read from this file — pass it via --token or the
 # PATHWARD_JOIN_TOKEN environment variable. CLI flags override any field set here.
+# Provision the root CA out of band before enrollment (or set PATHWARD_ROOT_CA to its path).
 
 # Proxy address (host:port) — pathwarden's single connection point.
 proxy_addr: "pathwarden.example.com:443"
@@ -12,6 +13,9 @@ proxy_sni: "pathwarden.example.com"
 node_name: "relay-1"
 
 # One or more applications this relay advertises and bridges to their upstreams.
+# HTTPS requires per-app tls_ca_pems: a list of complete PEM CA bundles (YAML block scalars).
+# These verify the upstream hostname and are separate from the cluster CA passed to --ca.
+# Missing HTTPS roots fail closed; HTTP below is explicitly plaintext.
 apps:
   - name: web
     uri: "http://127.0.0.1:8080"

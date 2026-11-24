@@ -2,7 +2,7 @@
 //!
 //! These exercise the recorder/store against real durable backends: SQLite always, Postgres when
 //! `PATHWARD_TEST_PG_URL` is set (matching `pw-backend-pg`'s own test gating).
-use pw_audit::{BufferLog, Log};
+use pw_audit::{BackendLog, Log};
 use pw_backend::Backend;
 use pw_recording::{recover_interrupted, BackendRecorder, RecordingStore};
 use pw_session::{Recorder, SessionKind, SessionMeta};
@@ -20,8 +20,8 @@ fn temp_db_path() -> String {
         .into_owned()
 }
 
-fn audit() -> Arc<dyn Log> {
-    Arc::new(BufferLog::new(256))
+fn audit(backend: Arc<dyn Backend>) -> Arc<dyn Log> {
+    Arc::new(BackendLog::new(backend))
 }
 
 fn non_utf8_payload() -> Vec<u8> {
@@ -47,7 +47,8 @@ async fn sqlite_roundtrip_survives_a_fresh_handle() -> TestResult {
     let expected = non_utf8_payload();
     {
         let backend = sqlite_backend(&path).await?;
-        let rec = BackendRecorder::new(backend.clone(), audit(), 1 << 20).with_flush_bytes(64);
+        let rec = BackendRecorder::new(backend.clone(), audit(backend.clone()), 1 << 20)
+            .with_flush_bytes(64);
         let meta =
             SessionMeta::new("sqlite-s1", SessionKind::SshPty, "alice", "n1").with_geometry(80, 24);
         rec.start(&meta).await?;
@@ -76,7 +77,8 @@ async fn sqlite_partial_recording_is_recoverable_after_crash() -> TestResult {
     {
         // Start + write + flush, then drop without closing (a crash).
         let backend = sqlite_backend(&path).await?;
-        let rec = BackendRecorder::new(backend.clone(), audit(), 1 << 20).with_flush_bytes(1);
+        let rec = BackendRecorder::new(backend.clone(), audit(backend.clone()), 1 << 20)
+            .with_flush_bytes(1);
         rec.start(&SessionMeta::new(
             "sqlite-crash",
             SessionKind::SshPty,
@@ -116,7 +118,8 @@ async fn pg_roundtrip_and_chunk_burst() -> TestResult {
     let url = std::env::var("PATHWARD_TEST_PG_URL")?;
     let backend: Arc<dyn Backend> = pw_backend_pg::PgBackend::connect(&url).await?;
     let id = format!("pg-s-{}", std::process::id());
-    let rec = BackendRecorder::new(backend.clone(), audit(), 1 << 20).with_flush_bytes(1);
+    let rec =
+        BackendRecorder::new(backend.clone(), audit(backend.clone()), 1 << 20).with_flush_bytes(1);
     let meta = SessionMeta::new(&id, SessionKind::SshPty, "alice", "n1");
     rec.start(&meta).await?;
     // 500 tiny writes → 500 chunk creates on the unwatched prefix.
