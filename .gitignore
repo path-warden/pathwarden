@@ -5,6 +5,8 @@ specs/*
 !specs/clippy-error-handling-hardening/**
 !specs/okta-operator-parity/
 !specs/okta-operator-parity/*.md
+!specs/cross-provider-sso-parity/
+!specs/cross-provider-sso-parity/*.md
 
 # Cargo build outputs at any depth, including standalone and vendored crates
 target/
