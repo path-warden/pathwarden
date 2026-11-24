@@ -20,7 +20,8 @@
 			<Card.Description>Cluster administration</Card.Description>
 		</Card.Header>
 		<Card.Content class="flex flex-col gap-3">
-			<Button href={`${base}/admin`}>Open admin console</Button>
+			<Button href={`${base}/okta`}>My Okta applications</Button>
+			<Button href={`${base}/review`} variant="outline">Access reviews</Button>
 			<Button variant="outline" onclick={doLogout}>Log out</Button>
 		</Card.Content>
 	</Card.Root>

@@ -1,0 +1,1 @@
+{"name":"pathwarden-okta-offline-fixtures","version":"1.0.0","private":true,"type":"module","dependencies":{"api-emulator":"0.9.0","@api-emulator/okta":"0.2.2"}}

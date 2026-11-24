@@ -3,6 +3,8 @@
 specs/*
 !specs/clippy-error-handling-hardening/
 !specs/clippy-error-handling-hardening/**
+!specs/okta-operator-parity/
+!specs/okta-operator-parity/*.md
 target/
 
 services/webadmin/ui/build/
