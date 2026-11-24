@@ -11,13 +11,10 @@ system (mock, Firecracker, Cloud Hypervisor, QEMU, Kata, remote), the in-process
 `MockBackend` for CI, the shared `run_conformance` suite every adapter must pass,
 and the `Delegator` seam for minting a Pathway's short-lived identity.
 
-It is deliberately **dependency-light** — errors, identity, serde, async-trait,
-tokio and nothing heavier — so that every backend adapter and the orchestrator
-service can depend on it without forming a dependency cycle. This is the same role
-`pw-backend` plays for storage: a thin shared core that the wider tree builds on.
-The crate contains no provisioning side effects, no CA dependency, and no
-networking of its own; those live in the backend crates and the orchestrator
-service that consume this one.
+The core shares backend authority checks and detached artifact verification without
+depending on the orchestrator service or the CA. Qualification loading performs bounded,
+protected metadata-file reads; provisioning, host filesystem access, and networking belong
+to the adapters and services.
 
 Crate lints: `#![forbid(unsafe_code)]` and `#![deny(clippy::unwrap_used,
 clippy::expect_used, clippy::panic)]` — every fallible path returns
@@ -28,10 +25,14 @@ clippy::expect_used, clippy::panic)]` — every fallible path returns
 Re-exported from `lib.rs`:
 
 ```rust
-pub use backend::{BackendRegistry, VmBackend};
+pub use backend::{BackendRegistry, Placement, ReservationUsage, VmBackend, host_usage_key};
 pub use conformance::run_conformance;
 pub use delegate::{DelegatedCreds, Delegator};
 pub use mock::{MockBackend, MockControls};
+pub use qualification::{
+    CapabilityProfile, ProbeResult, ProfileFiles, QualificationInputs, QualificationRecord,
+    QualifiedProfile, QualifiedRuntime, RuntimeMeasurement, Topology,
+};
 pub use spec::{
     Capabilities, ConnectInfo, EgressMode, EgressPolicy, ImageKind, ImageSource,
     InjectedIdentity, NetworkMode, PathwaySpec, VmHandle,
@@ -41,10 +42,10 @@ pub use status::{can_transition, ComputeStatus};
 
 ### `spec` — request types and capability validation
 
-`PathwaySpec` is the *only* input the orchestration core hands a backend, and
-`Capabilities` is what a backend declares it supports. `validate_against` is the
-single gate that rejects an unsupported spec **before** any provisioning side
-effect.
+`PathwaySpec` carries requested runtime resources; released provisioning additionally receives
+an admitted `Placement` and audit release. `Capabilities` declares backend support. `validate_against` rejects
+unsupported requests before provisioning. Capability declarations are not production
+qualification evidence; the independent qualification gate is described below.
 
 ```rust
 pub enum ImageSource {
@@ -77,6 +78,8 @@ pub struct InjectedIdentity {                         // short-lived delegated i
     pub proxy_addr: String,
     pub proxy_sni: String,
     pub pathway_id: String,
+    pub operation_id: String,
+    pub generation: String,
 }
 
 pub struct PathwaySpec {
@@ -148,6 +151,8 @@ pub fn can_transition(from: ComputeStatus, to: ComputeStatus) -> bool;
 pub trait VmBackend: Send + Sync {
     fn name(&self) -> &str;                                    // stable name for lookup + audit
     fn capabilities(&self) -> Capabilities;
+    async fn qualification(&self, spec: &PathwaySpec) -> Result<Option<QualifiedRuntime>>;
+    async fn placements(&self, spec: &PathwaySpec) -> Result<Vec<Placement>>;
     async fn provision(&self, spec: &PathwaySpec) -> Result<VmHandle>;       // materialize, maybe not boot
     async fn start(&self, handle: &VmHandle) -> Result<()>;                  // boot
     async fn wait_ready(&self, handle: &VmHandle, deadline: Instant) -> Result<()>; // block until boot-ready
@@ -166,6 +171,48 @@ impl BackendRegistry {
     pub fn names(&self) -> Vec<String>;                        // sorted, deterministic
 }
 ```
+
+`Placement` carries `host_id`, concurrent-Pathway `capacity` (zero is unbounded), and
+durable registration `checks`. The local default is an unbounded backend-local placement;
+remote adapters resolve eligible, revision-bound registrations. Placement enumeration never
+reserves capacity. The service atomically admits that placement with its Pending record,
+operation journal and `ReservationUsage` (Pathways, vCPUs, memory MiB, disk MiB).
+
+Production calls use `provision_released(spec, placement, release, audit)` and the
+corresponding released start/readiness/connection/status hooks. Their runtime-scope hash
+binds exact arguments and release identity; provision also binds placement and injected
+credentials. Raw hooks exist for adapter implementation and conformance, not as an
+unaudited production admission path. The service owns reservation release after destroy
+acknowledgement; neither placement listing nor a remote IO failure releases quota.
+
+### `qualification` — signed evidence and live runtime authority
+
+`CapabilityProfile` version 1 binds a profile ID/revision, bounded capabilities, host labels,
+policy revision, catalog root, topology, and artifact digests. The qualified topology is
+Firecracker over authenticated remote transport, TAP networking, restricted egress, a real
+tunnel, two TAPs in an isolated namespace, and IPv4/IPv6 TCP/UDP coverage. Images are catalog
+identities (`sha256:<digest>`), not caller-selected kernel or rootfs paths.
+
+`QualifiedProfile::load(ProfileFiles, QualificationInputs)` verifies the exact profile bytes,
+a versioned `QualificationRecord`, and its detached ES256 artifact signature against the
+operator's trusted public key. Inputs bind the running control-plane executable and effective
+configuration digests. The record binds host identity/generation, measured host labels,
+kernel/runtime versions, guest privilege, topology, policy, and all catalog, image, agent,
+runtime, and trust digests. Every `REQUIRED_PROBES` entry must occur exactly once, pass, and
+carry an evidence digest. Missing, duplicate, failed, stale, mismatched, or malformed evidence
+is rejected; loader tests and mock conformance are not qualification evidence.
+
+All four authority files and their ancestors must be root/current-user owned and not
+group/world writable. Descriptor-relative no-follow opens reject symlinks, nonregular files,
+unsafe ancestors, noncanonical paths, and files larger than 1 MiB. Catalog metadata is
+validated without opening host catalog paths on the control plane.
+
+`VmBackend::qualification` defaults to unsupported (`None`), not a successful attestation.
+Production requires a `QualifiedRuntime` with an exactly matching measurement, unexpired
+runtime and record, and nonempty live `AdmissionChecks`. The returned checks retain authority
+continuity and revision predicates for the orchestrator's pre-effect admission watermark.
+Authenticated host measurement and real-host probe execution are separate integration
+boundaries; merely loading signed files never makes a backend production-ready.
 
 ### `mock` — the in-process backend
 
@@ -205,25 +252,27 @@ pub struct DelegatedCreds {     // mirrors pw_ca::CertPair without the heavy CA 
 pub trait Delegator: Send + Sync {
     async fn delegate(
         &self,
-        owner: &CertIdentity,   // pw_identity
-        roles: Vec<String>,     // already constrained to a subset of the owner's roles
+        owner: &AuthContext,     // possession-backed source, not caller-supplied claims
+        roles: Vec<String>,      // constrained by the shared credential authority
         pathway_id: &str,
         ttl: Duration,
+        operation_id: &str,
+        checks: Vec<pw_backend::Condition>,
     ) -> Result<DelegatedCreds>;
 }
 ```
 
 ## Architecture & Implementation
 
-### `spec` — one validation gate, fail-closed
+### `spec` — capability validation, fail-closed
 
 The capability model is intentionally an enum-and-ceiling shape rather than free
 text. `ImageSource` is an enum because different VM systems take different image
 shapes (a microVM kernel+rootfs vs. an OCI reference), and `ImageSource::kind()`
 collapses it to an `ImageKind` for matching against `Capabilities::image_kinds`.
 
-`PathwaySpec::validate_against(caps)` is the **single gate** the orchestrator calls
-before any provisioning side effect. It returns `Err(Error::bad_parameter(..))` on
+`PathwaySpec::validate_against(caps)` is the capability gate the orchestrator calls
+before provisioning, in addition to admission authority. It returns `Err(Error::bad_parameter(..))` on
 the **first** violation, checking in order: image kind supported, network mode
 supported, vcpus / mem / disk under their ceilings, and restricted egress only
 when the backend can enforce it. The resource ceilings treat `0` as "no ceiling"
@@ -352,10 +401,13 @@ contracts; the typical successful path:
 validate_against(caps)        spec rejected here if unsupported (no side effect)
         |
         v
+placements(spec) -> atomic Pending + reservation + operation/generation journal
+        |
+        v
 delegate(owner, roles, ...) -> DelegatedCreds  --> InjectedIdentity --> spec.identity (overwritten)
         |
         v
-provision(spec) -> VmHandle   ComputeStatus: Pending -> Provisioning
+provision_released(spec, placement, release) -> VmHandle   Pending -> Provisioning
         |
         v
 start(handle)

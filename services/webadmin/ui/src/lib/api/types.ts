@@ -33,10 +33,38 @@ export interface Host {
 export interface Pathway {
 	id: string;
 	owner: string;
+	operation_id: string;
+	generation: string;
 	backend: string;
 	host_id?: string | null;
 	status: string;
 	expires_at_unix: number;
+}
+
+export interface UnownedPathway {
+	source_key: string;
+	source_revision: string;
+	raw_sha256: string;
+	reason: string;
+}
+
+export interface CleanupStatus {
+	queue: string;
+	backend: string;
+	identity: { runtime: { pathway_id: string; owner: string; generation: string }; provision_operation_id: string };
+	attempts: number;
+	pending: boolean;
+	complete: boolean;
+	quarantined: boolean;
+	status_revision: string | null;
+	reason?: string | null;
+}
+
+/** Result of hiding a pathway while runtime cleanup and quota release remain pending. */
+export interface ForceHidePathwayResponse {
+	status: 'cleanup_pending';
+	id: string;
+	quota_retained: true;
 }
 
 export interface Connector {
@@ -94,6 +122,7 @@ export interface AuditEvent {
 export interface LoginConnector {
 	name: string;
 	login_path: string;
+	default: boolean;
 }
 
 // --- trusted clusters (federation) -----------------------------------------------------------
@@ -132,12 +161,17 @@ export interface FederationToken {
 
 // --- resources console (specs/resources-console) ---------------------------------------------
 
-/** Counts for the Resources landing page. */
+export interface ResourceCount {
+	count: number | null;
+	error: string | null;
+}
+
+/** Independently retrieved counts for the Resources landing page. */
 export interface ResourceSummary {
-	relays: number;
-	connectors: number;
-	pathways: number;
-	remote_clusters: number;
+	relays: ResourceCount;
+	connectors: ResourceCount;
+	pathways: ResourceCount;
+	remote_clusters: ResourceCount;
 }
 
 /** A connector agent (bot) known to the cluster. */
@@ -148,11 +182,17 @@ export interface ConnectorAgent {
 	online: boolean;
 }
 
+export interface PathwayBackendOptions {
+	backends: string[];
+	default_backend: string | null;
+}
+
 /** One app a relay advertises (matches the relay config schema). */
 export interface RelayAppEntry {
 	name: string;
 	uri: string;
 	tcp_ports?: number[];
+	tls_ca_pems?: string[];
 }
 
 /** A stored relay definition (created-but-maybe-not-connected). */
@@ -172,7 +212,7 @@ export interface CreateRelayResp {
 // A durable session recording's metadata (mirrors pw_recording::index::RecordingIndex).
 export interface RecordingIndex {
 	session_id: string;
-	kind: string; // ssh-pty | ssh-exec | pathway
+	kind: string; // ssh-pty | ssh-exec | ssh-shell | pathway
 	user: string;
 	target: string;
 	command?: string | null;
@@ -184,4 +224,58 @@ export interface RecordingIndex {
 	chunk_count: number;
 	cols: number;
 	rows: number;
+}
+/** Secret-free Okta integration projection returned by the operator API. */
+export interface OktaIntegration {
+	publish_step_up_connector?: string | null;
+	cluster: string;
+	tenant: string;
+	integration_id: string;
+	org_id: string;
+	org_origin: string;
+	workforce_app_id: string;
+	source: 'static' | 'managed';
+	mode: 'login_only' | 'read_only' | 'managed';
+	revision: number;
+	candidate_revision: number | null;
+	active_revision: number | null;
+	pointer_revision?: string | null;
+	default: boolean;
+	enabled: boolean;
+	prerequisites: { reader: boolean; writer: boolean; worker: boolean };
+	workforce_sync?: {
+		interval_secs: number; stale_after_secs: number; last_success_at: number | null;
+		age_secs: number | null; stale: boolean; pending: boolean; pages_staged: number;
+		failed_attempts: number; retry_not_before: number | null;
+	};
+}
+
+/** Redacted lifecycle projection shared by the web and CLI operator surfaces. */
+export interface OktaLifecycleProjection {
+	state?: string;
+	revision?: number;
+	generation?: number;
+	mode?: string;
+	tenant?: string;
+	integration_id?: string;
+	org_id: string;
+	active_revision: number | null;
+	workforce_sync: OktaIntegration['workforce_sync'] | null;
+	catalog_observed_at: number | null;
+	catalog_age_secs: number | null;
+	writer_registered: boolean;
+	policy_version: number;
+	pending: number;
+	drained: number;
+	local_active_subjects: number;
+	pending_grants?: number;
+	confirmed_assignments?: number;
+	unresolved_revokes?: number;
+	oldest_unresolved_revoke_since?: number | null;
+	failed_assignments?: number;
+	last_error?: string | null;
+	nested_references?: number;
+	next_action?: string;
+	obligations?: unknown[];
+	[key: string]: unknown;
 }

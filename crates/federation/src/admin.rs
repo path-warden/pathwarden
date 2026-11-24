@@ -27,17 +27,19 @@ pub enum LeafAdminOp {
     },
     /// Unlock a principal on the leaf.
     DeleteLock { target: String },
-    /// Provision (create-or-replace) a root-administered SSO/OIDC connector on the leaf, so the
-    /// leaf's web login offers it (Requirement 17). `config_json` is the connector config.
-    PutSsoConnector { name: String, config_json: String },
-    /// Remove a provisioned SSO connector from the leaf.
-    DeleteSsoConnector { name: String },
+    /// Create or replace a typed SSO connector resource on the leaf.
+    PutSsoConnector {
+        resource: Box<pw_sso::resource::SsoConnectorResource>,
+    },
+    /// Remove a provisioned SSO connector at its expected resource revision.
+    DeleteSsoConnector { name: String, revision: u64 },
 }
 
 /// An admin request delivered over the federation tunnel: the operation plus the cluster that claims
 /// to originate it (the root's own cluster name, carried in the tunnel's authenticated identity).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafAdminRequest {
+    pub operation_id: String,
     /// The root cluster issuing the op; must equal the leaf's trusted root.
     pub from_cluster: String,
     pub op: LeafAdminOp,
@@ -69,43 +71,60 @@ pub fn authorize_root_admin(
 mod tests {
     use super::*;
     use crate::RoleMap;
+    use pw_audit::{BackendLog, Log};
+    use pw_backend::MemoryBackend;
+    use pw_ca::{CertAuthority, Encryptor};
+    use std::sync::Arc;
     use std::time::SystemTime;
 
-    fn trusted(name: &str, enabled: bool) -> TrustedCluster {
-        TrustedCluster {
+    async fn trusted(name: &str, enabled: bool) -> pw_errs::Result<TrustedCluster> {
+        let backend = MemoryBackend::new();
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+        let ca = CertAuthority::load_or_init(
+            name,
+            Encryptor::from_master(name.as_bytes()).map_err(|e| Error::internal(e.to_string()))?,
+            backend,
+            audit,
+        )
+        .await?;
+        Ok(TrustedCluster {
             name: name.to_string(),
             root_proxy_addr: "root:443".to_string(),
             tunnel_addr: "root:3024".to_string(),
             enabled,
             role_map: RoleMap(Vec::new()),
-            root_user_ca_pems: Vec::new(),
-            root_host_ca_pems: Vec::new(),
-            created_at: SystemTime::UNIX_EPOCH,
-        }
+            root_trust: ca.trust_view(pw_ca::CaType::Tls).await?.into_signed(),
+            root_recovery_ca_pem: ca.recovery_anchor().await?,
+            created_at: SystemTime::now(),
+        })
     }
 
-    #[test]
-    fn authorizes_only_the_enabled_trusted_root() {
-        let root = trusted("hq", true);
+    #[tokio::test]
+    async fn authorizes_only_the_enabled_trusted_root() -> pw_errs::Result<()> {
+        let root = trusted("hq", true).await?;
         assert!(authorize_root_admin(Some(&root), "hq").is_ok());
+        Ok(())
     }
 
-    #[test]
-    fn denies_a_different_cluster() {
-        let root = trusted("hq", true);
+    #[tokio::test]
+    async fn denies_a_different_cluster() -> pw_errs::Result<()> {
+        let root = trusted("hq", true).await?;
         assert!(authorize_root_admin(Some(&root), "evil").is_err());
+        Ok(())
     }
 
-    #[test]
-    fn denies_when_no_trusted_root() {
+    #[tokio::test]
+    async fn denies_when_no_trusted_root() -> pw_errs::Result<()> {
         assert!(authorize_root_admin(None, "hq").is_err());
+        Ok(())
     }
 
-    #[test]
-    fn denies_a_disabled_root_and_empty_requester() {
-        let disabled = trusted("hq", false);
+    #[tokio::test]
+    async fn denies_disabled_root_and_empty_requester() -> pw_errs::Result<()> {
+        let disabled = trusted("hq", false).await?;
         assert!(authorize_root_admin(Some(&disabled), "hq").is_err());
-        let root = trusted("hq", true);
+        let root = trusted("hq", true).await?;
         assert!(authorize_root_admin(Some(&root), "").is_err());
+        Ok(())
     }
 }

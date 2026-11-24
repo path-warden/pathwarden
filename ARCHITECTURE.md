@@ -77,9 +77,9 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 ### Storage
 | Crate | Role | Design |
 |---|---|---|
-| `pw-backend` | The `Backend` trait (`create`/`put`/`get`/`delete`/`get_range`/`delete_range`/`compare_and_swap`/`watch`) + `Item`/`Event`/`Watcher`, `MemoryBackend`, and the shared `run_conformance` suite. Millisecond TTL, string revisions for CAS, broadcast-channel watch. | [→](crates/backend/DESIGN.md) |
-| `pw-backend-sqlite` | Single-process `sqlx` adapter (one `kv` table). | [→](crates/backend-sqlite/DESIGN.md) |
-| `pw-backend-pg` | Multi-instance `sqlx` Postgres adapter; `pg_notify` hook for future cross-instance watch. | [→](crates/backend-pg/DESIGN.md) |
+| `pw-backend` | `Backend` CRUD/CAS, atomic idempotent `conditional_batch`, and positioned `subscribe_after`; opaque revisions/cursors, exact committed `Change` records, terminal continuity loss, bounded in-memory history, and shared conformance tests. | [→](crates/backend/DESIGN.md) |
+| `pw-backend-sqlite` | Embedded `sqlx` adapter; transactional state, operation receipts, and durable change log; atomic snapshot/tail and cross-handle polling. | [→](crates/backend-sqlite/DESIGN.md) |
+| `pw-backend-pg` | Multi-instance `sqlx` adapter; transaction-held writer gate orders revisions and durable changes; generation-scoped `LISTEN`/`NOTIFY` wakes cursor replay without reconstructing events. | [→](crates/backend-pg/DESIGN.md) |
 | `pw-backend-dynamo` | DynamoDB adapter via conditional writes + Scan ranges. **Workspace-excluded** (heavy AWS SDK; needs live DynamoDB). | [→](crates/backend-dynamo/DESIGN.md) |
 
 ### Certificates & machine identity
@@ -117,8 +117,8 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 | Service | Role | Design |
 |---|---|---|
 | `pw-auth` | The `axum` identity API: join, certificate/JWT issuance, the hardened bot-impersonation model, locks/audit/CA-rotate/role-CRUD (admin-gated), web sessions, login tokens, WebAuthn, SCIM, inventory. | [→](services/auth/DESIGN.md) |
-| `pw-app` | App relay: `pick_dial_target` (multi-port), `ConnLimiter`, `AppCertVerifier`, `AppBridge` (TCP copy or `serve_http` w/ JWT injection), session tracking + `monitor_lock`. | [→](services/app/DESIGN.md) |
-| `pw-ssh` | SSH access: `validate_user_cert` (the trust decision), IP pinning, `run_command`, and a `russh` handler with exec + interactive PTY shell. | [→](services/ssh/DESIGN.md) |
+| `pw-app` | App relay: `pick_dial_target` (multi-port), `ConnLimiter`, authenticated `AppBridge`, session inventory, and shared source-guard ownership. | [→](services/app/DESIGN.md) |
+| `pw-ssh` | Possession-backed SSH admission, signed source authority, shared guards, exec and PTY ownership with joined process cleanup. | [→](services/ssh/DESIGN.md) |
 | `pw-kube` | Maps identity+roles → Kubernetes `Impersonate-User`/`Impersonate-Group` headers. | [→](services/kube/DESIGN.md) |
 | `pw-supervisor` | `Service` trait + lifecycle manager: concurrent start, `CancellationToken`, bounded (~30s) graceful drain, fail-fast. | [→](services/supervisor/DESIGN.md) |
 | `pw-debug` | `/healthz` (all-must-pass→200/503), `/metrics`, `PUT /log-level`. | [→](services/debug/DESIGN.md) |
@@ -260,10 +260,12 @@ revocation and locks take effect on the next request. WebAuthn (`pw-webauthn`) p
 assertion-only second factor with strict sign-count replay protection.
 
 ### 5.7 Immediate revocation (locks)
-`pathwardctl lock create --user alice` writes `/locks/alice`. The auth service checks locks before
-every issuance (fail-closed). Live sessions are torn down too: the app relay runs `monitor_lock` per
-session, which watches the lock store and cancels the session's `CancellationToken` the instant a
-lock for that user appears.
+`pathwardctl lock create --user alice` commits the restrictive lock and browser revocation
+marker before awaiting audit acceptance and each covered live guard's physical-stop proof.
+The shared `SessionGuard` owns source expiry, positioned authority monitoring, cancellation,
+and joined cleanup. Forwarded app, SSH, and Kubernetes paths carry bounded source freshness
+and explicit stopped acknowledgements. Missing proof returns an administrative error without
+undoing the lock; EOF alone is not proof that remote work stopped.
 
 ---
 
@@ -301,9 +303,9 @@ All durable state flows through the `Backend` trait. Notable keys:
 | `/web_sessions/<id>` | pw-websession | browser session record (TTL = JWT exp) |
 | `/webauthn/credentials/<user>/<id>` | pw-webauthn | registered credentials (no TTL) |
 | `/webauthn/challenges/<user>/<id>` | pw-webauthn | pending challenges (120s TTL) |
+| `/webauthn/ceremonies/<operation_id>` | pw-webauthn | accepted request hash and original bounded result; atomic with counter advance and challenge consumption |
 | `/usergroups/default/<name>` | pw-scim | SCIM groups (→ role bindings) |
 | `/scim_users/default/<name>` | pw-scim | SCIM users |
-| `/sessions/app/<id>` | pw-app | live app sessions (for lock-kill) |
 
 TTL is absolute (millisecond precision) and enforced both lazily on read and by a 200 ms sweep that
 emits `Delete` events. CAS uses opaque monotonic string revisions. Watchers are a broadcast channel

@@ -15,3 +15,7 @@ hex = { workspace = true }
 [dev-dependencies]
 pw-ca = { path = "../ca" }
 pw-test-support = { path = "../test-support" }
+pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
+tokio = { workspace = true }
+rcgen = { workspace = true }

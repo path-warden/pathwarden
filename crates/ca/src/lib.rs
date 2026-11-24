@@ -1,9 +1,12 @@
 //! Certificate authority: SSH, TLS, and JWT issuance with key sealing and graceful rotation
 //! (design.md §3.3; Requirements 3, 6).
 //!
-//! Three CA classes share one [`Issuer`] interface. CA private keys are sealed at rest
-//! ([`seal::Encryptor`]). Rotation keeps every prior key active so verifiers accept signatures from
-//! the old and new CA during the grace period ([`Issuer::ca_certs`] returns all active keys).
+//! Three CA classes share one [`Issuer`] interface. Private keys are sealed at rest
+//! ([`seal::Encryptor`]); audited phases and authenticated acknowledgements survive restart.
+//! Prepared keys cannot sign or authorize authentication. Committed views permit the
+//! previous key only until the fixed overlap cutoff, independently of cleanup progress.
+//! Live verifiers consume finite [`TrustView`] snapshots and independently enrolled
+//! recovery trust. Archived public keys are available only through [`RecordingVerifier`].
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
@@ -13,26 +16,408 @@ pub use seal::Encryptor;
 
 use async_trait::async_trait;
 use base64::Engine;
-use parking_lot::RwLock;
-use pw_backend::{Backend, Item};
+use parking_lot::{Mutex, RwLock};
+use pw_audit::{AuditEvent, AuditIntent, AuditReceipt, Log, ReleaseRef};
+use pw_backend::authority::{AuthorityStatus, AuthorityTask, AuthorityWatch};
+use pw_backend::{Backend, Batch, Condition, Item, Mutation};
 use pw_errs::{Error, Result};
 use pw_identity::{Identity, RouteToApp, RouteToDatabase, Traits};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use serde::{
+    de::{self, DeserializeOwned},
+    Deserialize, Serialize,
+};
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
+use std::{borrow::Cow, sync::Arc};
+
+mod clock;
+mod rotation;
+pub use rotation::RecordingVerifier;
+use rotation::{ClassState, RotationMetadata};
 
 /// Backend keys under which the sealed CA material for each class is persisted (Requirement 14).
-const CA_TLS_KEY: &str = "/ca/tls";
+pub const CA_TLS_KEY: &str = "/ca/tls";
 const CA_JWT_KEY: &str = "/ca/jwt";
 const CA_SSH_KEY: &str = "/ca/ssh";
 
 /// The three CA classes pathwarden manages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
 pub enum CaType {
     Ssh,
     Tls,
     Jwt,
+}
+
+/// Durable lifecycle phase for one CA class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RotationPhase {
+    Stable,
+    Prepared,
+    Committed,
+    Retiring,
+    Retired,
+}
+
+/// Validation for finite CA overlap and trust views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationPolicy {
+    pub overlap: Duration,
+    pub cleanup: Duration,
+    pub trust_view_ttl: Duration,
+}
+
+impl Default for RotationPolicy {
+    fn default() -> Self {
+        Self {
+            overlap: Duration::from_secs(24 * 60 * 60),
+            cleanup: Duration::from_secs(30 * 60),
+            trust_view_ttl: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+impl RotationPolicy {
+    pub fn new(overlap: Duration, cleanup: Duration, trust_view_ttl: Duration) -> Result<Self> {
+        if overlap.is_zero() || cleanup.is_zero() || trust_view_ttl.is_zero() {
+            return Err(Error::bad_parameter("rotation durations must be positive"));
+        }
+        Ok(Self {
+            overlap,
+            cleanup,
+            trust_view_ttl,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotationStatus {
+    pub phase: RotationPhase,
+    pub generation: u64,
+    pub prepared_generation: Option<u64>,
+    pub previous_generation: Option<u64>,
+    pub overlap_deadline: Option<SystemTime>,
+    /// Fixed deadline through which views may still authorize the old generation.
+    pub old_only_until: Option<SystemTime>,
+    pub cleanup_deadline: Option<SystemTime>,
+    pub operation_id: String,
+    pub pending_consumers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedTrustView {
+    pub cluster: String,
+    pub ca_type: CaType,
+    pub phase: RotationPhase,
+    pub generation: u64,
+    pub prepared_generation: Option<u64>,
+    pub prepared_public_keys: Vec<String>,
+    pub operation_id: String,
+    pub authority_revision: String,
+    pub issued_at: SystemTime,
+    pub valid_until: SystemTime,
+    pub overlap_deadline: Option<SystemTime>,
+    pub public_keys: Vec<String>,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustView(Arc<VerifiedTrust>);
+
+#[derive(Debug)]
+struct VerifiedTrust {
+    signed: SignedTrustView,
+    observed: Mutex<Option<SystemTime>>,
+}
+
+impl TrustView {
+    fn new(signed: SignedTrustView) -> Self {
+        Self(Arc::new(VerifiedTrust {
+            signed,
+            observed: Mutex::new(None),
+        }))
+    }
+
+    pub fn check(&self, now: SystemTime) -> Result<()> {
+        let mut observed = self.0.observed.lock();
+        // Sample after locking: concurrent callers can arrive out of timestamp order.
+        let wall_now = SystemTime::now();
+        let now = now.max(wall_now);
+        let signed = &self.0.signed;
+        if now < signed.issued_at
+            || now >= signed.valid_until
+            || observed.is_some_and(|last| wall_now < last || last >= signed.valid_until)
+        {
+            // Expiry and clock uncertainty are terminal for every clone of this snapshot.
+            *observed = Some(signed.valid_until);
+            return Err(Error::access_denied(
+                "trust view expired or clock continuity was lost",
+            ));
+        }
+        // Deadline evaluation may use a caller's later sample; continuity must
+        // compare samples from the same locked wall-clock source.
+        *observed = Some(wall_now);
+        Ok(())
+    }
+    pub fn cluster(&self) -> &str {
+        &self.0.signed.cluster
+    }
+    pub fn ca_type(&self) -> CaType {
+        self.0.signed.ca_type
+    }
+    pub fn phase(&self) -> RotationPhase {
+        self.0.signed.phase
+    }
+    pub fn generation(&self) -> u64 {
+        self.0.signed.generation
+    }
+    pub fn prepared_generation(&self) -> Option<u64> {
+        self.0.signed.prepared_generation
+    }
+    pub fn prepared_public_keys(&self) -> &[String] {
+        &self.0.signed.prepared_public_keys
+    }
+    pub fn public_keys(&self) -> &[String] {
+        &self.0.signed.public_keys
+    }
+    pub fn valid_until(&self) -> SystemTime {
+        self.0.signed.valid_until
+    }
+    pub fn overlap_deadline(&self) -> Option<SystemTime> {
+        self.0.signed.overlap_deadline
+    }
+    pub fn as_signed(&self) -> &SignedTrustView {
+        &self.0.signed
+    }
+    pub fn into_signed(self) -> SignedTrustView {
+        match Arc::try_unwrap(self.0) {
+            Ok(snapshot) => snapshot.signed,
+            Err(shared) => shared.signed.clone(),
+        }
+    }
+}
+
+impl SignedTrustView {
+    fn certificate_pem(value: &str) -> Result<x509_parser::pem::Pem> {
+        let (remaining, pem) = x509_parser::pem::parse_x509_pem(value.as_bytes())
+            .map_err(|_| Error::access_denied("invalid trust certificate PEM"))?;
+        if pem.label != "CERTIFICATE" || !remaining.iter().all(u8::is_ascii_whitespace) {
+            return Err(Error::access_denied(
+                "trust key must contain exactly one certificate",
+            ));
+        }
+        Ok(pem)
+    }
+    fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let Self {
+            cluster,
+            ca_type,
+            phase,
+            generation,
+            prepared_generation,
+            prepared_public_keys,
+            operation_id,
+            authority_revision,
+            issued_at,
+            valid_until,
+            overlap_deadline,
+            public_keys,
+            signature: _,
+        } = self;
+        serde_json::to_vec(&(
+            "pw-ca-trust-v1",
+            cluster,
+            ca_type,
+            phase,
+            generation,
+            prepared_generation,
+            prepared_public_keys,
+            operation_id,
+            authority_revision,
+            issued_at,
+            valid_until,
+            overlap_deadline,
+            public_keys,
+        ))
+        .map_err(|_| Error::internal("trust view encode"))
+    }
+
+    /// Compare accepted metadata without requiring an expired predecessor to become live again.
+    pub fn check_replacement(&self, next: &Self) -> Result<()> {
+        if self.cluster != next.cluster
+            || self.ca_type != next.ca_type
+            || next.generation < self.generation
+            || next.issued_at < self.issued_at
+        {
+            return Err(Error::access_denied(
+                "trust view scope or issuance rollback",
+            ));
+        }
+        if self.operation_id == next.operation_id {
+            if self.overlap_deadline != next.overlap_deadline {
+                return Err(Error::access_denied("CA operation cutoff changed"));
+            }
+            if next.generation > self.generation
+                && (self.phase != RotationPhase::Prepared
+                    || self.prepared_generation != Some(next.generation)
+                    || self.prepared_public_keys.first() != next.public_keys.first()
+                    || !matches!(
+                        next.phase,
+                        RotationPhase::Committed | RotationPhase::Retiring | RotationPhase::Retired
+                    ))
+            {
+                return Err(Error::access_denied(
+                    "CA commit does not match prepared generation",
+                ));
+            }
+        }
+        if next.generation == self.generation {
+            if self.public_keys.first() != next.public_keys.first() {
+                return Err(Error::access_denied("CA generation changed its public key"));
+            }
+            if self.operation_id == next.operation_id {
+                let rank = |phase| match phase {
+                    RotationPhase::Stable => 0,
+                    RotationPhase::Prepared => 1,
+                    RotationPhase::Committed => 2,
+                    RotationPhase::Retiring => 3,
+                    RotationPhase::Retired => 4,
+                };
+                if rank(next.phase) < rank(self.phase)
+                    || next.overlap_deadline != self.overlap_deadline
+                    || next.prepared_generation != self.prepared_generation
+                    || next.prepared_public_keys != self.prepared_public_keys
+                {
+                    return Err(Error::access_denied("CA phase rollback or cutoff mutation"));
+                }
+            } else if !matches!(self.phase, RotationPhase::Stable | RotationPhase::Retired)
+                || next.phase != RotationPhase::Prepared
+            {
+                return Err(Error::access_denied(
+                    "CA operation changed before retirement",
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn verify(
+        self,
+        recovery_ca_pem: &str,
+        expected_cluster: &str,
+        class: CaType,
+        now: SystemTime,
+    ) -> Result<TrustView> {
+        if self.cluster != expected_cluster || self.ca_type != class || self.public_keys.is_empty()
+        {
+            return Err(Error::access_denied("trust view scope mismatch"));
+        }
+        let staged = self.prepared_generation.is_some()
+            && self.prepared_generation == self.generation.checked_add(1)
+            && self.prepared_public_keys.len() == 1;
+        let unstaged = self.prepared_generation.is_none() && self.prepared_public_keys.is_empty();
+        let shape = match self.phase {
+            RotationPhase::Stable => {
+                self.generation == 1
+                    && self.public_keys.len() == 1
+                    && self.overlap_deadline.is_none()
+                    && unstaged
+            }
+            RotationPhase::Prepared => {
+                self.public_keys.len() == 1
+                    && staged
+                    && self
+                        .overlap_deadline
+                        .is_some_and(|cutoff| self.valid_until <= cutoff)
+            }
+            RotationPhase::Committed => {
+                unstaged
+                    && self.overlap_deadline.is_some_and(|cutoff| {
+                        (self.public_keys.len() == 2
+                            && self.issued_at < cutoff
+                            && self.valid_until <= cutoff)
+                            || (self.public_keys.len() == 1 && self.issued_at >= cutoff)
+                    })
+            }
+            RotationPhase::Retiring | RotationPhase::Retired => {
+                unstaged
+                    && self.public_keys.len() == 1
+                    && self
+                        .overlap_deadline
+                        .is_some_and(|cutoff| self.issued_at >= cutoff)
+            }
+        };
+        if self.signature.is_empty()
+            || self.valid_until <= self.issued_at
+            || self.generation == 0
+            || self.authority_revision.is_empty()
+            || self.operation_id.is_empty()
+            || !shape
+        {
+            return Err(Error::access_denied(
+                "trust view has invalid phase, signature, or lifetime",
+            ));
+        }
+        let anchor = Self::certificate_pem(recovery_ca_pem)?;
+        let der = &anchor.contents;
+        use x509_parser::prelude::FromDer;
+        let (remaining, certificate) = x509_parser::certificate::X509Certificate::from_der(der)
+            .map_err(|_| Error::access_denied("invalid recovery anchor certificate"))?;
+        if !remaining.is_empty() || !certificate.is_ca() {
+            return Err(Error::access_denied(
+                "recovery anchor is not a CA certificate",
+            ));
+        }
+        let seconds = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Error::access_denied("recovery anchor clock precedes epoch"))?
+            .as_secs();
+        let timestamp = i64::try_from(seconds)
+            .map_err(|_| Error::access_denied("recovery anchor clock range"))?;
+        let timestamp = x509_parser::time::ASN1Time::from_timestamp(timestamp)
+            .map_err(|_| Error::access_denied("recovery anchor clock range"))?;
+        if !certificate.validity().is_valid_at(timestamp) {
+            return Err(Error::access_denied(
+                "enrolled recovery anchor is not currently valid",
+            ));
+        }
+        let public = certificate.public_key().subject_public_key.data.as_ref();
+        let key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            public,
+        );
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(&self.signature)
+            .map_err(|_| Error::access_denied("invalid trust view signature"))?;
+        key.verify(&self.signing_bytes()?, &signature)
+            .map_err(|_| Error::access_denied("trust view signature mismatch"))?;
+        for public in self.public_keys.iter().chain(&self.prepared_public_keys) {
+            match class {
+                CaType::Tls => {
+                    let pem = Self::certificate_pem(public)?;
+                    let (remaining, ca) =
+                        x509_parser::certificate::X509Certificate::from_der(&pem.contents)
+                            .map_err(|_| Error::access_denied("invalid live TLS trust key"))?;
+                    if !remaining.is_empty() || !ca.is_ca() || pem.contents == *der {
+                        return Err(Error::access_denied(
+                            "live TLS trust requires a distinct CA certificate",
+                        ));
+                    }
+                }
+                CaType::Jwt => {
+                    jsonwebtoken::DecodingKey::from_ec_pem(public.as_bytes())
+                        .map_err(|_| Error::access_denied("invalid live JWT trust key"))?;
+                }
+                CaType::Ssh => {
+                    ssh_key::PublicKey::from_openssh(public)
+                        .map_err(|_| Error::access_denied("invalid live SSH trust key"))?;
+                }
+            }
+        }
+        let view = TrustView::new(self);
+        view.check(now)?;
+        Ok(view)
+    }
 }
 
 /// A PEM-encoded certificate and its private key.
@@ -40,52 +425,186 @@ pub enum CaType {
 pub struct CertPair {
     pub cert_pem: String,
     pub key_pem: String,
+    /// Accepted audit authorization for the exact certificate issuance operation.
+    pub release_ref: pw_audit::ReleaseRef,
+}
+/// Secret-free provenance for an accepted locally issued TLS certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialOrigin {
+    pub operation_id: String,
+    pub credential_id: String,
+    pub expires: SystemTime,
+    index_key: String,
+    operation_key: String,
+    index_revision: String,
+    checks: Vec<Condition>,
+}
+
+impl CredentialOrigin {
+    /// Retain account epochs and accepted provenance, not consumed issuance predicates.
+    pub fn authority_conditions(&self) -> Vec<Condition> {
+        let mut checks = self.checks.clone();
+        checks.extend([
+            Condition::Revision {
+                key: self.index_key.clone(),
+                revision: self.index_revision.clone(),
+            },
+            Condition::Revision {
+                key: self.operation_key.clone(),
+                revision: self.index_revision.clone(),
+            },
+        ]);
+        checks
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CredentialOriginRecord {
+    fingerprint: String,
+    subject: String,
+    operation_id: String,
+    credential_id: String,
+    expires: SystemTime,
+    release_ref: ReleaseRef,
+}
+
+const CREDENTIAL_ORIGIN_PREFIX: &str = "/ca/credential-origins/";
+
+fn origin_key(fingerprint: &str) -> String {
+    format!("{CREDENTIAL_ORIGIN_PREFIX}{fingerprint}")
+}
+
+/// Resolve accepted provenance for a verified TLS leaf fingerprint.
+pub async fn credential_origin(
+    backend: &dyn Backend,
+    audit: &dyn Log,
+    fingerprint: &str,
+) -> Result<CredentialOrigin> {
+    if !audit.is_bound_to(backend) {
+        return Err(Error::access_denied("CA backend and audit log differ"));
+    }
+    if fingerprint.len() != 64
+        || !fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::bad_parameter("invalid TLS certificate fingerprint"));
+    }
+    let key = origin_key(fingerprint);
+    let item = backend.get(&key).await?;
+    let record: CredentialOriginRecord = serde_json::from_slice(&item.value)
+        .map_err(|_| Error::access_denied("invalid TLS credential provenance index"))?;
+    if record.fingerprint != fingerprint {
+        return Err(Error::access_denied(
+            "TLS credential provenance fingerprint mismatch",
+        ));
+    }
+    let receipt = audit.check_release(&record.release_ref).await?;
+    if receipt.operation_id != record.operation_id
+        || receipt.phase != "outcome"
+        || record.release_ref.phase != "outcome"
+        || receipt.committed_revision != item.revision
+    {
+        return Err(Error::access_denied(
+            "TLS credential provenance is not the accepted revision",
+        ));
+    }
+    let operation_key = format!("/ca/operations/{}", digest(record.operation_id.as_bytes()));
+    let operation_item = backend.get(&operation_key).await?;
+    let operation: OperationRecord = serde_json::from_slice(&operation_item.value)
+        .map_err(|_| Error::access_denied("invalid TLS issuance operation record"))?;
+    let certificate = operation
+        .public_certificate
+        .as_deref()
+        .ok_or_else(|| Error::access_denied("TLS issuance certificate is unavailable"))?;
+    if operation_item.revision != item.revision
+        || operation.phase != CaOperationState::Committed
+        || !operation.accepted
+        || operation.release_ref != record.release_ref
+        || operation.credential_id.as_deref() != Some(record.credential_id.as_str())
+        || operation.expires != Some(record.expires)
+        || digest(&pem_to_der(certificate)?) != fingerprint
+    {
+        return Err(Error::access_denied(
+            "TLS credential provenance does not match accepted issuance",
+        ));
+    }
+    let subject_epoch = pw_locks::revocation::subject_key(&record.subject);
+    if !operation.checks.iter().any(|check| {
+        pw_locks::revocation::subject_epoch_condition(check) == Some(subject_epoch.as_str())
+    }) {
+        return Err(Error::access_denied(
+            "TLS credential lacks account epoch authority",
+        ));
+    }
+    Ok(CredentialOrigin {
+        operation_id: record.operation_id,
+        credential_id: record.credential_id,
+        expires: record.expires,
+        index_key: key,
+        operation_key,
+        index_revision: item.revision,
+        checks: operation
+            .checks
+            .into_iter()
+            .filter(|check| pw_locks::revocation::subject_epoch_condition(check).is_some())
+            .collect(),
+    })
 }
 
 /// Request for a TLS client/leaf certificate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TlsCertReq {
+    pub operation_id: String,
+    pub actor: String,
     pub username: String,
     pub roles: Vec<String>,
     pub traits: Traits,
     pub cluster: String,
     pub ttl: Duration,
+    pub expires: Option<SystemTime>,
     pub renewable: bool,
     pub bot_name: Option<String>,
     pub pinned_ip: Option<std::net::IpAddr>,
     pub route_to_app: Option<RouteToApp>,
     pub route_to_database: Option<RouteToDatabase>,
-    /// Target leaf cluster for a cross-cluster (trusted-clusters) request; encoded as
-    /// `OID_ROUTE_TO_CLUSTER` (Requirement 5.1). `None` for ordinary local certs.
     pub route_to_cluster: Option<String>,
-    /// Bot-instance id and monotonic generation for a renewable bot cert; encoded as
-    /// `OID_BOT_INSTANCE`/`OID_GENERATION` only when `Some` (teleport-parity-hardening Req 1.1, 1.7).
     pub bot_instance: Option<String>,
     pub generation: Option<u64>,
-    /// When true, stamp the per-session MFA marker (`OID_MFA_VERIFIED`) into the cert: this cert was
-    /// issued through a fresh, single-use WebAuthn step-up (specs/per-session-mfa-and-ttl; REQ-133).
+    pub host_binding: Option<pw_identity::HostBinding>,
     pub mfa_verified: bool,
+    pub checks: Vec<Condition>,
 }
 
 /// Request for an SSH user certificate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SshUserReq {
+    pub operation_id: String,
+    pub actor: String,
     pub username: String,
     pub principals: Vec<String>,
     pub ttl: Duration,
+    pub expires: Option<SystemTime>,
+    pub checks: Vec<Condition>,
 }
 
 /// Request for an SSH host certificate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SshHostReq {
+    pub operation_id: String,
+    pub actor: String,
     pub node_name: String,
     pub principals: Vec<String>,
     pub ttl: Duration,
+    pub expires: Option<SystemTime>,
+    pub checks: Vec<Condition>,
 }
 
 /// Request for an application JWT.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct JwtAppReq {
+    pub operation_id: String,
+    pub actor: String,
     pub username: String,
     pub roles: Vec<String>,
     pub traits: Traits,
@@ -93,8 +612,35 @@ pub struct JwtAppReq {
     pub session_id: String,
     pub audience: String,
     pub ttl: Duration,
+    pub expires: Option<SystemTime>,
+    pub checks: Vec<Condition>,
 }
 
+/// Durable, secret-free CA operation phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaOperationState {
+    Pending,
+    EffectStarted,
+    Committed,
+    Failed,
+    Indeterminate,
+}
+
+/// Actor-authorized, secret-free operation status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaOperationStatus {
+    pub operation_id: String,
+    pub actor: String,
+    pub request_hash: String,
+    pub state: CaOperationState,
+    pub credential_id: Option<String>,
+    pub expires: Option<SystemTime>,
+    pub result_hash: Option<String>,
+    pub public_certificate: Option<String>,
+    pub release_ref: Option<ReleaseRef>,
+    pub release_checks: Vec<Condition>,
+}
 /// JWT claims issued for app access.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppJwtClaims {
@@ -107,6 +653,7 @@ pub struct AppJwtClaims {
     pub aud: String,
     pub iat: u64,
     pub exp: u64,
+    pub jti: String,
 }
 
 /// The certificate authority contract.
@@ -116,16 +663,29 @@ pub trait Issuer: Send + Sync {
     async fn issue_ssh_user(&self, req: SshUserReq) -> Result<CertPair>;
     async fn issue_ssh_host(&self, req: SshHostReq) -> Result<CertPair>;
     async fn issue_jwt_app(&self, req: JwtAppReq) -> Result<(String, SystemTime)>;
-    /// All active CA public certificates/keys for `t`, newest first (supports rotation grace).
+    async fn rotate(
+        &self,
+        t: CaType,
+        operation_id: &str,
+        actor: &str,
+        checks: Vec<Condition>,
+    ) -> Result<()>;
     async fn ca_certs(&self, t: CaType) -> Result<Vec<String>>;
-    /// Begin a rotation: a new key is added while the old remains active.
-    async fn rotate(&self, t: CaType) -> Result<()>;
-    /// The JWT signing material: the newest private key PEM and all active public key PEMs. Used to
-    /// sign/verify upgrade artifacts (Requirement 15.4) via `dyn Issuer` without the concrete type.
-    fn jwt_keys(&self) -> Result<(String, Vec<String>)>;
+    async fn jwt_signer(&self) -> Result<JwtSigner>;
+    async fn operation_status(&self, operation_id: &str, actor: &str) -> Result<CaOperationStatus>;
+    async fn trust_view(&self, t: CaType) -> Result<TrustView>;
+    async fn rotation_status(&self, t: CaType) -> Result<RotationStatus>;
+    async fn reconcile_rotations(&self) -> Result<()>;
+    async fn acknowledge_trust(
+        &self,
+        view: SignedTrustView,
+        consumer_id: &str,
+        actor: &str,
+        checks: Vec<Condition>,
+    ) -> Result<()>;
+    async fn recovery_anchor(&self) -> Result<String>;
+    async fn issue_recovery_tls(&self, req: RecoveryTlsReq) -> Result<CertPair>;
 }
-
-// --- concrete in-backend-less CA used by the auth service -------------------------------------
 
 #[derive(Clone, Serialize, Deserialize)]
 struct TlsCa {
@@ -142,166 +702,1215 @@ struct JwtCa {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SshCa {
-    /// Sealed OpenSSH-format Ed25519 CA private key.
     private_sealed: Vec<u8>,
-    /// OpenSSH-format CA public key (authorized_keys line form).
     public_openssh: String,
 }
 
-/// In-memory certificate authority. Holds active keys per class, newest last. When constructed via
-/// [`CertAuthority::load_or_init`], the sealed key material is persisted to (and reloaded from) a
-/// [`Backend`], so the same CA survives a restart — required for trusted-cluster federation, where a
-/// leaf stores the root's CA (Requirement 14). [`CertAuthority::new`] keeps the prior in-memory-only
-/// behavior for tests and dev.
+struct SshSubject<'a> {
+    cert_type: ssh_key::certificate::CertType,
+    key_id: &'a str,
+    principals: &'a [String],
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct RecoveryCa {
+    cert_pem: String,
+    key_sealed: Vec<u8>,
+    release_ref: ReleaseRef,
+}
+
 pub struct CertAuthority {
+    state: Arc<AuthorityStore>,
+    enc: Arc<Encryptor>,
+    tls: RwLock<Arc<ClassState<TlsCa>>>,
+    jwt: RwLock<Arc<ClassState<JwtCa>>>,
+    ssh: RwLock<Arc<ClassState<SshCa>>>,
+    policy: RotationPolicy,
+    recovery: Arc<RecoveryCa>,
+}
+
+struct AuthorityStore {
     cluster: String,
-    enc: Encryptor,
-    tls: RwLock<Vec<TlsCa>>,
-    jwt: RwLock<Vec<JwtCa>>,
-    ssh: RwLock<Vec<SshCa>>,
-    /// When set, key material is persisted here on init and on rotation.
-    store: Option<Arc<dyn Backend>>,
+    backend: Arc<dyn Backend>,
+    audit: Arc<dyn Log>,
+    status: AuthorityStatus,
+    monitor: AuthorityTask,
+    class_writers: [tokio::sync::Mutex<()>; 3],
+    clock_writer: tokio::sync::Mutex<()>,
+    clock_seen: Mutex<Option<SystemTime>>,
 }
 
 impl CertAuthority {
-    /// Construct an in-memory-only CA, generating one key of each class. `enc` seals all private
-    /// material. Key material is **not** persisted; a restart produces a fresh CA. Use
-    /// [`CertAuthority::load_or_init`] for a durable CA.
-    pub fn new(cluster: impl Into<String>, enc: Encryptor) -> Result<Self> {
-        let cluster = cluster.into();
-        let tls = generate_tls_ca(&cluster, &enc)?;
-        let jwt = generate_jwt_ca(&enc)?;
-        let ssh = generate_ssh_ca(&enc)?;
-        Ok(CertAuthority {
-            cluster,
-            enc,
-            tls: RwLock::new(vec![tls]),
-            jwt: RwLock::new(vec![jwt]),
-            ssh: RwLock::new(vec![ssh]),
-            store: None,
-        })
-    }
-
-    /// Load the sealed CA material for each class from `store`; if a class is absent, generate it,
-    /// seal it with `enc`, and persist it. On a restart against the same backend and the same
-    /// `PATHWARD_ENCRYPTION_KEY`, the identical CA keys are restored, so certificates signed before
-    /// the restart still validate and a leaf's stored copy of this cluster's CA stays valid
-    /// (Requirement 14).
-    ///
-    /// If a class is present but cannot be decrypted with `enc`, this returns
-    /// [`Error::AccessDenied`] (the sealing key changed) rather than silently regenerating — the
-    /// caller surfaces it as a fatal startup error.
     pub async fn load_or_init(
         cluster: impl Into<String>,
-        enc: Encryptor,
-        store: Arc<dyn Backend>,
+        enc: impl Into<Arc<Encryptor>>,
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
     ) -> Result<Self> {
+        Self::load_or_init_with_policy(cluster, enc, backend, audit, RotationPolicy::default())
+            .await
+    }
+
+    pub async fn load_or_init_with_policy(
+        cluster: impl Into<String>,
+        enc: impl Into<Arc<Encryptor>>,
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+        policy: RotationPolicy,
+    ) -> Result<Self> {
+        let enc = enc.into();
+        RotationPolicy::new(policy.overlap, policy.cleanup, policy.trust_view_ttl)?;
+        if !audit.is_bound_to(backend.as_ref()) {
+            return Err(Error::access_denied("CA backend and audit log differ"));
+        }
         let cluster = cluster.into();
-
-        let tls = match load_class::<TlsCa>(&store, CA_TLS_KEY).await? {
-            Some(v) => {
-                // Probe the newest key to detect a changed sealing key before serving any request.
-                if let Some(last) = v.last() {
-                    enc.open(&last.key_sealed)?;
+        let status = AuthorityStatus::default();
+        let monitor_backend = backend.clone();
+        let monitor_status = status.clone();
+        let monitor_cluster = cluster.clone();
+        let monitor = AuthorityTask::spawn(
+            "CA genesis authority monitor",
+            move |cancel| async move {
+                let mut revision = None;
+                loop {
+                    let result: Result<()> = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        result = async {
+                            let (mut watch, snapshot) = AuthorityWatch::open(
+                                monitor_backend.clone(), GENESIS_KEY, monitor_status.clone(), Vec::new(),
+                            ).await?;
+                            revision = validate_genesis_snapshot(
+                                &snapshot.items, &monitor_cluster, revision.as_deref(),
+                            )?;
+                            watch.applied()?;
+                            loop {
+                                let change = watch.next().await?;
+                                let pw_backend::Event::Put(item) = change.event else {
+                                    return Err(Error::access_denied("CA genesis was removed"));
+                                };
+                                revision = validate_genesis_snapshot(
+                                    std::slice::from_ref(&item), &monitor_cluster, revision.as_deref(),
+                                )?;
+                                watch.applied()?;
+                            }
+                        } => result,
+                    };
+                    match result {
+                        Err(Error::Unavailable(_)) | Err(Error::HistoryUnavailable(_)) => {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                        }
+                        Err(error) => return Err(error),
+                        Ok(()) => return Err(Error::internal("CA authority monitor returned")),
+                    }
                 }
-                v
-            }
-            None => {
-                let v = vec![generate_tls_ca(&cluster, &enc)?];
-                persist_class(&store, CA_TLS_KEY, &v).await?;
-                v
-            }
-        };
-        let jwt = match load_class::<JwtCa>(&store, CA_JWT_KEY).await? {
-            Some(v) => {
-                if let Some(last) = v.last() {
-                    enc.open(&last.private_sealed)?;
-                }
-                v
-            }
-            None => {
-                let v = vec![generate_jwt_ca(&enc)?];
-                persist_class(&store, CA_JWT_KEY, &v).await?;
-                v
-            }
-        };
-        let ssh = match load_class::<SshCa>(&store, CA_SSH_KEY).await? {
-            Some(v) => {
-                if let Some(last) = v.last() {
-                    enc.open(&last.private_sealed)?;
-                }
-                v
-            }
-            None => {
-                let v = vec![generate_ssh_ca(&enc)?];
-                persist_class(&store, CA_SSH_KEY, &v).await?;
-                v
-            }
-        };
-
-        Ok(CertAuthority {
+            },
+        );
+        let state = Arc::new(AuthorityStore {
             cluster,
+            backend,
+            audit,
+            status,
+            monitor,
+            class_writers: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            clock_writer: tokio::sync::Mutex::new(()),
+            clock_seen: Mutex::new(Some(SystemTime::now())),
+        });
+        state.monitor.wait_ready(&state.status).await?;
+        let initialized = async {
+            let (genesis, revision) = state.genesis().await?;
+            let tls = state
+                .initialize(CA_TLS_KEY, &genesis.tls, &revision, || {
+                    generate_tls_ca(&state.cluster, &enc)
+                })
+                .await?;
+            let jwt = state
+                .initialize(CA_JWT_KEY, &genesis.jwt, &revision, || {
+                    generate_jwt_ca(&enc)
+                })
+                .await?;
+            let ssh = state
+                .initialize(CA_SSH_KEY, &genesis.ssh, &revision, || {
+                    generate_ssh_ca(&enc)
+                })
+                .await?;
+            for ca in tls.classes.values() {
+                enc.open(&ca.key_sealed)?;
+            }
+            for ca in jwt.classes.values() {
+                enc.open(&ca.private_sealed)?;
+            }
+            for ca in ssh.classes.values() {
+                enc.open(&ca.private_sealed)?;
+            }
+            Ok::<_, Error>((tls, jwt, ssh))
+        }
+        .await;
+        let (tls, jwt, ssh) = match initialized {
+            Ok(material) => material,
+            Err(error) => {
+                state.monitor.cancel();
+                state
+                    .monitor
+                    .supervise(tokio_util::sync::CancellationToken::new())
+                    .await?;
+                return Err(error);
+            }
+        };
+        let recovery = Arc::new(load_or_create_recovery(&state, &enc).await?);
+        Ok(Self {
+            state,
             enc,
             tls: RwLock::new(tls),
             jwt: RwLock::new(jwt),
             ssh: RwLock::new(ssh),
-            store: Some(store),
+            policy,
+            recovery,
+        })
+    }
+    pub async fn supervise(&self, shutdown: tokio_util::sync::CancellationToken) -> Result<()> {
+        self.state.monitor.supervise(shutdown).await
+    }
+
+    pub fn cache_state(&self) -> pw_backend::authority::CacheState {
+        self.state.status.state()
+    }
+}
+pub struct RecoveryTlsReq {
+    pub operation_id: String,
+    pub actor: String,
+    pub name: String,
+    pub dns_names: Vec<String>,
+    pub ttl: Duration,
+    pub checks: Vec<Condition>,
+}
+
+impl CertAuthority {
+    pub async fn recovery_anchor(&self) -> Result<String> {
+        Ok(self.recovery.cert_pem.clone())
+    }
+    pub async fn issue_recovery_tls(&self, req: RecoveryTlsReq) -> Result<CertPair> {
+        if req.name.is_empty() || req.actor.is_empty() {
+            return Err(Error::bad_parameter(
+                "recovery certificate name and actor are required",
+            ));
+        }
+        let deadline = issuance_deadline(req.ttl, None)?;
+        let mut recovery_checks = req.checks;
+        recovery_checks.extend(
+            pw_locks::revocation::subject_conditions(&self.state.backend, &req.name).await?,
+        );
+        let authority: Vec<Condition> = recovery_checks
+            .iter()
+            .filter(|condition| pw_locks::revocation::subject_epoch_condition(condition).is_some())
+            .cloned()
+            .collect();
+        let serial = *uuid::Uuid::new_v4().as_bytes();
+        let started = self
+            .state
+            .begin(OperationRequest {
+                kind: OperationKind::Tls,
+                credential_id: Some(hex::encode(serial)),
+                id: &req.operation_id,
+                action: "ca.recovery_cert.issued",
+                actor: &req.actor,
+                resource: &req.name,
+                arguments: &(&req.name, &req.dns_names, req.ttl),
+                checks: recovery_checks,
+                expires: Some(deadline),
+            })
+            .await?;
+        let ca_key_pem = String::from_utf8(self.enc.open(&self.recovery.key_sealed)?)
+            .map_err(|e| Error::internal(format!("recovery key utf8: {e}")))?;
+        let ca_key = rcgen::KeyPair::from_pem(&ca_key_pem)
+            .map_err(|e| Error::internal(format!("recovery key load: {e}")))?;
+        let ca_params = rcgen::CertificateParams::from_ca_cert_pem(&self.recovery.cert_pem)
+            .map_err(|e| Error::internal(format!("recovery cert load: {e}")))?;
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .map_err(|e| Error::internal(format!("recovery cert reconstruct: {e}")))?;
+        let leaf_key = rcgen::KeyPair::generate()
+            .map_err(|e| Error::internal(format!("recovery leaf keygen: {e}")))?;
+        let mut params = rcgen::CertificateParams::new(req.dns_names)
+            .map_err(|e| Error::bad_parameter(format!("recovery certificate names: {e}")))?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, req.name);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "ca-recovery");
+        params.distinguished_name.push(
+            rcgen::DnType::CustomDnType(vec![2, 5, 4, 9]),
+            self.state.cluster.clone(),
+        );
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_ROLES)?,
+                serde_json::to_vec(&["ca-recovery"])
+                    .map_err(|_| Error::internal("recovery roles encode"))?,
+            ));
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_SUBJECT_AUTHORITY)?,
+                serde_json::to_vec(&authority)
+                    .map_err(|_| Error::internal("recovery authority claims"))?,
+            ));
+        params.not_before = offset_dt(started.operation.created)?;
+        params.not_after = offset_dt(deadline)?;
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        ];
+        let cert = params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .map_err(|e| Error::internal(format!("recovery leaf sign: {e}")))?;
+        let cert_pem = cert.pem();
+        self.state
+            .finish(
+                &started,
+                Vec::new(),
+                &digest(cert_pem.as_bytes()),
+                Some(cert_pem.clone()),
+            )
+            .await?;
+        if self.state.observe_time().await? >= deadline {
+            return Err(Error::access_denied(
+                "recovery certificate expired before release",
+            ));
+        }
+        Ok(CertPair {
+            cert_pem,
+            key_pem: leaf_key.serialize_pem(),
+            release_ref: started.operation.outcome_event().release_ref(),
+        })
+    }
+}
+
+pub struct JwtSigningRequest<'a, T: Serialize + Sync> {
+    pub operation_id: &'a str,
+    pub actor: &'a str,
+    pub resource: &'a str,
+    pub claims: &'a T,
+    pub checks: Vec<Condition>,
+    pub expires: Option<SystemTime>,
+}
+
+pub struct SignedJwt {
+    pub token: String,
+    pub release_ref: ReleaseRef,
+}
+
+/// A reusable handle to one immutable key revision, not permission to sign.
+/// Every execution still needs a fresh one-shot claim and accepted outcome.
+pub struct JwtSigner {
+    state: Arc<AuthorityStore>,
+    enc: Arc<Encryptor>,
+    snapshot: Arc<ClassState<JwtCa>>,
+    continuity: pw_backend::authority::ContinuityLease,
+    trust: TrustView,
+}
+impl JwtSigner {
+    pub fn authority_condition(&self) -> Condition {
+        Condition::Revision {
+            key: CA_JWT_KEY.into(),
+            revision: self.snapshot.revision.clone(),
+        }
+    }
+
+    pub fn is_bound_to(&self, backend: &dyn Backend) -> bool {
+        std::ptr::addr_eq(
+            Arc::as_ptr(&self.state.backend),
+            backend as *const dyn Backend,
+        )
+    }
+
+    /// Verify against one accepted key snapshot and carry its authority to the consumer's
+    /// conditional boundary. The issuer and algorithm are fixed by this CA, not token headers.
+    pub async fn verify<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> Result<(T, pw_backend::authority::AdmissionChecks)> {
+        self.continuity.check()?;
+        self.state.check_trust(&self.trust).await?;
+        let now = SystemTime::now();
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+        validation.set_audience(&[audience]);
+        validation.set_issuer(std::slice::from_ref(&self.state.cluster));
+        for generation in self.snapshot.live_generations(now)?.into_iter().flatten() {
+            let ca = self
+                .snapshot
+                .classes
+                .get(&generation)
+                .ok_or_else(|| Error::access_denied("JWT verification generation absent"))?;
+            let key = jsonwebtoken::DecodingKey::from_ec_pem(ca.public_pem.as_bytes())
+                .map_err(|_| Error::unavailable("invalid accepted JWT verification key"))?;
+            if let Ok(data) = jsonwebtoken::decode::<T>(token, &key, &validation) {
+                self.continuity.check()?;
+                self.state.check_trust(&self.trust).await?;
+                return Ok((
+                    data.claims,
+                    pw_backend::authority::AdmissionChecks::new(
+                        vec![self.authority_condition()],
+                        self.continuity.clone(),
+                    ),
+                ));
+            }
+        }
+        Err(Error::unauthenticated("invalid session token"))
+    }
+
+    pub async fn sign<T: Serialize + Sync>(
+        &self,
+        mut request: JwtSigningRequest<'_, T>,
+    ) -> Result<SignedJwt> {
+        self.continuity.check()?;
+        self.state.check_trust(&self.trust).await?;
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+        let ca = self.snapshot.newest()?;
+        // Bind the actual encoded signing input, not a second serialization of caller data.
+        let mut token = {
+            let mut header = Header::new(Algorithm::ES256);
+            header.kid = Some(ca.kid.clone());
+            let header =
+                serde_json::to_vec(&header).map_err(|_| Error::internal("JWT header encode"))?;
+            let claims = serde_json::to_vec(request.claims)
+                .map_err(|_| Error::bad_parameter("JWT claims encode"))?;
+            let capacity = base64::encoded_len(header.len(), false)
+                .and_then(|header| {
+                    base64::encoded_len(claims.len(), false)
+                        .and_then(|claims| header.checked_add(claims))
+                })
+                .and_then(|encoded| encoded.checked_add(88))
+                .ok_or_else(|| Error::bad_parameter("JWT input is too large"))?;
+            let mut token = String::with_capacity(capacity);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(&header, &mut token);
+            token.push('.');
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(&claims, &mut token);
+            token
+        };
+        request.checks.push(self.authority_condition());
+        let started = self
+            .state
+            .begin(OperationRequest {
+                kind: OperationKind::Jwt,
+                credential_id: None,
+                id: request.operation_id,
+                action: "jwt.signed",
+                actor: request.actor,
+                resource: request.resource,
+                arguments: &(&token, request.expires),
+                checks: request.checks,
+                expires: request.expires,
+            })
+            .await?;
+        let private = self.enc.open(&ca.private_sealed)?;
+        let key = EncodingKey::from_ec_pem(&private)
+            .map_err(|_| Error::internal("JWT signing key decode"))?;
+        let signature = jsonwebtoken::crypto::sign(token.as_bytes(), &key, Algorithm::ES256)
+            .map_err(|_| Error::internal("JWT signing failed"))?;
+        token.push('.');
+        token.push_str(&signature);
+        let receipt = self
+            .state
+            .finish(&started, Vec::new(), &digest(token.as_bytes()), None)
+            .await?;
+        self.continuity.check()?;
+        self.state.check_trust(&self.trust).await?;
+        self.state.check_signing(&self.snapshot).await?;
+        Ok(SignedJwt {
+            token,
+            release_ref: ReleaseRef {
+                operation_id: receipt.operation_id,
+                phase: receipt.phase,
+            },
+        })
+    }
+}
+
+/// Borrowed serialization and owned deserialization share one immutable storage format.
+#[derive(Serialize, Deserialize)]
+struct PersistedSnapshot<'a, T> {
+    cluster: Cow<'a, str>,
+    release_ref: Cow<'a, ReleaseRef>,
+    classes: T,
+    #[serde(default)]
+    metadata: Option<RotationMetadata>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Genesis {
+    cluster: String,
+    tls: String,
+    jwt: String,
+    ssh: String,
+}
+
+const GENESIS_KEY: &str = "/ca/genesis";
+
+fn decode_genesis(item: &Item, cluster: &str) -> Result<Genesis> {
+    if item.key != GENESIS_KEY {
+        return Err(Error::access_denied("invalid CA initialization key"));
+    }
+    let genesis: Genesis = serde_json::from_slice(&item.value)
+        .map_err(|_| Error::access_denied("invalid CA initialization record"))?;
+    if genesis.cluster != cluster {
+        return Err(Error::access_denied("CA cluster configuration changed"));
+    }
+    if genesis.tls.is_empty() || genesis.jwt.is_empty() || genesis.ssh.is_empty() {
+        return Err(Error::access_denied(
+            "CA initialization contains an empty authority",
+        ));
+    }
+    Ok(genesis)
+}
+
+fn validate_genesis_snapshot(
+    items: &[Item],
+    cluster: &str,
+    expected: Option<&str>,
+) -> Result<Option<String>> {
+    match items {
+        [] if expected.is_none() => Ok(None),
+        [item] => {
+            decode_genesis(item, cluster)?;
+            if expected.is_some_and(|revision| revision != item.revision) {
+                return Err(Error::access_denied("immutable CA genesis was replaced"));
+            }
+            Ok(Some(item.revision.clone()))
+        }
+        _ => Err(Error::access_denied(
+            "CA genesis snapshot is missing or ambiguous",
+        )),
+    }
+}
+
+impl AuthorityStore {
+    async fn genesis(&self) -> Result<(Genesis, String)> {
+        let item = match self.backend.get(GENESIS_KEY).await {
+            Ok(item) => item,
+            Err(Error::NotFound(_)) => {
+                let genesis = Genesis {
+                    cluster: self.cluster.clone(),
+                    tls: uuid::Uuid::new_v4().to_string(),
+                    jwt: uuid::Uuid::new_v4().to_string(),
+                    ssh: uuid::Uuid::new_v4().to_string(),
+                };
+                let value = serde_json::to_vec(&genesis)
+                    .map_err(|_| Error::internal("CA initialization encode"))?;
+                let result = self
+                    .backend
+                    .conditional_batch(Batch {
+                        operation_id: uuid::Uuid::new_v4().to_string(),
+                        checks: vec![Condition::Absent {
+                            key: GENESIS_KEY.into(),
+                        }],
+                        writes: vec![Mutation::Put(Item::new(GENESIS_KEY, value))],
+                    })
+                    .await;
+                match result {
+                    Ok(receipt) => return Ok((genesis, receipt.commit_revision)),
+                    Err(error) => match self.backend.get(GENESIS_KEY).await {
+                        Ok(item) => item,
+                        Err(_) => return Err(error),
+                    },
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let genesis = decode_genesis(&item, &self.cluster)?;
+        Ok((genesis, item.revision))
+    }
+
+    async fn verify(&self, release: &ReleaseRef, revision: &str) -> Result<AuditReceipt> {
+        let receipt = self.audit.check_release(release).await?;
+        if receipt.operation_id != release.operation_id
+            || receipt.phase != release.phase
+            || receipt.committed_revision != revision
+        {
+            return Err(Error::access_denied("CA snapshot revision is not accepted"));
+        }
+        Ok(receipt)
+    }
+
+    async fn decode<T: DeserializeOwned>(&self, item: Item) -> Result<Arc<ClassState<T>>> {
+        enum Generations<T> {
+            Explicit(BTreeMap<u64, Arc<T>>),
+            Legacy(Arc<T>),
+        }
+        // Deserialize map keys directly. An untagged enum's intermediate content loses JSON's
+        // string-to-integer map-key conversion and rejects our own generation-indexed records.
+        impl<'de, T: Deserialize<'de>> Deserialize<'de> for Generations<T> {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct Visitor<T>(std::marker::PhantomData<T>);
+                impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Visitor<T> {
+                    type Value = Generations<T>;
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str("explicit CA generations or a single legacy key")
+                    }
+                    fn visit_map<A: de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        let mut classes = BTreeMap::new();
+                        while let Some((generation, material)) = map.next_entry()? {
+                            if classes.insert(generation, material).is_some() {
+                                return Err(de::Error::custom("duplicate CA generation"));
+                            }
+                        }
+                        Ok(Generations::Explicit(classes))
+                    }
+                    fn visit_seq<A: de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        let material = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::custom("empty legacy CA state"))?;
+                        if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                            return Err(de::Error::custom("ambiguous legacy CA state"));
+                        }
+                        Ok(Generations::Legacy(material))
+                    }
+                }
+                deserializer.deserialize_any(Visitor(std::marker::PhantomData))
+            }
+        }
+        let snapshot: PersistedSnapshot<'_, Generations<T>> =
+            serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid CA snapshot"))?;
+        if snapshot.cluster != self.cluster {
+            return Err(Error::access_denied(
+                "CA snapshot does not match this cluster",
+            ));
+        }
+        let classes = match snapshot.classes {
+            Generations::Explicit(classes) => classes,
+            Generations::Legacy(material) if snapshot.metadata.is_none() => {
+                BTreeMap::from([(1, material)])
+            }
+            Generations::Legacy(_) => {
+                return Err(Error::access_denied("ambiguous legacy CA snapshot"))
+            }
+        };
+        let metadata = snapshot.metadata.unwrap_or_else(RotationMetadata::stable);
+        self.verify(snapshot.release_ref.as_ref(), &item.revision)
+            .await?;
+        let state = Arc::new(ClassState {
+            classes,
+            revision: item.revision,
+            metadata,
+        });
+        state.validate()?;
+        Ok(state)
+    }
+
+    async fn initialize<T, F>(
+        &self,
+        key: &str,
+        operation_id: &str,
+        genesis_revision: &str,
+        generate: F,
+    ) -> Result<Arc<ClassState<T>>>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync,
+        F: FnOnce() -> Result<T>,
+    {
+        match self.backend.get(key).await {
+            Ok(item) => return self.decode(item).await,
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let started = self
+            .begin(OperationRequest {
+                kind: OperationKind::Internal,
+                credential_id: None,
+                id: operation_id,
+                action: "ca.genesis",
+                actor: "system:ca-genesis",
+                resource: key,
+                arguments: &self.cluster,
+                checks: vec![
+                    Condition::Absent { key: key.into() },
+                    Condition::Revision {
+                        key: GENESIS_KEY.into(),
+                        revision: genesis_revision.into(),
+                    },
+                ],
+                expires: None,
+            })
+            .await?;
+        let classes = BTreeMap::from([(1, Arc::new(generate()?))]);
+        self.publish(
+            key,
+            classes,
+            RotationMetadata::stable(),
+            &started,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn pin<T: DeserializeOwned + Send + Sync>(
+        &self,
+        key: &str,
+        cache: &RwLock<Arc<ClassState<T>>>,
+    ) -> Result<Arc<ClassState<T>>> {
+        let lease = self.status.lease()?;
+        lease.check()?;
+        let now = self.observe_time().await?;
+        let item = self.backend.get(key).await.map_err(|error| match error {
+            Error::NotFound(_) => Error::access_denied("CA snapshot is absent"),
+            other => other,
+        })?;
+        let fresh = self.decode(item).await?;
+        if fresh.metadata.observed_at.is_some_and(|last| now < last) {
+            return Err(Error::access_denied(
+                "CA clock precedes accepted phase state",
+            ));
+        }
+        lease.check()?;
+        let mut current = cache.write();
+        if current.revision != fresh.revision {
+            *current = fresh.clone();
+        }
+        Ok(fresh)
+    }
+
+    async fn publish<T: Serialize + Send + Sync>(
+        &self,
+        key: &str,
+        classes: BTreeMap<u64, Arc<T>>,
+        metadata: RotationMetadata,
+        started: &StartedOperation,
+        mut extra_writes: Vec<Mutation>,
+    ) -> Result<Arc<ClassState<T>>> {
+        let release_ref = started.operation.outcome_event().release_ref();
+        let value = serde_json::to_vec(&PersistedSnapshot {
+            cluster: Cow::Borrowed(self.cluster.as_str()),
+            release_ref: Cow::Borrowed(&release_ref),
+            classes: &classes,
+            metadata: Some(metadata.clone()),
+        })
+        .map_err(|_| Error::internal("CA snapshot encode"))?;
+        let result_hash = digest(&value);
+        extra_writes.push(Mutation::Put(Item::new(key, value)));
+        let receipt = self
+            .finish(started, extra_writes, &result_hash, None)
+            .await?;
+        Ok(Arc::new(ClassState {
+            classes,
+            revision: receipt.committed_revision,
+            metadata,
+        }))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct OperationRecord {
+    phase: CaOperationState,
+    accepted: bool,
+    actor: String,
+    request_hash: String,
+    release_ref: ReleaseRef,
+    created: SystemTime,
+    expires: Option<SystemTime>,
+    checks: Vec<Condition>,
+    credential_id: Option<String>,
+    claim_id: Option<String>,
+    result_hash: Option<String>,
+    public_certificate: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+enum OperationKind {
+    Tls,
+    Ssh,
+    Jwt,
+    Internal,
+}
+
+struct OperationRequest<'a, T> {
+    kind: OperationKind,
+    id: &'a str,
+    action: &'static str,
+    actor: &'a str,
+    resource: &'a str,
+    arguments: &'a T,
+    checks: Vec<Condition>,
+    expires: Option<SystemTime>,
+    credential_id: Option<String>,
+}
+
+struct Operation {
+    kind: OperationKind,
+    id: String,
+    action: &'static str,
+    actor: String,
+    resource: String,
+    hash: String,
+    key: String,
+    checks: Vec<Condition>,
+    expires: Option<SystemTime>,
+    created: SystemTime,
+    credential_id: Option<String>,
+}
+
+/// Only the successful CAS owner can construct a value accepted by `finish`.
+struct StartedOperation {
+    operation: Operation,
+    revision: String,
+    continuity: pw_backend::authority::ContinuityLease,
+}
+
+impl Operation {
+    fn event(&self, kind: &str, phase: &str) -> AuditEvent {
+        AuditEvent::new(kind)
+            .for_operation(&self.id, phase)
+            .with("actor", self.actor.as_str())
+            .with("resource", self.resource.as_str())
+            .with("scope_hash", self.hash.as_str())
+    }
+
+    fn effect_event(&self) -> AuditEvent {
+        let kind = if self.action == "cert.issued" {
+            "cert.effect_authorized".into()
+        } else {
+            format!("{}.effect_authorized", self.action)
+        };
+        self.event(&kind, "effect")
+    }
+
+    fn outcome_event(&self) -> AuditEvent {
+        self.event(self.action, "outcome")
+    }
+}
+
+impl StartedOperation {
+    fn deadline(&self) -> Result<SystemTime> {
+        self.operation
+            .expires
+            .ok_or_else(|| Error::internal("issuance deadline is missing"))
+    }
+}
+
+impl AuthorityStore {
+    async fn begin<T: Serialize + Sync>(
+        &self,
+        input: OperationRequest<'_, T>,
+    ) -> Result<StartedOperation> {
+        let continuity = self.status.lease()?;
+        continuity.check()?;
+        let observed_at = self.observe_time().await?;
+        let mut input = input;
+        let genesis = self.backend.get(GENESIS_KEY).await?;
+        input.checks.push(Condition::Revision {
+            key: GENESIS_KEY.into(),
+            revision: genesis.revision,
+        });
+        let hash = request_hash(&(
+            "pw-ca-operation-v2",
+            &self.cluster,
+            input.kind,
+            input.action,
+            input.actor,
+            input.resource,
+            input.arguments,
+            &input.checks,
+            &input.credential_id,
+        ))?;
+        let mut operation = Operation {
+            kind: input.kind,
+            id: input.id.into(),
+            action: input.action,
+            actor: input.actor.into(),
+            resource: input.resource.into(),
+            hash,
+            key: format!("/ca/operations/{}", digest(input.id.as_bytes())),
+            checks: input.checks,
+            expires: input.expires,
+            created: observed_at,
+            credential_id: input.credential_id,
+        };
+        // Freeze every nondeterministic value before audit preparation can persist its fingerprint.
+        // This row contains no generated key or bearer credential and authorizes no effect.
+        let proposal = OperationRecord {
+            phase: CaOperationState::Pending,
+            accepted: false,
+            actor: operation.actor.clone(),
+            request_hash: operation.hash.clone(),
+            release_ref: operation
+                .event("ca.operation_pending", "intent")
+                .release_ref(),
+            created: operation.created,
+            expires: operation.expires,
+            checks: operation.checks.clone(),
+            credential_id: operation.credential_id.clone(),
+            claim_id: None,
+            result_hash: None,
+            public_certificate: None,
+        };
+        let item = match self.backend.get(&operation.key).await {
+            Ok(item) => item,
+            Err(Error::NotFound(_)) => {
+                let item = Item::new(
+                    &operation.key,
+                    serde_json::to_vec(&proposal)
+                        .map_err(|_| Error::internal("CA proposal encode"))?,
+                );
+                match self.backend.create(item).await {
+                    Ok(item) => item,
+                    Err(Error::AlreadyExists(_)) => self.backend.get(&operation.key).await?,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let mut record: OperationRecord = serde_json::from_slice(&item.value)
+            .map_err(|_| Error::access_denied("invalid CA operation record"))?;
+        if record.actor != operation.actor {
+            return Err(Error::access_denied("CA operation actor changed"));
+        }
+        if record.request_hash != operation.hash
+            || record.release_ref.operation_id != operation.id
+            || record.credential_id != operation.credential_id
+            || record.checks != operation.checks
+        {
+            return Err(Error::already_exists("CA operation request changed"));
+        }
+        operation.created = record.created;
+        operation.expires = record.expires;
+        if matches!(
+            record.phase,
+            CaOperationState::Pending | CaOperationState::EffectStarted
+        ) && operation
+            .expires
+            .is_some_and(|deadline| deadline <= SystemTime::now())
+        {
+            let state = if record.phase == CaOperationState::Pending {
+                CaOperationState::Failed
+            } else {
+                CaOperationState::Indeterminate
+            };
+            self.terminate_operation(&operation, record, &item.revision, state)
+                .await?;
+            return Err(if state == CaOperationState::Failed {
+                Error::access_denied("CA operation authorization expired")
+            } else {
+                Error::indeterminate(&operation.id)
+            });
+        }
+        if record.accepted {
+            let receipt = self.verify(&record.release_ref, &item.revision).await?;
+            if receipt.scope_hash.as_deref() != Some(operation.hash.as_str()) {
+                return Err(Error::access_denied("CA operation scope changed"));
+            }
+        }
+        match record.phase {
+            CaOperationState::Committed | CaOperationState::Indeterminate => {
+                return Err(Error::indeterminate(&operation.id));
+            }
+            CaOperationState::Failed => {
+                return Err(Error::access_denied(
+                    "CA operation failed; use fresh authorization",
+                ));
+            }
+            CaOperationState::EffectStarted => {
+                self.terminate_operation(
+                    &operation,
+                    record,
+                    &item.revision,
+                    CaOperationState::Indeterminate,
+                )
+                .await?;
+                return Err(Error::indeterminate(&operation.id));
+            }
+            CaOperationState::Pending => {}
+        }
+        let revision = if record.accepted {
+            item.revision
+        } else {
+            record.accepted = true;
+            let event = operation.event("ca.operation_pending", "intent");
+            record.release_ref = event.release_ref();
+            self.audit
+                .commit(
+                    AuditIntent::new(event, operation.checks.clone(), operation.expires),
+                    Batch {
+                        operation_id: format!("{}:intent", operation.id),
+                        checks: vec![Condition::Revision {
+                            key: operation.key.clone(),
+                            revision: item.revision,
+                        }],
+                        writes: vec![Mutation::Put(Item::new(
+                            &operation.key,
+                            serde_json::to_vec(&record)
+                                .map_err(|_| Error::internal("CA pending operation encode"))?,
+                        ))],
+                    },
+                )
+                .await?
+                .committed_revision
+        };
+        // An audit commit is idempotent, not an exclusive execution claim. A separate CAS with
+        // a unique owner prevents two callers receiving one receipt from both signing.
+        record.phase = CaOperationState::EffectStarted;
+        record.accepted = false;
+        let claim_id = uuid::Uuid::new_v4().to_string();
+        record.claim_id = Some(claim_id.clone());
+        record.release_ref = operation.effect_event().release_ref();
+        let mut checks = operation.checks.clone();
+        checks.push(Condition::Revision {
+            key: operation.key.clone(),
+            revision,
+        });
+        let claim = self
+            .backend
+            .conditional_batch(Batch {
+                operation_id: claim_id,
+                checks,
+                writes: vec![Mutation::Put(Item::new(
+                    &operation.key,
+                    serde_json::to_vec(&record)
+                        .map_err(|_| Error::internal("CA effect claim encode"))?,
+                ))],
+            })
+            .await?;
+        record.accepted = true;
+        let receipt = self
+            .audit
+            .commit(
+                AuditIntent::new(
+                    operation.effect_event(),
+                    operation.checks.clone(),
+                    operation.expires,
+                ),
+                Batch {
+                    operation_id: format!("{}:effect", operation.id),
+                    checks: vec![Condition::Revision {
+                        key: operation.key.clone(),
+                        revision: claim.commit_revision,
+                    }],
+                    writes: vec![Mutation::Put(Item::new(
+                        &operation.key,
+                        serde_json::to_vec(&record)
+                            .map_err(|_| Error::internal("CA effect authorization encode"))?,
+                    ))],
+                },
+            )
+            .await?;
+        continuity.check()?;
+        Ok(StartedOperation {
+            operation,
+            revision: receipt.committed_revision,
+            continuity,
         })
     }
 
-    /// Return the JWT CA signing material: the newest private key PEM and all active public key
-    /// PEMs (for browser web-session JWT issuance/verification, supporting rotation).
-    pub fn jwt_signing_material(&self) -> Result<(String, Vec<String>)> {
-        let guard = self.jwt.read();
-        let newest = guard
-            .last()
-            .ok_or_else(|| Error::unavailable("no active JWT CA"))?;
-        let private_pem = String::from_utf8(self.enc.open(&newest.private_sealed)?)
-            .map_err(|e| Error::internal(format!("jwt key utf8: {e}")))?;
-        let publics = guard.iter().map(|c| c.public_pem.clone()).collect();
-        Ok((private_pem, publics))
+    async fn terminate_operation(
+        &self,
+        operation: &Operation,
+        mut record: OperationRecord,
+        revision: &str,
+        state: CaOperationState,
+    ) -> Result<()> {
+        let phase = match state {
+            CaOperationState::Failed => "failed",
+            CaOperationState::Indeterminate => "indeterminate",
+            _ => return Err(Error::internal("invalid terminal CA state")),
+        };
+        record.phase = state;
+        record.accepted = true;
+        record.claim_id = None;
+        record.public_certificate = None;
+        record.result_hash = None;
+        let event = operation.event(&format!("ca.operation_{phase}"), phase);
+        record.release_ref = event.release_ref();
+        // Failure receipts confer no signing authority. They remain publishable after the
+        // original authorization expires, but cannot overwrite an advancing or committed row.
+        self.audit
+            .commit(
+                AuditIntent::new(event, vec![], None),
+                Batch {
+                    operation_id: format!("{}:{phase}", operation.id),
+                    checks: vec![Condition::Revision {
+                        key: operation.key.clone(),
+                        revision: revision.into(),
+                    }],
+                    writes: vec![Mutation::Put(Item::new(
+                        &operation.key,
+                        serde_json::to_vec(&record)
+                            .map_err(|_| Error::internal("CA terminal operation encode"))?,
+                    ))],
+                },
+            )
+            .await?;
+        Ok(())
     }
 
-    fn newest_tls(&self) -> Result<(String, String)> {
-        let guard = self.tls.read();
-        let ca = guard
-            .last()
-            .ok_or_else(|| Error::unavailable("no active TLS CA"))?;
-        let key_pem = String::from_utf8(self.enc.open(&ca.key_sealed)?)
-            .map_err(|e| Error::internal(format!("ca key utf8: {e}")))?;
-        Ok((ca.cert_pem.clone(), key_pem))
-    }
-}
-
-/// Load and JSON-decode a persisted CA class (`Vec<T>`) from `store`, or `None` if absent.
-async fn load_class<T: DeserializeOwned>(
-    store: &Arc<dyn Backend>,
-    key: &str,
-) -> Result<Option<Vec<T>>> {
-    match store.get(key).await {
-        Ok(item) => {
-            let v: Vec<T> = serde_json::from_slice(&item.value)
-                .map_err(|e| Error::internal(format!("ca persist decode {key}: {e}")))?;
-            Ok(Some(v))
+    async fn finish(
+        &self,
+        started: &StartedOperation,
+        mut writes: Vec<Mutation>,
+        result_hash: &str,
+        public_certificate: Option<String>,
+    ) -> Result<AuditReceipt> {
+        let operation = &started.operation;
+        let event = operation.outcome_event().with("result_hash", result_hash);
+        let release_ref = event.release_ref();
+        // A replaced authority is checked at commit, not required to retain its old revision
+        // after publication. Untouched authority conditions remain release-time fences.
+        let release_checks: Vec<_> = operation
+            .checks
+            .iter()
+            .filter(|condition| {
+                let key = match condition {
+                    Condition::Absent { key }
+                    | Condition::Present { key }
+                    | Condition::Revision { key, .. } => key,
+                };
+                !writes.iter().any(|mutation| match mutation {
+                    Mutation::Put(item) => &item.key == key,
+                    Mutation::Delete { key: written, .. } => written == key,
+                })
+            })
+            .cloned()
+            .collect();
+        let record = OperationRecord {
+            phase: CaOperationState::Committed,
+            accepted: true,
+            actor: operation.actor.clone(),
+            request_hash: operation.hash.clone(),
+            release_ref: release_ref.clone(),
+            created: operation.created,
+            expires: operation.expires,
+            checks: release_checks.clone(),
+            credential_id: operation.credential_id.clone(),
+            claim_id: None,
+            result_hash: Some(result_hash.into()),
+            public_certificate,
+        };
+        if operation.kind == OperationKind::Tls {
+            let certificate = record
+                .public_certificate
+                .as_deref()
+                .ok_or_else(|| Error::internal("TLS issuance certificate is missing"))?;
+            let der = pem_to_der(certificate)?;
+            let fingerprint = digest(&der);
+            let expires = operation
+                .expires
+                .ok_or_else(|| Error::internal("TLS issuance deadline is missing"))?;
+            let credential_id = operation
+                .credential_id
+                .clone()
+                .ok_or_else(|| Error::internal("TLS credential id is missing"))?;
+            let origin = CredentialOriginRecord {
+                fingerprint: fingerprint.clone(),
+                subject: operation.resource.clone(),
+                operation_id: operation.id.clone(),
+                credential_id,
+                expires,
+                release_ref: release_ref.clone(),
+            };
+            writes.push(Mutation::Put(Item::new(
+                origin_key(&fingerprint),
+                serde_json::to_vec(&origin)
+                    .map_err(|_| Error::internal("TLS provenance index encode"))?,
+            )));
         }
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
+        writes.push(Mutation::Put(Item::new(
+            &operation.key,
+            serde_json::to_vec(&record)
+                .map_err(|_| Error::internal("CA completed operation encode"))?,
+        )));
+        let mut checks = operation.checks.clone();
+        checks.push(Condition::Revision {
+            key: operation.key.clone(),
+            revision: started.revision.clone(),
+        });
+        let receipt = started
+            .continuity
+            .guard(self.audit.commit(
+                AuditIntent::new(event, release_checks, operation.expires),
+                Batch {
+                    operation_id: format!("{}:outcome", operation.id),
+                    checks,
+                    writes,
+                },
+            ))
+            .await?;
+        self.verify(&release_ref, &receipt.committed_revision)
+            .await?;
+        Ok(receipt)
+    }
+}
+fn credential_serial(operation_id: &str) -> u64 {
+    let bytes = ring::digest::digest(&ring::digest::SHA256, operation_id.as_bytes());
+    let mut serial = [0u8; 8];
+    serial.copy_from_slice(&bytes.as_ref()[..8]);
+    u64::from_be_bytes(serial).max(1)
+}
+fn credential_serial_bytes(operation_id: &str) -> [u8; 20] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, operation_id.as_bytes());
+    let mut serial = [0u8; 20];
+    serial.copy_from_slice(&digest.as_ref()[..20]);
+    serial[0] = (serial[0] & 0x7f) | 1;
+    serial
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+fn request_hash(value: &impl Serialize) -> Result<String> {
+    struct Writer(ring::digest::Context);
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Writer(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(&mut writer, value)
+        .map_err(|_| Error::internal("CA request fingerprint"))?;
+    Ok(hex::encode(writer.0.finish().as_ref()))
+}
+
+fn issuance_deadline(ttl: Duration, ceiling: Option<SystemTime>) -> Result<SystemTime> {
+    let now = SystemTime::now();
+    let ttl_deadline = now
+        .checked_add(ttl)
+        .filter(|deadline| *deadline > now)
+        .ok_or_else(|| Error::bad_parameter("issuance TTL must be positive and representable"))?;
+    if let Some(expiry) = ceiling {
+        if expiry <= now {
+            return Err(Error::access_denied("issuance authorization expired"));
+        }
+        Ok(std::cmp::min(ttl_deadline, expiry))
+    } else {
+        Ok(ttl_deadline)
     }
 }
 
-/// JSON-encode and upsert a CA class (`&[T]`) into `store` under `key`.
-async fn persist_class<T: Serialize>(store: &Arc<dyn Backend>, key: &str, v: &[T]) -> Result<()> {
-    let bytes = serde_json::to_vec(v)
-        .map_err(|e| Error::internal(format!("ca persist encode {key}: {e}")))?;
-    store.put(Item::new(key.to_string(), bytes)).await?;
-    Ok(())
-}
-
-fn now_secs() -> Result<u64> {
-    SystemTime::now()
+fn expiry_secs(expires: SystemTime) -> Result<u64> {
+    expires
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|_| Error::internal("system clock before epoch"))
+        .map(|duration| duration.as_secs())
+        .map_err(|_| Error::internal("issuance deadline precedes epoch"))
 }
 
 fn oid_vec(s: &str) -> Result<Vec<u64>> {
@@ -329,6 +1938,11 @@ fn generate_tls_ca(cluster: &str, enc: &Encryptor) -> Result<TlsCa> {
         cert_pem: cert.pem(),
         key_sealed: enc.seal(key.serialize_pem().as_bytes())?,
     })
+}
+
+fn key_id(public_key: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, public_key);
+    hex::encode(&digest.as_ref()[..8])
 }
 
 fn generate_jwt_ca(enc: &Encryptor) -> Result<JwtCa> {
@@ -361,23 +1975,105 @@ fn generate_ssh_ca(enc: &Encryptor) -> Result<SshCa> {
         public_openssh,
     })
 }
-
-fn key_id(public: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, public);
-    hex::encode(&digest.as_ref()[..8])
+fn generate_recovery_ca(enc: &Encryptor, release_ref: ReleaseRef) -> Result<RecoveryCa> {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    let key = KeyPair::generate().map_err(|e| Error::internal(format!("recovery keygen: {e}")))?;
+    let mut params = CertificateParams::new(Vec::new())
+        .map_err(|e| Error::internal(format!("recovery params: {e}")))?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| Error::internal(format!("recovery self-sign: {e}")))?;
+    Ok(RecoveryCa {
+        cert_pem: cert.pem(),
+        key_sealed: enc.seal(key.serialize_pem().as_bytes())?,
+        release_ref,
+    })
 }
 
+const RECOVERY_KEY: &str = "/ca/recovery";
+
+async fn load_or_create_recovery(state: &AuthorityStore, enc: &Encryptor) -> Result<RecoveryCa> {
+    match state.backend.get(RECOVERY_KEY).await {
+        Ok(item) => {
+            let recovery: RecoveryCa = serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid sealed recovery CA"))?;
+            state.verify(&recovery.release_ref, &item.revision).await?;
+            enc.open(&recovery.key_sealed)?;
+            Ok(recovery)
+        }
+        Err(Error::NotFound(_)) => {
+            let (genesis, _) = state.genesis().await?;
+            // Reusing the genesis claim denies regeneration if enrolled material disappears.
+            let id = format!("{}:recovery", genesis.tls);
+            let started = state
+                .begin(OperationRequest {
+                    kind: OperationKind::Internal,
+                    credential_id: None,
+                    id: &id,
+                    action: "ca.recovery.genesis",
+                    actor: "system:ca-genesis",
+                    resource: RECOVERY_KEY,
+                    arguments: &state.cluster,
+                    checks: vec![Condition::Absent {
+                        key: RECOVERY_KEY.into(),
+                    }],
+                    expires: None,
+                })
+                .await?;
+            let recovery =
+                generate_recovery_ca(enc, started.operation.outcome_event().release_ref())?;
+            let value =
+                serde_json::to_vec(&recovery).map_err(|_| Error::internal("recovery CA encode"))?;
+            let hash = digest(&value);
+            state
+                .finish(
+                    &started,
+                    vec![Mutation::Put(Item::new(RECOVERY_KEY, value))],
+                    &hash,
+                    None,
+                )
+                .await?;
+            Ok(recovery)
+        }
+        Err(error) => Err(error),
+    }
+}
 #[async_trait]
 impl Issuer for CertAuthority {
-    async fn issue_tls(&self, req: TlsCertReq) -> Result<CertPair> {
+    async fn issue_tls(&self, mut req: TlsCertReq) -> Result<CertPair> {
+        req.checks.extend(
+            pw_locks::revocation::subject_conditions(&self.state.backend, &req.username).await?,
+        );
+        let deadline = issuance_deadline(req.ttl, req.expires)?;
+        let snapshot = self.state.pin(CA_TLS_KEY, &self.tls).await?;
+        self.state.check_signing(&snapshot).await?;
+        let serial = credential_serial_bytes(&req.operation_id);
+        let mut checks = req.checks.clone();
+        checks.extend(snapshot.checks(CA_TLS_KEY));
+        let started = self
+            .state
+            .begin(OperationRequest {
+                kind: OperationKind::Tls,
+                credential_id: Some(hex::encode(serial)),
+                id: &req.operation_id,
+                action: "cert.issued",
+                actor: &req.actor,
+                resource: &req.username,
+                arguments: &req,
+                checks,
+                expires: Some(deadline),
+            })
+            .await?;
+        let ca = snapshot.newest()?;
+        let ca_key_pem = String::from_utf8(self.enc.open(&ca.key_sealed)?)
+            .map_err(|e| Error::internal(format!("ca key utf8: {e}")))?;
         use rcgen::{
             CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair, SanType,
         };
-
-        let (ca_cert_pem, ca_key_pem) = self.newest_tls()?;
         let ca_key = KeyPair::from_pem(&ca_key_pem)
             .map_err(|e| Error::internal(format!("load ca key: {e}")))?;
-        let ca_params = CertificateParams::from_ca_cert_pem(&ca_cert_pem)
+        let ca_params = CertificateParams::from_ca_cert_pem(&ca.cert_pem)
             .map_err(|e| Error::internal(format!("load ca cert: {e}")))?;
         let ca_cert = ca_params
             .self_signed(&ca_key)
@@ -403,9 +2099,11 @@ impl Issuer for CertAuthority {
                 .map_err(|e| Error::bad_parameter(format!("username not a valid SAN: {e}")))?,
         ));
 
-        let now = SystemTime::now();
-        let not_before = now - Duration::from_secs(60);
-        let not_after = now + req.ttl;
+        let now = started.operation.created;
+        let not_before = now
+            .checked_sub(Duration::from_secs(60))
+            .ok_or_else(|| Error::internal("certificate clock range"))?;
+        let not_after = started.deadline()?;
         params.not_before = offset_dt(not_before)?;
         params.not_after = offset_dt(not_after)?;
 
@@ -495,7 +2193,6 @@ impl Issuer for CertAuthority {
                     generation.to_string().into_bytes(),
                 ));
         }
-        // Per-session MFA marker: presence encodes truth, mirroring OID_RENEWABLE (REQ-133/137).
         if req.mfa_verified {
             params
                 .custom_extensions
@@ -504,161 +2201,371 @@ impl Issuer for CertAuthority {
                     vec![1u8],
                 ));
         }
-
+        // Admission scopes share epoch predicates. Encode their conjunction once:
+        // copying duplicates into descendants amplifies the certificate each renewal.
+        let mut subject_authority = Vec::new();
+        for condition in req
+            .checks
+            .iter()
+            .filter(|condition| pw_locks::revocation::subject_epoch_condition(condition).is_some())
+        {
+            if !subject_authority.contains(&condition) {
+                subject_authority.push(condition);
+            }
+        }
+        if let Some(binding) = &req.host_binding {
+            binding.validate(&req.username)?;
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &oid_vec(pw_identity::OID_HOST_BINDING)?,
+                    serde_json::to_vec(binding)
+                        .map_err(|_| Error::internal("host binding extension encode"))?,
+                ));
+        }
+        params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &oid_vec(pw_identity::OID_SUBJECT_AUTHORITY)?,
+                serde_json::to_vec(&subject_authority)
+                    .map_err(|_| Error::internal("account authority extension encode"))?,
+            ));
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
         let leaf = params
             .signed_by(&leaf_key, &ca_cert, &ca_key)
             .map_err(|e| Error::internal(format!("sign leaf: {e}")))?;
+        let cert_pem = leaf.pem();
+        self.state
+            .finish(
+                &started,
+                Vec::new(),
+                &digest(cert_pem.as_bytes()),
+                Some(cert_pem.clone()),
+            )
+            .await?;
+        let outcome = started.operation.outcome_event().release_ref();
+        self.state.check_signing(&snapshot).await?;
         Ok(CertPair {
-            cert_pem: leaf.pem(),
+            cert_pem,
             key_pem: leaf_key.serialize_pem(),
+            release_ref: outcome,
         })
     }
 
-    async fn issue_ssh_user(&self, req: SshUserReq) -> Result<CertPair> {
-        self.issue_ssh(
-            ssh_key::certificate::CertType::User,
-            &req.username,
-            &req.principals,
-            req.ttl,
-        )
+    async fn issue_ssh_user(&self, mut req: SshUserReq) -> Result<CertPair> {
+        req.checks.extend(
+            pw_locks::revocation::subject_conditions(&self.state.backend, &req.username).await?,
+        );
+        let deadline = issuance_deadline(req.ttl, req.expires)?;
+        let snapshot = self.state.pin(CA_SSH_KEY, &self.ssh).await?;
+        self.state.check_signing(&snapshot).await?;
+        let serial = credential_serial(&req.operation_id);
+        let mut checks = req.checks.clone();
+        checks.extend(snapshot.checks(CA_SSH_KEY));
+        let started = self
+            .state
+            .begin(OperationRequest {
+                kind: OperationKind::Ssh,
+                credential_id: Some(serial.to_string()),
+                resource: &req.username,
+                arguments: &req,
+                id: &req.operation_id,
+                action: "cert.issued",
+                actor: &req.actor,
+                checks,
+                expires: Some(deadline),
+            })
+            .await?;
+        let (cert_pem, key_pem) = self.issue_ssh(
+            snapshot.newest()?,
+            SshSubject {
+                cert_type: ssh_key::certificate::CertType::User,
+                key_id: &req.username,
+                principals: &req.principals,
+            },
+            started.deadline()?,
+            started.operation.created,
+            serial,
+            Some(&req.checks),
+        )?;
+        self.state
+            .finish(
+                &started,
+                Vec::new(),
+                &digest(cert_pem.as_bytes()),
+                Some(cert_pem.clone()),
+            )
+            .await?;
+        let release_ref = started.operation.outcome_event().release_ref();
+        self.state.check_signing(&snapshot).await?;
+        Ok(CertPair {
+            cert_pem,
+            key_pem,
+            release_ref,
+        })
     }
 
-    async fn issue_ssh_host(&self, req: SshHostReq) -> Result<CertPair> {
-        self.issue_ssh(
-            ssh_key::certificate::CertType::Host,
-            &req.node_name,
-            &req.principals,
-            req.ttl,
-        )
+    async fn issue_ssh_host(&self, mut req: SshHostReq) -> Result<CertPair> {
+        req.checks.extend(
+            pw_locks::revocation::subject_conditions(&self.state.backend, &req.node_name).await?,
+        );
+        let deadline = issuance_deadline(req.ttl, req.expires)?;
+        let snapshot = self.state.pin(CA_SSH_KEY, &self.ssh).await?;
+        self.state.check_signing(&snapshot).await?;
+        let serial = credential_serial(&req.operation_id);
+        let mut checks = req.checks.clone();
+        checks.extend(snapshot.checks(CA_SSH_KEY));
+        let started = self
+            .state
+            .begin(OperationRequest {
+                kind: OperationKind::Ssh,
+                credential_id: Some(serial.to_string()),
+                resource: &req.node_name,
+                arguments: &req,
+                id: &req.operation_id,
+                action: "cert.issued",
+                actor: &req.actor,
+                checks,
+                expires: Some(deadline),
+            })
+            .await?;
+        let (cert_pem, key_pem) = self.issue_ssh(
+            snapshot.newest()?,
+            SshSubject {
+                cert_type: ssh_key::certificate::CertType::Host,
+                key_id: &req.node_name,
+                principals: &req.principals,
+            },
+            started.deadline()?,
+            started.operation.created,
+            serial,
+            None,
+        )?;
+        self.state
+            .finish(
+                &started,
+                Vec::new(),
+                &digest(cert_pem.as_bytes()),
+                Some(cert_pem.clone()),
+            )
+            .await?;
+        let release_ref = started.operation.outcome_event().release_ref();
+        self.state.check_signing(&snapshot).await?;
+        Ok(CertPair {
+            cert_pem,
+            key_pem,
+            release_ref,
+        })
     }
 
-    async fn issue_jwt_app(&self, req: JwtAppReq) -> Result<(String, SystemTime)> {
+    async fn issue_jwt_app(&self, mut req: JwtAppReq) -> Result<(String, SystemTime)> {
+        req.checks.extend(
+            pw_locks::revocation::subject_conditions(&self.state.backend, &req.username).await?,
+        );
         use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-        let guard = self.jwt.read();
-        let ca = guard
-            .last()
-            .ok_or_else(|| Error::unavailable("no active JWT CA"))?;
+        let deadline = issuance_deadline(req.ttl, req.expires)?;
+        let snapshot = self.state.pin(CA_JWT_KEY, &self.jwt).await?;
+        self.state.check_signing(&snapshot).await?;
+        let credential_id = digest(req.operation_id.as_bytes());
+        let mut checks = req.checks.clone();
+        checks.extend(snapshot.checks(CA_JWT_KEY));
+        let started = self
+            .state
+            .begin(OperationRequest {
+                kind: OperationKind::Jwt,
+                credential_id: Some(credential_id.clone()),
+                resource: &req.username,
+                arguments: &req,
+                id: &req.operation_id,
+                action: "cert.issued",
+                actor: &req.actor,
+                checks,
+                expires: Some(deadline),
+            })
+            .await?;
+        let ca = snapshot.newest()?;
         let key_pem = String::from_utf8(self.enc.open(&ca.private_sealed)?)
             .map_err(|e| Error::internal(format!("jwt key utf8: {e}")))?;
         let enc_key = EncodingKey::from_ec_pem(key_pem.as_bytes())
             .map_err(|e| Error::internal(format!("jwt enc key: {e}")))?;
-        let iat = now_secs()?;
-        let exp = iat + req.ttl.as_secs();
+        let iat = expiry_secs(started.operation.created)?;
+        let exp = expiry_secs(started.deadline()?)?;
+        if exp <= iat {
+            return Err(Error::access_denied("JWT issuance deadline elapsed"));
+        }
         let claims = AppJwtClaims {
             sub: req.username,
             roles: req.roles,
             traits: req.traits,
             app_name: req.app_name,
             session_id: req.session_id,
-            iss: self.cluster.clone(),
+            iss: self.state.cluster.clone(),
             aud: req.audience,
             iat,
             exp,
+            jti: credential_id,
         };
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(ca.kid.clone());
         let token = encode(&header, &claims, &enc_key)
             .map_err(|e| Error::internal(format!("jwt encode: {e}")))?;
+        self.state
+            .finish(&started, Vec::new(), &digest(token.as_bytes()), None)
+            .await?;
+        self.state.check_signing(&snapshot).await?;
         Ok((token, SystemTime::UNIX_EPOCH + Duration::from_secs(exp)))
+    }
+    async fn operation_status(&self, operation_id: &str, actor: &str) -> Result<CaOperationStatus> {
+        let key = format!("/ca/operations/{}", digest(operation_id.as_bytes()));
+        let item = self.state.backend.get(&key).await?;
+        let record: OperationRecord = serde_json::from_slice(&item.value)
+            .map_err(|_| Error::access_denied("invalid CA operation record"))?;
+        if record.release_ref.operation_id != operation_id || record.actor != actor {
+            return Err(Error::access_denied(
+                "CA operation status is not authorized",
+            ));
+        }
+        if record.accepted {
+            self.state
+                .verify(&record.release_ref, &item.revision)
+                .await?;
+        } else if !matches!(
+            record.phase,
+            CaOperationState::Pending | CaOperationState::EffectStarted
+        ) {
+            return Err(Error::access_denied(
+                "terminal CA operation has no accepted receipt",
+            ));
+        }
+        let state = record.phase;
+        let mut release_checks = record.checks;
+        release_checks.push(Condition::Revision {
+            key: key.clone(),
+            revision: item.revision.clone(),
+        });
+        Ok(CaOperationStatus {
+            operation_id: operation_id.into(),
+            actor: record.actor,
+            request_hash: record.request_hash,
+            state,
+            credential_id: record.credential_id,
+            expires: record.expires,
+            result_hash: record.result_hash,
+            public_certificate: record.public_certificate,
+            release_ref: record.accepted.then_some(record.release_ref),
+            release_checks,
+        })
     }
 
     async fn ca_certs(&self, t: CaType) -> Result<Vec<String>> {
-        match t {
-            CaType::Tls => Ok(self
-                .tls
-                .read()
-                .iter()
-                .rev()
-                .map(|c| c.cert_pem.clone())
-                .collect()),
-            CaType::Jwt => Ok(self
-                .jwt
-                .read()
-                .iter()
-                .rev()
-                .map(|c| c.public_pem.clone())
-                .collect()),
-            CaType::Ssh => Ok(self
-                .ssh
-                .read()
-                .iter()
-                .rev()
-                .map(|c| c.public_openssh.clone())
-                .collect()),
-        }
+        Ok(self.trust_view(t).await?.into_signed().public_keys)
     }
 
-    async fn rotate(&self, t: CaType) -> Result<()> {
-        // Append the new key under the write lock, snapshot the class, then (if durable) re-persist
-        // the whole class outside the lock — the guard is not held across the await.
+    async fn rotate(
+        &self,
+        t: CaType,
+        operation_id: &str,
+        actor: &str,
+        checks: Vec<Condition>,
+    ) -> Result<()> {
         match t {
             CaType::Tls => {
-                let ca = generate_tls_ca(&self.cluster, &self.enc)?;
-                let snapshot = {
-                    let mut g = self.tls.write();
-                    g.push(ca);
-                    g.clone()
-                };
-                if let Some(store) = &self.store {
-                    persist_class(store, CA_TLS_KEY, &snapshot).await?;
-                }
+                self.rotate_class(
+                    CA_TLS_KEY,
+                    &self.tls,
+                    operation_id,
+                    actor,
+                    checks.clone(),
+                    || generate_tls_ca(&self.state.cluster, &self.enc),
+                )
+                .await
             }
             CaType::Jwt => {
-                let ca = generate_jwt_ca(&self.enc)?;
-                let snapshot = {
-                    let mut g = self.jwt.write();
-                    g.push(ca);
-                    g.clone()
-                };
-                if let Some(store) = &self.store {
-                    persist_class(store, CA_JWT_KEY, &snapshot).await?;
-                }
+                self.rotate_class(
+                    CA_JWT_KEY,
+                    &self.jwt,
+                    operation_id,
+                    actor,
+                    checks.clone(),
+                    || generate_jwt_ca(&self.enc),
+                )
+                .await
             }
             CaType::Ssh => {
-                let ca = generate_ssh_ca(&self.enc)?;
-                let snapshot = {
-                    let mut g = self.ssh.write();
-                    g.push(ca);
-                    g.clone()
-                };
-                if let Some(store) = &self.store {
-                    persist_class(store, CA_SSH_KEY, &snapshot).await?;
-                }
+                self.rotate_class(CA_SSH_KEY, &self.ssh, operation_id, actor, checks, || {
+                    generate_ssh_ca(&self.enc)
+                })
+                .await
             }
         }
-        Ok(())
     }
-
-    fn jwt_keys(&self) -> Result<(String, Vec<String>)> {
-        self.jwt_signing_material()
+    async fn jwt_signer(&self) -> Result<JwtSigner> {
+        let trust = self.trust_view(CaType::Jwt).await?;
+        let snapshot = self.state.pin(CA_JWT_KEY, &self.jwt).await?;
+        if snapshot.revision != trust.as_signed().authority_revision {
+            return Err(Error::unavailable(
+                "JWT authority changed during snapshot acquisition",
+            ));
+        }
+        Ok(JwtSigner {
+            state: self.state.clone(),
+            enc: self.enc.clone(),
+            snapshot,
+            continuity: self.state.status.lease()?,
+            trust,
+        })
+    }
+    async fn trust_view(&self, t: CaType) -> Result<TrustView> {
+        CertAuthority::trust_view(self, t).await
+    }
+    async fn rotation_status(&self, t: CaType) -> Result<RotationStatus> {
+        CertAuthority::rotation_status(self, t).await
+    }
+    async fn reconcile_rotations(&self) -> Result<()> {
+        CertAuthority::reconcile_rotations(self).await
+    }
+    async fn acknowledge_trust(
+        &self,
+        view: SignedTrustView,
+        consumer_id: &str,
+        actor: &str,
+        checks: Vec<Condition>,
+    ) -> Result<()> {
+        CertAuthority::acknowledge_trust(self, view, consumer_id, actor, checks).await
+    }
+    async fn recovery_anchor(&self) -> Result<String> {
+        CertAuthority::recovery_anchor(self).await
+    }
+    async fn issue_recovery_tls(&self, req: RecoveryTlsReq) -> Result<CertPair> {
+        CertAuthority::issue_recovery_tls(self, req).await
     }
 }
-
 impl CertAuthority {
     fn issue_ssh(
         &self,
-        cert_type: ssh_key::certificate::CertType,
-        key_id: &str,
-        principals: &[String],
-        ttl: Duration,
-    ) -> Result<CertPair> {
+        ca: &SshCa,
+        subject: SshSubject<'_>,
+        expires: SystemTime,
+        created: SystemTime,
+        serial: u64,
+        authority: Option<&[Condition]>,
+    ) -> Result<(String, String)> {
         use rand_core::OsRng;
         use ssh_key::certificate::Builder;
         use ssh_key::{Algorithm, PrivateKey};
 
-        let guard = self.ssh.read();
-        let ca = guard
-            .last()
-            .ok_or_else(|| Error::unavailable("no active SSH CA"))?;
         let ca_key_openssh = String::from_utf8(self.enc.open(&ca.private_sealed)?)
             .map_err(|e| Error::internal(format!("ssh ca utf8: {e}")))?;
         let ca_key = PrivateKey::from_openssh(&ca_key_openssh)
             .map_err(|e| Error::internal(format!("load ssh ca: {e}")))?;
 
+        let valid_after = expiry_secs(created)?;
+        let valid_before = expiry_secs(expires)?;
+        if valid_before <= valid_after {
+            return Err(Error::access_denied("SSH issuance deadline elapsed"));
+        }
         let subject_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
             .map_err(|e| Error::internal(format!("ssh subject keygen: {e}")))?;
-        let valid_after = now_secs()?;
-        let valid_before = valid_after + ttl.as_secs();
         let mut builder = Builder::new_with_random_nonce(
             &mut OsRng,
             subject_key.public_key(),
@@ -667,15 +2574,28 @@ impl CertAuthority {
         )
         .map_err(|e| Error::internal(format!("ssh builder: {e}")))?;
         builder
-            .cert_type(cert_type)
+            .serial(serial)
+            .map_err(|e| Error::internal(format!("ssh cert serial: {e}")))?;
+        builder
+            .cert_type(subject.cert_type)
             .map_err(|e| Error::internal(format!("ssh cert type: {e}")))?;
         builder
-            .key_id(key_id)
+            .key_id(subject.key_id)
             .map_err(|e| Error::internal(format!("ssh key id: {e}")))?;
-        for p in principals {
+        for p in subject.principals {
             builder
                 .valid_principal(p)
                 .map_err(|e| Error::internal(format!("ssh principal: {e}")))?;
+        }
+        if let Some(checks) = authority {
+            builder
+                .extension(
+                    pw_identity::ssh::AUTHORITY_EXTENSION,
+                    serde_json::to_string(checks).map_err(|error| {
+                        Error::internal(format!("SSH authority encoding: {error}"))
+                    })?,
+                )
+                .map_err(|error| Error::internal(format!("SSH authority extension: {error}")))?;
         }
         let cert = builder
             .sign(&ca_key)
@@ -687,10 +2607,7 @@ impl CertAuthority {
             .to_openssh(ssh_key::LineEnding::LF)
             .map_err(|e| Error::internal(format!("ssh key encode: {e}")))?
             .to_string();
-        Ok(CertPair {
-            cert_pem: cert_openssh,
-            key_pem: key_openssh,
-        })
+        Ok((cert_openssh, key_openssh))
     }
 }
 
@@ -741,11 +2658,16 @@ mod tests {
     use pw_test_support::{required, TestResult};
     use std::collections::BTreeMap;
 
-    fn ca() -> TestResult<CertAuthority> {
-        Ok(CertAuthority::new(
+    async fn ca() -> TestResult<CertAuthority> {
+        let backend = pw_backend::MemoryBackend::new();
+        let audit: Arc<dyn Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        Ok(CertAuthority::load_or_init(
             "test-cluster",
             Encryptor::from_master(b"unit-test-key")?,
-        )?)
+            backend,
+            audit,
+        )
+        .await?)
     }
 
     fn sample_traits() -> Traits {
@@ -757,7 +2679,7 @@ mod tests {
 
     #[tokio::test]
     async fn tls_roundtrips_every_oid() -> TestResult {
-        let ca = ca()?;
+        let ca = ca().await?;
         let route = RouteToApp {
             name: "web".into(),
             session_id: "sess-1".into(),
@@ -770,11 +2692,14 @@ mod tests {
             session_id: "db-sess-1".into(),
         };
         let req = TlsCertReq {
+            operation_id: "tls-1".into(),
+            actor: "test".into(),
             username: "alice".into(),
             roles: vec!["viewer".into(), "dev".into()],
             traits: sample_traits(),
             cluster: "test-cluster".into(),
             ttl: Duration::from_secs(3600),
+            expires: None,
             renewable: true,
             bot_name: Some("bot-7".into()),
             pinned_ip: Some("10.0.0.5".parse()?),
@@ -783,7 +2708,9 @@ mod tests {
             bot_instance: Some("inst-abc".into()),
             generation: Some(7),
             mfa_verified: false,
+            host_binding: None,
             route_to_database: Some(database_route.clone()),
+            checks: Vec::new(),
         };
         let pair = ca.issue_tls(req).await?;
         let der = pem_to_der(&pair.cert_pem)?;
@@ -808,15 +2735,12 @@ mod tests {
 
     #[tokio::test]
     async fn mfa_verified_flag_stamps_and_omits_the_marker() -> TestResult {
-        let ca = ca()?;
-        // With the flag set, the issued cert carries the MFAVerified marker (REQ-133).
+        let ca = ca().await?;
         let mut req = tls_req("alice");
         req.mfa_verified = true;
         let pair = ca.issue_tls(req).await?;
         let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem)?)?;
         assert!(parsed.identity.mfa_verified, "flag set -> marker present");
-
-        // Without it, no marker (REQ-137).
         let pair = ca.issue_tls(tls_req("bob")).await?;
         let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem)?)?;
         assert!(!parsed.identity.mfa_verified, "flag unset -> no marker");
@@ -825,13 +2749,16 @@ mod tests {
 
     #[tokio::test]
     async fn non_renewable_cert_has_no_renewable_flag() -> TestResult {
-        let ca = ca()?;
+        let ca = ca().await?;
         let req = TlsCertReq {
+            operation_id: "tls-2".into(),
+            actor: "test".into(),
             username: "bob".into(),
             roles: vec!["viewer".into()],
             traits: Traits::new(),
             cluster: "c".into(),
             ttl: Duration::from_secs(600),
+            expires: None,
             renewable: false,
             bot_name: None,
             pinned_ip: None,
@@ -840,7 +2767,9 @@ mod tests {
             bot_instance: None,
             generation: None,
             mfa_verified: false,
+            host_binding: None,
             route_to_database: None,
+            checks: Vec::new(),
         };
         let pair = ca.issue_tls(req).await?;
         let parsed = parse_cert_der(&pem_to_der(&pair.cert_pem)?)?;
@@ -853,24 +2782,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tls_rotation_keeps_old_ca_active() -> TestResult {
-        let ca = ca()?;
+    async fn prepared_tls_key_cannot_sign_or_enter_live_trust() -> TestResult {
+        let ca = ca().await?;
         let before = ca.ca_certs(CaType::Tls).await?;
-        assert_eq!(before.len(), 1);
-        ca.rotate(CaType::Tls).await?;
-        let after = ca.ca_certs(CaType::Tls).await?;
-        assert_eq!(after.len(), 2, "old + new CA both active during grace");
-        // Newest is first; the old CA is still present.
-        let old_ca = required(before.first(), "initial TLS CA list is empty")?;
-        assert!(after.contains(old_ca));
+        ca.rotate(CaType::Tls, "test-rotation", "test", Vec::new())
+            .await?;
+        let prepared = ca.trust_view(CaType::Tls).await?;
+        assert_eq!(prepared.public_keys(), before);
+        let staged = &prepared.as_signed().prepared_public_keys;
+        let issued = ca.issue_tls(tls_req("prepared")).await?;
+        let der = pem_to_der(&issued.cert_pem)?;
+        pw_identity::TransportContext::from_verified_der(&der, &before, None)?;
+        assert!(pw_identity::TransportContext::from_verified_der(&der, staged, None).is_err());
+        ca.commit_rotation(CaType::Tls, "test-rotation", "test", Vec::new())
+            .await?;
+        let committed = ca.trust_view(CaType::Tls).await?;
+        prepared
+            .as_signed()
+            .check_replacement(committed.as_signed())?;
+        assert_eq!(committed.public_keys().first(), staged.first());
+        pw_identity::TransportContext::from_verified_der(&der, committed.public_keys(), None)?;
+        let issued = ca.issue_tls(tls_req("committed")).await?;
+        let der = pem_to_der(&issued.cert_pem)?;
+        pw_identity::TransportContext::from_verified_der(&der, staged, None)?;
+        assert!(pw_identity::TransportContext::from_verified_der(&der, &before, None).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn held_trust_expiry_is_terminal_without_rejecting_delayed_callers() -> TestResult {
+        let ca = ca().await?;
+        let view = ca.trust_view(CaType::Tls).await?;
+        let held = view.clone();
+        let earlier = SystemTime::now();
+        view.check(SystemTime::now())?;
+        held.check(earlier)?;
+        let future = earlier
+            .checked_add(Duration::from_secs(1))
+            .ok_or("clock range")?;
+        view.check(future)?;
+        held.check(future)?;
+        held.check(earlier)?;
+        assert!(held.check(view.valid_until()).is_err());
+        assert!(view.check(earlier).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn consumer_barrier_requires_each_current_phase_acknowledgement() -> TestResult {
+        let ca = ca().await?;
+        let (first, second) = tokio::join!(ca.trust_view(CaType::Tls), ca.trust_view(CaType::Tls));
+        let (first, second) = (first?, second?);
+        let (a, b) = tokio::join!(
+            ca.acknowledge_trust(first.into_signed(), "one", "test", Vec::new()),
+            ca.acknowledge_trust(second.as_signed().clone(), "two", "test", Vec::new()),
+        );
+        a?;
+        b?;
+        ca.prepare_rotation(CaType::Tls, "consumer-rotation", "test", Vec::new())
+            .await?;
+        assert!(ca
+            .commit_rotation(CaType::Tls, "consumer-rotation", "test", Vec::new())
+            .await
+            .is_err());
+        let prepared = ca.trust_view(CaType::Tls).await?;
+        ca.acknowledge_trust(prepared.as_signed().clone(), "one", "test", Vec::new())
+            .await?;
+        assert!(ca
+            .acknowledge_trust(second.into_signed(), "two", "test", Vec::new())
+            .await
+            .is_err());
+        assert!(ca
+            .commit_rotation(CaType::Tls, "consumer-rotation", "test", Vec::new())
+            .await
+            .is_err());
+        ca.acknowledge_trust(prepared.as_signed().clone(), "two", "test", Vec::new())
+            .await?;
+        ca.commit_rotation(CaType::Tls, "consumer-rotation", "test", Vec::new())
+            .await?;
+        assert_eq!(
+            ca.trust_view(CaType::Tls).await?.phase(),
+            RotationPhase::Committed
+        );
+        assert!(ca
+            .acknowledge_trust(prepared.into_signed(), "one", "test", Vec::new())
+            .await
+            .is_err());
         Ok(())
     }
 
     #[tokio::test]
     async fn jwt_issues_and_decodes() -> TestResult {
         use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-        let ca = ca()?;
+        let ca = ca().await?;
         let req = JwtAppReq {
+            operation_id: "jwt-1".into(),
+            actor: "test".into(),
             username: "carol".into(),
             roles: vec!["app".into()],
             traits: Traits::new(),
@@ -878,6 +2885,8 @@ mod tests {
             session_id: "s9".into(),
             audience: "grafana.example.com".into(),
             ttl: Duration::from_secs(3600),
+            expires: None,
+            checks: Vec::new(),
         };
         let (token, exp) = ca.issue_jwt_app(req).await?;
         assert!(exp > SystemTime::now());
@@ -896,11 +2905,14 @@ mod tests {
 
     fn tls_req(username: &str) -> TlsCertReq {
         TlsCertReq {
+            operation_id: format!("tls-{username}"),
+            actor: "test".into(),
             username: username.into(),
             roles: vec!["viewer".into()],
             traits: Traits::new(),
             cluster: "c".into(),
             ttl: Duration::from_secs(3600),
+            expires: None,
             renewable: false,
             bot_name: None,
             pinned_ip: None,
@@ -909,7 +2921,9 @@ mod tests {
             bot_instance: None,
             generation: None,
             mfa_verified: false,
+            host_binding: None,
             route_to_database: None,
+            checks: Vec::new(),
         }
     }
 
@@ -920,6 +2934,7 @@ mod tests {
             "c",
             Encryptor::from_master(b"persist-key")?,
             backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
         )
         .await?;
         let tls1 = ca1.ca_certs(CaType::Tls).await?;
@@ -934,6 +2949,7 @@ mod tests {
             "c",
             Encryptor::from_master(b"persist-key")?,
             backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
         )
         .await?;
         assert_eq!(ca2.ca_certs(CaType::Tls).await?, tls1, "TLS CA persists");
@@ -956,14 +2972,22 @@ mod tests {
     #[tokio::test]
     async fn load_or_init_changed_sealing_key_is_access_denied() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let ca1 =
-            CertAuthority::load_or_init("c", Encryptor::from_master(b"key-1")?, backend.clone())
-                .await?;
+        let ca1 = CertAuthority::load_or_init(
+            "c",
+            Encryptor::from_master(b"key-1")?,
+            backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
+        )
+        .await?;
         drop(ca1);
         // A different sealing key must NOT silently regenerate the CA — it must fail closed.
-        let err =
-            CertAuthority::load_or_init("c", Encryptor::from_master(b"key-2")?, backend.clone())
-                .await;
+        let err = CertAuthority::load_or_init(
+            "c",
+            Encryptor::from_master(b"key-2")?,
+            backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
+        )
+        .await;
         assert!(
             matches!(err, Err(Error::AccessDenied(_))),
             "changed key denies, not regenerates"
@@ -974,43 +2998,59 @@ mod tests {
     #[tokio::test]
     async fn rotation_history_survives_reload() -> TestResult {
         let backend = pw_backend::MemoryBackend::new();
-        let ca1 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k")?, backend.clone())
+        let ca1 = CertAuthority::load_or_init(
+            "c",
+            Encryptor::from_master(b"k")?,
+            backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
+        )
+        .await?;
+        ca1.rotate(CaType::Tls, "restart-rotation", "test", Vec::new())
             .await?;
-        ca1.rotate(CaType::Tls).await?;
         let before = ca1.ca_certs(CaType::Tls).await?;
-        assert_eq!(before.len(), 2, "old + new TLS CA after rotate");
+        let prepared = ca1.trust_view(CaType::Tls).await?.into_signed();
         drop(ca1);
 
-        let ca2 = CertAuthority::load_or_init("c", Encryptor::from_master(b"k")?, backend.clone())
-            .await?;
+        let ca2 = CertAuthority::load_or_init(
+            "c",
+            Encryptor::from_master(b"k")?,
+            backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
+        )
+        .await?;
         let after = ca2.ca_certs(CaType::Tls).await?;
         assert_eq!(
             after, before,
-            "rotated CA set (both keys, newest-first) persists across reload"
+            "prepared live roots persist without publishing staged keys"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn new_ca_does_not_persist() -> TestResult {
-        // The in-memory constructor must not touch a backend; two `new` CAs differ.
-        let a = CertAuthority::new("c", Encryptor::from_master(b"k")?)?;
-        let b = CertAuthority::new("c", Encryptor::from_master(b"k")?)?;
-        assert_ne!(
-            a.ca_certs(CaType::Tls).await?,
-            b.ca_certs(CaType::Tls).await?,
-            "non-persistent CAs generate fresh keys each time"
+        let restored = ca2.trust_view(CaType::Tls).await?;
+        assert_eq!(restored.phase(), RotationPhase::Prepared);
+        assert_eq!(
+            restored.as_signed().prepared_public_keys,
+            prepared.prepared_public_keys
+        );
+        assert_eq!(restored.overlap_deadline(), prepared.overlap_deadline);
+        ca2.commit_rotation(CaType::Tls, "restart-rotation", "test", Vec::new())
+            .await?;
+        let committed = ca2.trust_view(CaType::Tls).await?;
+        assert_eq!(
+            committed.public_keys().first(),
+            prepared.prepared_public_keys.first()
         );
         Ok(())
     }
 
     #[tokio::test]
     async fn ssh_user_cert_issues_with_principal() -> TestResult {
-        let ca = ca()?;
+        let ca = ca().await?;
         let req = SshUserReq {
+            operation_id: "ssh-1".into(),
+            actor: "test".into(),
             username: "alice".into(),
             principals: vec!["alice".into(), "root".into()],
             ttl: Duration::from_secs(3600),
+            expires: None,
+            checks: Vec::new(),
         };
         let pair = ca.issue_ssh_user(req).await?;
         let cert = ssh_key::Certificate::from_openssh(&pair.cert_pem)?;

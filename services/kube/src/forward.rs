@@ -36,6 +36,7 @@ struct KubeOp {
 
 /// Audit context for the kube forwarder: the shared log plus the caller/cluster identity, so
 /// exec/port-forward events carry who did what and where (Requirement 12.4).
+#[derive(Clone)]
 pub struct KubeAuditCtx {
     pub log: Arc<dyn Log>,
     pub user: String,
@@ -233,7 +234,9 @@ fn inject_headers(head: &[u8], extra: &[(String, String)]) -> Vec<u8> {
 async fn proxy_once<D>(
     downstream: &mut D,
     upstream_addr: &str,
+    authorizer: &crate::KubeAuthorizer,
     headers: &[(String, String)],
+    conditions: &[pw_backend::Condition],
     audit: Option<&KubeAuditCtx>,
 ) -> Result<bool>
 where
@@ -242,6 +245,7 @@ where
     let Some((head, body)) = read_message(downstream).await? else {
         return Ok(false);
     };
+    authorizer.backend.watermark(conditions).await?;
     // Audit exec/port-forward by request path (Requirement 12.4). Classification is on the path, so it
     // works regardless of the upgrade protocol the streaming body would use.
     let op = classify_kube_request(&request_path(&head));
@@ -254,6 +258,7 @@ where
     let mut upstream = TcpStream::connect(upstream_addr)
         .await
         .map_err(|e| Error::unavailable(format!("upstream dial {upstream_addr}: {e}")))?;
+    authorizer.backend.watermark(conditions).await?;
     upstream
         .write_all(&new_head)
         .await
@@ -334,30 +339,58 @@ where
     Ok(true)
 }
 
-/// Serve an impersonating HTTP reverse proxy on `downstream`, injecting `headers` (the computed
-/// `Impersonate-*` set) on every request and forwarding to `upstream_addr` (the API server host:port)
-/// until the downstream connection closes.
-pub async fn serve_kube_http<D>(
-    mut downstream: D,
-    upstream_addr: &str,
-    headers: &[(String, String)],
-    audit: Option<&KubeAuditCtx>,
+/// Serve a kube connection under one shared [`pw_session::guard::SessionGuard`].
+///
+/// Admission happens before the first upstream dial. The guard then owns the downstream stream and
+/// the upgraded copy task, so expiry, authority revocation, and runtime shutdown all close both
+/// directions and wait for cleanup before acknowledging the stopped session.
+pub async fn serve_kube_http_guarded<D>(
+    downstream: D,
+    upstream_addr: String,
+    authorizer: Arc<crate::KubeAuthorizer>,
+    context: pw_identity::AuthContext,
+    runtime: &pw_session::guard::SessionRuntime,
+    audit: Option<KubeAuditCtx>,
+    parent: Option<pw_session::guard::SessionGuard>,
 ) -> Result<()>
 where
-    D: AsyncRead + AsyncWrite + Unpin,
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    loop {
-        match proxy_once(&mut downstream, upstream_addr, headers, audit).await {
-            Ok(true) => continue,
-            Ok(false) => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    }
+    let identity = context.identity().clone();
+    let (headers, checks) = authorizer.authorize(&identity).await?;
+    let conditions = checks.conditions().to_vec();
+    let expiry = context.expires_at();
+    let guard = pw_session::guard::SessionGuard::admit(runtime, context, checks, expiry).await?;
+    let guard = match parent {
+        Some(parent) => parent.require_authority(guard)?,
+        None => guard,
+    };
+    guard
+        .run_until_cancelled(async move {
+            let mut downstream = downstream;
+            loop {
+                match proxy_once(
+                    &mut downstream,
+                    &upstream_addr,
+                    &authorizer,
+                    &headers,
+                    &conditions,
+                    audit.as_ref(),
+                )
+                .await?
+                {
+                    true => continue,
+                    false => return Ok(()),
+                }
+            }
+        })
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pw_locks::LockStore;
     use pw_test_support::TestResult;
     use tokio::net::TcpListener;
 
@@ -473,12 +506,40 @@ mod tests {
         Ok(addr)
     }
 
-    fn headers() -> Vec<(String, String)> {
-        vec![
-            ("Impersonate-User".to_string(), "alice".to_string()),
-            ("Impersonate-Group".to_string(), "developers".to_string()),
-            ("Impersonate-Group".to_string(), "viewers".to_string()),
-        ]
+    async fn serve_test_http<D>(
+        downstream: D,
+        upstream: &str,
+        audit: Option<&KubeAuditCtx>,
+    ) -> Result<()>
+    where
+        D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let authorizer = crate::tests::authorizer(std::collections::BTreeMap::from([(
+            "kube-dev".into(),
+            vec!["developers".into(), "viewers".into()],
+        )]))
+        .await
+        .map_err(|error| Error::internal(format!("test authority: {error}")))?;
+        let transport = crate::tests::authenticated_transport()
+            .await
+            .map_err(|error| Error::internal(format!("test transport: {error}")))?;
+        let context = transport
+            .auth_context()
+            .cloned()
+            .ok_or_else(|| Error::unauthenticated("test TLS context missing"))?;
+        let runtime = pw_session::guard::SessionRuntime::new(authorizer.backend.clone());
+        let result = serve_kube_http_guarded(
+            downstream,
+            upstream.to_owned(),
+            Arc::new(authorizer),
+            context,
+            &runtime,
+            audit.cloned(),
+            None,
+        )
+        .await;
+        runtime.shutdown().await?;
+        result
     }
 
     #[tokio::test]
@@ -486,8 +547,7 @@ mod tests {
         let upstream = header_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy =
-            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
+        let proxy = tokio::spawn(async move { serve_test_http(server_side, &up, None).await });
 
         let mut client = client_side;
         for _ in 0..2 {
@@ -521,8 +581,7 @@ mod tests {
         let upstream = header_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy =
-            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
+        let proxy = tokio::spawn(async move { serve_test_http(server_side, &up, None).await });
 
         let mut client = client_side;
         client
@@ -609,7 +668,8 @@ mod tests {
     async fn exec_request_emits_start_and_end_audit_events() -> TestResult {
         // Requirement 12.4: a forwarded exec emits kube.exec then kube.exec.end, carrying identity.
         let upstream = header_echo_upstream().await?;
-        let log = Arc::new(pw_audit::BufferLog::new(16));
+        let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
+        let log = Arc::new(pw_audit::BackendLog::new(backend));
         let ctx = KubeAuditCtx {
             log: log.clone(),
             user: "alice".into(),
@@ -618,9 +678,7 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy =
-            tokio::spawn(
-                async move { serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await },
-            );
+            tokio::spawn(async move { serve_test_http(server_side, &up, Some(&ctx)).await });
 
         let mut client = client_side;
         client
@@ -655,7 +713,8 @@ mod tests {
     #[tokio::test]
     async fn ordinary_request_emits_no_audit_event() -> TestResult {
         let upstream = header_echo_upstream().await?;
-        let log = Arc::new(pw_audit::BufferLog::new(16));
+        let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
+        let log = Arc::new(pw_audit::BackendLog::new(backend));
         let ctx = KubeAuditCtx {
             log: log.clone(),
             user: "alice".into(),
@@ -664,9 +723,7 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy =
-            tokio::spawn(
-                async move { serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await },
-            );
+            tokio::spawn(async move { serve_test_http(server_side, &up, Some(&ctx)).await });
         let mut client = client_side;
         client
             .write_all(b"GET /api/v1/namespaces/prod/pods HTTP/1.1\r\nHost: k\r\nContent-Length: 0\r\n\r\n")
@@ -711,8 +768,7 @@ mod tests {
         let upstream = upgrade_echo_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy =
-            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
+        let proxy = tokio::spawn(async move { serve_test_http(server_side, &up, None).await });
 
         let mut client = client_side;
         client
@@ -759,7 +815,8 @@ mod tests {
         // Requirement 12.4: a streamed exec still emits kube.exec on start and kube.exec.end when the
         // interactive session closes.
         let upstream = upgrade_echo_upstream().await?;
-        let log = Arc::new(pw_audit::BufferLog::new(16));
+        let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
+        let log = Arc::new(pw_audit::BackendLog::new(backend));
         let ctx = KubeAuditCtx {
             log: log.clone(),
             user: "alice".into(),
@@ -768,9 +825,7 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
         let proxy =
-            tokio::spawn(
-                async move { serve_kube_http(server_side, &up, &headers(), Some(&ctx)).await },
-            );
+            tokio::spawn(async move { serve_test_http(server_side, &up, Some(&ctx)).await });
 
         let mut client = client_side;
         client
@@ -803,8 +858,7 @@ mod tests {
         let upstream = forbidden_upstream().await?;
         let (client_side, server_side) = tokio::io::duplex(8192);
         let up = upstream.clone();
-        let proxy =
-            tokio::spawn(async move { serve_kube_http(server_side, &up, &headers(), None).await });
+        let proxy = tokio::spawn(async move { serve_test_http(server_side, &up, None).await });
 
         let mut client = client_side;
         for _ in 0..2 {
@@ -822,6 +876,138 @@ mod tests {
         }
         drop(client);
         proxy.await??;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn guarded_transport_upgrade_closes_on_second_replica_revocation() -> TestResult {
+        exercise_guarded_upgrade(UpgradeRevocation::Lock).await
+    }
+
+    #[tokio::test]
+    async fn guarded_transport_upgrade_closes_before_account_deletion_succeeds() -> TestResult {
+        exercise_guarded_upgrade(UpgradeRevocation::AccountDeletion).await
+    }
+
+    enum UpgradeRevocation {
+        Lock,
+        AccountDeletion,
+    }
+
+    async fn exercise_guarded_upgrade(revocation: UpgradeRevocation) -> TestResult {
+        // Use a completed TLS handshake and require both live I/O owners to close before the
+        // second replica can acknowledge the restrictive transition.
+        let authorizer = Arc::new(
+            crate::tests::authorizer(std::collections::BTreeMap::from([(
+                "kube-dev".into(),
+                vec!["developers".into()],
+            )]))
+            .await?,
+        );
+        let backend = authorizer.backend.clone();
+        let second_locks = pw_locks::BackendLockStore::new(backend.clone()).await?;
+        let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let runtime = Arc::new(pw_session::guard::SessionRuntime::new(backend.clone()));
+        let transport = Arc::new(crate::tests::authenticated_transport().await?);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
+        let (upstream_closed, upstream_closed_rx) = tokio::sync::oneshot::channel();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let _request = read_head(&mut socket)
+                .await?
+                .ok_or_else(|| std::io::Error::other("upgrade request ended early"))?;
+            socket
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\n\
+                      Connection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n",
+                )
+                .await?;
+            let mut buffer = [0u8; 1024];
+            loop {
+                match socket.read(&mut buffer).await? {
+                    0 => break,
+                    count => socket.write_all(&buffer[..count]).await?,
+                }
+            }
+            let _ = upstream_closed.send(());
+            pw_test_support::TestResult::Ok(())
+        });
+
+        let (client_side, server_side) = tokio::io::duplex(8192);
+        let runtime_for_task = runtime.clone();
+        let transport_for_task = transport.clone();
+        let authorizer_for_task = authorizer.clone();
+        let proxy = tokio::spawn(async move {
+            crate::serve_kube_transport(
+                server_side,
+                &transport_for_task,
+                authorizer_for_task,
+                runtime_for_task.as_ref(),
+                upstream_addr,
+                None,
+            )
+            .await
+        });
+
+        let mut client = client_side;
+        client
+            .write_all(
+                b"POST /api/v1/namespaces/prod/pods/web-0/exec?command=sh HTTP/1.1\r\n\
+                  Host: kube\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\
+                  Content-Length: 0\r\n\r\n",
+            )
+            .await?;
+        let response = read_head(&mut client)
+            .await?
+            .ok_or_else(|| std::io::Error::other("upgrade response ended early"))?;
+        assert_eq!(status_code(&response), Some(101));
+        client.write_all(b"live frame").await?;
+        let mut echoed = [0u8; 10];
+        client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"live frame");
+
+        let locking = tokio::spawn(async move {
+            match revocation {
+                UpgradeRevocation::AccountDeletion => {
+                    pw_adminops::accounts::AccountLifecycle::new(backend, audit, None)?
+                        .deactivate(
+                            pw_adminops::accounts::AccountDeactivation::DeleteScim("alice"),
+                            "operator",
+                            "kube-account-deletion",
+                            Vec::new(),
+                        )
+                        .await
+                }
+                UpgradeRevocation::Lock => second_locks
+                    .create_audited(
+                        pw_locks::Lock::new("alice", "incident"),
+                        audit,
+                        pw_audit::AuditIntent::new(
+                            pw_audit::AuditEvent::new("lock.created")
+                                .for_operation("kube-upgrade-revocation", "commit"),
+                            Vec::new(),
+                            None,
+                        ),
+                    )
+                    .await
+                    .map(|_| ()),
+            }
+        });
+
+        let mut closed = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut closed))
+                .await??,
+            0,
+            "revocation closes client live I/O"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), upstream_closed_rx).await??;
+        tokio::time::timeout(std::time::Duration::from_secs(5), locking).await???;
+        drop(client);
+        assert!(proxy.await?.is_err());
+        assert!(upstream_task.await?.is_ok());
+        runtime.shutdown().await?;
         Ok(())
     }
 }

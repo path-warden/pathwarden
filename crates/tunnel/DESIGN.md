@@ -190,11 +190,10 @@ serves both relays and pathways without key collision. Concurrency notes:
 - `open_raw(relay_id)` opens a channel with **no cert header** at all. It clones
   the handle out of the guard (same `!Send`-before-`.await` discipline; missing
   relay → `Error::not_found`) and returns the bare `channel_open_session()`
-  channel. Used where the channel payload is *itself* an authenticated protocol:
-  SSH-into-pathway (the SSH client cert is the in-VM credential, validated
-  in-guest) or a host-agent RPC stream. The paired relay side runs a
-  `serve_relay_with` handler that consumes raw bytes rather than the
-  `CertRoutedHandler` header path.
+  channel. The host-agent control RPC still uses this low-level seam. User-facing
+  app, Kubernetes, and pathway SSH sessions instead use certificate-header channels
+  authenticated by `pw_identity::forwarded`, with `pw_session::forwarded` providing
+  source admission, continuity, and joined stopped acknowledgements.
 
 ### Channel multiplexing
 
@@ -240,8 +239,37 @@ handler is `CertRoutedHandler::handle`, which preserves the original steps
 verbatim: `read_cert_header(&mut stream)` (on error, drop the channel) →
 `verifier.verify(&cert)` → `RouteToApp` (on `Err`, drop — no anonymous fallback:
 an unverifiable channel gets nothing) → `bridge.bridge(stream, route)`. A
-raw-bytes handler installed via `serve_relay_with` (Pathways SSH / host RPC)
-skips the header entirely, matching the proxy's `open_raw`.
+raw-bytes handler installed via `serve_relay_with` for host RPC skips the header.
+This legacy low-level seam is not the guarded user-session authentication boundary.
+
+### Relay identity and endpoint lifecycle
+
+`RelaySupervisor` owns identity renewal, per-endpoint connection workers, and
+inventory heartbeat readiness. Bootstrap is permitted only when no stored
+identity exists. A rejected stored identity or fatal renewal failure becomes
+terminal; it never implicitly reuses the join token.
+
+`RelayIdentitySupervisor` arms the source certificate's `not_after` across the
+scheduled renewal wait, in-flight Auth renewal, and backoff. Renewal margin is
+only a replacement opportunity. If the next retry delay crosses expiry, the
+old identity remains usable until its actual deadline instead of expiring early.
+
+The same owner refreshes finite trust at half the earlier source/view lifetime,
+capped at 60 seconds. Recovery acknowledgement and live-view validation precede
+publication. Typed identity/protocol rejection terminates the owner; dependency
+failures use the relay jitter schedule and withdraw authority readiness.
+`RelayHealthSnapshot::authority_current` checks the held view and source expiry
+on every snapshot, independently of heartbeat freshness. A restored tunnel is
+not counted as authenticated until its new inventory heartbeat succeeds.
+Stopping or terminal ownership clears authority before child cancellation.
+
+Each endpoint has an independent full-jitter exponential schedule capped at
+60 seconds and re-resolves DNS on each reconnect. DNS, TCP, TLS, and SSH have
+separate deadlines. Cancellation wins retry waits. Expired identities cannot
+dial; authentication, heartbeat publication, and established sessions are also
+bounded by their captured source expiry. Expiry withdraws readiness and closes
+the session before another attempt. Reconnect creates a fresh authenticated
+tunnel and channels; no application bytes are retained for replay.
 
 ### Trait seams
 
@@ -250,11 +278,10 @@ protocol/policy logic in the relay binary:
 
 - **`ChannelHandler`** — the outermost, generic seam: `async fn handle(&self,
   stream: Box<dyn RwStream>) -> Result<()>`. Given a channel as a raw byte stream,
-  the consumer does whatever it needs. This is what lets a single tunnel mechanism
-  serve three roles: app relays (via the provided `CertRoutedHandler`), Pathways
-  in-VM SSH access (a handler that runs the in-guest SSH server over the raw
-  stream), and the host-agent control RPC (a framed-RPC handler). `serve_relay_with`
-  takes an `Arc<dyn ChannelHandler>` directly.
+  the consumer interprets its protocol. Host-agent control RPC uses this low-level
+  framed-RPC interface. Production user-facing app, Kubernetes, and pathway SSH
+  handlers use the authenticated `pw_identity::forwarded::ForwardedHandler` boundary
+  plus `pw_session::forwarded`, rather than treating raw bytes or parsed DER as admission.
 - **`CertRoutedHandler`** — the provided `ChannelHandler` for app relays; it
   composes the two seams below (read cert header → `ChannelVerifier::verify` →
   `ChannelBridge::bridge`). `serve_relay` builds one of these, so the app-relay
@@ -352,8 +379,8 @@ RELAY                          PROXY (SSH client)              UPSTREAM
 
 ## Testing
 
-All tests live in `lib.rs` (`#[cfg(test)]`) and exercise the **full relay path
-in-process** over a `tokio::io::duplex` pipe: an `echo_server`, a `StubVerifier`
+The low-level transport tests in `lib.rs` exercise the relay path
+in-process over a `tokio::io::duplex` pipe: an `echo_server`, a `StubVerifier`
 that accepts only DER `b"approved"`, and an `EchoBridge` that raw-copies the
 channel to the echo server. `start_relay_and_pool` spawns `serve_relay` on one
 end, runs `connect_proxy` on the other, and registers the handle as
@@ -399,3 +426,14 @@ app-relay behavior is preserved.
 No `#[ignore]`d tests in this crate. The cross-component capstone (real mTLS +
 ALPN + this tunnel) is `full_relay_path_user_through_proxy_to_upstream` in
 `services/proxy`.
+
+Controlled-time tests in `identity.rs` and `connection.rs` cover Auth outage,
+stalled renewal at source expiry, cancellation, full-jitter quantiles, and a
+held-open session becoming unready and closing without redialing an expired
+identity. Persisted-identity rejection is checked against a real loopback
+bootstrap listener: the token path receives no connection.
+
+The server's real recovery-TLS fixture exercises two-second relay trust views
+past their original deadline, then locks the recovery principal and requires a
+terminal exit rather than retry. Health tests cover authority expiry despite a
+fresh heartbeat and prevent an old heartbeat from acknowledging a restored tunnel.

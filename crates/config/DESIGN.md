@@ -64,24 +64,24 @@ through a mutable JSON view for redaction and patch application.
   - `load_str_with_env<I: IntoIterator<Item = (String, String)>>(raw: &str, env: I) -> Result<Root>`
     — the testable core of `load`.
 
-Runtime configuration handle (`handle` module, re-exported from the crate root):
 - `struct ConfigHandle` — a live, swappable view of the effective `Root` (an `ArcSwap<Root>`) plus a
   backend overlay holding pending-restart patches.
-  - `new(root: Root, overlay: Arc<dyn Backend>) -> Self` — wrap an already-loaded `Root` (no overlay
-    merged).
-  - `async restore(base: Root, overlay: Arc<dyn Backend>) -> Result<Self>` — build a handle whose
-    effective config is `base` with every staged overlay patch merged over it, then validated
-    strictly. Called at startup so pending-restart changes take effect on the next boot.
-  - `snapshot(&self) -> Arc<Root>` — the current effective config; consumers wanting live updates read
-    through this on each use rather than caching a clone.
-  - `async apply(&self, patch: ConfigPatch) -> Result<ApplyOutcome>` — validate then apply a patch:
-    runtime-mutable fields swap into the live snapshot (`AppliedLive`); all others are persisted to
-    the overlay (`StagedPendingRestart`). An invalid patch is rejected with no change to either the
-    snapshot or the overlay.
+  - `async new(root: Root, overlay: Arc<dyn Backend>, audit: Arc<dyn Log>) -> Result<Self>` —
+    verify backend binding and durably establish accepted, secret-free evidence for this exact base.
+  - `async restore(base: Root, overlay: Arc<dyn Backend>, audit: Arc<dyn Log>) -> Result<Self>` —
+    verify backend binding and accepted base evidence, then merge only overlay envelopes whose exact
+    release marker and backend item revision are verified.
+  - `snapshot(&self) -> Arc<Root>` — the current effective config; only verified base/overlay state
+    is published.
+  - `async apply(&self, patch: ConfigPatch, actor: &str, operation_id: &str) -> Result<ApplyOutcome>`
+    — validate then apply a patch. Runtime-mutable fields swap into the live snapshot
+    operation stores a private exact-request descriptor with a random nonce, so retries compare the
+    full request without exposing values or unsalted digests in audit metadata. Concurrent local
+    applies are serialized.
   - `redacted_value(&self) -> Result<Value>` — the effective config as JSON with secret-bearing fields
-    replaced by `"***"` (proxy/app `join_token` plus **every** SSO connector `client_secret`).
+    replaced by `"***"`.
   - `async pending_paths(&self) -> Result<Vec<String>>` — the dotted field paths currently staged
-    pending-restart.
+    pending-restart, after the same evidence checks as restore.
 - `struct ConfigPatch { path: String, value: serde_json::Value }` (`Serialize`/`Deserialize`) — a
   single change: a dotted field path and its new JSON value.
 - `enum ApplyOutcome { AppliedLive, StagedPendingRestart }` (`snake_case` serde) — the result of
@@ -141,9 +141,9 @@ Runtime configuration handle (`handle` module, re-exported from the crate root):
   `set_path`, and decodes+validates the merged result, so pending-restart edits take effect on the
   next boot. `pending_paths` surfaces the staged paths for the console.
 - **Redaction.** `redacted_value` serializes the live config to JSON and replaces secret leaves with
-  `"***"`: `proxy.join_token` and `app.join_token` via the generic `redact` helper, plus a walk over
-  `sso.connectors[*].client_secret` so **every** connector secret is hidden. Non-secret fields
-  (including `client_id`) are untouched.
+  `"***"` for `proxy.join_token`, `app.join_token`, and `client_secret` or `signing_certificates`
+  in either `sso.connectors` or `sso.resources`. Non-secret fields (including `client_id`)
+  are untouched.
 
 ## Key Design Decisions & Rationale
 - **`deny_unknown_fields` everywhere** catches typos and, crucially, fields placed on the wrong

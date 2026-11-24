@@ -7,11 +7,15 @@
 //! injected `axum::Router` via a `tower` oneshot, and write the response back with `Connection: close`.
 
 use pw_errs::{Error, Result};
+use pw_identity::TransportContext;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Serve one HTTP/1.1 request from the browser over the terminated TLS `stream` by bridging it into
-/// the `web` Axum app. When no web app is configured a minimal `503` is returned.
-pub async fn serve_web<S>(mut stream: S, web: Option<axum::Router>) -> Result<()>
+/// Serve one HTTP/1.1 request from the browser over terminated TLS.
+pub async fn serve_web<S>(
+    mut stream: S,
+    web: Option<axum::Router>,
+    transport: TransportContext,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -76,7 +80,7 @@ where
             .await
             .map_err(|e| Error::unavailable(format!("web body read: {e}")))?;
     }
-    bridge(&mut stream, router, &method, &path, &text, body).await
+    bridge(&mut stream, router, &method, &path, &text, body, transport).await
 }
 
 /// Maximum browser request body the ingress will buffer (1 MiB). Caps allocation from a client's
@@ -116,6 +120,7 @@ async fn bridge<S>(
     path: &str,
     head: &str,
     body: Vec<u8>,
+    transport: TransportContext,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -124,16 +129,19 @@ where
 
     let mut builder = http::Request::builder().method(method).uri(path);
     for (k, v) in parse_headers(head) {
-        // Skip framing headers: the body is re-attached below (so the original `content-length` is
-        // redundant) and `connection` is re-derived when writing the response.
-        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
+        if k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case(pw_identity::HEADER_VERIFIED_CERT)
+            || k.eq_ignore_ascii_case(pw_identity::HEADER_CLIENT_IP)
+        {
             continue;
         }
         builder = builder.header(k, v);
     }
-    let req = builder
+    let mut req = builder
         .body(axum::body::Body::from(body))
         .map_err(|e| Error::internal(format!("web request build: {e}")))?;
+    req.extensions_mut().insert(transport);
 
     let resp = router
         .oneshot(req)
@@ -174,9 +182,9 @@ where
         .await
         .map_err(|e| Error::unavailable(format!("web body write: {e}")))?;
     stream
-        .flush()
+        .shutdown()
         .await
-        .map_err(|e| Error::unavailable(format!("web flush: {e}")))?;
+        .map_err(|e| Error::unavailable(format!("web shutdown: {e}")))?;
     Ok(())
 }
 
@@ -194,9 +202,9 @@ where
         .await
         .map_err(|e| Error::unavailable(format!("web write: {e}")))?;
     stream
-        .flush()
+        .shutdown()
         .await
-        .map_err(|e| Error::unavailable(format!("web flush: {e}")))?;
+        .map_err(|e| Error::unavailable(format!("web shutdown: {e}")))?;
     Ok(())
 }
 
@@ -204,29 +212,41 @@ where
 mod tests {
     use super::*;
     use pw_test_support::TestResult;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ClientConfig, RootCertStore, ServerConfig};
+    async fn anonymous_transport() -> TestResult<TransportContext> {
+        let cert = rcgen::generate_simple_self_signed(vec!["web.test".to_string()])?;
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der.clone())?;
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert_der],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+            )?;
+        Ok(pw_test_support::transport_context(server, client, "web.test", None).await?)
+    }
     #[tokio::test]
     async fn bridges_request_into_router() -> TestResult {
-        let router = axum::Router::new().route(
-            "/web/login",
-            axum::routing::get(|| async { axum::response::Html("<h1>sign in</h1>") }),
-        );
+        let router = axum::Router::new().route("/web/login", axum::routing::get(|| async { "ok" }));
         let (client, server) = tokio::io::duplex(8192);
-        let server_task = tokio::spawn(async move { serve_web(server, Some(router)).await });
+        let transport = anonymous_transport().await?;
+        let server_task =
+            tokio::spawn(async move { serve_web(server, Some(router), transport).await });
         let mut client = client;
         client
             .write_all(b"GET /web/login HTTP/1.1\r\nHost: x\r\n\r\n")
             .await?;
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).await?;
-        let text = String::from_utf8_lossy(&buf);
-        assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
-        assert!(text.contains("sign in"));
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
         server_task.await??;
         Ok(())
     }
-
     #[tokio::test]
     async fn posts_body_through_to_router() -> TestResult {
         let router = axum::Router::new().route(
@@ -234,26 +254,27 @@ mod tests {
             axum::routing::post(|body: String| async move { format!("got:{body}") }),
         );
         let (client, server) = tokio::io::duplex(8192);
-        let server_task = tokio::spawn(async move { serve_web(server, Some(router)).await });
+        let transport = anonymous_transport().await?;
+        let server_task =
+            tokio::spawn(async move { serve_web(server, Some(router), transport).await });
         let mut client = client;
         client
             .write_all(b"POST /web/login HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nuser=root")
             .await?;
         let mut buf = Vec::new();
         client.read_to_end(&mut buf).await?;
-        let text = String::from_utf8_lossy(&buf);
-        assert!(text.contains("got:user=root"), "got: {text}");
+        assert!(String::from_utf8_lossy(&buf).contains("got:user=root"));
         server_task.await??;
         Ok(())
     }
-
     #[tokio::test]
     async fn oversized_content_length_is_rejected_without_allocating() -> TestResult {
-        // A huge Content-Length must be rejected with 413 before any body allocation/read.
         let router =
             axum::Router::new().route("/web/login", axum::routing::post(|| async { "ok" }));
         let (client, server) = tokio::io::duplex(8192);
-        let server_task = tokio::spawn(async move { serve_web(server, Some(router)).await });
+        let transport = anonymous_transport().await?;
+        let server_task =
+            tokio::spawn(async move { serve_web(server, Some(router), transport).await });
         let mut client = client;
         client
             .write_all(b"POST /web/login HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000000\r\n\r\n")
@@ -264,11 +285,11 @@ mod tests {
         server_task.await??;
         Ok(())
     }
-
     #[tokio::test]
     async fn no_web_app_returns_503() -> TestResult {
         let (client, server) = tokio::io::duplex(8192);
-        let server_task = tokio::spawn(async move { serve_web(server, None).await });
+        let transport = anonymous_transport().await?;
+        let server_task = tokio::spawn(async move { serve_web(server, None, transport).await });
         let mut client = client;
         client
             .write_all(b"GET /web/login HTTP/1.1\r\nHost: x\r\n\r\n")

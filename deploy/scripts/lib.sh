@@ -67,7 +67,7 @@ provider_validate() {
 
 provider_require_tools() {
     provider_validate
-    require_tools docker kubectl helm "$PW_IT_PROVIDER"
+    require_tools docker kubectl helm timeout "$PW_IT_PROVIDER"
 }
 
 provider_node_image() {
@@ -167,12 +167,12 @@ provider_runtime_container_ids() {
     provider_validate
     case "$PW_IT_PROVIDER" in
         k3d)
-            docker ps --filter "label=app=k3d" \
-                --filter "label=k3d.cluster=$CLUSTER_NAME" --format '{{.ID}}'
+            timeout --kill-after=1s "${PW_IT_TIMEOUT_SECONDS:-300}s" docker ps --filter "label=app=k3d" \
+                --filter "label=k3d.cluster=$CLUSTER_NAME" --format '{{.ID}}' "$@"
             ;;
         kind)
-            docker ps --filter "label=io.x-k8s.kind.cluster=$CLUSTER_NAME" \
-                --format '{{.ID}}'
+            timeout --kill-after=1s "${PW_IT_TIMEOUT_SECONDS:-300}s" docker ps --filter "label=io.x-k8s.kind.cluster=$CLUSTER_NAME" \
+                --format '{{.ID}}' "$@"
             ;;
     esac
 }

@@ -56,11 +56,15 @@ impl EffectiveLimits {
         check_ceiling("vcpus", spec.vcpus, self.max_vcpus)?;
         check_ceiling("mem_mib", spec.mem_mib, self.max_mem_mib)?;
         check_ceiling("disk_mib", spec.disk_mib, self.max_disk_mib)?;
+        self.check_egress(&spec.egress)
+    }
+
+    pub(crate) fn check_egress(&self, policy: &pw_pathways::EgressPolicy) -> Result<()> {
         if let Some(modes) = &self.allowed_egress {
-            if !modes.contains(&spec.egress.mode) {
+            if !modes.contains(&policy.mode) {
                 return Err(Error::bad_parameter(format!(
                     "egress mode {:?} not permitted by policy",
-                    spec.egress.mode
+                    policy.mode
                 )));
             }
         }

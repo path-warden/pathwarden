@@ -1,134 +1,166 @@
-//! The pure egress policy core (design.md §3.7; Requirement 10.1, 10.2, 10.6).
-//!
-//! This is the security-relevant decision logic, deliberately free of any TUN/OS dependency so it can
-//! be exhaustively unit-tested. Given a destination host and the [`EgressPolicy`] (plus the set of
-//! known internal pathwarden app names), [`classify`] returns what to do with the flow.
+//! Canonical policy decisions shared by DNS and direct-IP admission.
 
+use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr, sync::Arc};
+use pw_errs::{Error, Result};
 use pw_pathways::{EgressMode, EgressPolicy};
-use std::collections::BTreeSet;
 
-/// What the interceptor should do with an outbound flow.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EgressDecision {
-    /// Route to an internal pathwarden app of this name (via an app tunnel, creds injected proxy-side).
-    InternalApp(String),
-    /// Forward (NAT) to the external destination.
-    ForwardExternal,
-    /// Deny the flow (fail-closed).
-    Drop,
+pub const MAX_DNS_ENTRIES: usize = 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum CanonicalHost {
+    Ip(IpAddr),
+    Name(Arc<str>),
 }
 
-/// Decide the fate of a flow to `dest` under `policy`. `internal_apps` is the set of pathwarden app
-/// names this Pathway may reach internally.
-pub fn classify(
-    dest: &str,
-    policy: &EgressPolicy,
-    internal_apps: &BTreeSet<String>,
-) -> EgressDecision {
-    let dest = dest.trim().trim_end_matches('.').to_ascii_lowercase();
-    if internal_apps.contains(&dest) {
-        return EgressDecision::InternalApp(dest);
-    }
-    match policy.mode {
-        EgressMode::Unrestricted => EgressDecision::ForwardExternal,
-        EgressMode::Restricted => {
-            if policy
-                .allowed
-                .iter()
-                .any(|entry| domain_matches(&dest, entry))
-            {
-                EgressDecision::ForwardExternal
-            } else {
-                EgressDecision::Drop
-            }
+impl CanonicalHost {
+    pub fn parse(input: &str) -> Result<Self> {
+        if input.is_empty() || input.len() > 253 || input.trim() != input {
+            return Err(Error::bad_parameter("invalid destination host"));
+        }
+        if let Ok(ip) = input.parse::<IpAddr>() {
+            return Ok(Self::Ip(ip.to_canonical()));
+        }
+        let name = input.strip_suffix('.').unwrap_or(input);
+        match url::Host::parse(name).map_err(Error::bad_parameter)? {
+            url::Host::Domain(domain) if domain.len() <= 253
+                && domain.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                    && !label.starts_with('-') && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) =>
+                Ok(Self::Name(Arc::from(domain))),
+            // URL parsing accepts integer/octal/shortened IP spellings. The explicit IpAddr
+            // parse above is the only numeric form admitted; never compare those as domains.
+            _ => Err(Error::bad_parameter("non-canonical destination host")),
         }
     }
 }
 
-/// Whether `dest` matches an allow-list `entry`: an exact match, or a proper subdomain of it. This
-/// deliberately rejects look-alikes (`evil-example.com` does NOT match `example.com`).
-fn domain_matches(dest: &str, entry: &str) -> bool {
-    let entry = entry.trim().trim_end_matches('.').to_ascii_lowercase();
-    if entry.is_empty() {
-        return false;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EgressDecision {
+    InternalApp(Arc<str>),
+    ForwardExternal,
+    Drop,
+}
+
+/// Immutable, bounded policy. Normalize once at installation, not once per packet or rule.
+#[derive(Clone)]
+pub struct DestinationPolicy {
+    mode: EgressMode,
+    names: BTreeSet<Arc<str>>,
+    addresses: BTreeSet<IpAddr>,
+    networks: Vec<ipnet::IpNet>,
+    internal_apps: BTreeMap<Arc<str>, Arc<str>>,
+    app_identities: BTreeSet<Arc<str>>,
+}
+
+impl DestinationPolicy {
+    pub fn compile(policy: &EgressPolicy, internal_apps: &BTreeMap<String, String>) -> Result<Self> {
+        if policy.allowed.len() > MAX_DNS_ENTRIES || internal_apps.len() > MAX_DNS_ENTRIES {
+            return Err(Error::bad_parameter("egress policy exceeds destination capacity"));
+        }
+        let mut names = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        let mut networks = Vec::new();
+        for entry in &policy.allowed {
+            if entry.len() > 253 {
+                return Err(Error::bad_parameter("egress destination exceeds name bound"));
+            }
+            if entry.contains('/') {
+                let network: ipnet::IpNet = entry.parse().map_err(Error::bad_parameter)?;
+                if network.addr().to_canonical() != network.addr() {
+                    return Err(Error::bad_parameter("use an IPv4 CIDR for mapped IPv4 addresses"));
+                }
+                networks.push(network.trunc());
+            } else {
+                match CanonicalHost::parse(entry)? {
+                    CanonicalHost::Name(name) => { names.insert(name); }
+                    CanonicalHost::Ip(address) => { addresses.insert(address); }
+                }
+            }
+        }
+        let mut apps = BTreeMap::new();
+        let mut app_identities = BTreeSet::new();
+        for (hostname, app) in internal_apps {
+            let CanonicalHost::Name(name) = CanonicalHost::parse(hostname)? else {
+                return Err(Error::bad_parameter("internal app hostname must be a DNS name"));
+            };
+            if app.trim().is_empty() || app.len() > 1024 || app.chars().any(char::is_control) {
+                return Err(Error::bad_parameter("invalid internal application identity"));
+            }
+            let identity: Arc<str> = Arc::from(app.as_str());
+            app_identities.insert(identity.clone());
+            if apps.insert(name, identity).is_some() {
+                return Err(Error::bad_parameter("duplicate canonical internal app hostname"));
+            }
+        }
+        Ok(Self { mode: policy.mode, names, addresses, networks, internal_apps: apps, app_identities })
     }
-    dest == entry || dest.ends_with(&format!(".{entry}"))
+
+    pub fn internal_apps(&self) -> &BTreeMap<Arc<str>, Arc<str>> {
+        &self.internal_apps
+    }
+
+    pub fn contains_app(&self, identity: &str) -> bool {
+        self.app_identities.contains(identity)
+    }
+
+    pub fn classify(&self, host: &CanonicalHost) -> EgressDecision {
+        if let CanonicalHost::Name(name) = host {
+            if let Some(app) = self.internal_apps.get(name) {
+                return EgressDecision::InternalApp(app.clone());
+            }
+        }
+        if self.mode == EgressMode::Unrestricted {
+            return EgressDecision::ForwardExternal;
+        }
+        match host {
+            CanonicalHost::Ip(ip) if self.addresses.contains(ip)
+                || self.networks.iter().any(|network| network.contains(ip)) =>
+                    return EgressDecision::ForwardExternal,
+            CanonicalHost::Name(name) => {
+                if self.names.contains(name) {
+                    return EgressDecision::ForwardExternal;
+                }
+                // Only actual DNS label suffixes participate; IPs never reach this branch.
+                for (offset, _) in name.match_indices('.') {
+                    if self.names.contains(&name[offset + 1..]) {
+                        return EgressDecision::ForwardExternal;
+                    }
+                }
+            }
+            _ => {}
+        }
+        EgressDecision::Drop
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn apps(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|s| s.to_string()).collect()
+    #[test]
+    fn policy_normalizes_idna_but_not_ambiguous_numeric_hosts() -> Result<()> {
+        let policy = DestinationPolicy::compile(
+            &EgressPolicy::restricted(vec!["BÜCHER.example".into(), "192.0.2.10".into()]),
+            &BTreeMap::from([("grafana".into(), "grafana".into())]),
+        )?;
+        for name in ["xn--bcher-kva.example", "api.BÜCHER.example.", "192.0.2.10"] {
+            assert_eq!(policy.classify(&CanonicalHost::parse(name)?), EgressDecision::ForwardExternal);
+        }
+        for name in ["evil-xn--bcher-kva.example", "xn--bcher-kva.example.evil", "192.0.2.11"] {
+            assert_eq!(policy.classify(&CanonicalHost::parse(name)?), EgressDecision::Drop);
+        }
+        assert_eq!(policy.classify(&CanonicalHost::parse("GRAFANA")?), EgressDecision::InternalApp(Arc::from("grafana")));
+        for invalid in ["127.1", "0177.0.0.1", "2130706433", "example..com", "example.com:80", "example.com/path", " example.com", "*.example.com"] {
+            assert!(CanonicalHost::parse(invalid).is_err(), "accepted {invalid}");
+        }
+        Ok(())
     }
 
     #[test]
-    fn internal_app_takes_precedence() {
-        let policy = EgressPolicy::restricted(vec![]);
-        assert_eq!(
-            classify("grafana", &policy, &apps(&["grafana"])),
-            EgressDecision::InternalApp("grafana".into())
-        );
-    }
-
-    #[test]
-    fn unrestricted_forwards_everything_external() {
-        let policy = EgressPolicy::unrestricted();
-        assert_eq!(
-            classify("anything.example.com", &policy, &apps(&[])),
-            EgressDecision::ForwardExternal
-        );
-    }
-
-    #[test]
-    fn restricted_allows_exact_and_subdomain() {
-        let policy = EgressPolicy::restricted(vec!["example.com".into()]);
-        assert_eq!(
-            classify("example.com", &policy, &apps(&[])),
-            EgressDecision::ForwardExternal
-        );
-        assert_eq!(
-            classify("api.example.com", &policy, &apps(&[])),
-            EgressDecision::ForwardExternal
-        );
-    }
-
-    #[test]
-    fn restricted_drops_off_list_and_lookalikes() {
-        let policy = EgressPolicy::restricted(vec!["example.com".into()]);
-        // Off-list:
-        assert_eq!(
-            classify("other.com", &policy, &apps(&[])),
-            EgressDecision::Drop
-        );
-        // Near-miss look-alike must NOT match (this is the key boundary):
-        assert_eq!(
-            classify("evil-example.com", &policy, &apps(&[])),
-            EgressDecision::Drop
-        );
-        // Suffix-but-not-subdomain must NOT match:
-        assert_eq!(
-            classify("example.com.evil.com", &policy, &apps(&[])),
-            EgressDecision::Drop
-        );
-    }
-
-    #[test]
-    fn restricted_empty_allowlist_drops_all_external() {
-        let policy = EgressPolicy::restricted(vec![]);
-        assert_eq!(
-            classify("example.com", &policy, &apps(&[])),
-            EgressDecision::Drop
-        );
-    }
-
-    #[test]
-    fn matching_is_case_and_trailing_dot_insensitive() {
-        let policy = EgressPolicy::restricted(vec!["Example.COM".into()]);
-        assert_eq!(
-            classify("API.example.com.", &policy, &apps(&[])),
-            EgressDecision::ForwardExternal
-        );
+    fn unrestricted_still_prioritizes_internal_app_identity() -> Result<()> {
+        let policy = DestinationPolicy::compile(&EgressPolicy::unrestricted(), &BTreeMap::from([("app".into(), "App".into())]))?;
+        assert_eq!(policy.classify(&CanonicalHost::parse("APP.")?), EgressDecision::InternalApp(Arc::from("App")));
+        assert_eq!(policy.classify(&CanonicalHost::parse("external.example")?), EgressDecision::ForwardExternal);
+        Ok(())
     }
 }

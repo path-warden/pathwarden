@@ -7,6 +7,8 @@
 # Proxy address (host:port) and the SNI presented on the forward path (must match the proxy cert).
 proxy_addr: "pathwarden.example.com:443"
 proxy_sni: "pathwarden.example.com"
+# Provision this trust anchor out of band before enrollment; it is never fetched unverified.
+ca_pem: "/etc/pathwarden/ca-cert.pem"
 # Bot identity to join as (required).
 bot_name: "bot-1"
 # Directory the connector writes short-lived credentials into.

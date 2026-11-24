@@ -1,306 +1,195 @@
 # pw-pathways-egress — Design
 
-## Purpose
+## Purpose and authority
 
-`pw-pathways-egress` is the transparent, policy-controlled egress layer for a
-Pathway guest (specs/pathways §3.7; Requirement 10). It runs inside the guest as
-part of `pathway-agent` and decides the fate of every outbound flow: route it to
-an internal pathwarden app (over an app tunnel, with credentials injected
-proxy-side), forward (NAT) it to an allowed external destination, or drop it
-fail-closed.
+The host-side egress engine terminates guest Ethernet traffic in a userspace TCP/IP
+stack. It does not run inside the guest and does not depend on guest cooperation
+for isolation. Governing design: Canon `OKF-GV1NPDETQFF1`, D11; requirements:
+`OKF-765QEJJMF2T2`.
 
-The crate is split into a **portable, fully unit-tested core** and a
-**platform-specific data path** kept behind a trait seam:
+Public ingress remains a separate, closed capability. Engine readiness is not a
+claim that a Firecracker runtime, delegated agent, or application proxy is ready.
 
-- The security-relevant decision logic (`classify`, `DnsResolver`) and the
-  forwarding pump (`EgressInterceptor`/`forward_*`) are OS-independent and
-  exhaustively tested with in-memory fixtures.
-- The real userspace-TUN capture lives behind the `PacketSource` seam in `tun`
-  (Linux-only; the `tun` crate is a Linux-only dependency). Tests drive the
-  identical decision/forward logic through `MockPacketSource`, so policy is
-  verifiable without a real TUN device.
+## Linux packet path
 
-Crate lints: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`
-and `#![forbid(unsafe_code)]`.
-
-## Public API
-
-Re-exported from `lib.rs`:
-
-```rust
-// decision.rs
-pub enum EgressDecision {
-    InternalApp(String),  // route to a pathwarden app of this name (creds injected proxy-side)
-    ForwardExternal,      // forward (NAT) to the external destination
-    Drop,                 // deny the flow (fail-closed)
-}
-
-/// Pure policy core: decide the fate of a flow to `dest` under `policy`.
-/// `internal_apps` is the set of pathwarden app names this Pathway may reach.
-pub fn classify(
-    dest: &str,
-    policy: &pw_pathways::EgressPolicy,
-    internal_apps: &std::collections::BTreeSet<String>,
-) -> EgressDecision;
-// (`domain_matches` is the private allow-list matcher: exact or proper subdomain only.)
-
-// dns.rs
-pub enum Resolution {
-    Local(std::net::Ipv4Addr),  // internal app -> interceptor-local capture address
-    Passthrough(String),        // allowed external name to resolve upstream
-    Denied,                     // denied by policy
-}
-pub struct DnsResolver { /* internal_apps, policy */ }
-impl DnsResolver {
-    pub fn new(internal_apps: BTreeSet<String>, policy: EgressPolicy) -> Self;
-    pub fn resolve(&self, name: &str) -> Resolution;
-}
-
-// forward.rs
-#[async_trait]
-pub trait Dialer: Send + Sync {
-    async fn dial_internal_app(&self, name: &str) -> Result<Box<dyn Upstream>>;
-    async fn dial_external(&self, host: &str) -> Result<Box<dyn Upstream>>;
-}
-pub trait Upstream: AsyncRead + AsyncWrite + Send + Unpin {}      // blanket-impl'd
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Upstream for T {}
-
-pub async fn forward_internal_app<G>(dialer: &dyn Dialer, name: &str, guest: G) -> Result<()>
-where G: AsyncRead + AsyncWrite + Unpin;
-pub async fn forward_external<G>(dialer: &dyn Dialer, host: &str, mode: EgressMode, guest: G) -> Result<()>
-where G: AsyncRead + AsyncWrite + Unpin;
-// (`pump` is the private copy_bidirectional helper behind both.)
-
-// interceptor.rs
-pub struct Flow { pub dest: String, pub guest: Box<dyn Upstream> }
-#[async_trait]
-pub trait PacketSource: Send {
-    async fn next_flow(&mut self) -> Option<Flow>;               // None when exhausted/closed
-}
-pub struct EgressInterceptor { /* policy, internal_apps, dialer */ }
-impl EgressInterceptor {
-    pub fn new(policy: EgressPolicy, internal_apps: BTreeSet<String>, dialer: Arc<dyn Dialer>) -> Self;
-    pub async fn handle(&self, flow: Flow);                      // classify + forward/drop one flow
-    pub async fn run<S: PacketSource>(&self, source: S);         // drain a source
-}
-pub struct MockPacketSource { /* VecDeque<Flow> */ }            // in-memory test source
-impl MockPacketSource {
-    pub fn new() -> Self;
-    pub fn push(&mut self, dest: impl Into<String>, guest: Box<dyn Upstream>);
-}
-
-// tun.rs (Linux only)
-#[cfg(target_os = "linux")]
-pub fn open_tun(name: &str) -> Result<tun::platform::Device>;
-#[cfg(not(target_os = "linux"))]
-pub fn tun_unavailable() -> pw_errs::Error;
+```text
+Firecracker virtio-net — tap-fc — br-guest — tap-engine — EgressEngine
+                                                          |
+                                                guarded socket forwarding
 ```
 
-## Architecture & Implementation
+`network::prepare` starts a bounded user/network/PID-namespace helper. The bridge
+has exactly two TAP ports, no configured IP addresses, no default route and no
+physical uplink. Kernel address autoconfiguration and forwarding are disabled;
+inet chains default to drop and bridge forwarding permits only the two TAP ports.
+The helper transfers owned TAP and pinned namespace descriptors, not a PID-based
+namespace lookup. Control-channel loss tears down namespace ownership.
 
-The crate is four cooperating layers, each smaller and more portable as you move
-away from the OS:
+Production assigns `tap-fc` exclusively to Firecracker. Diagnostic mode returns
+an exclusive guest TAP instead; the caller must take it before engine preparation.
+Sharing a single TAP queue does not mirror packets.
 
-### 1. The pure policy core (`decision.rs`)
+`engine::EgressEngine::prepare` builds the interface and bounded staging queues;
+`run` owns packet processing, admissions, forwarding and teardown.
+`EngineHandle::{status,update,stop}` controls that owner. Updates use an expected
+revision and bounded command/acknowledgement deadlines; lost acknowledgement
+fences the engine rather than retaining a permissive revision.
 
-`classify` is a **pure function** with no TUN, OS, or async dependency — the
-single security-relevant decision point. It normalizes `dest` (trim, strip a
-trailing `.`, lowercase) and then:
+The pinned `smoltcp = 0.14.0` dependency enables only Ethernet, IPv4/IPv6, TCP/UDP
+and standard-library support. `.cargo/config.toml` sets
+`SMOLTCP_IFACE_MAX_ADDR_COUNT=3`: the interface needs its IPv4 address, private
+IPv6 address and Ethernet-derived IPv6 link-local address. Builds outside this
+workspace must preserve that setting. The upstream default of two addresses
+cannot prepare the reference interface; preparation fails rather than discarding
+an address.
 
-1. If `dest` is in `internal_apps`, return `InternalApp(dest)` — **internal apps
-   take precedence over any external rule**.
-2. Otherwise switch on `policy.mode`:
-   - `Unrestricted` → `ForwardExternal` (every non-internal flow forwards).
-   - `Restricted` → `ForwardExternal` only if some allow-list entry
-     `domain_matches`, else `Drop` (fail-closed; an empty allow-list drops all
-     external flows).
+## Packet admission
 
-`domain_matches(dest, entry)` normalizes `entry` the same way and matches only an
-**exact host or a proper subdomain**: `dest == entry || dest.ends_with(".{entry}")`.
-An empty entry never matches. This deliberately rejects look-alikes and
-suffix-not-subdomain attacks, which the tests pin as the key security boundary:
+`packet::classify_frame` validates lengths, checksums, source MAC/IP binding,
+transport and configured gateway control exchanges before AnyIP sees a frame.
+IPv4 DF is permitted; fragments, IPv6 extension/fragment chains, unrelated
+EtherTypes, arbitrary protocols and routed ICMP are rejected. ARP requests may be
+broadcast or addressed to the gateway; their target hardware field is unspecified
+by ARP and is not treated as a source identity. ARP replies bind both endpoints.
+NDP is restricted to the configured gateway/guest exchanges.
 
-- `evil-example.com` does **not** match `example.com` (look-alike; no `.`
-  boundary).
-- `example.com.evil.com` does **not** match `example.com` (suffix but not a
-  subdomain — `example.com` is a label of the attacker's name, not a parent).
-- `example.com` and `api.example.com` **do** match (exact and proper subdomain),
-  case- and trailing-dot-insensitively.
+For a new TCP tuple, the engine holds one payload-free SYN, reserves bounded
+socket storage and awaits fresh authority. Retransmissions share that pending
+admission. Only then does it install an exact-destination listener, dispatch that
+single SYN, and verify the bound local/remote tuple. There are no standing
+wildcard listeners. An RST during the passive handshake can return smoltcp's
+socket to `Listen`; the post-ingress ownership hook immediately aborts that socket
+before another held SYN can be dispatched. A reset cannot reopen an old admission
+to a different guest tuple.
 
-### 2. Policy-mediated DNS (`dns.rs`)
+UDP admissions hold the first datagram. Shared destination sockets retain
+per-peer association ownership and queues. Replies explicitly carry the original
+source IP/port; zero-byte datagrams remain datagrams, not EOF. Associations expire
+after 30 seconds idle. TCP uses byte-stream forwarding after stack admission;
+UDP never passes through an undelimited byte stream.
+The TCP handshake has a bounded timeout; established TCP inactivity does not
+inherit UDP's 30-second limit. SessionGuard remains responsible for its lifetime.
 
-`DnsResolver` is the stub resolver the agent injects as the guest's resolver. It
-holds the same `internal_apps` set and `EgressPolicy`, and `resolve(name)` routes
-the query **through `classify`** so resolution itself is policy-mediated:
+The runtime caps flows at 1,024, pending admissions at 64, outbound staged frames
+at 32 and accounted capacity at 256 MiB. The capacity calculation includes fixed
+engine storage and a conservative per-flow reservation, including host socket
+buffers. Exhaustion denies new work without evicting an unrelated live flow.
 
-- `InternalApp(app)` → `Local(addr)`, where `local_addr_for` assigns a stable
-  interceptor-local address derived deterministically from the app's index in the
-  sorted `BTreeSet`, in the CGNAT range `100.64.0.0/10`
-  (`0x6440_0000 | (idx+1)`). The agent owns these addresses on the TUN, so the
-  guest's subsequent connection to that address is captured and policy-mediated.
-  Distinct apps get distinct addresses; the mapping is stable across calls.
-- `ForwardExternal` → `Passthrough(normalized)` (resolve upstream).
-- `Drop` → `Denied`.
+## Policy, DNS and application streams
 
-The `#[cfg(test)]` module carries
-`#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` so the tests
-may `panic!`/`unwrap` despite the crate-level deny.
+`EgressPolicySnapshot` carries a revision, backend-neutral `EgressPolicy` and a
+canonical guest DNS hostname → exact application identity map. DNS normalization
+never rewrites the application identity used by the trusted proxy. Multiple aliases
+may identify one application; previously assigned synthetic addresses cannot be
+retargeted to a different application. `DestinationPolicy` matches DNS label
+boundaries and IP literals. Guest payloads are not hostname or credential evidence.
 
-### 3. The forwarding data path (`forward.rs`)
+Publication, host RPC and engine updates share snapshot bounds: 256 application
+aliases, 1,024 allowed destinations and 48 KiB of serialized snapshot data. The
+last bound reserves space for runtime identities inside the 64 KiB authority
+request. Oversized updates are rejected before publication or revocation.
 
-Once classified, a flow's bytes are pumped to its destination. The dial mechanism
-is abstracted by the `Dialer` seam so the copy is testable against a stub upstream
-without standing up the full proxy/app stack:
+`DnsResolver` handles bounded TCP/UDP DNS requests. It maintains bounded,
+short-lived name/address bindings and stable internal-app aliases. A flow must
+refresh its selected name after obtaining a fresh guard; a changed answer cannot
+reuse an old destination binding. The cache retains the complete validated
+dual-stack lookup; only the wire answer is filtered to the requested A/AAAA type.
+An AAAA question therefore cannot evict the same name's current IPv4 grant,
+nor can an A question evict its IPv6 grant.
+`SystemResolver` uses cancellable asynchronous Hickory resolution with a bounded
+timeout and answer count, not detached blocking `getaddrinfo` workers.
 
-- `forward_internal_app` calls `dialer.dial_internal_app(name)` — production dials
-  the app through a pathwarden **app tunnel** with credentials injected
-  **proxy-side** (the guest holds no app secret; the connector impersonate→app
-  chain and `services/app`'s JWT injection do this).
-- `forward_external` calls `dialer.dial_external(host)` — NAT to the host network.
-  A `Restricted`-mode branch is present as documented defense-in-depth: the
-  classifier already gates restricted external flows, so reaching the forwarder
-  means the flow was allowed.
-- Both call `pump`, which is `tokio::io::copy_bidirectional` between the
-  terminated guest stream and the boxed `Upstream`, mapping I/O errors to
-  `Error::unavailable`.
+`EgressAuthority` is supplied by the authenticated control-plane integration.
+Its `admit` returns a one-shot `AuthorityGrant`: a `SessionGuard` and, for an
+internal TCP application only, an already scoped proxy stream. An application
+admission without that stream is rejected. External and DNS admissions must not
+carry an application stream. `SocketDialer` connects numeric external destinations
+only and has no direct-socket fallback for an internal application. Internal UDP
+applications are denied.
 
-`Upstream` is the object-safe boxed stream type (`Box<dyn Upstream>`) crossing the
-dialer seam, blanket-impl'd for any `AsyncRead + AsyncWrite + Send + Unpin`.
+The authority integration must validate current owner, runtime/generation,
+expiry, lock, policy and destination predicates. Application credentials and
+branded-header processing belong to the existing trusted proxy path, never the
+guest. An arbitrary implementation of the authority trait is not production
+proof of those predicates.
 
-### 4. The interceptor wiring (`interceptor.rs`)
+The control plane publishes policy through an audited conditional batch tied to
+current actor/owner authority, owner egress-mode limits, runtime reservation and
+operation ownership. Policy and catalog backend revisions fence each flow.
+Changing a catalog row while retaining its textual marker still revokes old
+grants. Runtime-root authority deliberately excludes policy and lifecycle revisions
+that legitimately change during cutover.
 
-`EgressInterceptor` ties the core to a `PacketSource`. `handle(flow)` runs
-`classify` and dispatches:
+Accepted publication and joined host acknowledgement are separate journal states.
+Missing acknowledgement leaves the accepted revision pending; it never restores
+the prior permissive policy. An identical operation retries delivery, while changed
+intent and an overtaking operation are denied. Recording the host ACK does not
+rewrite the policy row or invalidate newly admitted flows.
 
-- `InternalApp(name)` → `forward_internal_app`; a forward error is logged at
-  debug (a closed flow is normal).
-- `ForwardExternal` → `forward_external` with `policy.mode`; errors logged at
-  debug.
-- `Drop` → **fail closed**: log at debug and `drop(flow.guest)`, closing the
-  guest stream so no bytes flow.
+Internal application streams originate in the control plane. The trusted connector
+opens the proxy socket first and derives the app-scoped certificate for that exact
+connection's local source address. Ordinary certificate issuance retains its source
+IP restriction; neither a guest nor a host receives the owner's private credential.
 
-`run(source)` drains `next_flow()` until the source is exhausted, handling each
-flow in turn. The platform-specific surface — a userspace TUN plus TCP/IP
-reassembly into `Flow`s — is fully isolated behind `PacketSource`; the in-memory
-`MockPacketSource` (a `VecDeque<Flow>`) lets tests exercise the entire
-resolve→classify→permit/deny pipeline with no real device.
 
-### 5. The Linux TUN source (`tun.rs`)
+## Joined revocation and shutdown
 
-`tun.rs` is `#[cfg(target_os = "linux")]`-gated because the `tun` crate dependency
-is Linux-only (declared under `[target.'cfg(target_os = "linux")'.dependencies]`
-in `Cargo.toml`). `linux::open_tun(name)` opens and brings up the device; the
-agent then installs it as the guest default route so all egress is captured with
-**no guest reconfiguration**. The remaining Linux-only work — reassembling
-captured IP packets into per-connection `Flow`s via a `smoltcp`-style userspace
-stack and yielding them through `PacketSource::next_flow` — is integration-tested
-behind `PATHWAYS_TUN_TEST=1` against a live TUN. On non-Linux platforms,
-`tun_unavailable()` returns an `Error::unavailable`, while the policy core remains
-fully usable and tested via `MockPacketSource`.
+The existing SessionGuard monitor supplies the one-second heartbeat and
+three-second continuity/cleanup protocol. There is no separate egress lease.
+Cancellation denies packet writes as well as new admissions. A queued TAP write
+rechecks ownership while holding the stack lock through its nonblocking syscall.
 
-### Egress-mode gating (fail-closed at the backend boundary)
+Policy installation freezes readiness, joins pending admissions and old
+forwarders, installs the new immutable policy and publishes its revision only
+when the replacement forwarding owner is ready. Shutdown closes TAP ownership
+and joins namespace and flow cleanup. Unproven cleanup cannot produce a successful
+STOPPED acknowledgement. Discarded admissions close their one-shot application
+streams before joining guard cleanup.
 
-This crate enforces a `Restricted` policy only when a TUN/tap capture primitive is
-present. The capability check lives in `pw-pathways` (`PathwaySpec::validate_against`):
-a backend that cannot supply the networking primitive declares
-`supports_restricted_egress: false`, and a `Restricted` spec is rejected
-(`"backend cannot enforce restricted egress"`) before any provisioning — so
-`Restricted` **fails closed** rather than silently degrading to open egress.
+The interceptor returns `Result<Result<()>>`: the outer result proves joined
+forwarding cleanup; the inner result preserves the execution outcome. Authority
+revocation denies forwarding but is not itself a failure to stop resources.
+The engine requires the outer proof before acknowledging STOPPED, and separately
+joins namespace ownership. Failed guard cleanup, task joins, source draining, or
+shutdown deadlines remain unproven, including failures observed before final
+draining. They cannot release runtime ownership or private images.
 
-## Data / Control Flow
+## Verification boundary
 
-The resolve → classify → permit/deny pipeline for one guest flow:
+Packet tests cover source/endpoint binding, IPv4 fragmentation flags, ARP/NDP
+and modified EUI-64 derivation. DNS tests exercise canonical policy boundaries,
+rebinding, revocation, bounded state and preservation of both address-family
+grants across sequential A/AAAA questions in either order.
 
-```
-GUEST                pathway-agent (this crate)                 DESTINATION
-  |  DNS query "name"      |                                        |
-  |----------------------->| DnsResolver::resolve(name)             |
-  |                        |   classify(name, policy, internal_apps)|
-  |   Local(100.64.x) /    |                                        |
-  |<-- Passthrough / ------|                                        |
-  |    Denied              |                                        |
-  |                        |                                        |
-  |  connect (captured by TUN -> Flow{dest,guest})                  |
-  |======================> | EgressInterceptor::handle(flow)        |
-  |                        |   decision = classify(dest, ...)       |
-  |                        |                                        |
-  |        InternalApp(name) -> forward_internal_app                |
-  |                        |     dialer.dial_internal_app(name) --> | app tunnel
-  |                        |       (creds injected PROXY-SIDE)      | -> app
-  |        ForwardExternal -> forward_external(host, mode)          |
-  |                        |     dialer.dial_external(host) ------> | NAT to host
-  |        Drop ---------> | drop(guest)  // fail closed, audited   |   (no bytes)
-  |<==== pump(): copy_bidirectional(guest <-> upstream) ==========>|
-```
+A live Linux smoke run used the actual helper, two TAP endpoints, this engine,
+real SessionGuards admitted from a mutual-TLS fixture and real host TCP/UDP echo
+sockets. It transferred 262,177 TCP bytes per address family with backpressure and
+half-close, preserved empty and 1,401-byte UDP datagrams across two peers per
+family and observed exactly six admissions. The rebuilt engine also joined an
+audited control-plane restrictive revision without changing its runtime generation;
+all four guest UDP peers were denied afterward while the root guard remained live.
+STOPPED joined the engine's namespace, TAP and forwarding ownership.
+Aborting the packet owner also denied existing UDP and new IPv4/IPv6 TCP while
+the separate echo services and runtime root stayed live. The lost owner reported
+neither stale readiness nor a fabricated joined STOPPED acknowledgement.
+A live saturation probe staged 80 tuples with retransmitted and competing SYNs.
+Exactly 64 pending admissions were retained; their replies acknowledged the
+original sequence numbers. Spoofed source IP/MAC, IPv4/IPv6 fragments and routed
+ICMP produced no admission. This probe exposed the passive-reset listener race
+above and passed after one-shot listener retirement.
+A second live run held both established TCP sessions idle for 35 seconds before
+the same transfers; fresh authority kept them usable.
+A current standalone control-plane smoke exercised production policy publication
+and the Auth router's GET/PUT handlers with a possession-backed TLS owner. It
+observed old-grant revocation, rejection of new stale grants, preserved runtime
+lifetime, pending delivery across identical retries and joined cleanup. Its VM
+backend intentionally lacks an engine ACK; this is not positive host-cutover proof.
+That component proof does not substitute for production authority/application
+integration or full Firecracker isolation qualification.
 
-1. **Resolve.** The guest's query hits the injected `DnsResolver`. Internal apps
-   resolve to stable interceptor-local CGNAT addresses the agent owns; allowed
-   external names pass through; denied names return `Denied`. Resolution is
-   policy-mediated via the same `classify`.
-2. **Capture + classify.** The guest connects (to a local capture address or an
-   external one). The TUN source terminates the flow into a `Flow{dest, guest}`;
-   `EgressInterceptor::handle` runs `classify`.
-3. **Permit or deny.** Internal apps and allowed externals are dialed via the
-   `Dialer` and `pump`ed end-to-end; everything else is dropped fail-closed and
-   audited at the call site.
-
-## Key Design Decisions & Rationale
-
-- **Pure, TUN-free policy core.** `classify` and `domain_matches` are pure
-  functions with no OS dependency, so the single security-relevant decision is
-  exhaustively unit-testable — including the `evil-example.com` and
-  `example.com.evil.com` near-miss boundaries that a naive `ends_with` would get
-  wrong. Keeping it pure is why the look-alike rejection can be trusted.
-- **Exact-or-proper-subdomain matching.** Allow-list matching requires a real `.`
-  label boundary (`ends_with(".{entry}")`), never a substring or bare suffix,
-  defeating both look-alike domains and suffix-not-subdomain spoofing.
-- **Internal apps take precedence and resolve to owned local addresses.** Mapping
-  app names to interceptor-local CGNAT addresses the agent owns on the TUN forces
-  the guest's traffic back through the interceptor, so app access is captured and
-  credentials can be injected proxy-side — the guest never holds app secrets.
-- **`PacketSource` / `Dialer` seams.** The OS-specific TUN capture and the
-  proxy/app dial are both behind traits, so the entire pipeline is testable in
-  memory (`MockPacketSource`, stub dialer) while the real Linux data path stays
-  isolated behind a `cfg`.
-- **Fail-closed at every layer.** Off-list flows `Drop` (the guest stream is
-  dropped, no bytes forwarded), an unresolvable internal app returns `Denied`, an
-  empty restricted allow-list denies all external traffic, and a backend that
-  cannot capture traffic refuses `Restricted` outright. The default is always
-  "deny".
-- **Linux-only data path, portable everything-else.** The heaviest, most
-  OS-specific component (TUN + userspace TCP/IP reassembly) is `cfg`-gated and
-  `PATHWAYS_TUN_TEST`-gated, while the decision and forward logic compile and test
-  on every platform.
-
-## Dependencies
-
-- **Internal:** `pw-errs` (`Error`/`Result`), `pw-pathways` (`EgressMode`,
-  `EgressPolicy`, and the `supports_restricted_egress` capability that gates
-  `Restricted`).
-- **External:** `async-trait` (the `Dialer`/`PacketSource` traits); `tokio`
-  (`io::{AsyncRead, AsyncWrite, copy_bidirectional}`); `tracing` (debug logging of
-  drops and ended forwards); and, **Linux-only**, the `tun` crate (`0.6`) for the
-  real device, declared under a `cfg(target_os = "linux")` dependency table.
-
-## Testing
-
-The portable layers are fully unit-tested; the Linux data path is integration-gated.
-
-- **`decision.rs`** — the boundary-pinning policy tests: internal-app precedence;
-  unrestricted forwards everything external; restricted allows exact + subdomain;
-  restricted drops off-list **and** the `evil-example.com` look-alike **and** the
-  `example.com.evil.com` suffix-not-subdomain; empty restricted allow-list drops
-  all; case- and trailing-dot-insensitive matching.
-- **`dns.rs`** — internal apps resolve to a stable address in the CGNAT range with
-  distinct apps distinct; restricted-without-allow denies an external name;
-  allowed external names pass through; unrestricted passes external through. The
-  test module is annotated
-  `#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`.
-- **`forward.rs`** — over a real loopback echo server and a `StubDialer`, both
-  `forward_internal_app` and `forward_external` round-trip bytes through `pump`.
-- **`interceptor.rs`** — an internal-app flow round-trips through a stub dialer; an
-  off-list flow is dropped fail-closed (the guest sees EOF, no echo); `run` drains
-  a `MockPacketSource` end-to-end.
-- **`tun.rs`** — the real Linux TUN capture/reassembly is exercised only behind
-  `PATHWAYS_TUN_TEST=1` against a live device; it is `#[cfg(target_os = "linux")]`
-  and not part of the default cross-platform test run.
+A UID-0 Firecracker smoke reproduced IPv4 grant eviction after an A/AAAA lookup.
+After the cache fix, DNS-authorized TCP and UDP nonce echoes succeeded over both
+address families, with healthy owned-endpoint controls before and after each
+probe. Literal-IP flows without a DNS binding remained denied. A host-lease
+rollover interrupted the wider rebinding scenario; these observations do not
+claim a complete DNS matrix or full isolation qualification.

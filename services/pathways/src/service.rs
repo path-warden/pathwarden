@@ -1,59 +1,109 @@
-//! The background `PathwaysSvc` (design.md §3.1; Requirement 12).
-//!
-//! Runs under the supervisor: an initial reconcile on startup, then a periodic maintenance pass
-//! (reap expired/failed → enforce owner locks → reconcile against live runtimes) until shutdown.
-//! Lock enforcement here is poll-based within the maintenance interval — the same teardown action the
-//! `services/app::monitor_lock` watcher performs for live app sessions, applied to Pathway runtimes.
-
+//! Independently supervised admission, status, cleanup, and recovery workers.
+//! Physical work has per-item deadlines and durable retry ownership; it never runs
+//! in the expiry/lock worker or in the live status observer.
 use crate::orchestrator::Orchestrator;
 use async_trait::async_trait;
-use pw_errs::Result;
+use pw_errs::{Error, Result};
 use pw_supervisor::Service;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-/// The background maintenance service for Pathways.
+#[derive(Clone)]
 pub struct PathwaysSvc {
     orch: Arc<Orchestrator>,
     interval: Duration,
+    ready: Arc<AtomicU8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Worker { Lifecycle, Status, Cleanup, Recovery }
+
+struct RunGuard<'a>(&'a PathwaysSvc);
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.0.ready.store(0, Ordering::Release);
+        self.0.orch.clear_runtime_owners();
+    }
 }
 
 impl PathwaysSvc {
-    /// Default cadence (1s).
     pub fn new(orch: Arc<Orchestrator>) -> Self {
-        PathwaysSvc {
-            orch,
-            interval: Duration::from_secs(1),
-        }
+        Self::with_interval(orch, Duration::from_secs(1))
     }
 
-    /// Override the maintenance interval (tests use a short one).
     pub fn with_interval(orch: Arc<Orchestrator>, interval: Duration) -> Self {
-        PathwaysSvc { orch, interval }
+        Self { orch, interval, ready: Arc::new(AtomicU8::new(0)) }
     }
+
+    pub fn is_ready(&self) -> bool { self.ready.load(Ordering::Acquire) == 0b1111 }
 }
 
 #[async_trait]
 impl Service for PathwaysSvc {
-    fn name(&self) -> &str {
-        "pathways"
-    }
+    fn name(&self) -> &str { "pathways" }
 
     async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        // Reconcile persisted records against live runtimes on startup (Requirement 12.6).
-        if let Err(e) = self.orch.reconcile_once().await {
-            tracing::warn!("pathways startup reconcile: {e}");
-        }
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(self.interval) => {
-                    if let Err(e) = self.orch.maintain_once().await {
-                        tracing::warn!("pathways maintenance pass: {e}");
+        let _owners = RunGuard(self);
+        let stop = shutdown.child_token();
+        let _cancel_on_drop = stop.clone().drop_guard();
+        let mut tasks = JoinSet::new();
+        for (index, worker) in [Worker::Lifecycle, Worker::Status, Worker::Cleanup, Worker::Recovery]
+            .into_iter().enumerate()
+        {
+            let orch = Arc::clone(&self.orch);
+            let ready = Arc::clone(&self.ready);
+            let cancel = stop.child_token();
+            let interval = self.interval;
+            let bit = 1u8 << index;
+            tasks.spawn(async move {
+                loop {
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        result = async {
+                            match worker {
+                                Worker::Lifecycle => {
+                                    orch.reap_once().await?;
+                                    orch.enforce_locks_once().await
+                                }
+                                Worker::Status => orch.reconcile_once().await,
+                                Worker::Cleanup => orch.cleanup_once().await,
+                                Worker::Recovery => orch.recover_once().await,
+                            }
+                        } => result,
+                    };
+                    match result {
+                        Ok(()) => { ready.fetch_or(bit, Ordering::Release); }
+                        Err(error @ (Error::Unavailable(_) | Error::HistoryUnavailable(_) | Error::AlreadyExists(_))) => {
+                            ready.fetch_and(!bit, Ordering::Release);
+                            tracing::warn!(?worker, %error, "Pathways worker dependency unavailable");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(interval) => {}
                     }
                 }
-            }
+            });
         }
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Ok(()),
+            joined = tasks.join_next() => match joined {
+                Some(Ok(Err(error))) => Err(error),
+                Some(Err(error)) => Err(Error::internal(format!("Pathways worker join: {error}"))),
+                _ => Err(Error::unavailable("Pathways worker exited unexpectedly")),
+            },
+        };
+        stop.cancel();
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(error) = joined { tracing::warn!(%error, "Pathways worker shutdown join failed"); }
+        }
+        result
     }
 }

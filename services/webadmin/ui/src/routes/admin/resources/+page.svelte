@@ -38,9 +38,11 @@
 					<Card.Title>{c.label}</Card.Title>
 				</Card.Header>
 				<Card.Content>
-					<span class="text-3xl font-semibold">
-						{error ? '—' : (c.value ?? '…')}
-					</span>
+					{#if c.value?.error}
+						<span class="text-sm font-medium text-destructive">Unavailable</span>
+					{:else}
+						<span class="text-3xl font-semibold">{c.value?.count ?? '…'}</span>
+					{/if}
 				</Card.Content>
 			</Card.Root>
 		</a>

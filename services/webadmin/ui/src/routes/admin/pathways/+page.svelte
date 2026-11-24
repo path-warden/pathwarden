@@ -3,7 +3,13 @@
 	import { toast } from 'svelte-sonner';
 	import type { ColumnDef } from '@tanstack/table-core';
 	import { api, AuthError, handleAuthError } from '$lib/api/client';
-	import type { Pathway } from '$lib/api/types';
+	import type {
+		CleanupStatus,
+		UnownedPathway,
+		ForceHidePathwayResponse,
+		Pathway,
+		PathwayBackendOptions
+	} from '$lib/api/types';
 	import { tsfmt } from '$lib/api/util';
 	import { renderSnippet } from '$lib/components/ui/data-table/index.js';
 	import DataTable from '$lib/components/data-table.svelte';
@@ -13,7 +19,10 @@
 	import { Label } from '$lib/components/ui/label/index.js';
 	import * as Dialog from '$lib/components/ui/dialog/index.js';
 
+	let cleanup = $state<CleanupStatus[]>([]);
+	let unowned = $state<UnownedPathway[]>([]);
 	let rows = $state<Pathway[]>([]);
+	let backendOptions = $state<PathwayBackendOptions>({ backends: [], default_backend: null });
 	let error = $state('');
 
 	// create dialog
@@ -32,8 +41,16 @@
 
 	async function load() {
 		try {
-			rows = await api.get<Pathway[]>('/pathways');
-			error = '';
+			const [pathways, options, cleanupStatus, unownedStatus] = await Promise.all([
+				api.get<Pathway[]>('/pathways'),
+				api.get<PathwayBackendOptions>('/pathways/backends'),
+				api.get<CleanupStatus[]>('/pathways/cleanup'),
+				api.get<UnownedPathway[]>('/pathways/unowned')
+			]);
+			rows = pathways;
+			backendOptions = options;
+			cleanup = cleanupStatus.filter((s) => s.quarantined);
+			unowned = unownedStatus;
 		} catch (e) {
 			if (e instanceof AuthError) return handleAuthError(e);
 			error = (e as Error).message;
@@ -42,7 +59,7 @@
 	onMount(load);
 
 	function openCreate() {
-		cBackend = '';
+		cBackend = backendOptions.default_backend ?? backendOptions.backends[0] ?? '';
 		cImage = '';
 		cVcpus = 1;
 		cMem = 512;
@@ -91,6 +108,44 @@
 		}
 	}
 
+	async function forceHide(p: Pathway) {
+		if (
+			!confirm(
+				`Hide pathway ${p.id} from operator listings? This is not physical deletion: runtime cleanup and the quota reservation remain pending until cleanup is confirmed.`
+			)
+		)
+			return;
+		try {
+			const response = await api.post<ForceHidePathwayResponse>(
+				`/pathways/${encodeURIComponent(p.id)}/force-hide`
+			);
+			if (response.status !== 'cleanup_pending' || response.quota_retained !== true) {
+				throw new Error('Unexpected force-hide response');
+			}
+			toast.warning(
+				`Hidden ${p.id}: cleanup_pending; runtime cleanup and quota reservation remain pending.`
+			);
+			await load();
+		} catch (e) {
+			if (e instanceof AuthError) return handleAuthError(e);
+			toast.error((e as Error).message);
+		}
+	}
+	async function retryCleanup(status: CleanupStatus) {
+		const id = status.identity.runtime.pathway_id;
+		try {
+			await api.post(`/pathways/${encodeURIComponent(id)}/cleanup`, {
+				queue: status.queue,
+				expected_revision: status.status_revision
+			});
+			toast.success(`Cleanup retry admitted for ${id}`);
+			await load();
+		} catch (e) {
+			if (e instanceof AuthError) return handleAuthError(e);
+			toast.error((e as Error).message);
+		}
+	}
+
 	const columns: ColumnDef<Pathway>[] = [
 		{ accessorKey: 'id', header: 'ID' },
 		{ accessorKey: 'owner', header: 'Owner' },
@@ -121,9 +176,11 @@
 {#snippet statusCell(status: string)}
 	<Badge variant="secondary">{status}</Badge>
 {/snippet}
-
 {#snippet actionsCell(p: Pathway)}
-	<Button variant="destructive" size="sm" onclick={() => terminate(p)}>Terminate</Button>
+	<div class="flex gap-2">
+		<Button variant="outline" size="sm" onclick={() => forceHide(p)}>Hide (cleanup pending)</Button>
+		<Button variant="destructive" size="sm" onclick={() => terminate(p)}>Terminate</Button>
+	</div>
 {/snippet}
 
 <div class="mb-4 flex items-center justify-between">
@@ -131,16 +188,44 @@
 	<Button onclick={openCreate}>+ Add Pathway</Button>
 </div>
 {#if error}<p class="mb-4 text-sm text-destructive">Error: {error}</p>{/if}
+{#if unowned.length}
+	<div class="mb-4 rounded border border-destructive p-3 text-sm">
+		<p class="font-semibold">Unowned allocations — admission blocked</p>
+		<p>Original evidence is retained. Authenticated ownership migration or operator cleanup is required; no capacity has been released.</p>
+		{#each unowned as record (record.source_key + record.source_revision)}
+			<p class="mt-2">{record.source_key}: {record.reason} (revision {record.source_revision})</p>
+		{/each}
+	</div>
+{/if}
+{#if cleanup.length}
+	<div class="mb-4 rounded border border-destructive p-3 text-sm">
+		<p class="font-semibold">Cleanup quarantined</p>
+		{#each cleanup as status (status.identity.runtime.pathway_id + status.queue)}
+			<div class="mt-2 flex items-center justify-between gap-2">
+				<span>{status.identity.runtime.pathway_id} ({status.queue}): {status.reason ?? 'operator action required'}; quota retained.</span>
+				<Button variant="outline" size="sm" onclick={() => retryCleanup(status)}>Retry cleanup</Button>
+			</div>
+		{/each}
+	</div>
+{/if}
 <DataTable data={rows} {columns} emptyMessage="No pathways." />
 
 <Dialog.Root bind:open={createOpen}>
 	<Dialog.Content class="max-w-lg">
-		<Dialog.Header><Dialog.Title>Add pathway</Dialog.Title></Dialog.Header>
 		<div class="space-y-3">
 			{#if cErr}<p class="text-sm text-destructive">{cErr}</p>{/if}
 			<div class="space-y-1.5">
-				<Label for="pb">Backend (blank = cluster default)</Label>
-				<Input id="pb" bind:value={cBackend} placeholder="mock" />
+				<Label for="pb">Backend</Label>
+				<select
+					id="pb"
+					bind:value={cBackend}
+					disabled={backendOptions.backends.length === 0}
+					class="border-input bg-background flex h-9 w-full rounded-md border px-3 py-1 text-sm"
+				>
+					{#each backendOptions.backends as backend (backend)}
+						<option value={backend}>{backend}</option>
+					{/each}
+				</select>
 			</div>
 			<div class="space-y-1.5">
 				<Label for="pi">Image (OCI ref; blank = scratch)</Label>

@@ -3,13 +3,11 @@
 //! (`/admin/v1/locks`). Both doors now support a TTL (the web door previously did not — a drift this
 //! unification removes).
 
-use pw_audit::{events, AuditEvent, Log};
+use pw_audit::{events, AuditEvent, AuditIntent, Log};
 use pw_errs::{Error, Result};
 use pw_locks::{Lock, LockStore};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-
-/// Create a lock on `target`. `ttl_secs == 0` means no expiry. Audits `LOCK_CREATED`.
 pub async fn create(
     locks: &Arc<dyn LockStore>,
     audit: &Arc<dyn Log>,
@@ -17,6 +15,8 @@ pub async fn create(
     target: &str,
     reason: &str,
     ttl_secs: u64,
+    operation_id: &str,
+    checks: Vec<pw_backend::Condition>,
 ) -> Result<()> {
     if target.trim().is_empty() {
         return Err(Error::bad_parameter("lock target is required"));
@@ -26,19 +26,17 @@ pub async fn create(
     } else {
         Some(SystemTime::now() + Duration::from_secs(ttl_secs))
     };
+    let lock = Lock {
+        target: target.to_string(),
+        reason: reason.to_string(),
+        expires_at,
+    };
+    let event = AuditEvent::new(events::LOCK_CREATED)
+        .with("target", target)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
     locks
-        .create(Lock {
-            target: target.to_string(),
-            reason: reason.to_string(),
-            expires_at,
-        })
-        .await?;
-    audit
-        .emit(
-            AuditEvent::new(events::LOCK_CREATED)
-                .with("target", target)
-                .with("actor", actor),
-        )
+        .create_audited(lock, audit.clone(), AuditIntent::new(event, checks, None))
         .await?;
     Ok(())
 }
@@ -49,14 +47,15 @@ pub async fn delete(
     audit: &Arc<dyn Log>,
     actor: &str,
     target: &str,
+    operation_id: &str,
+    checks: Vec<pw_backend::Condition>,
 ) -> Result<()> {
-    locks.delete(target).await?;
-    audit
-        .emit(
-            AuditEvent::new(events::LOCK_DELETED)
-                .with("target", target)
-                .with("actor", actor),
-        )
+    let event = AuditEvent::new(events::LOCK_DELETED)
+        .with("target", target)
+        .with("actor", actor)
+        .for_operation(operation_id, "commit");
+    locks
+        .delete_audited(target, audit.clone(), AuditIntent::new(event, checks, None))
         .await?;
     Ok(())
 }

@@ -8,13 +8,27 @@ rust-version.workspace = true
 [dependencies]
 pw-errs = { path = "../errs" }
 pw-pathways = { path = "../pathways" }
+pw-session = { path = "../session" }
+pw-backend = { path = "../backend" }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+url = "2"
+ipnet = "2"
+hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
+hickory-resolver = { version = "0.25", default-features = false, features = ["system-config", "tokio"] }
 
-# The real TUN data path is Linux-only; it is compiled (and unit-gated) only there.
+# Guest Ethernet termination and isolated namespace ownership are Linux-only.
 [target.'cfg(target_os = "linux")'.dependencies]
 tun = "0.6"
+smoltcp = { version = "=0.14.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

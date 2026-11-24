@@ -14,17 +14,24 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod connection;
+pub mod health;
+pub mod identity;
 mod relay;
+pub mod supervisor;
 
 pub use relay::{
-    read_cert_header, serve_relay, serve_relay_with, serve_relay_with_aux, AuxChannelCb,
-    CertRoutedHandler, ChannelBridge, ChannelHandler, ChannelVerifier, RelayConfig, RwStream,
+    establish_relay, read_cert_header, serve_relay, serve_relay_with, serve_relay_with_aux,
+    AuxChannelCb, CertRoutedHandler, ChannelBridge, ChannelHandler, ChannelVerifier,
+    EstablishedRelay, RelayConfig, RwStream,
 };
 
 use dashmap::DashMap;
 use pw_errs::{Error, Result};
+use pw_lifecycle::{wait_for_retry, FailureClass, RetryPolicy};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -38,55 +45,68 @@ pub const MAX_CERT_LEN: usize = 4096;
 pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 pub const KEEPALIVE_MAX: usize = 3;
 
-/// Exponential-backoff bounds for [`run_reconnecting`].
-#[derive(Clone, Copy, Debug)]
-pub struct Backoff {
-    pub start: std::time::Duration,
-    pub max: std::time::Duration,
-}
-
-impl Default for Backoff {
-    fn default() -> Self {
-        Backoff {
-            start: std::time::Duration::from_secs(1),
-            max: std::time::Duration::from_secs(60),
-        }
-    }
-}
-
-/// Run `dial` in a reconnect loop until `shutdown` fires (Requirement 11.2). Each iteration awaits one
-/// `dial()` attempt against the shutdown signal, so shutdown is immediate even mid-dial; a clean
-/// return resets the backoff, an error logs and backs off (doubling up to `backoff.max`). The wait
-/// between attempts is also cancellable. This is the single reconnect primitive the relay, app, and
-/// pathways tunnel loops share, replacing the per-binary copies.
+/// Run `dial` in a reconnect loop until `shutdown` fires (Requirement 11.2).
+///
+/// Production entropy is independent for every retry. Tests that need exact timing use
+/// [`run_reconnecting_with_entropy`].
 pub async fn run_reconnecting<F, Fut>(
     shutdown: tokio_util::sync::CancellationToken,
-    backoff: Backoff,
-    mut dial: F,
-) where
+    retry: RetryPolicy,
+    dial: F,
+) -> Result<()>
+where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    Fut: Future<Output = Result<()>>,
 {
-    let mut wait = backoff.start;
+    run_reconnecting_with_entropy(shutdown, retry, rand::random, dial).await
+}
+
+/// Reconnect with caller-provided entropy for deterministic scheduling tests.
+pub async fn run_reconnecting_with_entropy<F, Fut, R>(
+    shutdown: tokio_util::sync::CancellationToken,
+    retry: RetryPolicy,
+    mut entropy: R,
+    mut dial: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+    R: FnMut() -> u64,
+{
+    let mut schedule = retry.schedule();
+    // Dial futures own their session cleanup and must observe this same shutdown token.
     loop {
         if shutdown.is_cancelled() {
-            return;
+            return Ok(());
         }
+        let attempt = dial();
+        tokio::pin!(attempt);
         tokio::select! {
-            _ = shutdown.cancelled() => return,
-            r = dial() => match r {
+            biased;
+            _ = shutdown.cancelled() => {
+                return tokio::time::timeout(std::time::Duration::from_secs(30), &mut attempt)
+                    .await
+                    .map_err(|_| Error::internal("tunnel connection cleanup exceeded shutdown deadline"))?;
+            }
+            result = &mut attempt => match result {
                 Ok(()) => {
                     tracing::info!("tunnel closed; reconnecting");
-                    wait = backoff.start;
+                    schedule.reset();
                 }
-                Err(e) => tracing::warn!("tunnel error: {e}; backing off {:?}", wait),
+                Err(error @ (Error::Unavailable(_) | Error::HistoryUnavailable(_))) => {
+                    tracing::warn!(%error, "tunnel unavailable; reconnecting");
+                }
+                Err(error) => return Err(error),
             }
         }
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(wait) => {}
+        let Some(delay) = schedule.next_delay(FailureClass::Transient, entropy()) else {
+            return Err(Error::unavailable(
+                "tunnel reconnect retry policy exhausted",
+            ));
+        };
+        if !wait_for_retry(&shutdown, delay).await {
+            return Ok(());
         }
-        wait = (wait * 2).min(backoff.max);
     }
 }
 
@@ -256,6 +276,13 @@ struct RelayEntry {
     handle: Arc<russh::server::Handle>,
     connected_at: SystemTime,
     targets: Vec<String>,
+    registration: Option<(String, tokio_util::sync::CancellationToken)>,
+}
+
+impl RelayEntry {
+    fn live(&self) -> bool {
+        self.registration.as_ref().is_none_or(|(_, cancel)| !cancel.is_cancelled())
+    }
 }
 
 /// Proxy-side pool of active reverse-tunnel SSH connections, keyed by `RelayId` (`cluster/node`).
@@ -289,8 +316,47 @@ impl RelayPool {
                 handle,
                 connected_at: SystemTime::now(),
                 targets,
+                registration: None,
             },
         );
+    }
+
+    /// Register a single, monitored owner without replacing a still-live tunnel.
+    /// The scope is opaque to transport; its authenticating service defines the binding.
+    pub fn register_owned(
+        &self,
+        relay_id: String,
+        handle: Arc<russh::server::Handle>,
+        scope: String,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(Error::access_denied("tunnel registration authority stopped"));
+        }
+        let entry = RelayEntry {
+            handle, connected_at: SystemTime::now(), targets: Vec::new(),
+            registration: Some((scope, cancel)),
+        };
+        match self.relays.entry(relay_id) {
+            dashmap::mapref::entry::Entry::Vacant(slot) => { slot.insert(entry); }
+            dashmap::mapref::entry::Entry::Occupied(mut slot) if !slot.get().live() => {
+                slot.insert(entry);
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(Error::access_denied("tunnel already has a live owner"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn contains_registration(&self, relay_id: &str, scope: &str) -> bool {
+        self.relays.get(relay_id).is_some_and(|entry|
+            entry.live() && entry.registration.as_ref().is_some_and(|(registered, _)| registered == scope))
+    }
+
+    /// A closing old connection cannot evict a subsequently registered owner.
+    pub fn remove_if(&self, relay_id: &str, handle: &Arc<russh::server::Handle>) {
+        self.relays.remove_if(relay_id, |_, entry| Arc::ptr_eq(&entry.handle, handle));
     }
 
     /// Remove a relay (on disconnect).
@@ -310,7 +376,7 @@ impl RelayPool {
     /// Return some registered relay id, if any (single-relay routing for now; real routing maps an
     /// app name to the relay advertising it).
     pub fn any(&self) -> Option<String> {
-        self.relays.iter().next().map(|e| e.key().clone())
+        self.relays.iter().find(|entry| entry.live()).map(|entry| entry.key().clone())
     }
 
     /// The id of a live kube relay (registered `kube/<cn>`), if any. Kube connections route to a
@@ -318,6 +384,7 @@ impl RelayPool {
     pub fn any_kube(&self) -> Option<String> {
         self.relays
             .iter()
+            .filter(|entry| entry.live())
             .map(|e| e.key().clone())
             .find(|id| RelayKind::of(id) == RelayKind::Kube)
     }
@@ -329,7 +396,7 @@ impl RelayPool {
     pub fn relay_for_target(&self, target: &str) -> Option<String> {
         self.relays
             .iter()
-            .find(|e| e.value().targets.iter().any(|t| t == target))
+            .find(|e| e.live() && e.value().targets.iter().any(|t| t == target))
             .map(|e| e.key().clone())
     }
 
@@ -353,7 +420,7 @@ impl RelayPool {
     /// Whether a relay/tunnel is registered under `relay_id`. Used by the Pathways orchestrator to
     /// confirm an in-VM agent has registered its tunnel before reporting the Pathway `Ready`.
     pub fn contains(&self, relay_id: &str) -> bool {
-        self.relays.contains_key(relay_id)
+        self.relays.get(relay_id).is_some_and(|entry| entry.live())
     }
 
     /// Open a channel to `relay_id` and write the caller's app-certificate DER as a length-prefixed
@@ -372,13 +439,16 @@ impl RelayPool {
                 .relays
                 .get(relay_id)
                 .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
+            if !entry.live() {
+                return Err(Error::access_denied("tunnel authority stopped"));
+            }
             entry.handle.clone()
         };
         let channel = match handle.channel_open_session().await {
             Ok(c) => c,
             Err(e) => {
                 // The tunnel is dead; prune it so it is not selected again (Requirement 2.4, 2.6).
-                self.relays.remove(relay_id);
+                self.remove_if(relay_id, &handle);
                 return Err(Error::unavailable(format!("open channel: {e}")));
             }
         };
@@ -401,13 +471,16 @@ impl RelayPool {
                 .relays
                 .get(relay_id)
                 .ok_or_else(|| Error::not_found(format!("no relay tunnel: {relay_id}")))?;
+            if !entry.live() {
+                return Err(Error::access_denied("tunnel authority stopped"));
+            }
             entry.handle.clone()
         };
         match handle.channel_open_session().await {
             Ok(c) => Ok(c),
             Err(e) => {
                 // The tunnel is dead; prune it so it is not selected again (Requirement 2.4, 2.6).
-                self.relays.remove(relay_id);
+                self.remove_if(relay_id, &handle);
                 Err(Error::unavailable(format!("open channel: {e}")))
             }
         }
@@ -428,36 +501,58 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let shutdown = tokio_util::sync::CancellationToken::new();
         let count = Arc::new(AtomicUsize::new(0));
-        let backoff = Backoff {
-            start: std::time::Duration::from_millis(1),
-            max: std::time::Duration::from_millis(2),
-        };
+        let retry = RetryPolicy::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            None,
+            pw_lifecycle::Jitter::None,
+        )?;
         let handle = {
             let (sd, c) = (shutdown.clone(), count.clone());
             tokio::spawn(async move {
-                run_reconnecting(sd, backoff, move || {
-                    let c = c.clone();
-                    async move {
-                        // Fail twice (retries), then a clean return (resets backoff); keep looping.
-                        let n = c.fetch_add(1, Ordering::SeqCst) + 1;
-                        if n >= 3 {
-                            Ok(())
-                        } else {
-                            Err(Error::unavailable("boom"))
+                run_reconnecting_with_entropy(
+                    sd,
+                    retry,
+                    || 0,
+                    move || {
+                        let c = c.clone();
+                        async move {
+                            // Fail twice (retries), then a clean return (resets backoff); keep looping.
+                            let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n >= 3 {
+                                Ok(())
+                            } else {
+                                Err(Error::unavailable("boom"))
+                            }
                         }
-                    }
-                })
-                .await;
+                    },
+                )
+                .await
             })
         };
         // Let several attempts happen, then shut down; the loop must return.
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         shutdown.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(1), handle).await??;
+        tokio::time::timeout(std::time::Duration::from_secs(1), handle).await???;
         assert!(
             count.load(Ordering::SeqCst) >= 3,
             "dialed through the error retries and the clean reconnect"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_permanent_identity_rejection_does_not_retry() -> TestResult {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            run_reconnecting(
+                tokio_util::sync::CancellationToken::new(),
+                RetryPolicy::relay(),
+                || async { Err(Error::access_denied("identity rejected")) },
+            ),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(Error::AccessDenied(_)))));
         Ok(())
     }
 

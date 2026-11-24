@@ -213,9 +213,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.17.1"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4342d8937fc7e5dd9b1c60292261c0670c882a2cd1719cfc11b1af41731e32ad"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -224,9 +224,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.42.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9ceb1da931507a12f4fccea479dccd00da1943e1b4ae72d8e502d707361444"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
 dependencies = [
  "cc",
  "cmake",
@@ -309,6 +309,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -320,7 +326,7 @@ version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b1866ecef4f2d06a0bb77880015fdf2b89e25a1c2e5addacb87e459c86dc67e"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "blowfish 0.9.1",
  "getrandom 0.2.17",
  "subtle",
@@ -339,10 +345,175 @@ dependencies = [
 ]
 
 [[package]]
+name = "bergshamra"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e0898d1f83adf8329d66205a7a822bd007dd2d423177956305598faed319de0"
+dependencies = [
+ "base64 0.23.1",
+ "bergshamra-c14n",
+ "bergshamra-core",
+ "bergshamra-crypto",
+ "bergshamra-dsig",
+ "bergshamra-enc",
+ "bergshamra-keys",
+ "bergshamra-transforms",
+ "bergshamra-xml",
+ "clap",
+ "kryptering",
+ "uppsala",
+]
+
+[[package]]
+name = "bergshamra-c14n"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d83629baad10a07a47d4e450d9ebbc266ba3d0ee1fcf63aba93a14d2190af024"
+dependencies = [
+ "bergshamra-core",
+ "bergshamra-xml",
+ "memchr",
+ "uppsala",
+]
+
+[[package]]
+name = "bergshamra-core"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83646137297e3ae2c0a79905f9173153b867aad75cd8e00cd8bcd963a448b245"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "bergshamra-crypto"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9613d433e3e58b42f1ab6a2c306bf748353e52df46e9831d9fa14ef5d19971c4"
+dependencies = [
+ "bergshamra-core",
+ "kryptering",
+]
+
+[[package]]
+name = "bergshamra-dsig"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f1919ce4ba9a6dbb63185a82b5a69defe0bec621a0e52e50bababcf7a210b6e"
+dependencies = [
+ "base64 0.23.1",
+ "bergshamra-c14n",
+ "bergshamra-core",
+ "bergshamra-crypto",
+ "bergshamra-keys",
+ "bergshamra-transforms",
+ "bergshamra-xml",
+ "der 0.7.10",
+ "kryptering",
+ "uppsala",
+ "x509-cert",
+]
+
+[[package]]
+name = "bergshamra-enc"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5706e7ebe08b717b787cfccccaedd1feb21c911137a6cf465948ae19c883aa60"
+dependencies = [
+ "base64 0.23.1",
+ "bergshamra-c14n",
+ "bergshamra-core",
+ "bergshamra-crypto",
+ "bergshamra-keys",
+ "bergshamra-transforms",
+ "bergshamra-xml",
+ "kryptering",
+ "uppsala",
+]
+
+[[package]]
+name = "bergshamra-keys"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50bbf43c1e886fd5db71da6e621059156f6d9e84708af38044b9e3f7acca3d09"
+dependencies = [
+ "base64 0.23.1",
+ "bergshamra-core",
+ "bergshamra-crypto",
+ "bergshamra-pkcs12",
+ "der 0.7.10",
+ "kryptering",
+ "pem-rfc7468 1.0.0",
+ "pkcs8 0.10.2",
+ "spki 0.7.3",
+ "tsp-ltv",
+ "uppsala",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "bergshamra-pkcs12"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c792940d424e9456abba8ee6a82d38460ea629299a82807e5805d0263cae36f5"
+dependencies = [
+ "bergshamra-core",
+ "cipher 0.5.2",
+ "kryptering",
+ "yasna 0.6.0",
+ "zeroize",
+]
+
+[[package]]
+name = "bergshamra-transforms"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45f6993ea2e68b678089734468ff51cb59e576d3b5c0308cf34cf4a6e7740e69"
+dependencies = [
+ "base64 0.23.1",
+ "bergshamra-c14n",
+ "bergshamra-core",
+ "bergshamra-crypto",
+ "bergshamra-keys",
+ "bergshamra-xml",
+ "uppsala",
+]
+
+[[package]]
+name = "bergshamra-xml"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6825e7372e62d9bf6bb17cf213e192f64b12d128df6c760d671be63e97cef519"
+dependencies = [
+ "bergshamra-core",
+ "rustc-hash",
+ "uppsala",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "bitflags"
+version = "1.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
+
+[[package]]
 name = "bitflags"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "blake2"
@@ -603,6 +774,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cms"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b77c319abfd5219629c45c34c89ba945ed3c5e49fcde9d16b6c3885f118a730"
+dependencies = [
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "spki 0.7.3",
+ "x509-cert",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -681,6 +864,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "critical-section"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+
+[[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -846,6 +1053,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
+name = "defmt"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2953bfe4f93bbd20cc71198842756f77d161884c99ebbabc41d80231ded88d1"
+dependencies = [
+ "bitflags 1.3.2",
+ "defmt-macros",
+]
+
+[[package]]
+name = "defmt-macros"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bad9c72e7ca2137e0dc3813245a0d282fd6daad32fd800af018306a9169b5fe8"
+dependencies = [
+ "defmt-parser",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "defmt-parser"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "delegate"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -863,6 +1101,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "der_derive",
+ "flagset",
+ "pem-rfc7468 0.7.0",
  "zeroize",
 ]
 
@@ -889,6 +1130,17 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rusticata-macros",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
 ]
 
 [[package]]
@@ -1080,6 +1332,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "enum-as-inner"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1130,6 +1394,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "ff"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1166,6 +1436,12 @@ name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
@@ -1414,6 +1690,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1446,6 +1731,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapless"
+version = "0.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1462,6 +1757,52 @@ name = "hex-literal"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
+
+[[package]]
+name = "hickory-proto"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8a6fe56c0038198998a6f217ca4e7ef3a5e51f46163bd6dd60b5c71ca6c6502"
+dependencies = [
+ "async-trait",
+ "cfg-if",
+ "data-encoding",
+ "enum-as-inner",
+ "futures-channel",
+ "futures-io",
+ "futures-util",
+ "idna",
+ "ipnet",
+ "once_cell",
+ "rand 0.9.4",
+ "ring",
+ "thiserror 2.0.18",
+ "tinyvec",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "hickory-resolver"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc62a9a99b0bfb44d2ab95a7208ac952d31060efc16241c87eaf36406fecf87a"
+dependencies = [
+ "cfg-if",
+ "futures-util",
+ "hickory-proto",
+ "ipconfig",
+ "moka",
+ "once_cell",
+ "parking_lot",
+ "rand 0.9.4",
+ "resolv-conf",
+ "smallvec",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "hkdf"
@@ -1568,8 +1909,6 @@ dependencies = [
 [[package]]
 name = "hyper"
 version = "1.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55281c53a1894c864990125767da440a4e630446785086f52523b20033b74498"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1608,7 +1947,7 @@ version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -1800,6 +2139,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bd11f3a29434026f5ff98c730b668ba74b1033637b8817940b54d040696133c"
 
 [[package]]
+name = "ipconfig"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d40460c0ce33d6ce4b0630ad68ff63d6661961c48b6dba35e5a4d81cfb48222"
+dependencies = [
+ "socket2",
+ "widestring",
+ "windows-registry",
+ "windows-result",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1844,7 +2196,7 @@ version = "9.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "js-sys",
  "pem",
  "ring",
@@ -1871,6 +2223,38 @@ checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common 0.2.2",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "kryptering"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db2e58c8139fb2f8bb08b842e89b8d952c88aeeecbd8d3030aa9fa0d91e89512"
+dependencies = [
+ "aws-lc-rs",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
+name = "kvm-bindings"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa4933174d0cc4b77b958578cd45784071cc5ae212c2d78fbd755aaaa6dfa71a"
+dependencies = [
+ "vmm-sys-util",
+]
+
+[[package]]
+name = "kvm-ioctls"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e013ae7fcd2c6a8f384104d16afe7ea02969301ea2bb2a56e44b011ebc907cab"
+dependencies = [
+ "bitflags 2.13.0",
+ "kvm-bindings",
+ "libc",
+ "vmm-sys-util",
 ]
 
 [[package]]
@@ -1910,7 +2294,7 @@ version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f02ab6bace2054fb888a3c16f990117b579d14a3088e472d63c6011fa185c9d3"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.0",
  "libc",
  "plain",
  "redox_syscall 0.8.1",
@@ -1932,6 +2316,12 @@ name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -1959,6 +2349,12 @@ name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
+
+[[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "matchers"
@@ -2066,12 +2462,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "moka"
+version = "0.12.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "equivalent",
+ "parking_lot",
+ "portable-atomic",
+ "smallvec",
+ "tagptr",
+ "uuid",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.0",
  "cfg-if",
  "cfg_aliases",
  "libc",
@@ -2172,12 +2585,25 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "critical-section",
+ "portable-atomic",
+]
 
 [[package]]
 name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "opensaml"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bc8474ef3138749cfd711b6a05491e80d4b4a51c1aac2552263a1270a302e0d"
+dependencies = [
+ "saml-rs",
+]
 
 [[package]]
 name = "p256"
@@ -2322,17 +2748,23 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "http",
+ "pw-audit",
  "pw-authclient",
+ "pw-backend",
  "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-join",
  "pw-mux",
  "pw-test-support",
  "pw-tls",
  "rustls",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
+ "uuid",
 ]
 
 [[package]]
@@ -2341,8 +2773,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "futures",
  "http",
+ "jsonwebtoken",
  "pw-adminops",
+ "pw-app",
  "pw-audit",
  "pw-auth",
  "pw-authclient",
@@ -2351,6 +2786,8 @@ dependencies = [
  "pw-backend-sqlite",
  "pw-ca",
  "pw-config",
+ "pw-connector",
+ "pw-credentials",
  "pw-debug",
  "pw-errs",
  "pw-federation",
@@ -2358,12 +2795,13 @@ dependencies = [
  "pw-inventory",
  "pw-join",
  "pw-kube",
+ "pw-lifecycle",
  "pw-locks",
  "pw-metrics",
  "pw-mux",
  "pw-pathways",
  "pw-pathways-cloud-hypervisor",
- "pw-pathways-firecracker",
+ "pw-pathways-egress",
  "pw-pathways-kata",
  "pw-pathways-qemu",
  "pw-pathways-remote",
@@ -2371,8 +2809,10 @@ dependencies = [
  "pw-proxy",
  "pw-rbac",
  "pw-recording",
+ "pw-scim",
  "pw-session",
  "pw-ssh",
+ "pw-sso",
  "pw-supervisor",
  "pw-test-support",
  "pw-tls",
@@ -2383,32 +2823,44 @@ dependencies = [
  "pw-webuser",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
 name = "pathwardctl"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "clap",
  "http",
+ "jsonwebtoken",
+ "pw-adminops",
+ "pw-audit",
  "pw-authclient",
+ "pw-backend",
  "pw-ca",
+ "pw-config",
  "pw-database",
  "pw-errs",
+ "pw-identity",
  "pw-rbac",
+ "pw-sso",
  "pw-test-support",
  "pw-upgrade",
+ "rcgen",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2417,45 +2869,68 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
+ "pw-authclient",
+ "pw-ca",
  "pw-errs",
+ "pw-identity",
+ "pw-lifecycle",
  "pw-mux",
+ "pw-pathways",
  "pw-recording",
  "pw-session",
  "pw-ssh",
  "pw-tls",
  "pw-tunnel",
+ "reqwest",
  "russh",
+ "rustix 1.1.4",
  "rustls",
  "rustls-pemfile",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
 name = "pathways-host"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "http",
+ "pw-audit",
  "pw-authclient",
+ "pw-backend",
+ "pw-ca",
  "pw-errs",
+ "pw-identity",
+ "pw-join",
+ "pw-lifecycle",
  "pw-mux",
  "pw-pathways",
+ "pw-pathways-egress",
  "pw-pathways-firecracker",
  "pw-pathways-remote",
  "pw-tls",
  "pw-tunnel",
+ "rand 0.8.6",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -2474,7 +2949,7 @@ version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "serde_core",
 ]
 
@@ -2613,6 +3088,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "potential_utf"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2683,12 +3164,11 @@ dependencies = [
 
 [[package]]
 name = "pty-process"
-version = "0.4.0"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8749b545e244c90bf74a5767764cc2194f1888bb42f84015486a64c82bea5cc0"
+checksum = "71cec9e2670207c5ebb9e477763c74436af3b9091dd550b9fb3c1bec7f3ea266"
 dependencies = [
- "libc",
- "rustix",
+ "rustix 1.1.4",
  "tokio",
 ]
 
@@ -2696,23 +3176,36 @@ dependencies = [
 name = "pw-adminops"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
  "hex",
  "pw-audit",
  "pw-backend",
+ "pw-backend-sqlite",
  "pw-ca",
+ "pw-config",
  "pw-database",
  "pw-errs",
  "pw-federation",
+ "pw-identity",
  "pw-join",
  "pw-locks",
+ "pw-okta-client",
  "pw-rbac",
+ "pw-scim",
+ "pw-sso",
  "pw-test-support",
  "pw-upgrade",
+ "pw-webuser",
+ "regex",
+ "regex-automata",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "tokio",
 ]
 
@@ -2721,15 +3214,27 @@ name = "pw-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jsonwebtoken",
  "parking_lot",
+ "pin-project-lite",
+ "pw-audit",
  "pw-backend",
  "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-lifecycle",
  "pw-locks",
+ "pw-session",
  "pw-test-support",
  "pw-tls",
  "pw-tunnel",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -2748,12 +3253,17 @@ dependencies = [
  "async-trait",
  "parking_lot",
  "pw-backend",
+ "pw-backend-pg",
+ "pw-backend-sql",
+ "pw-backend-sqlite",
  "pw-errs",
  "pw-metrics",
  "pw-test-support",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2762,7 +3272,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64",
+ "base64 0.22.1",
+ "chrono",
+ "ciborium",
  "hex",
  "http",
  "jsonwebtoken",
@@ -2772,6 +3284,7 @@ dependencies = [
  "pw-backend",
  "pw-ca",
  "pw-config",
+ "pw-credentials",
  "pw-database",
  "pw-errs",
  "pw-federation",
@@ -2779,18 +3292,33 @@ dependencies = [
  "pw-inventory",
  "pw-join",
  "pw-locks",
+ "pw-mux",
+ "pw-okta-client",
  "pw-pathways",
  "pw-pathways-svc",
+ "pw-proxy",
  "pw-rbac",
  "pw-scim",
+ "pw-session",
+ "pw-sso",
  "pw-test-support",
+ "pw-tls",
  "pw-upgrade",
  "pw-webauthn",
  "pw-websession",
+ "pw-webuser",
+ "rcgen",
+ "reqwest",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "ssh-key 0.7.0-rc.11",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tower",
  "tracing",
 ]
@@ -2801,13 +3329,22 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "http",
+ "pw-audit",
+ "pw-backend",
+ "pw-ca",
  "pw-errs",
+ "pw-identity",
+ "pw-join",
+ "pw-lifecycle",
+ "pw-mux",
  "pw-test-support",
+ "pw-tls",
  "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
 ]
@@ -2817,9 +3354,15 @@ name = "pw-backend"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "parking_lot",
  "pw-errs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -2832,9 +3375,11 @@ dependencies = [
  "pw-backend-sql",
  "pw-errs",
  "pw-test-support",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2846,13 +3391,16 @@ name = "pw-backend-sqlite"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "parking_lot",
  "pw-backend",
  "pw-backend-sql",
  "pw-errs",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2860,13 +3408,15 @@ name = "pw-ca"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.22.1",
  "hex",
  "jsonwebtoken",
  "parking_lot",
+ "pw-audit",
  "pw-backend",
  "pw-errs",
  "pw-identity",
+ "pw-locks",
  "pw-test-support",
  "rand_core 0.6.4",
  "rcgen",
@@ -2876,6 +3426,9 @@ dependencies = [
  "ssh-key 0.6.7",
  "time",
  "tokio",
+ "tokio-util",
+ "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2884,43 +3437,65 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "pw-audit",
  "pw-backend",
  "pw-errs",
+ "pw-sso",
  "pw-test-support",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
 name = "pw-connector"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "hex",
+ "http",
+ "pw-audit",
+ "pw-authclient",
+ "pw-backend",
  "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-join",
+ "pw-lifecycle",
  "pw-mux",
  "pw-test-support",
  "pw-tls",
+ "ring",
  "rustls",
  "rustls-pemfile",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "x509-parser",
 ]
 
 [[package]]
 name = "pw-connector-bin"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "clap",
  "hex",
  "http",
  "pw-authclient",
  "pw-ca",
+ "pw-config",
  "pw-connector",
  "pw-errs",
+ "pw-lifecycle",
  "ring",
  "serde",
  "serde_json",
@@ -2932,10 +3507,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-credentials"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "http",
+ "pw-adminops",
+ "pw-app",
+ "pw-audit",
+ "pw-authclient",
+ "pw-backend",
+ "pw-ca",
+ "pw-database",
+ "pw-errs",
+ "pw-federation",
+ "pw-identity",
+ "pw-locks",
+ "pw-pathways",
+ "pw-rbac",
+ "pw-test-support",
+ "pw-tls",
+ "pw-websession",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "pw-database"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pw-audit",
  "pw-backend",
  "pw-backend-pg",
  "pw-backend-sqlite",
@@ -2990,28 +3594,48 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "hex",
+ "pw-audit",
  "pw-backend",
+ "pw-ca",
  "pw-errs",
  "pw-identity",
  "pw-rbac",
+ "pw-sso",
  "pw-test-support",
+ "rcgen",
  "ring",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
+ "x509-parser",
 ]
 
 [[package]]
 name = "pw-identity"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "async-trait",
+ "base64 0.22.1",
+ "hex",
  "http",
+ "pw-audit",
+ "pw-backend",
  "pw-errs",
- "pw-test-support",
+ "pw-locks",
+ "rand 0.10.2",
  "rcgen",
+ "ring",
+ "russh",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "ssh-key 0.7.0-rc.11",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
  "x509-parser",
 ]
 
@@ -3026,6 +3650,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3033,18 +3658,22 @@ name = "pw-join"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.22.1",
  "bcrypt",
  "hex",
  "jsonwebtoken",
  "parking_lot",
+ "pw-audit",
  "pw-backend",
+ "pw-ca",
  "pw-errs",
+ "pw-locks",
  "pw-test-support",
  "ring",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3052,16 +3681,23 @@ name = "pw-kube"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pw-adminops",
  "pw-audit",
+ "pw-backend",
  "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-lifecycle",
+ "pw-locks",
  "pw-rbac",
+ "pw-session",
  "pw-test-support",
  "pw-tls",
  "pw-tunnel",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -3070,16 +3706,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "pw-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "pw-errs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "pw-locks"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pw-audit",
  "pw-backend",
  "pw-errs",
  "pw-test-support",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3087,6 +3740,7 @@ name = "pw-metrics"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pw-errs",
  "serde",
  "tokio",
 ]
@@ -3096,11 +3750,11 @@ name = "pw-mock-bin"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "pw-config",
  "pw-errs",
  "pw-test-support",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "tokio",
  "tokio-util",
@@ -3113,15 +3767,48 @@ name = "pw-mux"
 version = "0.1.0"
 
 [[package]]
+name = "pw-okta-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "jsonwebtoken",
+ "percent-encoding",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "pw-pathways"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hex",
+ "http",
+ "jsonwebtoken",
+ "pw-audit",
+ "pw-authclient",
+ "pw-backend",
+ "pw-ca",
  "pw-errs",
  "pw-identity",
  "pw-test-support",
+ "pw-tls",
+ "pw-upgrade",
+ "rcgen",
+ "rustix 1.1.4",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
 ]
 
@@ -3144,12 +3831,26 @@ name = "pw-pathways-egress"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
+ "hickory-proto",
+ "hickory-resolver",
+ "ipnet",
+ "pw-backend",
  "pw-errs",
  "pw-pathways",
+ "pw-session",
  "pw-test-support",
+ "rand 0.8.6",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smoltcp",
  "tokio",
+ "tokio-util",
  "tracing",
  "tun",
+ "url",
 ]
 
 [[package]]
@@ -3157,13 +3858,31 @@ name = "pw-pathways-firecracker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "httparse",
+ "kvm-ioctls",
+ "pw-audit",
+ "pw-authclient",
+ "pw-backend",
+ "pw-ca",
  "pw-errs",
+ "pw-identity",
+ "pw-locks",
  "pw-pathways",
+ "pw-pathways-egress",
+ "pw-session",
  "pw-test-support",
+ "pw-upgrade",
+ "rcgen",
+ "rustix 1.1.4",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3196,15 +3915,30 @@ name = "pw-pathways-remote"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "pw-audit",
+ "pw-authclient",
+ "pw-backend",
+ "pw-ca",
  "pw-errs",
+ "pw-identity",
  "pw-pathways",
+ "pw-pathways-egress",
+ "pw-session",
  "pw-test-support",
  "pw-tunnel",
  "russh",
+ "rustix 1.1.4",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3212,20 +3946,32 @@ name = "pw-pathways-svc"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
+ "pw-adminops",
  "pw-audit",
  "pw-backend",
+ "pw-backend-sqlite",
  "pw-ca",
  "pw-config",
+ "pw-credentials",
  "pw-errs",
+ "pw-federation",
  "pw-identity",
  "pw-inventory",
  "pw-locks",
  "pw-pathways",
+ "pw-pathways-egress",
+ "pw-pathways-remote",
  "pw-rbac",
+ "pw-session",
  "pw-supervisor",
+ "pw-test-support",
+ "pw-tls",
  "pw-tunnel",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -3239,26 +3985,34 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "axum",
- "base64",
+ "base64 0.22.1",
  "bytes",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "pw-adminops",
+ "pw-app",
  "pw-audit",
+ "pw-authclient",
  "pw-backend",
+ "pw-ca",
  "pw-database",
  "pw-errs",
+ "pw-federation",
  "pw-identity",
+ "pw-kube",
  "pw-locks",
  "pw-mux",
  "pw-pathways-remote",
  "pw-rbac",
+ "pw-session",
  "pw-test-support",
  "pw-tunnel",
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
@@ -3273,13 +4027,17 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "pw-audit",
  "pw-backend",
  "pw-errs",
  "pw-identity",
  "pw-test-support",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3287,8 +4045,7 @@ name = "pw-recording"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
- "dashmap",
+ "base64 0.22.1",
  "parking_lot",
  "pw-audit",
  "pw-backend",
@@ -3302,6 +4059,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3314,25 +4072,34 @@ dependencies = [
  "pw-app",
  "pw-audit",
  "pw-authclient",
+ "pw-backend",
+ "pw-config",
  "pw-errs",
  "pw-kube",
+ "pw-locks",
  "pw-rbac",
+ "pw-tunnel",
  "serde",
  "serde_json",
- "serde_yaml",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
 name = "pw-scim"
 version = "0.1.0"
 dependencies = [
+ "pw-audit",
+ "pw-backend",
+ "pw-errs",
+ "pw-locks",
  "pw-test-support",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3340,12 +4107,22 @@ name = "pw-session"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
+ "futures",
  "parking_lot",
+ "pw-audit",
+ "pw-backend",
  "pw-errs",
+ "pw-identity",
+ "pw-locks",
  "pw-test-support",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3353,16 +4130,23 @@ name = "pw-ssh"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "nix",
  "pty-process",
+ "pw-adminops",
  "pw-audit",
  "pw-backend",
  "pw-ca",
  "pw-errs",
+ "pw-identity",
  "pw-locks",
+ "pw-recording",
  "pw-session",
  "pw-test-support",
+ "pw-tls",
  "rand 0.10.2",
  "russh",
+ "rustix 0.38.44",
+ "serde_json",
  "signature 3.0.0",
  "ssh-encoding 0.3.0",
  "ssh-key 0.7.0-rc.11",
@@ -3376,8 +4160,15 @@ dependencies = [
 name = "pw-sso"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "arc-swap",
+ "async-trait",
+ "base64 0.22.1",
+ "form_urlencoded",
+ "hex",
  "jsonwebtoken",
+ "opensaml",
+ "pw-audit",
+ "pw-backend",
  "pw-errs",
  "pw-identity",
  "pw-test-support",
@@ -3386,6 +4177,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -3394,6 +4186,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "pw-errs",
+ "pw-lifecycle",
  "pw-test-support",
  "tokio",
  "tokio-util",
@@ -3403,6 +4196,20 @@ dependencies = [
 [[package]]
 name = "pw-test-support"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "pw-audit",
+ "pw-backend",
+ "pw-ca",
+ "pw-errs",
+ "pw-identity",
+ "pw-sso",
+ "rcgen",
+ "rustls",
+ "rustls-pemfile",
+ "tokio",
+ "tokio-rustls",
+]
 
 [[package]]
 name = "pw-tls"
@@ -3413,23 +4220,31 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
 name = "pw-tunnel"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "dashmap",
  "pw-audit",
+ "pw-authclient",
  "pw-backend",
+ "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-join",
+ "pw-lifecycle",
  "pw-mux",
  "pw-recording",
  "pw-session",
  "pw-test-support",
+ "pw-tls",
  "rand 0.10.2",
  "russh",
  "serde",
@@ -3437,6 +4252,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3445,11 +4261,15 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "jsonwebtoken",
+ "pw-audit",
+ "pw-backend",
  "pw-ca",
  "pw-errs",
  "pw-test-support",
+ "rcgen",
  "ring",
  "serde",
+ "tokio",
 ]
 
 [[package]]
@@ -3460,10 +4280,15 @@ dependencies = [
  "axum",
  "hex",
  "http",
+ "jsonwebtoken",
+ "opensaml",
  "pw-adminops",
  "pw-audit",
+ "pw-auth",
  "pw-backend",
+ "pw-ca",
  "pw-config",
+ "pw-credentials",
  "pw-errs",
  "pw-federation",
  "pw-identity",
@@ -3482,13 +4307,18 @@ dependencies = [
  "pw-tunnel",
  "pw-websession",
  "pw-webuser",
+ "reqwest",
  "ring",
  "rust-embed",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
+ "time",
  "tokio",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3496,9 +4326,10 @@ name = "pw-webauthn"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.22.1",
  "ciborium",
  "hex",
+ "pw-audit",
  "pw-backend",
  "pw-errs",
  "pw-test-support",
@@ -3515,9 +4346,14 @@ dependencies = [
  "async-trait",
  "hex",
  "jsonwebtoken",
+ "pw-audit",
+ "pw-authclient",
  "pw-backend",
+ "pw-backend-sqlite",
+ "pw-ca",
  "pw-errs",
  "pw-identity",
+ "pw-locks",
  "pw-test-support",
  "rcgen",
  "ring",
@@ -3530,15 +4366,27 @@ dependencies = [
 name = "pw-webuser"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bcrypt",
  "hex",
+ "pw-audit",
  "pw-backend",
  "pw-errs",
+ "pw-locks",
  "pw-test-support",
  "ring",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -3704,7 +4552,7 @@ dependencies = [
  "rustls-pki-types",
  "time",
  "x509-parser",
- "yasna",
+ "yasna 0.5.2",
 ]
 
 [[package]]
@@ -3713,7 +4561,7 @@ version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.0",
 ]
 
 [[package]]
@@ -3722,14 +4570,26 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b44b894f2a6e36457d665d1e08c3866add6ed5e70050c1b4ba8a8ddedb02ce7"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.0",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]
 name = "regex-automata"
-version = "0.4.14"
+version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
+checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -3748,7 +4608,7 @@ version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "futures-core",
  "http",
@@ -3779,6 +4639,12 @@ dependencies = [
  "web-sys",
  "webpki-roots",
 ]
+
+[[package]]
+name = "resolv-conf"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 
 [[package]]
 name = "rfc6979"
@@ -3862,7 +4728,7 @@ checksum = "ca6c3c1dd0a9ad3a9915a2f6e907d158f9a7e9ac32ddc772b003faafc027d9a8"
 dependencies = [
  "aes",
  "aws-lc-rs",
- "bitflags",
+ "bitflags 2.13.0",
  "block-padding",
  "byteorder",
  "bytes",
@@ -3911,7 +4777,7 @@ dependencies = [
  "salsa20",
  "scrypt",
  "sec1 0.8.1",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "sha3",
  "signature 3.0.0",
@@ -4015,12 +4881,24 @@ version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.0",
  "errno",
- "itoa",
  "libc",
- "linux-raw-sys",
+ "linux-raw-sys 0.4.15",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+dependencies = [
+ "bitflags 2.13.0",
+ "errno",
+ "libc",
+ "linux-raw-sys 0.12.1",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4097,6 +4975,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saml-rs"
+version = "0.8.0"
+dependencies = [
+ "base64 0.23.1",
+ "bergshamra",
+ "flate2",
+ "quick-xml",
+ "sha1 0.11.0",
+ "thiserror 2.0.18",
+ "time",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4242,6 +5135,17 @@ dependencies = [
 
 [[package]]
 name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -4362,6 +5266,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "smoltcp"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "cfg-if",
+ "defmt",
+ "heapless",
+ "managed",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4408,6 +5326,7 @@ checksum = "1fefb893899429669dcdd979aff487bd78f4064e5e7907e4269081e0ef7d97dc"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
+ "sqlx-mysql",
  "sqlx-postgres",
  "sqlx-sqlite",
 ]
@@ -4418,7 +5337,7 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "crc",
  "crossbeam-queue",
@@ -4476,11 +5395,54 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx-core",
+ "sqlx-mysql",
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.118",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "sqlx-mysql"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa003f0038df784eb8fecbbac13affe3da23b45194bd57dba231c8f48199c526"
+dependencies = [
+ "atoi",
+ "base64 0.22.1",
+ "bitflags 2.13.0",
+ "byteorder",
+ "bytes",
+ "crc",
+ "digest 0.10.7",
+ "dotenvy",
+ "either",
+ "futures-channel",
+ "futures-core",
+ "futures-io",
+ "futures-util",
+ "generic-array 0.14.7",
+ "hex",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "itoa",
+ "log",
+ "md-5",
+ "memchr",
+ "once_cell",
+ "percent-encoding",
+ "rand 0.8.6",
+ "rsa 0.9.10",
+ "serde",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "smallvec",
+ "sqlx-core",
+ "stringprep",
+ "thiserror 2.0.18",
+ "tracing",
+ "whoami",
 ]
 
 [[package]]
@@ -4490,8 +5452,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db58fcd5a53cf07c184b154801ff91347e4c30d17a3562a635ff028ad5deda46"
 dependencies = [
  "atoi",
- "base64",
- "bitflags",
+ "base64 0.22.1",
+ "bitflags 2.13.0",
  "byteorder",
  "crc",
  "dotenvy",
@@ -4637,7 +5599,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rsa 0.10.0-rc.18",
  "sec1 0.8.1",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "signature 3.0.0",
  "ssh-cipher 0.3.0",
@@ -4714,6 +5676,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "tagptr"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.3",
+ "once_cell",
+ "rustix 1.1.4",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4821,6 +5802,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "tokio"
 version = "1.52.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4878,6 +5880,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -4904,7 +5907,7 @@ version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.0",
  "bytes",
  "futures-util",
  "http",
@@ -4997,6 +6000,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tsp-ltv"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cddb268f76339220f6f471e1e3cb890fdb27e375c95fa120a336ecc41766ae0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "cms",
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "hex",
+ "kryptering",
+ "log",
+ "pem-rfc7468 0.7.0",
+ "spki 0.7.3",
+ "thiserror 2.0.18",
+ "x509-cert",
+]
+
+[[package]]
 name = "tun"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5077,6 +6100,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "uppsala"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95eaea4bf5a4837be1861b8c45913dd6fd33f9ae9d9fcc60716399f7ebfd2122"
+
+[[package]]
 name = "url"
 version = "2.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5108,6 +6137,7 @@ checksum = "bf80a72845275afea99e7f2b434723d3bc7e38470fcd1c7ed39a599c73319a53"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
@@ -5128,6 +6158,16 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vmm-sys-util"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d1435039746e20da4f8d507a72ee1b916f7b4b05af7a91c093d2c6561934ede"
+dependencies = [
+ "bitflags 1.3.2",
+ "libc",
+]
 
 [[package]]
 name = "walkdir"
@@ -5264,6 +6304,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5372,6 +6418,17 @@ checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core 0.62.2",
  "windows-link",
+]
+
+[[package]]
+name = "windows-registry"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
+dependencies = [
+ "windows-link",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -5586,6 +6643,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
+name = "x509-cert"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
+dependencies = [
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "spki 0.7.3",
+ "tls_codec",
+]
+
+[[package]]
 name = "x509-parser"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5609,6 +6678,16 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
 dependencies = [
+ "time",
+]
+
+[[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec",
  "time",
 ]
 
@@ -5681,6 +6760,20 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
 
 [[package]]
 name = "zerotrie"

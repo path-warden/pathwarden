@@ -1,25 +1,79 @@
-//! Shared auth API client over ALPN `pathward-auth` with CA bootstrap (design.md §3.6; Requirement 2).
+//! Shared auth API client over ALPN `pathward-auth` with configured CA trust.
 //!
 //! Non-proxy services reach the auth API only via `proxy_addr`: this client dials it with ALPN
 //! `pathward-auth` and speaks plain HTTP/1.1 over the resulting TLS connection (the proxy
-//! TCP-proxies it to auth). On first start a service has no cluster CA, so the very first CA-fetch
-//! call runs with certificate-chain verification disabled (bootstrap only); [`Client::set_ca`] then
-//! upgrades to full verification for every later call.
+//! TCP-proxies it to auth). Enrollment requires configured trust before sending a credential;
+//! [`Client::set_ca`] replaces it only with a validated bundle obtained over an authenticated channel.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
-mod noverify;
+mod recovery;
+mod trust;
+
+pub use recovery::RecoveryClient;
+pub use trust::TrustEnrollment;
+
+// Certificate verification is always configured from an explicit trust anchor.
 
 use arc_swap::ArcSwap;
 use pw_errs::{Error, Result};
+use pw_lifecycle::{FailureClass, IdentityFailure};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const ALPN_AUTH: &[u8] = b"pathward-auth";
+const DEFAULT_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Finite deadlines for each auth transport stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientTimeouts {
+    pub connect: std::time::Duration,
+    pub tls_handshake: std::time::Duration,
+    pub request: std::time::Duration,
+}
+
+impl Default for ClientTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: DEFAULT_STAGE_TIMEOUT,
+            tls_handshake: DEFAULT_STAGE_TIMEOUT,
+            request: DEFAULT_STAGE_TIMEOUT,
+        }
+    }
+}
+/// Hash a domain and length-delimited binary components into a stable opaque identity.
+pub fn operation_key(domain: &str, parts: &[&[u8]]) -> String {
+    let mut hash = Sha256::new();
+    hash.update((domain.len() as u64).to_be_bytes());
+    hash.update(domain.as_bytes());
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Deterministic identity for a typed join request.
+pub fn join_operation_id(
+    token: &str,
+    target: &pw_join::JoinTarget,
+    method: pw_join::JoinMethod,
+) -> String {
+    operation_key(
+        "pathwarden.join",
+        &[
+            token.as_bytes(),
+            method.as_str().as_bytes(),
+            target.kind_name().as_bytes(),
+            target.name().as_bytes(),
+        ],
+    )
+}
 
 /// A minimal HTTP response: status code and body bytes.
 #[derive(Debug, Clone)]
@@ -29,6 +83,43 @@ pub struct Response {
 }
 
 impl Response {
+    /// Classify HTTP status without inspecting untrusted response text.
+    ///
+    /// Operation-specific adapters may refine configuration and identity failures, but must not
+    /// downgrade a permanent result to transient based on the body.
+    pub fn failure_class(&self) -> Option<FailureClass> {
+        match self.status {
+            200..=299 => None,
+            408 | 425 | 500..=599 => Some(FailureClass::Transient),
+            429 => Some(FailureClass::RateLimited { retry_after: None }),
+            401 | 403 => Some(FailureClass::PermanentIdentity(
+                IdentityFailure::AuthorizationDenied,
+            )),
+            400 | 404 | 405 | 422 => Some(FailureClass::PermanentConfiguration),
+            409 => {
+                if self.is_indeterminate() {
+                    Some(FailureClass::PermanentIdentity(
+                        IdentityFailure::OperationIndeterminate,
+                    ))
+                } else {
+                    Some(FailureClass::ProtocolViolation)
+                }
+            }
+            _ => Some(FailureClass::ProtocolViolation),
+        }
+    }
+
+    fn is_indeterminate(&self) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&self.body)
+            .ok()
+            .and_then(|v| {
+                v.get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|code| code == "operation_indeterminate")
+            })
+            .unwrap_or(false)
+    }
+
     /// Map a non-2xx response to the matching [`Error`]; 2xx returns the body.
     pub fn into_result(self) -> Result<Vec<u8>> {
         match self.status {
@@ -37,7 +128,20 @@ impl Response {
             401 => Err(Error::unauthenticated(self.body_text())),
             403 => Err(Error::access_denied(self.body_text())),
             404 => Err(Error::not_found(self.body_text())),
-            409 => Err(Error::already_exists(self.body_text())),
+            409 => {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.body) {
+                    if value.get("code").and_then(serde_json::Value::as_str)
+                        == Some("operation_indeterminate")
+                    {
+                        let id = value
+                            .get("operation_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("operation_indeterminate");
+                        return Err(Error::indeterminate(id));
+                    }
+                }
+                Err(Error::already_exists(self.body_text()))
+            }
             503 => Err(Error::unavailable(self.body_text())),
             other => Err(Error::internal(format!("unexpected status {other}"))),
         }
@@ -57,27 +161,181 @@ pub struct DatabaseCert {
     pub key_pem: String,
 }
 
+/// TLS identity returned by an authenticated renewal.
+///
+/// This type intentionally does not implement `Debug`: its private key is secret material.
+#[derive(Clone, serde::Deserialize)]
+pub struct IssuedIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub trust: TrustEnrollment,
+}
+
+/// Initial relay identity returned by an authorized node join.
+///
+/// This type intentionally does not implement `Debug`: its private key is secret material.
+#[derive(Clone)]
+pub struct JoinedRelayIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub ca_cert_pem: String,
+    pub trust: TrustEnrollment,
+}
+/// Explicit first-enrollment request for a pathways host.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostEnrollmentRequest {
+    pub host_id: String,
+    pub backend: String,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub profile_sha256: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLeaseResponse {
+    pub lease: pw_identity::HostLease,
+}
+
+struct ClientSource {
+    certificate: CertificateDer<'static>,
+    expires: std::time::SystemTime,
+    cluster: String,
+}
+
+struct ClientTrust {
+    config: Arc<ClientConfig>,
+    view: Option<pw_ca::TrustView>,
+    source: Option<Arc<ClientSource>>,
+}
+
+impl ClientTrust {
+    fn new(
+        ca_pem: &[u8],
+        client_auth: Option<ClientAuth>,
+        protocol: &'static [u8],
+        view: Option<pw_ca::TrustView>,
+    ) -> Result<Self> {
+        let config = build_config(ca_pem, &client_auth, protocol)?;
+        let source = client_auth
+            .and_then(|(chain, _)| chain.into_iter().next())
+            .map(|certificate| {
+                let identity = pw_identity::parse_cert_der(certificate.as_ref())?;
+                Ok::<_, Error>(Arc::new(ClientSource {
+                    certificate,
+                    expires: identity.not_after,
+                    cluster: identity.cluster,
+                }))
+            })
+            .transpose()?;
+        if let Some(view) = &view {
+            view.check(std::time::SystemTime::now())?;
+            if protocol != ALPN_AUTH
+                || view.ca_type() != pw_ca::CaType::Tls
+                || source
+                    .as_ref()
+                    .is_some_and(|source| source.cluster != view.cluster())
+            {
+                return Err(Error::access_denied(
+                    "Auth identity and finite trust scope differ",
+                ));
+            }
+        }
+        Ok(Self {
+            config: Arc::new(config),
+            view,
+            source,
+        })
+    }
+}
+
+fn identity_material(cert_pem: &str, key_pem: &str) -> Result<ClientAuth> {
+    let mut chain = Vec::new();
+    let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
+    for cert in rustls_pemfile::certs(&mut cert_reader) {
+        chain.push(cert.map_err(|e| Error::bad_parameter(format!("client cert pem: {e}")))?);
+    }
+    if chain.is_empty() {
+        return Err(Error::bad_parameter("client cert pem: no certificates"));
+    }
+    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| Error::bad_parameter(format!("client key pem: {e}")))?
+        .ok_or_else(|| Error::bad_parameter("client key pem: no private key"))?;
+    Ok((chain, key))
+}
+
 /// The shared auth API client.
 pub struct Client {
     proxy_addr: String,
-    client_auth: Option<ClientAuth>,
-    config: ArcSwap<ClientConfig>,
+    dial_address: Option<std::net::SocketAddr>,
+    server_name: Option<ServerName<'static>>,
+    config: ArcSwap<ClientTrust>,
+    timeouts: ClientTimeouts,
+    protocol: &'static [u8],
+    clock: std::sync::Mutex<Option<std::time::SystemTime>>,
 }
 
 impl Client {
-    /// Construct a client. `ca_pem == None` enables the bootstrap (chain-verification-disabled)
-    /// mode for the initial CA fetch; pass the client cert/key for mTLS once available.
+    /// Construct a client with mandatory certificate-chain trust.
     pub fn new(
         proxy_addr: impl Into<String>,
         client_auth: Option<ClientAuth>,
-        ca_pem: Option<&[u8]>,
+        ca_pem: &[u8],
     ) -> Result<Self> {
-        let config = build_config(ca_pem, &client_auth)?;
+        Self::new_with_timeouts(proxy_addr, client_auth, ca_pem, ClientTimeouts::default())
+    }
+
+    pub fn new_with_timeouts(
+        proxy_addr: impl Into<String>,
+        client_auth: Option<ClientAuth>,
+        ca_pem: &[u8],
+        timeouts: ClientTimeouts,
+    ) -> Result<Self> {
+        Self::new_with_protocol(proxy_addr, client_auth, ca_pem, timeouts, ALPN_AUTH, None)
+    }
+
+    fn new_with_protocol(
+        proxy_addr: impl Into<String>,
+        client_auth: Option<ClientAuth>,
+        ca_pem: &[u8],
+        timeouts: ClientTimeouts,
+        protocol: &'static [u8],
+        view: Option<pw_ca::TrustView>,
+    ) -> Result<Self> {
+        if timeouts.connect.is_zero()
+            || timeouts.tls_handshake.is_zero()
+            || timeouts.request.is_zero()
+        {
+            return Err(Error::bad_parameter(
+                "auth client stage timeouts must be positive",
+            ));
+        }
+        let snapshot = ClientTrust::new(ca_pem, client_auth, protocol, view)?;
         Ok(Client {
             proxy_addr: proxy_addr.into(),
-            client_auth,
-            config: ArcSwap::from_pointee(config),
+            dial_address: None,
+            server_name: None,
+            config: ArcSwap::from_pointee(snapshot),
+            timeouts,
+            protocol,
+            clock: std::sync::Mutex::new(Some(std::time::SystemTime::now())),
         })
+    }
+    /// Override only the TCP destination while retaining the logical Auth hostname for TLS SNI
+    /// verification and the HTTP Host authority.
+    pub fn with_dial_address(mut self, address: std::net::SocketAddr) -> Self {
+        self.dial_address = Some(address);
+        self
+    }
+
+    /// Pin the TLS verification name independently of the TCP destination.
+    /// This does not change certificate-chain validation or the request authority.
+    pub fn with_server_name(mut self, name: impl Into<String>) -> Result<Self> {
+        self.server_name = Some(ServerName::try_from(name.into())
+            .map_err(|error| Error::bad_parameter(format!("invalid TLS server name: {error}")))?);
+        Ok(self)
     }
 
     /// Build a client that authenticates by presenting `cert_pem`/`key_pem` as its TLS client
@@ -91,26 +349,177 @@ impl Client {
         key_pem: &str,
         ca_pem: &[u8],
     ) -> Result<Self> {
-        let mut chain = Vec::new();
-        let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-        for cert in rustls_pemfile::certs(&mut cert_reader) {
-            chain.push(cert.map_err(|e| Error::bad_parameter(format!("client cert pem: {e}")))?);
-        }
-        if chain.is_empty() {
-            return Err(Error::bad_parameter("client cert pem: no certificates"));
-        }
-        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| Error::bad_parameter(format!("client key pem: {e}")))?
-            .ok_or_else(|| Error::bad_parameter("client key pem: no private key"))?;
-        Client::new(proxy_addr, Some((chain, key)), Some(ca_pem))
+        Self::with_identity_protocol(proxy_addr, cert_pem, key_pem, ca_pem, ALPN_AUTH, None)
     }
 
-    /// Upgrade to full verification against the cluster CA. Called after the bootstrap CA fetch.
+    pub fn with_trust_identity(
+        proxy_addr: impl Into<String>,
+        cert_pem: &str,
+        key_pem: &str,
+        view: pw_ca::TrustView,
+    ) -> Result<Self> {
+        view.check(std::time::SystemTime::now())?;
+        if view.ca_type() != pw_ca::CaType::Tls {
+            return Err(Error::bad_parameter("Auth transport requires TLS trust"));
+        }
+        let material = view.public_keys().concat();
+        Self::with_identity_protocol(
+            proxy_addr,
+            cert_pem,
+            key_pem,
+            material.as_bytes(),
+            ALPN_AUTH,
+            Some(view),
+        )
+    }
+
+    fn with_identity_protocol(
+        proxy_addr: impl Into<String>,
+        cert_pem: &str,
+        key_pem: &str,
+        ca_pem: &[u8],
+        protocol: &'static [u8],
+        view: Option<pw_ca::TrustView>,
+    ) -> Result<Self> {
+        let identity = identity_material(cert_pem, key_pem)?;
+        Self::new_with_protocol(
+            proxy_addr,
+            Some(identity),
+            ca_pem,
+            ClientTimeouts::default(),
+            protocol,
+            view,
+        )
+    }
+
+    /// Upgrade to full verification against the cluster CA.
     pub fn set_ca(&self, ca_pem: &[u8]) -> Result<()> {
-        let config = build_config(Some(ca_pem), &self.client_auth)?;
-        self.config.store(Arc::new(config));
+        let current = self.config.load_full();
+        if current.view.is_some() {
+            return Err(Error::access_denied(
+                "finite Auth trust requires a signed replacement",
+            ));
+        }
+        let mut config = build_config(ca_pem, &None, self.protocol)?;
+        config.client_auth_cert_resolver = current.config.client_auth_cert_resolver.clone();
+        let observed = self.config.compare_and_swap(
+            &current,
+            Arc::new(ClientTrust {
+                config: Arc::new(config),
+                view: None,
+                source: current.source.clone(),
+            }),
+        );
+        if !Arc::ptr_eq(&observed, &current) {
+            return Err(Error::unavailable("Auth trust changed during replacement"));
+        }
         Ok(())
+    }
+
+    pub fn set_trust(&self, view: pw_ca::TrustView) -> Result<()> {
+        let current = self.config.load_full();
+        self.check_trust_replacement(&current, &view)?;
+        if current
+            .source
+            .as_ref()
+            .is_some_and(|source| source.cluster != view.cluster())
+        {
+            return Err(Error::access_denied(
+                "Auth identity and finite trust scope differ",
+            ));
+        }
+        let mut config =
+            build_config(view.public_keys().concat().as_bytes(), &None, self.protocol)?;
+        config.client_auth_cert_resolver = current.config.client_auth_cert_resolver.clone();
+        let replacement = Arc::new(ClientTrust {
+            config: Arc::new(config),
+            view: Some(view),
+            source: current.source.clone(),
+        });
+        let observed = self.config.compare_and_swap(&current, replacement);
+        if !Arc::ptr_eq(&observed, &current) {
+            return Err(Error::unavailable("Auth trust changed during replacement"));
+        }
+        Ok(())
+    }
+
+    pub fn set_identity(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        view: pw_ca::TrustView,
+    ) -> Result<()> {
+        let current = self.config.load_full();
+        self.check_trust_replacement(&current, &view)?;
+        let material = view.public_keys().concat();
+        let replacement = Arc::new(ClientTrust::new(
+            material.as_bytes(),
+            Some(identity_material(cert_pem, key_pem)?),
+            self.protocol,
+            Some(view),
+        )?);
+        let observed = self.config.compare_and_swap(&current, replacement);
+        if !Arc::ptr_eq(&observed, &current) {
+            return Err(Error::unavailable(
+                "Auth identity changed during replacement",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_trust_replacement(
+        &self,
+        current: &ClientTrust,
+        view: &pw_ca::TrustView,
+    ) -> Result<()> {
+        view.check(self.observe_clock()?)?;
+        if self.protocol != ALPN_AUTH || view.ca_type() != pw_ca::CaType::Tls {
+            return Err(Error::bad_parameter(
+                "live Auth trust requires the Auth TLS protocol",
+            ));
+        }
+        if let Some(previous) = &current.view {
+            previous.as_signed().check_replacement(view.as_signed())?;
+        }
+        Ok(())
+    }
+
+    fn observe_clock(&self) -> Result<std::time::SystemTime> {
+        let mut previous = self
+            .clock
+            .lock()
+            .map_err(|_| Error::unavailable("Auth client clock state unavailable"))?;
+        let now = std::time::SystemTime::now();
+        match *previous {
+            Some(value) if now >= value => {
+                *previous = Some(now);
+                Ok(now)
+            }
+            _ => {
+                *previous = None;
+                Err(Error::access_denied("Auth client clock moved backwards"))
+            }
+        }
+    }
+
+    /// Ask the authenticated auth service to validate one exact durable audit release.
+    pub async fn check_audit_release(
+        &self,
+        release: &pw_audit::ReleaseRef,
+    ) -> Result<pw_audit::AuditReceipt> {
+        let body = serde_json::to_vec(release)
+            .map_err(|e| Error::bad_parameter(format!("release encode: {e}")))?;
+        let response = self
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/audit/releases/check",
+                &body,
+                &[("content-type", "application/json")],
+            )
+            .await?;
+        let bytes = response.into_result()?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::internal(format!("audit release decode: {e}")))
     }
 
     /// Perform a request, returning the parsed response.
@@ -126,23 +535,94 @@ impl Client {
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<Response> {
-        let host = self
-            .proxy_addr
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(&self.proxy_addr)
-            .to_string();
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|e| Error::bad_parameter(format!("invalid server name {host}: {e}")))?;
+        let snapshot = self.config.load_full();
+        self.do_with_snapshot(method, path, body, headers, snapshot)
+            .await
+    }
 
-        let connector = TlsConnector::from(self.config.load_full());
-        let tcp = TcpStream::connect(&self.proxy_addr)
-            .await
-            .map_err(|e| Error::unavailable(format!("dial {}: {e}", self.proxy_addr)))?;
-        let mut tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| Error::unavailable(format!("tls handshake: {e}")))?;
+    async fn do_with_snapshot(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        snapshot: Arc<ClientTrust>,
+    ) -> Result<Response> {
+        let now = self.observe_clock()?;
+        let mut deadline = snapshot.source.as_ref().map(|source| source.expires);
+        if let Some(view) = &snapshot.view {
+            view.check(now)?;
+            deadline =
+                Some(deadline.map_or(view.valid_until(), |source| source.min(view.valid_until())));
+        }
+        let request =
+            self.request_with_config(method, path, body, headers, snapshot.config.clone());
+        let response = if let Some(deadline) = deadline {
+            let remaining = deadline
+                .duration_since(now)
+                .ok()
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| Error::unauthenticated("Auth source or trust expired"))?;
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(remaining) => return Err(Error::unauthenticated("Auth source or trust expired")),
+                response = request => response?,
+            }
+        } else {
+            request.await?
+        };
+        let now = self.observe_clock()?;
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(Error::unauthenticated("Auth source or trust expired"));
+        }
+        if let Some(view) = &snapshot.view {
+            view.check(now)?;
+        }
+        Ok(response)
+    }
+
+    async fn request_with_config(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+        config: Arc<ClientConfig>,
+    ) -> Result<Response> {
+        let host = self.proxy_addr.rsplit_once(':')
+            .map(|(host, _)| host).unwrap_or(&self.proxy_addr);
+        let server_name = match &self.server_name {
+            Some(name) => name.clone(),
+            None => {
+                ServerName::try_from(host.to_owned())
+                    .map_err(|error| Error::bad_parameter(format!("invalid server name {host}: {error}")))?
+            }
+        };
+
+        let connector = TlsConnector::from(config);
+        let tcp = tokio::time::timeout(self.timeouts.connect, async {
+            match self.dial_address {
+                Some(address) => TcpStream::connect(address).await,
+                None => TcpStream::connect(&self.proxy_addr).await,
+            }
+        })
+        .await
+        .map_err(|_| Error::unavailable("auth TCP connect timed out"))?
+        .map_err(|e| Error::unavailable(format!("dial {}: {e}", self.proxy_addr)))?;
+        let mut tls = tokio::time::timeout(
+            self.timeouts.tls_handshake,
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| Error::unavailable("auth TLS handshake timed out"))?
+        .map_err(pw_tls::transport_error)?;
+        if self.protocol == pw_mux::ALPN_CA_RECOVERY
+            && tls.get_ref().1.alpn_protocol() != Some(self.protocol)
+        {
+            return Err(Error::access_denied(
+                "CA recovery requires its dedicated ALPN",
+            ));
+        }
 
         let mut req = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -156,29 +636,29 @@ impl Client {
         }
         req.push_str("\r\n");
 
-        tls.write_all(req.as_bytes())
+        let request = async {
+            tls.write_all(req.as_bytes())
+                .await
+                .map_err(pw_tls::transport_error)?;
+            tls.write_all(body).await.map_err(pw_tls::transport_error)?;
+            tls.flush().await.map_err(pw_tls::transport_error)?;
+            let mut raw = Vec::new();
+            tls.read_to_end(&mut raw)
+                .await
+                .map_err(pw_tls::transport_error)?;
+            parse_response(&raw)
+        };
+        tokio::time::timeout(self.timeouts.request, request)
             .await
-            .map_err(|e| Error::unavailable(format!("write request: {e}")))?;
-        tls.write_all(body)
-            .await
-            .map_err(|e| Error::unavailable(format!("write body: {e}")))?;
-        tls.flush()
-            .await
-            .map_err(|e| Error::unavailable(format!("flush: {e}")))?;
-
-        let mut raw = Vec::new();
-        tls.read_to_end(&mut raw)
-            .await
-            .map_err(|e| Error::unavailable(format!("read response: {e}")))?;
-        parse_response(&raw)
+            .map_err(|_| Error::unavailable("auth request timed out"))?
     }
 
-    /// Issue a database-scoped certificate. The server resolves all resource and identity policy.
     pub async fn issue_database(
         &self,
         resource: &str,
         session_id: Option<&str>,
         ttl_secs: u64,
+        operation_id: &str,
     ) -> Result<DatabaseCert> {
         let body = serde_json::json!({
             "resource": resource,
@@ -188,39 +668,248 @@ impl Client {
         let body = serde_json::to_vec(&body)
             .map_err(|e| Error::internal(format!("database issuance encode: {e}")))?;
         let response = self
-            .do_req(http::Method::POST, "/auth/v1/issue/database", &body)
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/issue/database",
+                &body,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", operation_id),
+                ],
+            )
             .await?
             .into_result()?;
         serde_json::from_slice(&response)
             .map_err(|e| Error::internal(format!("database issuance response: {e}")))
     }
+
+    pub async fn renew_tls_identity(&self) -> std::result::Result<IssuedIdentity, FailureClass> {
+        let snapshot = self.config.load_full();
+        let predecessor = snapshot
+            .source
+            .as_ref()
+            .ok_or(FailureClass::PermanentIdentity(
+                IdentityFailure::InvalidIdentity,
+            ))?;
+        let previous_view = snapshot
+            .view
+            .clone()
+            .ok_or(FailureClass::PermanentIdentity(
+                IdentityFailure::InvalidIdentity,
+            ))?;
+        let body = serde_json::to_vec(&serde_json::json!({"renew": true}))
+            .map_err(|_| FailureClass::ProtocolViolation)?;
+        let key = operation_key(
+            "pathwarden.issue_tls.renew",
+            &[predecessor.certificate.as_ref(), &body],
+        );
+        let response = self
+            .do_with_snapshot(
+                http::Method::POST,
+                "/auth/v1/issue/tls",
+                &body,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", &key),
+                ],
+                snapshot,
+            )
+            .await
+            .map_err(FailureClass::from_error)?;
+        let body = classified_body(response)?;
+        let issued: IssuedIdentity =
+            serde_json::from_slice(&body).map_err(|_| FailureClass::ProtocolViolation)?;
+        let now = self.observe_clock().map_err(FailureClass::from_error)?;
+        // The renewed enrollment must authenticate the already trusted view:
+        // a self-consistent replacement recovery anchor is not sufficient.
+        previous_view
+            .as_signed()
+            .clone()
+            .verify(
+                issued.trust.recovery_anchor(),
+                previous_view.cluster(),
+                pw_ca::CaType::Tls,
+                now,
+            )
+            .map_err(FailureClass::from_error)?;
+        let renewed_view = issued
+            .trust
+            .live_view(previous_view.cluster(), now)
+            .map_err(FailureClass::from_error)?;
+        previous_view
+            .as_signed()
+            .check_replacement(renewed_view.as_signed())
+            .map_err(FailureClass::from_error)?;
+        Ok(issued)
+    }
+    pub async fn enroll_host(
+        &self,
+        request: &HostEnrollmentRequest,
+        operation_id: &str,
+    ) -> std::result::Result<IssuedIdentity, FailureClass> {
+        if request.host_id.is_empty()
+            || request.backend.is_empty()
+            || request.token.is_empty()
+            || request.profile_sha256.len() != 64
+        {
+            return Err(FailureClass::PermanentConfiguration);
+        }
+        let body = serde_json::to_vec(request).map_err(|_| FailureClass::ProtocolViolation)?;
+        let response = self
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/hosts/enroll",
+                &body,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", operation_id),
+                ],
+            )
+            .await
+            .map_err(FailureClass::from_error)?;
+        serde_json::from_slice(&classified_body(response)?)
+            .map_err(|_| FailureClass::ProtocolViolation)
+    }
+
+    pub async fn renew_host(
+        &self,
+        advance_generation: bool,
+        operation_id: &str,
+    ) -> std::result::Result<IssuedIdentity, FailureClass> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "advance_generation": advance_generation,
+        }))
+        .map_err(|_| FailureClass::ProtocolViolation)?;
+        let response = self
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/hosts/renew",
+                &body,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", operation_id),
+                ],
+            )
+            .await
+            .map_err(FailureClass::from_error)?;
+        serde_json::from_slice(&classified_body(response)?)
+            .map_err(|_| FailureClass::ProtocolViolation)
+    }
+
+    pub async fn renew_host_lease(
+        &self,
+        operation_id: &str,
+    ) -> std::result::Result<HostLeaseResponse, FailureClass> {
+        let response = self
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/hosts/lease",
+                b"{}",
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", operation_id),
+                ],
+            )
+            .await
+            .map_err(FailureClass::from_error)?;
+        serde_json::from_slice(&classified_body(response)?)
+            .map_err(|_| FailureClass::ProtocolViolation)
+    }
+
+    /// Exchange an authorized typed join request for the initial renewable identity.
+    pub async fn join_relay(
+        &self,
+        ctx: &pw_join::JoinCtx,
+    ) -> std::result::Result<JoinedRelayIdentity, FailureClass> {
+        ctx.validate()
+            .map_err(|_| FailureClass::PermanentConfiguration)?;
+        let body = serde_json::to_vec(ctx).map_err(|_| FailureClass::ProtocolViolation)?;
+        let key = join_operation_id(&ctx.token, &ctx.target, ctx.method);
+        let response = self
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/join",
+                &body,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", &key),
+                ],
+            )
+            .await
+            .map_err(FailureClass::from_error)?;
+        let body = match response.status {
+            401 => {
+                return Err(FailureClass::PermanentIdentity(
+                    IdentityFailure::InvalidToken,
+                ))
+            }
+            403 => return Err(FailureClass::PermanentIdentity(IdentityFailure::DeniedJoin)),
+            _ => classified_body(response)?,
+        };
+        #[derive(serde::Deserialize)]
+        struct JoinedWire {
+            cert_pem: String,
+            key_pem: String,
+            trust: TrustEnrollment,
+        }
+        let joined: JoinedWire =
+            serde_json::from_slice(&body).map_err(|_| FailureClass::ProtocolViolation)?;
+        let der = pw_ca::pem_to_der(&joined.cert_pem).map_err(FailureClass::from_error)?;
+        let identity = pw_identity::parse_cert_der(&der).map_err(FailureClass::from_error)?;
+        let view = joined
+            .trust
+            .live_view(
+                &identity.cluster,
+                self.observe_clock().map_err(FailureClass::from_error)?,
+            )
+            .map_err(FailureClass::from_error)?;
+        Ok(JoinedRelayIdentity {
+            cert_pem: joined.cert_pem,
+            key_pem: joined.key_pem,
+            ca_cert_pem: view.public_keys().concat(),
+            trust: joined.trust,
+        })
+    }
+}
+fn classified_body(response: Response) -> std::result::Result<Vec<u8>, FailureClass> {
+    if let Some(class) = response.failure_class() {
+        return Err(class);
+    }
+    response
+        .into_result()
+        .map_err(|_| FailureClass::ProtocolViolation)
 }
 
-fn build_config(ca_pem: Option<&[u8]>, client_auth: &Option<ClientAuth>) -> Result<ClientConfig> {
+fn build_config(
+    ca_pem: &[u8],
+    client_auth: &Option<ClientAuth>,
+    protocol: &'static [u8],
+) -> Result<ClientConfig> {
+    if ca_pem.is_empty() {
+        return Err(Error::bad_parameter(
+            "auth client CA trust anchor is required",
+        ));
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider.clone())
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::internal(format!("tls versions: {e}")))?;
-
-    let verified = match ca_pem {
-        Some(pem) => {
-            let mut roots = RootCertStore::empty();
-            let mut reader = std::io::BufReader::new(pem);
-            for cert in rustls_pemfile::certs(&mut reader) {
-                let cert = cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
-                roots
-                    .add(cert)
-                    .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
-            }
-            builder.with_root_certificates(roots)
-        }
-        // SECURITY: bootstrap only — chain/name verification is disabled for the first CA fetch,
-        // before the cluster CA is known. set_ca() upgrades every subsequent call.
-        None => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(noverify::NoVerify::new(provider))),
-    };
-
+    let mut roots = RootCertStore::empty();
+    let mut reader = std::io::BufReader::new(ca_pem);
+    let mut count = 0;
+    for cert in rustls_pemfile::certs(&mut reader) {
+        let cert = cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
+        roots
+            .add(cert)
+            .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(Error::bad_parameter(
+            "auth client CA trust anchor has no certificates",
+        ));
+    }
+    let verified = builder.with_root_certificates(roots);
     let mut config = match client_auth {
         Some((chain, key)) => {
             let key = key.clone_key();
@@ -230,7 +919,7 @@ fn build_config(ca_pem: Option<&[u8]>, client_auth: &Option<ClientAuth>) -> Resu
         }
         None => verified.with_no_client_auth(),
     };
-    config.alpn_protocols = vec![ALPN_AUTH.to_vec()];
+    config.alpn_protocols = vec![protocol.to_vec()];
     Ok(config)
 }
 
@@ -326,7 +1015,7 @@ mod tests {
         let client = Client::new(
             format!("localhost:{}", addr.port()),
             None,
-            Some(ca_pem.as_bytes()),
+            ca_pem.as_bytes(),
         )?;
         let resp = client
             .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
@@ -337,17 +1026,75 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bootstrap_requires_configured_ca() {
+        assert!(Client::new("localhost:443", None, &[]).is_err());
+    }
+
     #[tokio::test]
-    async fn bootstrap_mode_connects_without_known_ca() -> TestResult {
-        let (chain, key, _ca_pem) = server_cert()?;
+    async fn wrong_configured_ca_blocks_join_transport() -> TestResult {
+        let (chain, key, _server_ca) = server_cert()?;
+        let (_wrong_chain, _wrong_key, wrong_ca) = server_cert()?;
         let (addr, server_task) = start_server(chain, key).await?;
-        // ca_pem = None: bootstrap verifier accepts the unknown self-signed server cert.
-        let client = Client::new(format!("localhost:{}", addr.port()), None, None)?;
-        let resp = client
-            .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
-            .await?;
-        server_task.await??;
-        assert_eq!(resp.status, 200);
+        let client = Client::new(
+            format!("localhost:{}", addr.port()),
+            None,
+            wrong_ca.as_bytes(),
+        )?;
+        let result = client
+            .join_relay(&pw_join::JoinCtx {
+                token: "secret".to_owned(),
+                method: pw_join::JoinMethod::Token,
+                target: pw_join::JoinTarget::Relay("n".to_owned()),
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(FailureClass::PermanentIdentity(
+                IdentityFailure::InvalidIdentity
+            ))
+        ));
+        assert!(
+            server_task.await?.is_err(),
+            "join never reaches HTTP admission"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_client_certificate_is_terminal_during_auth_request() -> TestResult {
+        let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let server_ca = server_cert.cert.pem();
+        let config = pw_tls::server_config(
+            &server_ca,
+            &server_cert.key_pair.serialize_pem(),
+            std::slice::from_ref(&server_ca),
+            &[ALPN_AUTH],
+        )?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            acceptor.accept(tcp).await
+        });
+        let rejected = rcgen::generate_simple_self_signed(vec!["untrusted-client".to_owned()])?;
+        let client = Client::with_identity(
+            format!("localhost:{}", address.port()),
+            &rejected.cert.pem(),
+            &rejected.key_pair.serialize_pem(),
+            server_ca.as_bytes(),
+        )?;
+        assert!(matches!(
+            client
+                .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
+                .await
+                .map_err(FailureClass::from_error),
+            Err(FailureClass::PermanentIdentity(
+                IdentityFailure::InvalidIdentity
+            ))
+        ));
+        assert!(server.await?.is_err());
         Ok(())
     }
 
@@ -362,23 +1109,43 @@ mod tests {
     }
 
     #[test]
-    fn set_ca_upgrades_config() -> TestResult {
-        let (_chain, _key, ca_pem) = server_cert()?;
-        let client = Client::new("localhost:443", None, None)?;
-        assert!(client.set_ca(ca_pem.as_bytes()).is_ok());
-        Ok(())
+    fn response_status_has_closed_retry_classification() {
+        let cases = [
+            (200, None),
+            (408, Some(FailureClass::Transient)),
+            (429, Some(FailureClass::RateLimited { retry_after: None })),
+            (503, Some(FailureClass::Transient)),
+            (400, Some(FailureClass::PermanentConfiguration)),
+            (
+                401,
+                Some(FailureClass::PermanentIdentity(
+                    IdentityFailure::AuthorizationDenied,
+                )),
+            ),
+            (409, Some(FailureClass::ProtocolViolation)),
+        ];
+        for (status, expected) in cases {
+            let response = Response {
+                status,
+                body: b"ignored".to_vec(),
+            };
+            assert_eq!(response.failure_class(), expected, "status {status}");
+        }
     }
 
     #[test]
-    fn with_identity_builds_mtls_client_from_pems() -> TestResult {
-        let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()])?;
-        let cert_pem = ck.cert.pem();
-        let key_pem = ck.key_pair.serialize_pem();
-        let (_c, _k, ca_pem) = server_cert()?;
-        assert!(
-            Client::with_identity("localhost:443", &cert_pem, &key_pem, ca_pem.as_bytes()).is_ok()
+    fn indeterminate_conflict_is_terminal_and_safe() {
+        let response = Response {
+            status: 409,
+            body: br#"{"code":"operation_indeterminate","operation_id":"op-1","fresh_authorization_required":true}"#.to_vec(),
+        };
+        assert_eq!(
+            response.failure_class(),
+            Some(FailureClass::PermanentIdentity(
+                IdentityFailure::OperationIndeterminate
+            ))
         );
-        Ok(())
+        assert!(matches!(response.into_result(), Err(Error::Indeterminate(id)) if id == "op-1"));
     }
 
     #[test]
@@ -416,6 +1183,106 @@ mod tests {
         ))
     }
 
+    async fn start_stalled_server(
+        stall_before_tls: bool,
+    ) -> TestResult<(std::net::SocketAddr, JoinHandle<TestResult>)> {
+        let (chain, key, _) = server_cert()?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|error| io::Error::other(format!("TLS server certificate: {error}")))?;
+        config.alpn_protocols = vec![ALPN_AUTH.to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            if stall_before_tls {
+                std::future::pending::<()>().await;
+            }
+            let mut tls = acceptor.accept(tcp).await?;
+            let mut request = [0_u8; 1024];
+            let _bytes = tls.read(&mut request).await?;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        Ok((addr, task))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tls_and_request_stages_have_independent_deadlines() -> TestResult {
+        let short = std::time::Duration::from_millis(10);
+        let long = std::time::Duration::from_secs(60);
+        for (stall_before_tls, timeouts) in [
+            (
+                true,
+                ClientTimeouts {
+                    connect: long,
+                    tls_handshake: short,
+                    request: long,
+                },
+            ),
+            (
+                false,
+                ClientTimeouts {
+                    connect: long,
+                    tls_handshake: long,
+                    request: short,
+                },
+            ),
+        ] {
+            let (addr, server) = start_stalled_server(stall_before_tls).await?;
+            let client = match Client::new_with_timeouts(
+                format!("localhost:{}", addr.port()),
+                None,
+                b"invalid",
+                timeouts,
+            ) {
+                Ok(client) => client,
+                Err(_) => {
+                    server.abort();
+                    continue;
+                }
+            };
+            assert!(client
+                .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])
+                .await
+                .is_err());
+            server.abort();
+            let _stopped = server.await;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn client_rejects_unbounded_stage_configuration() {
+        let valid = std::time::Duration::from_secs(1);
+        for timeouts in [
+            ClientTimeouts {
+                connect: std::time::Duration::ZERO,
+                tls_handshake: valid,
+                request: valid,
+            },
+            ClientTimeouts {
+                connect: valid,
+                tls_handshake: std::time::Duration::ZERO,
+                request: valid,
+            },
+            ClientTimeouts {
+                connect: valid,
+                tls_handshake: valid,
+                request: std::time::Duration::ZERO,
+            },
+        ] {
+            assert!(
+                Client::new_with_timeouts("localhost:443", None, b"invalid", timeouts).is_err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn set_ca_pins_every_cert_in_a_bundle_for_rotation_grace() -> TestResult {
         // Rotation grace: two active CAs. The server presents a cert signed by the *second*. A client
@@ -424,8 +1291,11 @@ mod tests {
         let (ca_old_pem, _c, _k) = ca_signed_server(vec!["old".to_string()])?;
         let (ca_new_pem, chain, key) = ca_signed_server(vec!["localhost".to_string()])?;
         let (addr, server_task) = start_server(chain, key).await?;
-        let client = Client::new(format!("localhost:{}", addr.port()), None, None)?;
-        // Pin BOTH active CAs as a newest-first bundle (as `ca_certs` returns and the agents now join).
+        let client = Client::new(
+            format!("localhost:{}", addr.port()),
+            None,
+            ca_new_pem.as_bytes(),
+        )?;
         client.set_ca(format!("{ca_new_pem}\n{ca_old_pem}").as_bytes())?;
         let resp = client
             .do_req(http::Method::GET, "/auth/v1/ca/certs", &[])

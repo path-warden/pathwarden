@@ -28,8 +28,6 @@ fail=0
 
 cleanup() {
     for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
-    pkill -f 'target/debug/pathward-server' 2>/dev/null
-    pkill -f 'target/debug/relay' 2>/dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -62,7 +60,7 @@ K8S_BAD_JWT=$(cat "$WORK/k8s/bad.jwt")
 echo "== starting server =="
 PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
     PATHWARD_DEV="true" PATHWARD_ENCRYPTION_KEY="e2e-stable-encryption-key" \
-    PATHWARD_AUTH_LISTEN_ADDR="$AUTH" PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
+    PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="$TOKEN" \
     PATHWARD_JOIN_ROLES="node,app,proxy,bot,pathway-user,kube-user" \
     PATHWARD_JOIN_K8S_JWKS="$WORK/k8s/jwks.json" \
@@ -101,10 +99,10 @@ sweep=$(grep -c 'recording retention sweep enabled' "$WORK/server.log")
 check "$sweep" "1" "retention sweep starts when a retention period is configured"
 
 echo "== single-port join via ALPN pathward-auth through proxy =="
-body="{\"token\":\"$TOKEN\",\"node_name\":\"n1\"}"
+body="{\"token\":\"$TOKEN\",\"method\":\"token\",\"target\":{\"kind\":\"node\",\"name\":\"n1\"}}"
 req="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#body}\r\nConnection: close\r\n\r\n${body}"
 join=$( { printf '%b' "$req"; sleep 2; } \
-    | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
+    | openssl s_client -alpn pathward-auth -servername localhost -verify_hostname localhost -verify_return_error -CAfile "$WORK/admin/bootstrap-ca.pem" -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
 check "$join" "1" "join through single-port proxy issues a cert"
 
 echo "== Kubernetes ServiceAccount delegated join =="
@@ -113,17 +111,17 @@ k8scfg=$(grep -c 'Kubernetes ServiceAccount join enabled' "$WORK/server.log")
 check "$k8scfg" "1" "server enables the Kubernetes join method from env config"
 
 # An allowlisted ServiceAccount JWT joins over the wire and receives a cert (REQ-153/158/163).
-kbody="{\"token\":\"$K8S_GOOD_JWT\",\"method\":\"kubernetes\"}"
+kbody="{\"token\":\"$K8S_GOOD_JWT\",\"method\":\"kubernetes\",\"target\":{\"kind\":\"kubernetes_service_account\",\"name\":\"k8s-node\"}}"
 kreq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#kbody}\r\nConnection: close\r\n\r\n${kbody}"
 kjoin=$( { printf '%b' "$kreq"; sleep 2; } \
-    | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
+    | openssl s_client -alpn pathward-auth -servername localhost -verify_hostname localhost -verify_return_error -CAfile "$WORK/admin/bootstrap-ca.pem" -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
 check "$kjoin" "1" "allowlisted ServiceAccount JWT joins via the kubernetes method"
 
 # A syntactically-valid token for a non-allowlisted subject is denied — no cert issued (REQ-159).
-bbody="{\"token\":\"$K8S_BAD_JWT\",\"method\":\"kubernetes\"}"
+bbody="{\"token\":\"$K8S_BAD_JWT\",\"method\":\"kubernetes\",\"target\":{\"kind\":\"kubernetes_service_account\",\"name\":\"k8s-node\"}}"
 breq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#bbody}\r\nConnection: close\r\n\r\n${bbody}"
 bjoin=$( { printf '%b' "$breq"; sleep 2; } \
-    | openssl s_client -alpn pathward-auth -servername localhost -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
+    | openssl s_client -alpn pathward-auth -servername localhost -verify_hostname localhost -verify_return_error -CAfile "$WORK/admin/bootstrap-ca.pem" -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
 check "$bjoin" "0" "a non-allowlisted ServiceAccount subject is denied"
 
 echo "== relay joins and registers =="
@@ -136,7 +134,7 @@ apps:
   - name: echo
     uri: "tcp://127.0.0.1:39999"
 EOF
-./target/debug/relay --config "$WORK/relay.yaml" --token "$TOKEN" \
+./target/debug/relay --config "$WORK/relay.yaml" --token "$TOKEN" --ca "$WORK/admin/bootstrap-ca.pem" \
     >"$WORK/relay.log" 2>&1 &
 pids+=($!)
 sleep 4
@@ -144,7 +142,7 @@ reg=$(grep -c 'relay tunnel registered' "$WORK/server.log")
 check "$reg" "1" "relay registers in the proxy RelayPool"
 
 echo "== end-user login + whoami + app JWT =="
-./target/debug/pathward --proxy-addr "$PROXYH" login --token "$TOKEN" --node-name laptop >/dev/null 2>&1
+./target/debug/pathward --proxy-addr "$PROXYH" login --token "$TOKEN" --node-name laptop --ca "$WORK/admin/bootstrap-ca.pem" >/dev/null 2>&1
 who=$(./target/debug/pathward --proxy-addr "$PROXYH" whoami 2>/dev/null | grep -c 'user: laptop')
 check "$who" "1" "pathward whoami shows the logged-in identity"
 jwt=$(./target/debug/pathward --proxy-addr "$PROXYH" app --name grafana 2>/dev/null | grep -c 'eyJ')
@@ -162,7 +160,7 @@ sout=$(ssh -i "$sshkey" -o "CertificateFile=$sshcert" -o StrictHostKeyChecking=n
     -p "${SSH_ACCESS##*:}" laptop@127.0.0.1 'echo hello-recorded' 2>/dev/null)
 check "$(printf '%s' "$sout" | grep -c 'hello-recorded')" "1" "ssh to :3022 runs a command over the access service"
 sleep 1
-CTLADM="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem"
+CTLADM="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem --trust $WORK/admin/trust.json"
 rec=$($CTLADM audit --kind recording.closed 2>/dev/null | grep -c 'recording.closed')
 check "$rec" "1" "the SSH session was recorded (recording.closed audit)"
 
@@ -212,17 +210,17 @@ check "$grp" "1" "the kube service injects the mapped Impersonate-Group headers"
 kreg=$(grep -c 'kube access cluster registered in inventory' "$WORK/server.log")
 check "$kreg" "1" "the kube cluster is registered in inventory"
 
-echo "== kube: POST /kube/v1/kubeconfig issues a ready-to-use kubeconfig (Requirement 12.3) =="
-# `pathward kube` calls the endpoint and writes a kubeconfig embedding a short-lived client cert.
-./target/debug/pathward --proxy-addr "$PROXYH" kube >/dev/null 2>&1
+echo "== kube: finite local bridge with derived Kubernetes identity (Requirement 12.3) =="
+# kubectl receives only a loopback endpoint; the owned proxy refreshes finite trust
+# and terminates held streams at the immutable source/view deadline.
+./target/debug/pathward --proxy-addr "$PROXYH" kube --listen 127.0.0.1:38461 \
+    >"$WORK/direct-kube.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 1 40); do grep -q 'kube proxy listening' "$WORK/direct-kube.log" && break; sleep 0.25; done
 kubeconfig_path="$HOME/.pathward/keys/pathwarden/kubeconfig"
-check "$(test -f "$kubeconfig_path" && echo yes)" "yes" "pathward kube writes a kubeconfig file"
-kcsrv=$(grep -c "server: https://.*:${KUBE_ACCESS##*:}" "$kubeconfig_path")
-check "$kcsrv" "1" "the kubeconfig server targets the kube access listener"
-kccert=$(grep -c 'client-certificate-data:' "$kubeconfig_path")
-check "$kccert" "1" "the kubeconfig embeds a client certificate"
-kckey=$(grep -c 'client-key-data:' "$kubeconfig_path")
-check "$kckey" "1" "the kubeconfig embeds the client key"
+direct_endpoint=$(sed -n 's/^[[:space:]]*server: //p' "$kubeconfig_path")
+direct_reply=$(curl -s --max-time 3 "$direct_endpoint/api" 2>/dev/null)
+check "$direct_reply" "ok" "the generated kubeconfig reaches the authenticated kube upstream through its local bridge"
 
 echo "== kube exec/portforward audit events (Requirement 12.4) =="
 # A request to the pod exec subresource path is classified + audited (kube.exec / kube.exec.end),
@@ -286,7 +284,7 @@ relprov=$($CTLADM relay create --node-name kube-relay-e2e --role kube-relay \
 kube_relay_token=$(printf '%s' "$relprov" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' 2>/dev/null)
 check "$([ -n "$kube_relay_token" ] && echo yes)" "yes" "admin mints a kube-relay join token"
 ./target/debug/relay --proxy-addr "localhost:${PROXY##*:}" --proxy-sni localhost \
-    --node-name kube-relay-e2e --token "$kube_relay_token" \
+    --node-name kube-relay-e2e --token "$kube_relay_token" --ca "$WORK/admin/bootstrap-ca.pem" \
     --kube-upstream "$KUBE_RELAY_UPSTREAM" --kube-cluster kube-1 --kube-role kube-user \
     --kube-role-groups "kube-user=developers,viewers" >"$WORK/kube-relay.log" 2>&1 &
 pids+=($!)
@@ -361,7 +359,7 @@ lst=$($PW pathway list 2>/dev/null | grep -c "$pwid")
 check "$lst" "1" "pathway list shows the created pathway"
 got=$($PW pathway get "$pwid" 2>/dev/null | grep -c '"status": "ready"')
 check "$got" "1" "pathway get reports ready status"
-adm=$(./target/debug/pathwardctl --proxy-addr "$PROXYH" --cert "$WORK/admin/admin-cert.pem" --key "$WORK/admin/admin-key.pem" pathway list 2>/dev/null | grep -c "$pwid")
+adm=$(./target/debug/pathwardctl --proxy-addr "$PROXYH" --cert "$WORK/admin/admin-cert.pem" --key "$WORK/admin/admin-key.pem" --trust "$WORK/admin/trust.json" pathway list 2>/dev/null | grep -c "$pwid")
 check "$adm" "1" "pathwardctl admin sees the pathway across owners"
 del=$($PW pathway delete "$pwid" 2>/dev/null | grep -c "deleted pathway $pwid")
 check "$del" "1" "pathway delete tears it down"
@@ -387,7 +385,7 @@ check "$killed" "yes" "creating a lock tears down the live SSH session (Requirem
 wait "$sshpid" 2>/dev/null
 
 echo "== admin: lock + audit via pathwardctl =="
-CTL="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem"
+CTL="./target/debug/pathwardctl --proxy-addr $PROXYH --cert $WORK/admin/admin-cert.pem --key $WORK/admin/admin-key.pem --trust $WORK/admin/trust.json"
 lock=$($CTL lock create --user alice --reason e2e 2>/dev/null)
 check "$lock" "locked alice" "pathwardctl locks a user"
 aud=$($CTL audit --kind lock.created 2>/dev/null | grep -c 'lock.created')

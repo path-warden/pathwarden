@@ -1,3 +1,5 @@
+{{- $relayConfigMap := required "relay.config.existingConfigMap is required" .Values.relay.config.existingConfigMap -}}
+{{- $relayConfigKey := required "relay.config.key is required" .Values.relay.config.key -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,9 +16,6 @@ spec:
     metadata:
       labels:
         {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "relay") | nindent 8 }}
-      annotations:
-        # Roll the pods when the mounted config changes.
-        checksum/config: {{ include (print $.Template.BasePath "/relay-configmap.yaml") . | sha256sum }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -33,6 +32,8 @@ spec:
           # Configuration is the mounted YAML file; the join token is the only secret and stays in
           # env (--token binds PATHWARD_JOIN_TOKEN).
           args:
+            - "--ca"
+            - "/admin/bootstrap-ca.pem"
             - "--config"
             - "/etc/pathwarden/relay.yaml"
           env:
@@ -42,9 +43,14 @@ spec:
                   name: {{ include "pathwarden.secretName" . }}
                   key: join-token
           volumeMounts:
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
             - name: config
               mountPath: /etc/pathwarden
               readOnly: true
+            - name: identity
+              mountPath: /var/lib/pathwarden/relay
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -82,4 +88,17 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ include "pathwarden.fullname" . }}-relay-config
+            name: {{ $relayConfigMap | quote }}
+            items:
+              - key: {{ $relayConfigKey | quote }}
+                path: relay.yaml
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
+        - name: identity
+          {{- if .Values.relay.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-relay-identity" (include "pathwarden.fullname" .)) .Values.relay.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

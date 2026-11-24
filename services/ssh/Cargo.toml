@@ -11,6 +11,8 @@ pw-audit = { path = "../../crates/audit" }
 pw-session = { path = "../../crates/session" }
 pw-locks = { path = "../../crates/locks" }
 pw-backend = { path = "../../crates/backend" }
+pw-identity = { path = "../../crates/identity" }
+pw-ca = { path = "../../crates/ca" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 # Pinned to exactly what russh 0.62 uses so its `Certificate`/`PrivateKey` (which flow through the
@@ -18,14 +20,19 @@ tokio-util = { workspace = true }
 ssh-key = { version = "=0.7.0-rc.11", features = ["ed25519", "std"] }
 russh = { workspace = true }
 async-trait = { workspace = true }
-pty-process = { version = "0.4", features = ["async"] }
+pty-process = { version = "0.5.3", features = ["async"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
+serde_json = { workspace = true }
+rustix = { version = "0.38", features = ["process"] }
+nix = { version = "=0.31.3", features = ["user"] }
 
 [dev-dependencies]
-tokio = { workspace = true }
-rand = { version = "0.10", features = ["thread_rng"] }
-pw-ca = { path = "../../crates/ca" }
+tokio = { workspace = true, features = ["test-util"] }
 pw-test-support = { path = "../../crates/test-support" }
+pw-tls = { path = "../../crates/tls" }
+pw-adminops = { path = "../../crates/adminops" }
+pw-recording = { path = "../../crates/recording" }
 signature = "3.0.0"
+rand = { version = "0.10", features = ["thread_rng"] }
 ssh-encoding = "0.3.0"

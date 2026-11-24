@@ -12,6 +12,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod execution;
+pub use execution::ExecutionAudit;
+
+pub mod app;
+pub mod forwarded;
+pub mod guard;
+
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pw_errs::Result;
@@ -26,6 +33,8 @@ pub enum SessionKind {
     SshPty,
     /// A non-interactive SSH `exec` command.
     SshExec,
+    /// An SSH shell request without a PTY.
+    SshShell,
     /// A Pathway (ephemeral-compute) agent session.
     Pathway,
 }
@@ -93,11 +102,31 @@ impl SessionMeta {
 
 /// The session-recording contract.
 ///
-/// Only [`write`](Recorder::write) and [`close`](Recorder::close) are required; the lifecycle
-/// methods default to no-ops (or, for [`close_with`](Recorder::close_with), delegating to `close`)
-/// so a minimal recorder and every existing call site compile unchanged.
+/// Durable sinks own admitted bytes independently of caller futures. Volatile/disabled sinks
+/// cannot satisfy strict admission; asynchronous failure and interruption are explicit capabilities.
 #[async_trait]
 pub trait Recorder: Send + Sync {
+    /// Whether this sink can acknowledge durable transcript storage. Volatile and disabled sinks
+    /// cannot satisfy strict enabled recording.
+    fn is_durable(&self) -> bool {
+        false
+    }
+    /// Wait for the first asynchronous recording failure, including an idle flush or worker exit.
+    /// Cancelling this wait must not cancel persistence or discard unacknowledged bytes.
+    async fn failed(&self, _session_id: &str) -> pw_errs::Error {
+        std::future::pending().await
+    }
+    /// Signal an unrecoverable producer/transport interruption without relying on a caller future.
+    /// Durable implementations own the resulting bounded flush and interrupted finalization.
+    fn interrupt(&self, _session_id: &str) -> Result<()> {
+        Err(pw_errs::Error::unavailable(
+            "recorder cannot own interruption",
+        ))
+    }
+    /// Stop owned recording workers after bounded interrupted finalization.
+    async fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
     /// Begin a recording. Called once before any [`write`](Recorder::write). Default: no-op.
     async fn start(&self, _meta: &SessionMeta) -> Result<()> {
         Ok(())
@@ -123,6 +152,9 @@ pub struct NoopRecorder;
 
 #[async_trait]
 impl Recorder for NoopRecorder {
+    fn interrupt(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
     async fn write(&self, _session_id: &str, _chunk: &[u8]) -> Result<()> {
         Ok(())
     }
@@ -296,6 +328,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&SessionKind::SshExec)?,
             "\"ssh-exec\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionKind::SshShell)?,
+            "\"ssh-shell\""
         );
         assert_eq!(serde_json::to_string(&SessionKind::Pathway)?, "\"pathway\"");
         Ok(())

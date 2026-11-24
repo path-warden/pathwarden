@@ -7,7 +7,7 @@ use pw_errs::Error;
 use serde::{Deserialize, Serialize};
 
 /// Wraps [`pw_errs::Error`] so handlers can return `Result<_, ApiError>` and have it rendered as a
-/// status + plain-text body via [`pw_errs::Error::http_status`].
+/// status + body via [`pw_errs::Error::http_status`]. Ambiguous operations have a typed recovery body.
 pub struct ApiError(pub Error);
 
 impl From<Error> for ApiError {
@@ -20,59 +20,59 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.0.http_status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, self.0.to_string()).into_response()
+        match self.0 {
+            Error::Indeterminate(operation_id) => (
+                status,
+                Json(serde_json::json!({
+                    "code": "operation_indeterminate",
+                    "operation_id": operation_id,
+                    "fresh_authorization_required": true,
+                })),
+            )
+                .into_response(),
+            error => (status, error.to_string()).into_response(),
+        }
     }
 }
 
-/// A persisted bot record: the server-side authority for permitted impersonation roles.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BotRecord {
-    pub name: String,
-    pub permitted_roles: Vec<String>,
-    pub last_join_time: std::time::SystemTime,
-}
-
-/// A persisted bot-instance record: the monotonic generation counter a renewable bot cert is bound
-/// to. Established at join and compare-and-swapped on every renewal, so a cloned credential renewed
-/// from a stale generation is detected and the bot can be locked
-/// (teleport-parity-hardening Requirement 1.2-1.5). `#[serde(default)]` on `created`/`last_renewal`
-/// keeps older stored records readable.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BotInstance {
-    pub bot_name: String,
-    pub instance_id: String,
-    pub generation: u64,
-    #[serde(default = "std::time::SystemTime::now")]
-    pub created: std::time::SystemTime,
-    #[serde(default = "std::time::SystemTime::now")]
-    pub last_renewal: std::time::SystemTime,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct JoinReq {
-    /// The bearer secret for a token join, or — when `method` is `"kubernetes"` — the projected
-    /// ServiceAccount JWT to verify (specs/kubernetes-serviceaccount-join).
-    pub token: String,
-    #[serde(default)]
-    pub node_name: Option<String>,
-    #[serde(default)]
-    pub bot_name: Option<String>,
-    /// Join method selector. Absent or `"token"` uses the secret-token path unchanged (REQ-161);
-    /// `"kubernetes"` verifies `token` as a ServiceAccount JWT (REQ-153).
-    #[serde(default)]
-    pub method: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct JoinResp {
     pub cert_pem: String,
     pub key_pem: String,
-    pub ca_cert_pem: String,
     pub token_hash: String,
     pub roles: Vec<String>,
+    pub operation_id: String,
+    pub credential_id: String,
+    pub trust: pw_authclient::TrustEnrollment,
+}
+
+/// Public recovery metadata only. Generated keys and bearer credentials are never recoverable here.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JoinStatusResp {
+    pub operation_id: String,
+    pub state: pw_join::JoinOperationState,
+    pub credential_id: Option<String>,
+    pub cert_pem: Option<String>,
+    pub expires: std::time::SystemTime,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OperationStatusReq {
+    pub action: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OperationStatusResp {
+    pub operation_id: String,
+    pub state: pw_ca::CaOperationState,
+    pub credential_id: Option<String>,
+    pub expires: Option<std::time::SystemTime>,
+    pub result_hash: Option<String>,
+    pub public_certificate: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueTlsReq {
     #[serde(default)]
     pub renew: bool,
@@ -80,13 +80,15 @@ pub struct IssueTlsReq {
     pub ttl_secs: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct CertResp {
     pub cert_pem: String,
     pub key_pem: String,
+    pub trust: pw_authclient::TrustEnrollment,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueSshReq {
     #[serde(default)]
     pub principals: Vec<String>,
@@ -101,18 +103,21 @@ pub struct SshResp {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KubeconfigReq {
     #[serde(default)]
     pub ttl_secs: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct KubeconfigResp {
-    /// A ready-to-use kubeconfig (YAML) embedding a short-lived client certificate.
-    pub kubeconfig: String,
+    pub server_addr: String,
+    /// Short-lived mTLS identity and finite trust for the CLI-owned loopback adapter.
+    pub credentials: CertResp,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueJwtReq {
     pub app_name: String,
     #[serde(default)]
@@ -129,6 +134,16 @@ pub struct JwtResp {
     pub expires_at: u64,
 }
 
+/// Strict attestation submitted by the authenticated proxy for one app assertion.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueJwtAppProxyReq {
+    pub user_der: Vec<u8>,
+    pub source_ip: Option<std::net::IpAddr>,
+    pub route_to_app: pw_identity::RouteToApp,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CaCertsResp {
     pub certs: Vec<String>,
@@ -141,30 +156,23 @@ pub struct BotResp {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImpersonateReq {
     pub roles: Vec<String>,
 }
 
-/// Request to mint a Pathway's delegated identity (specs/pathways §3.8; Requirement 9). Admitted only
-/// to the privileged orchestrator identity. The orchestrator has already constrained `roles` to a
-/// subset of the owner's roles; the issued cert is non-renewable, bot-name-less, and bound to the
-/// Pathway via its `route_to_app`.
+/// An orchestrator consumes an accepted Pathway grant; identity claims are never request inputs.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DelegatedReq {
-    /// The owning user the delegated cert represents (for attribution + downstream RBAC).
-    pub owner: String,
-    /// Roles to embed (already validated as a subset of the owner's roles by the orchestrator).
-    pub roles: Vec<String>,
     /// The Pathway id this identity is bound to.
     pub pathway_id: String,
-    /// The owner's traits, carried for RBAC label interpolation downstream.
-    #[serde(default)]
-    pub traits: pw_identity::Traits,
     #[serde(default)]
     pub ttl_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueAppReq {
     pub app_name: String,
     #[serde(default)]
@@ -187,16 +195,10 @@ pub struct IssueDatabaseReq {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebSessionReq {
-    pub username: String,
-    #[serde(default)]
-    pub roles: Vec<String>,
-    #[serde(default)]
-    pub traits: std::collections::BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub ttl_secs: u64,
-    #[serde(default)]
-    pub connector_id: String,
+    /// Opaque, single-use grant created by a completed server-side login transaction.
+    pub grant: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -209,31 +211,6 @@ pub struct WebSessionResp {
 pub struct RevokeQuery {
     #[serde(default)]
     pub username: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LoginTokenResp {
-    pub token_id: String,
-    pub expires_at: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct LoginToken {
-    pub id: String,
-    pub status: String,
-    #[serde(default)]
-    pub cert_pem: Option<String>,
-    #[serde(default)]
-    pub key_pem: Option<String>,
-    #[serde(default)]
-    pub ca_cert_pem: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct FulfillReq {
-    pub cert_pem: String,
-    pub key_pem: String,
-    pub ca_cert_pem: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +226,13 @@ pub struct LockReq {
 pub struct RotateReq {
     /// "tls", "ssh", or "jwt".
     pub ca_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaStatusQuery {
+    #[serde(rename = "type")]
+    pub ca_type: pw_ca::CaType,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -296,6 +280,7 @@ pub struct FederationTokenResp {
 
 /// Admin request to provision a relay (the CLI door for `adminops::relays::provision_relay`).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayProvisionReq {
     pub node_name: String,
     #[serde(default)]
@@ -303,8 +288,6 @@ pub struct RelayProvisionReq {
     pub apps: Vec<pw_adminops::relays::AppEntryDto>,
     #[serde(default)]
     pub ttl_secs: u64,
-    #[serde(default)]
-    pub multi_use: bool,
 }
 
 /// The provisioned relay's one-time join token and generated YAML (token never in the YAML). Same
@@ -347,11 +330,14 @@ impl From<pw_database::StoredDatabaseResource> for DatabaseResourceResp {
 
 /// Leaf-admin request to establish trust with a root (the leaf side of the handshake).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FederationTrustedReq {
     /// Root cluster name (local record key).
     pub name: String,
     /// Root proxy/auth address for the handshake and CA fetch.
     pub root_proxy_addr: String,
+    /// Configured root trust anchor; authenticated before any join secret is sent.
+    pub root_ca_pem: String,
     /// Root tunnel address the leaf will dial.
     pub tunnel_addr: String,
     /// Single-use join token minted by the root.
@@ -362,22 +348,26 @@ pub struct FederationTrustedReq {
 
 /// A user's request for a cross-cluster certificate to reach a resource in leaf `cluster`.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IssueClusterReq {
     pub cluster: String,
-    /// Optional target app name on the leaf.
+    /// Exact application on the leaf; other cross-cluster protocols are unsupported.
+    pub app: String,
     #[serde(default)]
-    pub app: Option<String>,
+    pub target_port: u16,
     #[serde(default)]
     pub ttl_secs: u64,
 }
 
-/// One remote cluster (leaf) as seen by the root, without live tunnel status (the console joins in
-/// tunnel state from the relay pool).
+/// One remote cluster (leaf) as seen at the root. Trust material is signed and finite; recovery
+/// anchors are independently enrolled and are not substitutes for live trust.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RemoteClusterInfo {
     pub name: String,
     pub enabled: bool,
     pub created_at: u64,
+    pub leaf_trust: pw_ca::SignedTrustView,
+    pub leaf_recovery_ca_pem: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -385,13 +375,15 @@ pub struct RemoteClustersResp {
     pub clusters: Vec<RemoteClusterInfo>,
 }
 
-/// One trusted cluster (root) as seen by a leaf.
+/// One trusted cluster (root) as seen at a leaf.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TrustedClusterInfo {
     pub name: String,
     pub enabled: bool,
     pub tunnel_addr: String,
     pub created_at: u64,
+    pub root_trust: pw_ca::SignedTrustView,
+    pub root_recovery_ca_pem: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -400,4 +392,21 @@ pub struct TrustedClustersResp {
 }
 
 /// Convenience alias for handler results.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostEnrollReq {
+    pub host_id: String,
+    pub backend: String,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub profile_sha256: String,
+    pub token: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRenewReq {
+    #[serde(default)]
+    pub advance_generation: bool,
+}
 pub type ApiResult<T> = std::result::Result<Json<T>, ApiError>;

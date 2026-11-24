@@ -11,6 +11,15 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::sync::Arc;
 
+/// Preserve permanent TLS identity/protocol rejection instead of retrying it as an outage.
+pub fn transport_error(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        Error::unauthenticated(format!("TLS peer identity or protocol rejected: {error}"))
+    } else {
+        Error::unavailable(format!("TLS transport unavailable: {error}"))
+    }
+}
+
 fn parse_chain(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
     let mut chain = Vec::new();
     let mut reader = std::io::BufReader::new(pem.as_bytes());
@@ -18,6 +27,29 @@ fn parse_chain(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
         chain.push(cert.map_err(|e| Error::bad_parameter(format!("client cert pem: {e}")))?);
     }
     Ok(chain)
+}
+
+fn parse_client_identity(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let chain = parse_chain(cert_pem)?;
+    if chain.is_empty() {
+        return Err(Error::bad_parameter("client cert pem: no certificates"));
+    }
+    let mut reader = std::io::BufReader::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut reader)
+        .map_err(|error| Error::bad_parameter(format!("client key pem: {error}")))?
+        .ok_or_else(|| Error::bad_parameter("client key pem: no private key"))?;
+    Ok((chain, key))
+}
+
+/// Check local certificate/key integrity only. This grants no issuer trust or live authority.
+pub fn validate_client_identity(cert_pem: &str, key_pem: &str) -> Result<()> {
+    let (chain, key) = parse_client_identity(cert_pem, key_pem)?;
+    rustls::sign::CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+        .map(|_| ())
+        .map_err(|error| Error::access_denied(format!("client identity key mismatch: {error}")))
 }
 
 /// Build a rustls client config trusting `ca_pems`, optionally presenting `client` = `(cert_pem,
@@ -54,14 +86,7 @@ pub fn client_config(
 
     let mut config = match client {
         Some((cert_pem, key_pem)) => {
-            let chain = parse_chain(cert_pem)?;
-            if chain.is_empty() {
-                return Err(Error::bad_parameter("client cert pem: no certificates"));
-            }
-            let mut kr = std::io::BufReader::new(key_pem.as_bytes());
-            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut kr)
-                .map_err(|e| Error::bad_parameter(format!("client key pem: {e}")))?
-                .ok_or_else(|| Error::bad_parameter("client key pem: no private key"))?;
+            let (chain, key) = parse_client_identity(cert_pem, key_pem)?;
             builder
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| Error::internal(format!("client auth cert: {e}")))?
@@ -150,11 +175,30 @@ mod tests {
         assert!(client_config(&["not a pem".to_string()], None, &[]).is_err());
     }
 
-    #[test]
-    fn builds_mtls_config_with_alpn() -> TestResult {
+    #[tokio::test]
+    async fn mutual_tls_negotiates_the_shared_application_protocol() -> TestResult {
         let (ca, cert, key) = ca_and_leaf()?;
-        let cfg = client_config(&[ca], Some((&cert, &key)), &[b"pathward-tunnel-tls"])?;
-        assert_eq!(cfg.alpn_protocols, vec![b"pathward-tunnel-tls".to_vec()]);
+        let client = client_config(
+            std::slice::from_ref(&ca),
+            Some((&cert, &key)),
+            &[b"h2", b"http/1.1"],
+        )?;
+        let server = server_config(&cert, &key, &[ca], &[b"http/1.1"])?;
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (client, server) = tokio::join!(
+            connector.connect(rustls::pki_types::ServerName::try_from("leaf")?, client_io),
+            acceptor.accept(server_io),
+        );
+        assert_eq!(
+            client?.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice())
+        );
+        assert_eq!(
+            server?.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice())
+        );
         Ok(())
     }
 
@@ -165,11 +209,30 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn builds_mtls_server_config_with_alpn() -> TestResult {
+    #[tokio::test]
+    async fn rejected_peer_identity_is_not_a_retryable_transport_outage() -> TestResult {
         let (ca, cert, key) = ca_and_leaf()?;
-        let cfg = server_config(&cert, &key, &[ca], &[b"http/1.1"])?;
-        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        let client = client_config(
+            std::slice::from_ref(&ca),
+            Some((&cert, &key)),
+            &[b"http/1.1"],
+        )?;
+        let server = server_config(&cert, &key, &[ca], &[b"http/1.1"])?;
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (client, server) = tokio::join!(
+            connector.connect(
+                rustls::pki_types::ServerName::try_from("wrong-host")?,
+                client_io
+            ),
+            acceptor.accept(server_io),
+        );
+        assert!(matches!(
+            client.map_err(transport_error),
+            Err(Error::Unauthenticated(_))
+        ));
+        assert!(server.is_err());
         Ok(())
     }
 

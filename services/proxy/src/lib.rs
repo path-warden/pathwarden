@@ -11,24 +11,29 @@
 
 pub mod auth_proxy;
 pub mod database;
+pub mod egress_app;
 pub mod web;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use pw_backend::authority::{AdmissionChecks, AuthorityStatus};
+use pw_backend::{Backend, Condition};
 use pw_errs::{Error, Result};
+use pw_session::guard::{SessionGuard, SessionRuntime};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{Acceptor, WebPkiClientVerifier};
 use rustls::{RootCertStore, ServerConfig};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::LazyConfigAcceptor;
 
 /// A fully accepted connection: the TLS stream, the negotiated ALPN, and the real peer address.
 pub struct Accepted {
-    pub stream: TlsStream<TcpStream>,
+    pub stream: AcceptedStream,
     pub alpn: Option<Vec<u8>>,
+    transport: pw_identity::TransportContext,
     /// The remote peer's socket address, captured before the TLS handshake. Used as the trusted
     /// source IP the proxy injects for the auth service (Requirement 2.1).
     pub peer_addr: Option<std::net::SocketAddr>,
@@ -48,22 +53,100 @@ impl Accepted {
     }
     /// Whether the peer presented a client certificate.
     pub fn client_cert_present(&self) -> bool {
-        self.stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .map(|c| !c.is_empty())
-            .unwrap_or(false)
+        self.transport.peer_certificate_der().is_some()
     }
 
     /// The DER bytes of the peer's leaf certificate, if one was presented.
     pub fn peer_cert_der(&self) -> Option<Vec<u8>> {
-        self.stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .map(|c| c.as_ref().to_vec())
+        self.transport.peer_certificate_der().map(<[u8]>::to_vec)
+    }
+
+    pub fn transport_context(&self) -> &pw_identity::TransportContext {
+        &self.transport
+    }
+}
+
+/// TLS application I/O remains owned by the exact finite trust accepted at handshake.
+/// No caller can extract an unbounded stream or accidentally omit its source/trust deadline.
+pub struct AcceptedStream {
+    stream: TlsStream<TcpStream>,
+    snapshot: Arc<TlsSnapshot>,
+    deadline: std::time::SystemTime,
+    timer: std::pin::Pin<Box<tokio::time::Sleep>>,
+    expired: bool,
+    close: Option<std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+}
+
+impl AcceptedStream {
+    fn check(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
+        use std::future::Future;
+        if self.expired
+            || self
+                .close
+                .as_mut()
+                .is_some_and(|close| close.as_mut().poll(cx).is_ready())
+            || self.timer.as_mut().poll(cx).is_ready()
+            || self.snapshot.check().is_err()
+            || std::time::SystemTime::now() >= self.deadline
+        {
+            self.expired = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "TLS source or trust authority expired",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl tokio::io::AsyncRead for AcceptedStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Err(error) = this.check(cx) {
+            return std::task::Poll::Ready(Err(error));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_read(cx, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for AcceptedStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if let Err(error) = this.check(cx) {
+            return std::task::Poll::Ready(Err(error));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_write(cx, buffer)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if let Err(error) = this.check(cx) {
+            return std::task::Poll::Ready(Err(error));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.check(cx).is_err() {
+            // Do not flush buffered application data after authority has expired.
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
@@ -125,24 +208,137 @@ fn build_open_cfg(
     Ok(cfg)
 }
 
-/// The proxy's port-443 ingress. The tunnel TLS config is swappable so the set of trusted client
-/// CAs can grow/shrink at runtime as trusted-cluster (leaf) host CAs are added/removed, without
-/// rebuilding the listener (specs/trusted-clusters; Requirement 3.2, 7.2).
+/// The proxy's port-443 ingress. Each config is published together with the exact predicates
+/// captured while building it, so a handshake can never pair a verifier with another snapshot.
 pub struct Ingress {
-    tunnel_cfg: ArcSwap<ServerConfig>,
-    open_cfg: ArcSwap<ServerConfig>,
-    // Inputs retained so the TLS configs can be rebuilt on a roots reload.
-    server_chain: Vec<CertificateDer<'static>>,
-    server_key: PrivateKeyDer<'static>,
+    tunnel: ArcSwap<TlsSnapshot>,
+    open: ArcSwap<TlsSnapshot>,
+    recovery: ArcSwap<TlsSnapshot>,
+    server_chain: Mutex<Vec<CertificateDer<'static>>>,
+    server_key: Mutex<PrivateKeyDer<'static>>,
     provider: Arc<CryptoProvider>,
-    /// The active cluster CA set, updatable on rotation (Requirement 1.6). Trusted on the open
-    /// listener and as the base of the tunnel listener's roots.
-    base_ca_ders: ArcSwap<Vec<CertificateDer<'static>>>,
-    /// Extra trusted-cluster leaf host CAs added to the tunnel listener (Requirement 7.2), retained so
-    /// a CA rotation can rebuild the tunnel config without dropping them.
-    extra_ca_ders: ArcSwap<Vec<CertificateDer<'static>>>,
+    roots: Mutex<RootState>,
+    backend: OnceLock<AuthorityBinding>,
 }
 
+struct TlsSnapshot {
+    config: Arc<ServerConfig>,
+    conditions: Arc<Vec<Condition>>,
+    trust_deadline: Option<std::time::SystemTime>,
+    server_deadline: std::time::SystemTime,
+    views: Vec<pw_ca::TrustView>,
+    clock: Mutex<Option<std::time::SystemTime>>,
+}
+
+impl TlsSnapshot {
+    fn check(&self) -> Result<std::time::SystemTime> {
+        let mut clock = self
+            .clock
+            .lock()
+            .map_err(|_| Error::unavailable("proxy snapshot clock unavailable"))?;
+        let now = std::time::SystemTime::now();
+        let deadline = self
+            .trust_deadline
+            .map_or(self.server_deadline, |end| end.min(self.server_deadline));
+        if clock.is_none_or(|last| now < last) || now >= deadline {
+            *clock = None;
+            return Err(Error::unauthenticated(
+                "proxy source or trust expired, or clock continuity lost",
+            ));
+        }
+        for view in &self.views {
+            if let Err(error) = view.check(now) {
+                *clock = None;
+                return Err(error);
+            }
+        }
+        *clock = Some(now);
+        Ok(deadline)
+    }
+}
+
+struct RootState {
+    base: Vec<CertificateDer<'static>>,
+    foreign: Vec<CertificateDer<'static>>,
+    local_checks: Vec<Condition>,
+    foreign_checks: Vec<Condition>,
+    identity_checks: Vec<Condition>,
+    local_view: Option<pw_ca::TrustView>,
+    foreign_views: std::collections::BTreeMap<String, pw_ca::TrustView>,
+}
+
+struct AuthorityBinding {
+    backend: Arc<dyn Backend>,
+    local: AuthorityStatus,
+    remote: AuthorityStatus,
+}
+
+fn snapshot(
+    config: ServerConfig,
+    conditions: Vec<Condition>,
+    trust_deadline: Option<std::time::SystemTime>,
+    server_deadline: std::time::SystemTime,
+    views: Vec<pw_ca::TrustView>,
+) -> TlsSnapshot {
+    TlsSnapshot {
+        config: Arc::new(config),
+        conditions: Arc::new(conditions),
+        trust_deadline,
+        server_deadline,
+        views,
+        clock: Mutex::new(Some(std::time::SystemTime::now())),
+    }
+}
+
+fn parse_server_identity(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let mut reader = std::io::BufReader::new(cert_pem.as_bytes());
+    let mut chain = Vec::new();
+    for cert in rustls_pemfile::certs(&mut reader) {
+        chain.push(cert.map_err(|e| Error::bad_parameter(format!("proxy cert pem: {e}")))?);
+    }
+    if chain.is_empty() {
+        return Err(Error::bad_parameter("proxy cert pem: no certificates"));
+    }
+    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| Error::bad_parameter(format!("proxy key pem: {e}")))?
+        .ok_or_else(|| Error::bad_parameter("proxy key pem: no private key"))?;
+    Ok((chain, key))
+}
+
+fn verify_server_chain(
+    provider: &Arc<CryptoProvider>,
+    chain: &[CertificateDer<'static>],
+    roots: &[CertificateDer<'static>],
+    now: std::time::SystemTime,
+) -> Result<()> {
+    let end_entity = rustls::server::ParsedCertificate::try_from(
+        chain
+            .first()
+            .ok_or_else(|| Error::bad_parameter("proxy server certificate required"))?,
+    )
+    .map_err(|e| Error::bad_parameter(format!("proxy server certificate: {e}")))?;
+    let root_store = roots_from_ders(roots)?;
+    let unix_now = now
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(rustls::pki_types::UnixTime::since_unix_epoch)
+        .map_err(|_| Error::unauthenticated("proxy server certificate clock predates epoch"))?;
+    rustls::client::verify_server_cert_signed_by_trust_anchor(
+        &end_entity,
+        &root_store,
+        &chain[1..],
+        unix_now,
+        provider.signature_verification_algorithms.all,
+    )
+    .map_err(|e| {
+        Error::unauthenticated(format!(
+            "proxy server certificate is not rooted in local trust: {e}"
+        ))
+    })
+}
 impl Ingress {
     /// Build the ingress from the proxy's server certificate chain/key and the cluster CA DERs used
     /// to verify relay client certificates. Returns an error when no CA is provided — tunnel mTLS
@@ -158,18 +354,54 @@ impl Ingress {
             ));
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-
+        let source = pw_identity::parse_cert_der(
+            server_chain
+                .first()
+                .ok_or_else(|| Error::bad_parameter("proxy server certificate required"))?
+                .as_ref(),
+        )?;
+        let server_deadline = source.not_after;
         let tunnel_cfg = build_tunnel_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
         let open_cfg = build_open_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
-
+        let mut recovery_cfg =
+            build_tunnel_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
+        recovery_cfg.alpn_protocols = vec![pw_mux::ALPN_CA_RECOVERY.to_vec()];
+        let expired = Some(std::time::SystemTime::UNIX_EPOCH);
         Ok(Ingress {
-            tunnel_cfg: ArcSwap::from_pointee(tunnel_cfg),
-            open_cfg: ArcSwap::from_pointee(open_cfg),
-            server_chain,
-            server_key,
+            tunnel: ArcSwap::from_pointee(snapshot(
+                tunnel_cfg,
+                Vec::new(),
+                expired,
+                server_deadline,
+                Vec::new(),
+            )),
+            open: ArcSwap::from_pointee(snapshot(
+                open_cfg,
+                Vec::new(),
+                expired,
+                server_deadline,
+                Vec::new(),
+            )),
+            recovery: ArcSwap::from_pointee(snapshot(
+                recovery_cfg,
+                Vec::new(),
+                expired,
+                server_deadline,
+                Vec::new(),
+            )),
+            server_chain: Mutex::new(server_chain),
+            server_key: Mutex::new(server_key),
             provider,
-            base_ca_ders: ArcSwap::from_pointee(base_ca_ders),
-            extra_ca_ders: ArcSwap::from_pointee(Vec::new()),
+            roots: Mutex::new(RootState {
+                base: base_ca_ders,
+                foreign: Vec::new(),
+                local_checks: Vec::new(),
+                identity_checks: source.subject_authority,
+                foreign_checks: Vec::new(),
+                local_view: None,
+                foreign_views: std::collections::BTreeMap::new(),
+            }),
+            backend: OnceLock::new(),
         })
     }
 
@@ -191,58 +423,305 @@ impl Ingress {
 
         Ingress::new(chain, key, parse_ca_ders(ca_pems)?)
     }
-
-    /// Rebuild the tunnel TLS config so its trusted client CAs are the cluster's own CA plus
-    /// `extra_ca_ders` (enabled trusted-cluster leaf host CAs). Disabling/removing a leaf and
-    /// reloading immediately stops accepting its tunnels (Requirement 7.2).
-    pub fn reload_tunnel_roots(&self, extra_ca_ders: Vec<CertificateDer<'static>>) -> Result<()> {
-        self.extra_ca_ders.store(Arc::new(extra_ca_ders.clone()));
-        let mut all = self.base_ca_ders.load().as_ref().clone();
-        all.extend(extra_ca_ders);
-        let cfg = build_tunnel_cfg(&self.provider, &self.server_chain, &self.server_key, &all)?;
-        self.tunnel_cfg.store(Arc::new(cfg));
-        Ok(())
+    pub fn bind_authority(
+        &self,
+        backend: Arc<dyn Backend>,
+        local: AuthorityStatus,
+        remote: AuthorityStatus,
+    ) -> Result<()> {
+        self.backend
+            .set(AuthorityBinding {
+                backend,
+                local,
+                remote,
+            })
+            .map_err(|_| Error::already_exists("proxy ingress authority already bound"))
     }
-
-    /// As [`Ingress::reload_tunnel_roots`], taking PEM strings (e.g. `RemoteCluster.leaf_host_ca_pems`).
-    pub fn reload_tunnel_root_pems(&self, extra_pems: &[String]) -> Result<()> {
-        self.reload_tunnel_roots(parse_ca_ders(extra_pems)?)
-    }
-
-    /// Rebuild **both** TLS configs after a CA rotation so a certificate signed by any currently-active
-    /// cluster CA verifies (Requirement 1.6). `cluster_ca_ders` is the full active set (as returned by
-    /// `ca_certs`, newest-first, honoring the rotation grace period). Leaf host CAs added via
-    /// [`Ingress::reload_tunnel_roots`] are preserved on the tunnel listener. Fails **closed** on an
-    /// empty set — the ingress never serves unverified.
-    pub fn reload_ca_roots(&self, cluster_ca_ders: Vec<CertificateDer<'static>>) -> Result<()> {
-        if cluster_ca_ders.is_empty() {
-            return Err(Error::bad_parameter(
-                "proxy: active cluster CA set is empty; refusing to serve unverified",
-            ));
+    /// Atomically install a serving identity and its local verifier view.
+    pub fn reload_server_identity_for_trust(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        view: &pw_ca::TrustView,
+        mut checks: Vec<Condition>,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now();
+        view.check(now)?;
+        if view.ca_type() != pw_ca::CaType::Tls {
+            return Err(Error::bad_parameter("proxy requires TLS trust"));
         }
-        let open = build_open_cfg(
-            &self.provider,
-            &self.server_chain,
-            &self.server_key,
-            &cluster_ca_ders,
+        checks.extend(view.authority_checks());
+        let local = parse_ca_ders(view.public_keys())?;
+        if local.is_empty() {
+            return Err(Error::bad_parameter("proxy: local trust view has no roots"));
+        }
+        let (chain, key) = parse_server_identity(cert_pem, key_pem)?;
+        verify_server_chain(&self.provider, &chain, &local, now)?;
+        let source = pw_identity::parse_cert_der(
+            chain
+                .first()
+                .ok_or_else(|| Error::bad_parameter("proxy server certificate required"))?
+                .as_ref(),
         )?;
-        let mut all = cluster_ca_ders.clone();
-        all.extend(self.extra_ca_ders.load().as_ref().clone());
-        let tunnel = build_tunnel_cfg(&self.provider, &self.server_chain, &self.server_key, &all)?;
-        self.base_ca_ders.store(Arc::new(cluster_ca_ders));
-        self.open_cfg.store(Arc::new(open));
-        self.tunnel_cfg.store(Arc::new(tunnel));
+        let server_deadline = source.not_after;
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
+        let mut identity_chain = self
+            .server_chain
+            .lock()
+            .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
+        let mut identity_key = self
+            .server_key
+            .lock()
+            .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
+        if let Some(previous) = roots.local_view.as_ref() {
+            previous.as_signed().check_replacement(view.as_signed())?;
+        }
+        let mut all = local.clone();
+        all.extend(roots.foreign.iter().cloned());
+        let open_cfg = build_open_cfg(&self.provider, &chain, &key, &local)?;
+        let tunnel_cfg = build_tunnel_cfg(&self.provider, &chain, &key, &all)?;
+        let local_checks = checks.clone();
+        let foreign_deadline = roots
+            .foreign_views
+            .values()
+            .map(pw_ca::TrustView::valid_until)
+            .min();
+        let tunnel_deadline =
+            foreign_deadline.map_or(view.valid_until(), |end| end.min(view.valid_until()));
+        let mut open_conditions = local_checks.clone();
+        open_conditions.extend(source.subject_authority.iter().cloned());
+        let mut tunnel_conditions = open_conditions.clone();
+        tunnel_conditions.extend(roots.foreign_checks.iter().cloned());
+        let tunnel_views = std::iter::once(view.clone())
+            .chain(roots.foreign_views.values().cloned())
+            .collect();
+        *identity_chain = chain;
+        *identity_key = key;
+        roots.identity_checks = source.subject_authority;
+        roots.local_checks = local_checks;
+        roots.base = local;
+        roots.local_view = Some(view.clone());
+        self.open.store(Arc::new(snapshot(
+            open_cfg,
+            open_conditions,
+            Some(view.valid_until()),
+            server_deadline,
+            vec![view.clone()],
+        )));
+        self.tunnel.store(Arc::new(snapshot(
+            tunnel_cfg,
+            tunnel_conditions,
+            Some(tunnel_deadline),
+            server_deadline,
+            tunnel_views,
+        )));
         Ok(())
     }
 
-    /// As [`Ingress::reload_ca_roots`], taking PEM strings (e.g. `ca_certs(Tls)`).
-    pub fn reload_ca_root_pems(&self, pems: &[String]) -> Result<()> {
-        self.reload_ca_roots(parse_ca_ders(pems)?)
+    /// Install a finite, verified local authority view as one coherent snapshot; the foreign view
+    /// is retained across local rotation.
+    pub fn reload_ca_trust(
+        &self,
+        view: &pw_ca::TrustView,
+        mut checks: Vec<Condition>,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now();
+        view.check(now)?;
+        if view.ca_type() != pw_ca::CaType::Tls {
+            return Err(Error::bad_parameter("proxy requires TLS trust"));
+        }
+        checks.extend(view.authority_checks());
+        let local = parse_ca_ders(view.public_keys())?;
+        if local.is_empty() {
+            return Err(Error::bad_parameter("proxy: local trust view has no roots"));
+        }
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
+        if let Some(previous) = roots.local_view.as_ref() {
+            previous.as_signed().check_replacement(view.as_signed())?;
+        }
+        let mut all = local.clone();
+        all.extend(roots.foreign.iter().cloned());
+        let server_chain = self
+            .server_chain
+            .lock()
+            .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
+        let server_key = self
+            .server_key
+            .lock()
+            .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
+        verify_server_chain(&self.provider, &server_chain, &local, now)?;
+        let open_cfg = build_open_cfg(&self.provider, &server_chain, &server_key, &local)?;
+        let tunnel_cfg = build_tunnel_cfg(&self.provider, &server_chain, &server_key, &all)?;
+        let foreign_deadline = roots
+            .foreign_views
+            .values()
+            .map(pw_ca::TrustView::valid_until)
+            .min();
+        let tunnel_deadline =
+            foreign_deadline.map_or(view.valid_until(), |end| end.min(view.valid_until()));
+        let local_checks = checks.clone();
+        let mut open_conditions = local_checks.clone();
+        open_conditions.extend(roots.identity_checks.iter().cloned());
+        let mut tunnel_checks = open_conditions.clone();
+        tunnel_checks.extend(roots.foreign_checks.iter().cloned());
+        let server_deadline = server_expiry(&server_chain)?;
+        let tunnel_views = std::iter::once(view.clone())
+            .chain(roots.foreign_views.values().cloned())
+            .collect();
+        roots.local_checks = local_checks;
+        self.open.store(Arc::new(snapshot(
+            open_cfg,
+            open_conditions,
+            Some(view.valid_until()),
+            server_deadline,
+            vec![view.clone()],
+        )));
+        self.tunnel.store(Arc::new(snapshot(
+            tunnel_cfg,
+            tunnel_checks,
+            Some(tunnel_deadline),
+            server_deadline,
+            tunnel_views,
+        )));
+        roots.base = local;
+        roots.local_view = Some(view.clone());
+        Ok(())
+    }
+
+    /// Install finite foreign authority views, replacing the prior set. An empty set revokes every
+    /// foreign leaf root while retaining the finite local trust view.
+    pub fn reload_tunnel_trust(
+        &self,
+        views: &[pw_ca::TrustView],
+        checks: Vec<Condition>,
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now();
+        let mut foreign = Vec::new();
+        let mut foreign_deadline: Option<std::time::SystemTime> = None;
+        let mut next_views = std::collections::BTreeMap::new();
+        for view in views {
+            view.check(now)?;
+            if view.ca_type() != pw_ca::CaType::Tls
+                || next_views
+                    .insert(view.cluster().to_owned(), view.clone())
+                    .is_some()
+            {
+                return Err(Error::bad_parameter(
+                    "foreign TLS trust scopes must be unique",
+                ));
+            }
+            foreign.extend(parse_ca_ders(view.public_keys())?);
+            foreign_deadline =
+                Some(foreign_deadline.map_or(view.valid_until(), |d| d.min(view.valid_until())));
+        }
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
+        for (cluster, next) in &next_views {
+            if let Some(previous) = roots.foreign_views.get(cluster) {
+                previous.as_signed().check_replacement(next.as_signed())?;
+            }
+        }
+        let mut all = roots.base.clone();
+        let server_chain = self
+            .server_chain
+            .lock()
+            .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
+        let server_key = self
+            .server_key
+            .lock()
+            .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
+        all.extend(foreign.iter().cloned());
+        let tunnel_cfg = build_tunnel_cfg(&self.provider, &server_chain, &server_key, &all)?;
+        let local = self.open.load_full();
+        let tunnel_deadline = match (local.trust_deadline, foreign_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let mut tunnel_checks = local.conditions.as_ref().clone();
+        tunnel_checks.extend(checks.iter().cloned());
+        let server_deadline = server_expiry(&server_chain)?;
+        let snapshots = roots
+            .local_view
+            .iter()
+            .chain(next_views.values())
+            .cloned()
+            .collect();
+        self.tunnel.store(Arc::new(snapshot(
+            tunnel_cfg,
+            tunnel_checks,
+            tunnel_deadline,
+            server_deadline,
+            snapshots,
+        )));
+        roots.foreign = foreign;
+        roots.foreign_checks = checks;
+        roots.foreign_views = next_views;
+        Ok(())
+    }
+
+    /// Configure the isolated recovery mTLS transport. Its ALPN is intentionally exclusive:
+    /// normal auth, web, and tunnel routes cannot be selected with this snapshot.
+    pub fn reload_recovery(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        peer_ca_pems: &[String],
+        checks: Vec<Condition>,
+        lease_deadline: std::time::SystemTime,
+    ) -> Result<()> {
+        let mut chain_reader = std::io::BufReader::new(cert_pem.as_bytes());
+        let mut chain = Vec::new();
+        for cert in rustls_pemfile::certs(&mut chain_reader) {
+            chain.push(cert.map_err(|e| Error::bad_parameter(format!("recovery cert pem: {e}")))?);
+        }
+        if chain.is_empty() {
+            return Err(Error::bad_parameter("recovery cert pem: no certificates"));
+        }
+        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .map_err(|e| Error::bad_parameter(format!("recovery key pem: {e}")))?
+            .ok_or_else(|| Error::bad_parameter("recovery key pem: no private key"))?;
+        let peers = parse_ca_ders(peer_ca_pems)?;
+        if peers.is_empty() {
+            return Err(Error::bad_parameter("recovery peer roots required"));
+        }
+        let mut cfg = build_tunnel_cfg(&self.provider, &chain, &key, &peers)?;
+        cfg.alpn_protocols = vec![pw_mux::ALPN_CA_RECOVERY.to_vec()];
+        let server_deadline = server_expiry(&chain)?;
+        let recovery_deadline = server_deadline.min(lease_deadline);
+        if recovery_deadline <= std::time::SystemTime::now() {
+            return Err(Error::unauthenticated("recovery source or lease expired"));
+        }
+        self.recovery.store(Arc::new(snapshot(
+            cfg,
+            checks,
+            Some(recovery_deadline),
+            server_deadline,
+            Vec::new(),
+        )));
+        Ok(())
     }
 
     /// Accept one TCP connection: peek the ClientHello ALPN, pick the matching TLS policy, and
     /// finish the handshake.
     pub async fn accept(&self, tcp: TcpStream) -> Result<Accepted> {
+        self.accept_with_trust(tcp, true).await
+    }
+
+    /// Authenticate against local trust only, regardless of ALPN offered by the client.
+    pub async fn accept_local(&self, tcp: TcpStream) -> Result<Accepted> {
+        self.accept_with_trust(tcp, false).await
+    }
+
+    async fn accept_with_trust(&self, tcp: TcpStream, allow_remote: bool) -> Result<Accepted> {
         // Capture the real peer address before the TLS layer consumes the socket; this is the
         // trusted source IP (Requirement 2.1), never a client-supplied header.
         let peer_addr = match tcp.peer_addr() {
@@ -253,30 +732,131 @@ impl Ingress {
             }
         };
         let acceptor = LazyConfigAcceptor::new(Acceptor::default(), tcp);
-        let start = acceptor
-            .await
-            .map_err(|e| Error::unavailable(format!("tls accept: {e}")))?;
-        let offers_tunnel = start
+        let hello = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), acceptor)
+                .await
+                .map_err(|_| Error::unavailable("TLS ClientHello deadline exceeded"))?
+                .map_err(|error| Error::unavailable(format!("TLS accept: {error}")))
+        };
+        let start = match self.backend.get() {
+            Some(binding) if self.recovery.load().check().is_err() => {
+                binding.local.lease()?.guard(hello).await?
+            }
+            _ => hello.await?,
+        };
+        let offers_recovery = start
             .client_hello()
             .alpn()
-            .map(|mut it| it.any(pw_mux::is_tunnel))
+            .map(|mut it| it.any(|alpn| alpn == pw_mux::ALPN_CA_RECOVERY))
             .unwrap_or(false);
+        // Recovery is deliberately discriminated before consulting live authority continuity:
+        // disconnected leaves must still reach the independently anchored recovery transport.
+        let authority = if offers_recovery {
+            None
+        } else {
+            match self.backend.get() {
+                Some(binding) => Some((binding, binding.local.lease()?)),
+                None => None,
+            }
+        };
+        let offers_tunnel = allow_remote
+            && !offers_recovery
+            && start
+                .client_hello()
+                .alpn()
+                .map(|mut it| it.any(pw_mux::is_tunnel))
+                .unwrap_or(false);
         // Capture the SNI so an application can be addressed by its cluster-facing hostname
         // (Requirement 16.2), before the ClientHello is consumed by the handshake.
         let sni = start.client_hello().server_name().map(str::to_string);
-        let cfg = if offers_tunnel {
-            self.tunnel_cfg.load_full()
-        } else {
-            self.open_cfg.load_full()
+        let admission = match authority {
+            Some((binding, continuity)) => {
+                let mut checks = AdmissionChecks::new(Vec::new(), continuity);
+                if offers_tunnel {
+                    checks.extend(AdmissionChecks::new(Vec::new(), binding.remote.lease()?));
+                }
+                Some((binding, checks))
+            }
+            None => None,
         };
-        let stream = start
-            .into_stream(cfg)
+        // The roots mutex is the publication barrier: reloads update local and foreign snapshots
+        // while holding it, and a handshake captures both from one coherent publication.
+        let selected = {
+            let _publication = self
+                .roots
+                .lock()
+                .map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
+            if offers_recovery {
+                self.recovery.load_full()
+            } else if offers_tunnel {
+                self.tunnel.load_full()
+            } else {
+                self.open.load_full()
+            }
+        };
+        let trust_deadline = selected.check()?;
+        let config = selected.config.clone();
+        let conditions = selected.conditions.clone();
+        let handshake = async move {
+            let stream = if let Some((binding, mut checks)) = admission {
+                checks.add_conditions(conditions.as_ref().clone());
+                let backend = binding.backend.clone();
+                checks
+                    .commit(|conditions| async move {
+                        backend.watermark(&conditions).await?;
+                        let stream = start
+                            .into_stream(config)
+                            .await
+                            .map_err(|e| Error::unavailable(format!("tls handshake: {e}")))?;
+                        backend.watermark(&conditions).await?;
+                        Ok(stream)
+                    })
+                    .await?
+            } else {
+                start
+                    .into_stream(config)
+                    .await
+                    .map_err(|e| Error::unavailable(format!("tls handshake: {e}")))?
+            };
+            Ok::<_, Error>(stream)
+        };
+        let remaining = trust_deadline
+            .duration_since(std::time::SystemTime::now())
+            .map_err(|_| Error::unauthenticated("proxy source or trust expired"))?
+            .min(std::time::Duration::from_secs(5));
+        let stream = tokio::time::timeout(remaining, handshake)
             .await
-            .map_err(|e| Error::unavailable(format!("tls handshake: {e}")))?;
+            .map_err(|_| Error::unavailable("TLS handshake source or stage deadline exceeded"))??;
+        selected.check()?;
         let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+        let transport = pw_identity::TransportContext::from_tls(
+            stream.get_ref().1,
+            peer_addr.map(|address| address.ip()),
+        )?
+        .shorten_trust_cutoff(trust_deadline)?;
+        let deadline = transport.auth_context().map_or(trust_deadline, |context| {
+            trust_deadline
+                .min(context.expires_at())
+                .min(context.source_expires_at())
+        });
+        let remaining = deadline
+            .duration_since(std::time::SystemTime::now())
+            .map_err(|_| Error::unauthenticated("TLS source expired during admission"))?;
+        let monotonic = tokio::time::Instant::now()
+            .checked_add(remaining)
+            .ok_or_else(|| Error::unauthenticated("TLS source deadline exceeds clock range"))?;
+        let stream = AcceptedStream {
+            stream,
+            close: None,
+            snapshot: selected,
+            deadline,
+            timer: Box::pin(tokio::time::sleep_until(monotonic)),
+            expired: false,
+        };
         Ok(Accepted {
             stream,
             alpn,
+            transport,
             peer_addr,
             sni,
         })
@@ -294,53 +874,56 @@ fn parse_ca_ders(ca_pems: &[String]) -> Result<Vec<CertificateDer<'static>>> {
     }
     Ok(ders)
 }
+/// Read the finite source lifetime carried by the serving identity.
+fn server_expiry(chain: &[CertificateDer<'static>]) -> Result<std::time::SystemTime> {
+    let leaf = chain
+        .first()
+        .ok_or_else(|| Error::bad_parameter("proxy server certificate required"))?;
+    Ok(pw_identity::parse_cert_der(leaf.as_ref())?.not_after)
+}
 
-/// Serve the proxy ingress on `listen_addr`, routing each accepted connection by negotiated ALPN:
-/// `pathward-auth` → auth service, `pathward-tunnel(-tls)` → register the relay in `pool`,
-/// `pathward-proxy-app` → open a channel through the relay and bridge. Other ALPNs are logged.
-/// Resolves the app/resource target names a relay serves, so the proxy can populate the routing pool
-/// at tunnel registration without depending on the backend directly (Requirement 8.1). Implemented in
-/// `pathward-server` over the persisted `/relay_defs` records, keyed by the relay's certificate CN.
 #[async_trait]
 pub trait TargetResolver: Send + Sync {
     async fn targets_for(&self, relay_cn: &str) -> Vec<String>;
-    /// The role(s) required to access app/resource `target`. `None` means the target's definition
-    /// could not be resolved — the caller must **deny** (fail closed, Requirement 14.10). `Some(vec)`
-    /// with an empty vec means no per-app role restriction beyond cluster membership.
-    async fn required_roles_for(&self, target: &str) -> Option<Vec<String>>;
+    async fn contains_target(&self, target: &str) -> Result<bool>;
+    async fn http_upstream(&self, relay_cn: &str, target: &str) -> Result<Option<String>>;
+    async fn authorize_target(
+        &self,
+        relay_cn: &str,
+        target: &str,
+        caller: &pw_identity::CertIdentity,
+    ) -> Result<AdmissionChecks>;
 }
 
-/// Control-plane enforcement dependencies applied at the proxy bridge (the single mandatory gate,
-/// Requirement 14.7): per-app RBAC via [`TargetResolver`], immediate-revocation locks via
-/// [`pw_locks::LockStore`], and an audit sink. All optional: when a component is absent that control
-/// is not enforced (a deployment opt-in, matching the existing app-RBAC toggle), so unit tests of the
-/// transport can run without a full control plane while production always supplies them.
+/// Source-side authorization of a delegated guest's exact runtime registration.
+/// Implementations return an opaque binding and the monitored parent-authority guard.
+#[async_trait]
+pub trait GuestTunnelAuthority: Send + Sync {
+    async fn admit(&self, guest: &pw_identity::AuthContext) -> Result<(String, SessionGuard)>;
+}
+
 #[derive(Clone, Default)]
 pub struct Enforcement {
     pub resolver: Option<Arc<dyn TargetResolver>>,
+    pub checker: Option<Arc<dyn pw_rbac::Checker>>,
     pub locks: Option<Arc<dyn pw_locks::LockStore>>,
     pub audit: Option<Arc<dyn pw_audit::Log>>,
-    /// Terminator for the reverse recording channel a Pathway agent opens (specs/session-recording
-    /// §3.4). Assembled in `pathward-server` around the shared durable recorder; `None` disables
-    /// pathway recording (agents' recording channels are then rejected).
     pub recording_terminator: Option<Arc<dyn pw_tunnel::ChannelHandler>>,
-}
-
-impl Enforcement {
-    async fn audit(&self, ev: pw_audit::AuditEvent) {
-        if let Some(a) = &self.audit {
-            if let Err(error) = a.emit(ev).await {
-                tracing::warn!(%error, "proxy audit event emission failed");
-            }
-        }
-    }
+    pub backend: Option<Arc<dyn Backend>>,
+    /// Service-owned runtime shared by every admitted live stream.
+    pub session_runtime: Option<Arc<SessionRuntime>>,
+    pub app_assertions: Option<Arc<auth_proxy::AppAssertionClient>>,
+    pub trust: Option<Arc<pw_federation::TrustStore>>,
+    pub host_authority: Option<Arc<dyn pw_pathways_remote::HostAuthorityFactory>>,
+    pub guest_authority: Option<Arc<dyn GuestTunnelAuthority>>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     ingress: Arc<Ingress>,
     listen_addr: &str,
-    auth_addr: String,
+    auth_router: axum::Router,
+    recovery_router: Option<axum::Router>,
     pool: Arc<pw_tunnel::RelayPool>,
     hosts: Option<Arc<pw_pathways_remote::HostRegistry>>,
     web: Option<axum::Router>,
@@ -359,16 +942,17 @@ pub async fn serve(
                         continue;
                     }
                 };
-                let ingress = ingress.clone();
-                let auth_addr = auth_addr.clone();
+                let auth_router = auth_router.clone();
+                let recovery_router = recovery_router.clone();
                 let pool = pool.clone();
                 let hosts = hosts.clone();
                 let web = web.clone();
                 let enforcement = enforcement.clone();
+                let ingress = ingress.clone();
                 tokio::spawn(async move {
                     match ingress.accept(tcp).await {
                         Ok(accepted) => {
-                            dispatch(accepted, &auth_addr, &pool, hosts.as_ref(), web, &enforcement)
+                            dispatch(accepted, auth_router, recovery_router, &pool, hosts.as_ref(), web, &enforcement)
                                 .await
                         }
                         Err(e) => tracing::debug!("proxy tls accept: {e}"),
@@ -377,40 +961,53 @@ pub async fn serve(
             }
         }
     }
+    if let Some(runtime) = &enforcement.session_runtime {
+        runtime.shutdown().await?;
+    }
     Ok(())
 }
 
 async fn dispatch(
     accepted: Accepted,
-    auth_addr: &str,
+    auth_router: axum::Router,
+    recovery_router: Option<axum::Router>,
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
     web: Option<axum::Router>,
     enforcement: &Enforcement,
 ) {
+    let transport = accepted.transport_context().clone();
     match accepted.alpn().and_then(pw_mux::route_for) {
         Some(pw_mux::Route::Auth) => {
-            // Capture the CA-verified peer cert and real source IP before moving the stream; the
-            // forwarder injects them as trusted headers and strips any client-supplied copies.
-            let peer_cert = accepted.peer_cert_der();
-            let peer_ip = accepted.peer_ip();
-            if let Err(e) =
-                auth_proxy::handle_auth_conn(accepted.stream, auth_addr, peer_cert, peer_ip).await
+            if let Err(error) =
+                auth_proxy::handle_auth_conn(accepted.stream, auth_router, transport.clone()).await
             {
-                tracing::debug!("auth proxy: {e}");
+                tracing::debug!("auth proxy: {error}");
+            }
+        }
+        Some(pw_mux::Route::CaRecovery) => {
+            if let Some(router) = recovery_router {
+                if let Err(error) = web::serve_web(accepted.stream, Some(router), transport).await {
+                    tracing::debug!("CA recovery route: {error}");
+                }
+            } else {
+                tracing::debug!("proxy: recovery route disabled");
             }
         }
         Some(pw_mux::Route::Tunnel) => {
-            if let Err(e) = register_tunnel(
+            if let Err(error) = register_tunnel(
                 accepted,
+                transport.clone(),
                 pool,
                 hosts,
                 enforcement.resolver.as_ref(),
                 enforcement.recording_terminator.as_ref(),
+                enforcement.host_authority.as_ref(),
+                enforcement.guest_authority.as_ref(),
             )
             .await
             {
-                tracing::warn!("tunnel registration failed: {e}");
+                tracing::warn!("tunnel registration failed: {error}");
             }
         }
         Some(
@@ -418,8 +1015,7 @@ async fn dispatch(
         ) => {
             // App, SSH, and Kube proxying all bridge through a relay/pathway channel. The proxy is the
             // single mandatory control-plane gate: it authorizes per-app roles + locks before bridging
-            // (the relay's cert re-verification is defense-in-depth only, Requirement 14.7-14.8).
-            if let Err(e) = route_relay(accepted, pool, route, enforcement).await {
+            if let Err(e) = route_relay(accepted, transport, pool, route, enforcement).await {
                 tracing::debug!("relay routing failed: {e}");
             }
         }
@@ -431,13 +1027,24 @@ async fn dispatch(
             tracing::warn!("database proxy rejected: coordinator unavailable");
         }
         Some(pw_mux::Route::Web) => {
-            // Bridge the browser connection into the unified Axum web app (login/portal always; the
-            // admin console merged in when enabled). Assembled in `pathward-server`.
-            if let Err(e) = web::serve_web(accepted.stream, web).await {
-                tracing::debug!("web handler: {e}");
+            if let Err(error) = web::serve_web(accepted.stream, web, transport).await {
+                tracing::debug!("web handler: {error}");
             }
         }
         None => tracing::debug!("proxy: unrecognized ALPN"),
+    }
+}
+
+async fn join_host_session(closed: &mut tokio::task::JoinHandle<()>) -> Result<()> {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), &mut *closed).await {
+        Ok(result) => {
+            result.map_err(|error| Error::internal(format!("host tunnel owner failed: {error}")))
+        }
+        Err(_) => {
+            closed.abort();
+            let _ = closed.await;
+            Err(Error::unavailable("host tunnel shutdown deadline elapsed"))
+        }
     }
 }
 
@@ -446,37 +1053,96 @@ async fn dispatch(
 /// - a `route_to_app` of `pathway/<id>` → the relay pool keyed by that pathway (for user SSH/app);
 /// - otherwise the original relay behavior, keyed by the certificate CN.
 async fn register_tunnel(
-    accepted: Accepted,
+    mut accepted: Accepted,
+    transport: pw_identity::TransportContext,
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
     resolver: Option<&Arc<dyn TargetResolver>>,
     recording: Option<&Arc<dyn pw_tunnel::ChannelHandler>>,
+    host_authority: Option<&Arc<dyn pw_pathways_remote::HostAuthorityFactory>>,
+    guest_authority: Option<&Arc<dyn GuestTunnelAuthority>>,
 ) -> Result<()> {
-    let der = accepted
-        .peer_cert_der()
+    let auth = transport
+        .auth_context()
         .ok_or_else(|| Error::access_denied("tunnel requires a client certificate"))?;
-    let cert = pw_identity::parse_cert_der(&der)?;
+    let cert = auth
+        .certificate()
+        .ok_or_else(|| Error::access_denied("tunnel requires a client certificate"))?;
     let cn = cert.identity.username.clone();
+    if cert.route_to_app.as_ref().is_some_and(|route| route.name.starts_with("pathway/")) {
+        let authority = guest_authority
+            .ok_or_else(|| Error::access_denied("guest tunnel authority is not configured"))?;
+        return register_guest_tunnel(accepted, auth, pool, recording, authority).await;
+    }
 
     // Host agent: hand its control tunnel to the host registry.
     if cert.identity.roles.iter().any(|r| r == "pathways-host") {
         let registry =
             hosts.ok_or_else(|| Error::unavailable("pathways host registry not configured"))?;
-        if cn.is_empty() {
-            return Err(Error::access_denied("host certificate has no CN"));
+        let binding = cert.validate_host_identity()?.clone();
+        if binding.backend != "firecracker" {
+            return Err(Error::access_denied(
+                "production host ingress requires Firecracker",
+            ));
         }
-        let ps = pw_tunnel::serve_proxy_server(accepted.stream, None).await?;
-        let handle = std::sync::Arc::new(ps.handle);
-        pw_pathways_remote::register_host(
-            registry,
-            cn.clone(),
-            handle,
-            std::collections::BTreeMap::new(),
-            0,
+        let close = tokio_util::sync::CancellationToken::new();
+        let _close_on_drop = close.clone().drop_guard();
+        accepted.stream.close = Some(Box::pin(close.clone().cancelled_owned()));
+        let incoming = host_authority.map(|factory| factory.for_host(binding.clone(), auth.source_expires_at()));
+        let mut ps = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            pw_tunnel::serve_proxy_server(accepted.stream, incoming),
         )
-        .await?;
+        .await
+        .map_err(|_| Error::unavailable("host SSH handshake deadline elapsed"))??;
+        let handle = std::sync::Arc::new(ps.handle);
+        let registered = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            pw_pathways_remote::register_host(
+                registry,
+                binding,
+                auth.source_expires_at(),
+                handle.clone(),
+                0,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(Error::unavailable("host registration deadline elapsed")),
+        };
+        let revision = match registered {
+            Ok(revision) => revision,
+            Err(error) => {
+                close.cancel();
+                if let Err(cleanup) = join_host_session(&mut ps.closed).await {
+                    tracing::warn!(%cleanup, "rejected host tunnel cleanup failed");
+                }
+                return Err(error);
+            }
+        };
         tracing::info!(host = %cn, "pathways host agent registered");
-        return Ok(());
+        let mut check = tokio::time::interval(std::time::Duration::from_millis(250));
+        let closed = loop {
+            tokio::select! {
+                result = &mut ps.closed => break Some(result),
+                _ = check.tick() => {
+                    if tokio::time::timeout(std::time::Duration::from_secs(5), registry.handle_checked(&cn, &[])).await
+                        .map_or(true, |result| result.map_or(true, |(current, _)| current != revision))
+                    {
+                        break None;
+                    }
+                }
+            }
+        };
+        close.cancel();
+        let result = match closed {
+            Some(result) => result
+                .map_err(|error| Error::internal(format!("host tunnel owner failed: {error}"))),
+            None => join_host_session(&mut ps.closed).await,
+        };
+        let removed = registry.remove(&cn, &revision).await;
+        return result.and(removed);
     }
 
     // Trusted-cluster leaf: a tunnel cert carrying the `leaf` role registers under `leaf/<cluster>`
@@ -523,22 +1189,12 @@ async fn register_tunnel(
         return Ok(());
     }
 
-    // Pathway in-VM agent (delegated cert routed to a pathway) → key by the pathway; relay otherwise.
-    let relay_id = match &cert.route_to_app {
-        Some(route) if route.name.starts_with("pathway/") => route.name.clone(),
-        _ => cn,
-    };
-    if relay_id.is_empty() {
-        return Err(Error::access_denied("relay certificate has no CN"));
+    // A generic certificate CN cannot claim the reserved guest namespace.
+    let relay_id = cn;
+    if relay_id.is_empty() || relay_id.starts_with("pathway/") {
+        return Err(Error::access_denied("invalid relay certificate CN"));
     }
-    // Only Pathway agents open a reverse recording channel; regular relays never do, so the
-    // terminator is wired for pathway tunnels alone (an incoming channel elsewhere is rejected).
-    let incoming = if relay_id.starts_with("pathway/") {
-        recording.cloned()
-    } else {
-        None
-    };
-    let ps = pw_tunnel::serve_proxy_server(accepted.stream, incoming).await?;
+    let ps = pw_tunnel::serve_proxy_server(accepted.stream, None).await?;
     // Populate the relay's routing targets (its served app names + cluster hostnames) so the proxy can
     // route by target (Requirement 8.1). Resolved from `/relay_defs` by CN via the injected resolver.
     let targets = match resolver {
@@ -546,7 +1202,8 @@ async fn register_tunnel(
         None => Vec::new(),
     };
     tracing::info!(relay = %relay_id, ?targets, "relay tunnel registered");
-    pool.register_with_targets(relay_id.clone(), std::sync::Arc::new(ps.handle), targets);
+    let handle = std::sync::Arc::new(ps.handle);
+    pool.register_with_targets(relay_id.clone(), handle.clone(), targets);
     // Reactive eviction (Requirement 2.1): prune the tunnel from the pool when it closes, so a
     // crashed relay is never selected by `relay_for_target`.
     let (evict_pool, evict_id) = (pool.clone(), relay_id);
@@ -554,122 +1211,357 @@ async fn register_tunnel(
         if let Err(error) = ps.closed.await {
             tracing::debug!(%error, "relay tunnel task failed while closing");
         }
-        evict_pool.remove(&evict_id);
+        evict_pool.remove_if(&evict_id, &handle);
         tracing::info!(relay = %evict_id, "relay tunnel closed; evicted");
     });
     Ok(())
 }
 
-/// Route a proxied connection (app/ssh/kube) through a relay or pathway tunnel. A cert routed to a
-/// `pathway/<id>` targets that pathway's tunnel; SSH into a pathway uses a raw channel (the SSH cert
-/// is the in-guest credential), while app access keeps the cert-header channel for relay-side
-/// re-verification. Non-pathway certs fall back to the single-relay routing.
-async fn route_relay(
+async fn register_guest_tunnel(
     mut accepted: Accepted,
+    guest: &pw_identity::AuthContext,
+    pool: &Arc<pw_tunnel::RelayPool>,
+    recording: Option<&Arc<dyn pw_tunnel::ChannelHandler>>,
+    authority: &Arc<dyn GuestTunnelAuthority>,
+) -> Result<()> {
+    let relay_id = guest.certificate().and_then(|cert| cert.route_to_app.as_ref())
+        .ok_or_else(|| Error::access_denied("guest audience missing"))?.name.clone();
+    let (scope, guard) = tokio::time::timeout(
+        std::time::Duration::from_secs(10), authority.admit(guest),
+    ).await.map_err(|_| Error::unavailable("guest registration authority deadline"))??;
+    let cancel = guard.cancellation_token();
+    accepted.stream.close = Some(Box::pin(cancel.clone().cancelled_owned()));
+    let handshake = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        pw_tunnel::serve_proxy_server(accepted.stream, recording.cloned()),
+    ).await;
+    let ps = match handshake {
+        Ok(Ok(ps)) => ps,
+        Ok(Err(error)) => {
+            guard.stop().await?;
+            return Err(error);
+        }
+        Err(_) => {
+            guard.stop().await?;
+            return Err(Error::unavailable("guest SSH handshake deadline"));
+        }
+    };
+    let handle = Arc::new(ps.handle);
+    let closed = Arc::new(tokio::sync::Mutex::new(Some(ps.closed)));
+    let cleanup_closed = closed.clone();
+    let cleanup_pool = pool.clone();
+    let cleanup_id = relay_id.clone();
+    let cleanup_handle = handle.clone();
+    let cleanup_cancel = cancel.clone();
+    let guard = guard.with_cleanup(async move {
+        cleanup_cancel.cancel();
+        cleanup_pool.remove_if(&cleanup_id, &cleanup_handle);
+        let mut owner = cleanup_closed.lock().await;
+        match owner.take() {
+            Some(mut task) => join_host_session(&mut task).await,
+            None => Ok(()),
+        }
+    });
+    if let Err(error) = pool.register_owned(relay_id, handle, scope, cancel) {
+        guard.stop().await?;
+        return Err(error);
+    }
+    guard.run_until_cancelled(async move {
+        let mut owner = closed.lock().await;
+        let result = match owner.as_mut() {
+            Some(task) => task.await.map_err(|error| Error::unavailable(format!("guest tunnel owner failed: {error}"))),
+            None => Err(Error::internal("guest tunnel owner missing")),
+        };
+        owner.take();
+        result
+    }).await
+}
+
+/// Route a proxied app/SSH/Kubernetes connection through an authenticated relay. Every channel
+/// carries the source certificate and monitored ownership framing. Guest SSH additionally proves
+/// possession of its inner SSH credential; it never bypasses source revocation framing.
+async fn route_relay(
+    accepted: Accepted,
+    transport: pw_identity::TransportContext,
     pool: &Arc<pw_tunnel::RelayPool>,
     route: pw_mux::Route,
     enforcement: &Enforcement,
 ) -> Result<()> {
-    let der = accepted
-        .peer_cert_der()
+    let auth = transport
+        .auth_context()
         .ok_or_else(|| Error::access_denied("proxy access requires a client certificate"))?;
-    let cert = pw_identity::parse_cert_der(&der)?;
+    let cert = auth
+        .certificate()
+        .ok_or_else(|| Error::access_denied("proxy access requires a client certificate"))?;
+    let context = auth.clone();
     let username = cert.identity.username.clone();
-
-    // Cross-cluster: a cert routed to a leaf is bridged over that leaf's reverse tunnel, writing the
-    // user's cert as the channel header so the leaf re-validates it against the root user CA and
-    // applies its role map + RBAC (specs/trusted-clusters; Requirement 5.3-5.4).
-    if let Some(cluster) = &cert.route_to_cluster {
-        let relay_id = format!("leaf/{cluster}");
-        if !pool.contains(&relay_id) {
-            return Err(Error::unavailable(format!("cluster {cluster} offline")));
-        }
-        let channel = pool.open(&relay_id, &der).await?;
-        let mut chan_stream = channel.into_stream();
-        tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream)
-            .await
-            .map_err(|e| Error::unavailable(format!("cross-cluster bridge: {e}")))?;
-        return Ok(());
-    }
-
+    let cross_cluster = cert.route_to_cluster.as_deref();
+    let mut expires_at = cert
+        .not_after
+        .min(context.expires_at())
+        .min(context.source_expires_at());
     let pathway_target = cert
         .route_to_app
         .as_ref()
         .map(|r| r.name.clone())
         .filter(|n| n.starts_with("pathway/"));
-
-    // Determine the app/resource target (cert-routed or host/SNI); `None` for pathway agents and bare
-    // SSH/Kube connections whose SNI does not name a known app.
-    let app_target: Option<String> = if pathway_target.is_some() {
+    let app_target = if cross_cluster.is_some() {
+        if route != pw_mux::Route::ProxyApp {
+            return Err(Error::access_denied(
+                "only application ALPN is supported across clusters",
+            ));
+        }
+        Some(pw_federation::application_destination(cert)?.name.clone())
+    } else if pathway_target.is_some() {
         None
     } else {
         let cert_route = cert.route_to_app.as_ref().map(|r| r.name.as_str());
-        resolve_app_target(&enforcement.resolver, cert_route, accepted.sni.as_deref()).await
+        resolve_app_target(&enforcement.resolver, cert_route, accepted.sni.as_deref()).await?
     };
-
-    // Control-plane enforcement (the single mandatory gate) for local access — not pathway in-VM
-    // agents. App access, whether cert-routed or host/SNI-addressed, runs the identical pipeline:
-    // authorize the cert's roles against the app's required roles (Requirement 14, 16.4); every local
-    // access is lock-checked (Requirement 4.1). Both fail closed.
-    if pathway_target.is_none() {
-        match &app_target {
-            Some(app) => enforce_access(enforcement, &username, app, &cert.identity.roles).await?,
-            None => enforce_lock(enforcement, &username).await?,
+    let (relay_id, admission) = if let Some(cluster) = cross_cluster {
+        let checker = enforcement
+            .checker
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("cluster routing requires local policy"))?;
+        let mut admission =
+            pw_federation::cluster_route_allowed(checker.as_ref(), &cert.identity, cluster).await?;
+        admission.extend(enforce_lock(enforcement, &username).await?);
+        let trust = enforcement
+            .trust
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("cluster routing requires current trust"))?;
+        let (remote, trust_checks) = trust.remote_authority(cluster).await?;
+        let view = remote.live_trust(std::time::SystemTime::now())?;
+        expires_at = expires_at.min(view.valid_until());
+        admission.extend(trust_checks);
+        let relay_id = format!("leaf/{cluster}");
+        if !pool.contains(&relay_id) {
+            return Err(Error::unavailable(
+                "authorized leaf tunnel is not connected",
+            ));
         }
-    }
-
-    let relay_id = match &pathway_target {
-        Some(name) => {
-            if !pool.contains(name) {
-                return Err(Error::unavailable(format!("no live tunnel for {name}")));
-            }
-            name.clone()
-        }
-        // Target-aware routing (Requirement 8.1-8.2, 16.2): select a live relay that advertises the
-        // resolved app target (cert-routed or host/SNI), not an arbitrary one. Bare kube routes to a
-        // kube relay (`kube/<cn>`); other bare access (SSH) falls back to any live relay. A target no
-        // relay serves fails with a clear error.
-        None => match &app_target {
-            Some(app) => pool
-                .relay_for_target(app)
-                .ok_or_else(|| Error::not_found(format!("no relay serves target '{app}'")))?,
-            None if route == pw_mux::Route::ProxyKube => pool
-                .any_kube()
-                .ok_or_else(|| Error::unavailable("no kube relay available"))?,
-            None => pool
-                .any()
-                .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,
-        },
-    };
-
-    let channel = if pathway_target.is_some() && route == pw_mux::Route::ProxySsh {
-        pool.open_raw(&relay_id).await?
+        (relay_id, admission)
     } else {
-        pool.open(&relay_id, &der).await?
+        let relay_id = match &pathway_target {
+            Some(name) => {
+                if !pool.contains(name) {
+                    return Err(Error::unavailable(format!("no live tunnel for {name}")));
+                }
+                name.clone()
+            }
+            None => match &app_target {
+                Some(app) => pool
+                    .relay_for_target(app)
+                    .ok_or_else(|| Error::not_found(format!("no relay serves target '{app}'")))?,
+                None if route == pw_mux::Route::ProxyKube => pool
+                    .any_kube()
+                    .ok_or_else(|| Error::unavailable("no kube relay available"))?,
+                None => pool
+                    .any()
+                    .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,
+            },
+        };
+        let admission = if route == pw_mux::Route::ProxyKube {
+            if pathway_target.is_some() || app_target.is_some() {
+                return Err(Error::access_denied(
+                    "Kubernetes access requires a Kubernetes relay target",
+                ));
+            }
+            enforce_kube(enforcement, &cert.identity).await?
+        } else if let Some(target) = pathway_target.as_deref().or(app_target.as_deref()) {
+            enforce_access(enforcement, cert, &relay_id, target).await?
+        } else {
+            enforce_lock(enforcement, &username).await?
+        };
+        (relay_id, admission)
     };
-    let mut chan_stream = channel.into_stream();
-
-    // Live-session enforcement (Requirement 4.2-4.3): bridge until either side closes OR a lock for
-    // this user appears, whichever comes first. Session start/end are audited from the proxy.
-    enforcement
-        .audit(pw_audit::AuditEvent::new(pw_audit::events::SESSION_START).with("user", &username))
-        .await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    if let Some(locks) = &enforcement.locks {
-        let (locks, principal, c) = (locks.clone(), username.clone(), cancel.clone());
-        tokio::spawn(async move { monitor_lock(locks, principal, c).await });
+    let backend = enforcement
+        .backend
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("authority backend required for relay admission"))?;
+    let audit = enforcement
+        .audit
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("audit authority required for relay admission"))?;
+    if !audit.is_bound_to(backend.as_ref()) {
+        return Err(Error::unavailable(
+            "relay admission audit is not bound to its authority backend",
+        ));
     }
-    let result = tokio::select! {
-        _ = cancel.cancelled() => Err(Error::access_denied("session terminated by lock")),
-        r = tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream) => {
-            r.map(|_| ()).map_err(|e| Error::unavailable(format!("proxy bridge: {e}")))
-        }
-    };
-    cancel.cancel();
-    enforcement
-        .audit(pw_audit::AuditEvent::new(pw_audit::events::SESSION_END).with("user", &username))
+    let event = pw_audit::AuditEvent::new("proxy.channel.admitted")
+        .with("user", &username)
+        .with("relay", &relay_id)
+        .with("route", format!("{route:?}"))
+        .with("source", context.source_binding())
+        .with(
+            "app_session",
+            cert.route_to_app
+                .as_ref()
+                .map_or("", |route| route.session_id.as_str()),
+        );
+    let operation_id = event.operation_id.clone();
+    let guard_admission = admission.clone();
+    admission
+        .commit(|conditions| async move {
+            audit
+                .commit(
+                    pw_audit::AuditIntent::new(event, conditions.clone(), Some(expires_at)),
+                    pw_backend::Batch {
+                        operation_id,
+                        checks: Vec::new(),
+                        writes: Vec::new(),
+                    },
+                )
+                .await?;
+            backend.watermark(&conditions).await
+        })
+        .await?;
+    let runtime = enforcement
+        .session_runtime
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("session runtime required for relay admission"))?;
+    let guard = SessionGuard::admit(
+        runtime,
+        context.clone(),
+        guard_admission.clone(),
+        expires_at,
+    )
+    .await?;
+    let pool = pool.clone();
+    if route == pw_mux::Route::ProxyApp && cross_cluster.is_none() {
+        return serve_application(
+            pool,
+            relay_id,
+            guard,
+            accepted.stream,
+            guard_admission,
+            enforcement,
+        )
         .await;
-    result
+    }
+    let protocol = match route {
+        pw_mux::Route::ProxyApp => pw_session::forwarded::Protocol::App,
+        pw_mux::Route::ProxySsh => pw_session::forwarded::Protocol::Ssh,
+        pw_mux::Route::ProxyKube => pw_session::forwarded::Protocol::Kubernetes,
+        _ => return Err(Error::access_denied("unsupported forwarding protocol")),
+    };
+    let request = pw_session::forwarded::Request {
+        protocol,
+        app_assertion: None,
+    };
+    pw_session::forwarded::relay(guard, accepted.stream, request, async move {
+        let der = context
+            .certificate_der()
+            .ok_or_else(|| Error::access_denied("forwarding requires certificate provenance"))?;
+        let channel = pool.open(&relay_id, der).await?;
+        Ok(channel.into_stream())
+    })
+    .await
+}
+
+/// Serve an already admitted local application using only the guard's authenticated credential.
+/// Root-local and destination-reissued sessions share this assertion and relay ownership path.
+pub async fn serve_application<S>(
+    pool: Arc<pw_tunnel::RelayPool>,
+    relay_id: String,
+    guard: SessionGuard,
+    stream: S,
+    admission: AdmissionChecks,
+    enforcement: &Enforcement,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let context = guard.context().clone();
+    let target = context
+        .certificate()
+        .and_then(|certificate| certificate.route_to_app.as_ref())
+        .ok_or_else(|| Error::access_denied("application access requires an exact target"))?;
+    let resolver = enforcement
+        .resolver
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("application target resolver unavailable"))?;
+    if let Some(upstream) = resolver.http_upstream(&relay_id, &target.name).await? {
+        let runtime = enforcement
+            .session_runtime
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("application session runtime unavailable"))?;
+        let issuer = enforcement
+            .app_assertions
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("HTTP application assertion issuer unavailable"))?;
+        let assertions = issuer.for_session(&guard)?;
+        let connector = Arc::new(HttpRelayConnector {
+            pool,
+            relay_id,
+            runtime: runtime.clone(),
+            context,
+            admission,
+            expires_at: guard.expires_at(),
+        });
+        return pw_app::http_proxy::HttpProxy::new(&upstream, assertions, connector)?
+            .serve(runtime, guard, stream)
+            .await;
+    }
+    pw_session::forwarded::relay(
+        guard,
+        stream,
+        pw_session::forwarded::Request {
+            protocol: pw_session::forwarded::Protocol::App,
+            app_assertion: None,
+        },
+        async move {
+            let der = context.certificate_der().ok_or_else(|| {
+                Error::access_denied("application certificate provenance required")
+            })?;
+            Ok(pool.open(&relay_id, der).await?.into_stream())
+        },
+    )
+    .await
+}
+
+struct HttpRelayConnector {
+    pool: Arc<pw_tunnel::RelayPool>,
+    relay_id: String,
+    runtime: Arc<SessionRuntime>,
+    context: pw_identity::AuthContext,
+    admission: AdmissionChecks,
+    expires_at: std::time::SystemTime,
+}
+
+#[async_trait]
+impl pw_app::http_proxy::HttpConnector for HttpRelayConnector {
+    async fn connect(
+        &self,
+        assertion: pw_session::app::AppAssertion,
+    ) -> Result<pw_app::http_proxy::HttpConnection> {
+        let guard = SessionGuard::admit(
+            &self.runtime,
+            self.context.clone(),
+            self.admission.clone(),
+            self.expires_at,
+        )
+        .await?;
+        let der = self
+            .context
+            .certificate_der()
+            .ok_or_else(|| Error::access_denied("application certificate provenance required"))?;
+        let channel = self.pool.open(&self.relay_id, der).await?;
+        let (stream, source) = tokio::io::duplex(16 * 1024);
+        let owner = Box::pin(pw_session::forwarded::relay(
+            guard,
+            source,
+            pw_session::forwarded::Request {
+                protocol: pw_session::forwarded::Protocol::App,
+                app_assertion: Some(assertion),
+            },
+            std::future::ready(Ok(channel.into_stream())),
+        ));
+        Ok(pw_app::http_proxy::HttpConnection::Forwarded {
+            stream: Box::new(stream),
+            owner,
+        })
+    }
 }
 
 /// Resolve the app/resource target for a proxied connection: an explicit (non-pathway) cert route
@@ -680,105 +1572,69 @@ async fn resolve_app_target(
     resolver: &Option<Arc<dyn TargetResolver>>,
     cert_route: Option<&str>,
     sni: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if let Some(app) = cert_route {
-        return Some(app.to_string());
+        return Ok(Some(app.to_string()));
     }
-    if let (Some(host), Some(r)) = (sni, resolver) {
-        if r.required_roles_for(host).await.is_some() {
-            return Some(host.to_string());
+    if let Some(host) = sni {
+        let resolver = resolver
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("target catalog is not configured"))?;
+        if resolver.contains_target(host).await? {
+            return Ok(Some(host.to_string()));
         }
     }
-    None
+    Ok(None)
 }
 
-/// RBAC (Requirement 14) then lock (Requirement 4.1) at the control plane before bridging app access.
-/// Fails **closed**: an unresolvable app definition or a role that is not permitted denies access. When
-/// no resolver is configured the per-app RBAC check is skipped (deployment opt-in); the lock check
-/// still runs if a lock store is configured.
 async fn enforce_access(
+    enforcement: &Enforcement,
+    caller: &pw_identity::CertIdentity,
+    relay_cn: &str,
+    target: &str,
+) -> Result<AdmissionChecks> {
+    let resolver = enforcement
+        .resolver
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("target authority is not configured"))?;
+    let mut checks = resolver.authorize_target(relay_cn, target, caller).await?;
+    checks.extend(enforce_lock(enforcement, &caller.identity.username).await?);
+    Ok(checks)
+}
+
+/// Reverse-tunnel Kubernetes targets have no configured labels. Central role and lock authority
+/// is mandatory at channel admission; the relay's immutable policy is only defense in depth.
+async fn enforce_kube(
     e: &Enforcement,
-    username: &str,
-    app: &str,
-    roles: &[String],
-) -> Result<()> {
-    if let Some(resolver) = &e.resolver {
-        match resolver.required_roles_for(app).await {
-            None => {
-                e.audit(
-                    pw_audit::AuditEvent::new(pw_audit::events::ACCESS_DENIED)
-                        .with("user", username)
-                        .with("app", app)
-                        .with("reason", "unknown_app_or_catalog_unavailable"),
-                )
-                .await;
-                return Err(Error::not_found(format!("no such application '{app}'")));
-            }
-            Some(required) if !required.is_empty() => {
-                let permitted = roles.iter().any(|r| required.iter().any(|rr| rr == r));
-                if !permitted {
-                    e.audit(
-                        pw_audit::AuditEvent::new(pw_audit::events::ACCESS_DENIED)
-                            .with("user", username)
-                            .with("app", app)
-                            .with("reason", "role_not_permitted"),
-                    )
-                    .await;
-                    return Err(Error::access_denied(format!(
-                        "role not permitted for application '{app}'"
-                    )));
-                }
-            }
-            Some(_) => {}
-        }
-    }
-    enforce_lock(e, username).await
+    identity: &pw_identity::Identity,
+) -> Result<AdmissionChecks> {
+    let checker = e
+        .checker
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("Kubernetes role authority is not configured"))?;
+    let mut checks = checker
+        .check_access(
+            identity,
+            pw_rbac::ResourceKind::KubeCluster,
+            pw_rbac::Action::Read,
+            &pw_rbac::Labels::new(),
+        )
+        .await?;
+    let locks = e
+        .locks
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("Kubernetes lock authority is not configured"))?;
+    checks.extend(locks.check_guarded(&identity.username).await?);
+    Ok(checks)
 }
 
-/// Immediate-revocation lock check (Requirement 4.1), fail-closed on an active lock or backend error.
-async fn enforce_lock(e: &Enforcement, username: &str) -> Result<()> {
-    if let Some(locks) = &e.locks {
-        if let Err(err) = locks.check(username).await {
-            e.audit(
-                pw_audit::AuditEvent::new(pw_audit::events::ACCESS_DENIED)
-                    .with("user", username)
-                    .with("reason", "locked"),
-            )
-            .await;
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-/// Watch for a lock on `principal` and cancel the session the instant one appears (Requirement 4.2).
-/// Mirrors the app-relay monitor but runs at the proxy, the one place with the identity + backend.
-async fn monitor_lock(
-    locks: Arc<dyn pw_locks::LockStore>,
-    principal: String,
-    cancel: tokio_util::sync::CancellationToken,
-) {
-    if locks.check(&principal).await.is_err() {
-        cancel.cancel();
-        return;
-    }
-    let mut watcher = match locks.watch(&principal).await {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            event = watcher.next() => match event {
-                Some(pw_backend::Event::Put(_)) => {
-                    cancel.cancel();
-                    return;
-                }
-                Some(_) => continue,
-                None => return,
-            }
-        }
-    }
+async fn enforce_lock(enforcement: &Enforcement, username: &str) -> Result<AdmissionChecks> {
+    enforcement
+        .locks
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("lock authority is not configured"))?
+        .check_guarded(username)
+        .await
 }
 
 async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener> {
@@ -790,115 +1646,187 @@ async fn bind_listener(addr: &str) -> Result<tokio::net::TcpListener> {
 #[cfg(test)]
 mod enforcement_tests {
     use super::*;
+    use pw_rbac::RoleStore;
 
-    struct StubResolver {
-        required: Option<Vec<String>>,
+    struct FixtureResolver {
+        roles: Arc<pw_rbac::BackendRoleStore>,
+        targets: Vec<String>,
     }
     #[async_trait]
-    impl TargetResolver for StubResolver {
+    impl TargetResolver for FixtureResolver {
         async fn targets_for(&self, _cn: &str) -> Vec<String> {
-            Vec::new()
+            self.targets.clone()
         }
-        async fn required_roles_for(&self, _target: &str) -> Option<Vec<String>> {
-            self.required.clone()
+        async fn contains_target(&self, target: &str) -> Result<bool> {
+            Ok(self.targets.iter().any(|known| known == target))
         }
-    }
-
-    struct StubLocks {
-        locked: bool,
-    }
-    #[async_trait]
-    impl pw_locks::LockStore for StubLocks {
-        async fn check(&self, _principal: &str) -> Result<()> {
-            if self.locked {
-                Err(Error::access_denied("locked"))
-            } else {
-                Ok(())
+        async fn http_upstream(&self, _relay_cn: &str, _target: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        async fn authorize_target(
+            &self,
+            _relay_cn: &str,
+            target: &str,
+            caller: &pw_identity::CertIdentity,
+        ) -> Result<AdmissionChecks> {
+            if !self.contains_target(target).await? {
+                return Err(Error::not_found("unknown target"));
             }
-        }
-        async fn watch(&self, _principal: &str) -> Result<Box<dyn pw_backend::Watcher>> {
-            Err(Error::unavailable("no watch in stub"))
-        }
-        async fn create(&self, _lock: pw_locks::Lock) -> Result<()> {
-            Ok(())
-        }
-        async fn delete(&self, _principal: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn list(&self) -> Result<Vec<pw_locks::Lock>> {
-            Ok(Vec::new())
+            self.roles
+                .authority(&caller.identity.roles)
+                .await?
+                .check_access(
+                    &caller.identity,
+                    pw_rbac::ResourceKind::App,
+                    pw_rbac::Action::Read,
+                    &pw_rbac::Labels::new(),
+                )
         }
     }
 
-    fn enf(required: Option<Vec<String>>, locked: bool) -> Enforcement {
-        Enforcement {
-            resolver: Some(Arc::new(StubResolver { required })),
-            locks: Some(Arc::new(StubLocks { locked })),
-            audit: None,
+    async fn enf() -> Result<Enforcement> {
+        enf_for(&["db"]).await
+    }
+
+    pub(super) async fn enf_for(targets: &[&str]) -> Result<Enforcement> {
+        let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
+        let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let roles =
+            pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), Vec::new()).await?;
+        let locks = pw_locks::BackendLockStore::new(backend.clone()).await?;
+        Ok(Enforcement {
+            resolver: Some(Arc::new(FixtureResolver {
+                roles,
+                targets: targets.iter().map(|target| (*target).to_string()).collect(),
+            })),
+            checker: None,
+            locks: Some(Arc::new(locks)),
+            audit: Some(audit),
             recording_terminator: None,
+            session_runtime: Some(Arc::new(SessionRuntime::new(backend.clone()))),
+            backend: Some(backend),
+            app_assertions: None,
+            trust: None,
+            host_authority: None,
+            guest_authority: None,
+        })
+    }
+
+    fn caller(roles: &[&str]) -> pw_identity::CertIdentity {
+        pw_identity::CertIdentity {
+            host_binding: None,
+            identity: pw_identity::Identity {
+                username: "alice".into(),
+                roles: roles.iter().map(|role| (*role).to_string()).collect(),
+                traits: pw_identity::Traits::new(),
+                mfa_verified: false,
+            },
+            cluster: "test".into(),
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+            route_to_database: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            not_after: std::time::SystemTime::now() + std::time::Duration::from_secs(300),
+            subject_authority: vec![pw_backend::Condition::Absent {
+                key: pw_locks::revocation::subject_key("alice"),
+            }],
         }
     }
 
     #[tokio::test]
-    async fn permitted_role_is_allowed() {
-        let e = enf(Some(vec!["db-admin".into()]), false);
-        assert!(enforce_access(&e, "alice", "db", &["db-admin".to_string()])
-            .await
-            .is_ok());
+    async fn current_policy_and_lock_predicates_fence_channel_admission(
+    ) -> pw_test_support::TestResult {
+        let e = enf().await?;
+        let caller = caller(&["admin"]);
+        let backend = e.backend.as_ref().ok_or("missing fixture backend")?;
+        let admitted = enforce_access(&e, &caller, "relay", "db").await?;
+        admitted
+            .commit(|checks| async {
+                backend
+                    .conditional_batch(pw_backend::Batch {
+                        operation_id: "allowed-channel".into(),
+                        checks,
+                        writes: vec![pw_backend::Mutation::Put(pw_backend::Item::new(
+                            "/channels/allowed",
+                            b"accepted".to_vec(),
+                        ))],
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(backend.get("/channels/allowed").await?.value, b"accepted");
+
+        let raced = enforce_access(&e, &caller, "relay", "db").await?;
+        backend
+            .put(pw_backend::Item::new(
+                "/locks/alice",
+                serde_json::to_vec(&pw_locks::Lock::new("alice", "revoked"))?,
+            ))
+            .await?;
+        let outcome = raced
+            .commit(|checks| async {
+                backend
+                    .conditional_batch(pw_backend::Batch {
+                        operation_id: "raced-channel".into(),
+                        checks,
+                        writes: vec![pw_backend::Mutation::Put(pw_backend::Item::new(
+                            "/channels/raced",
+                            b"accepted".to_vec(),
+                        ))],
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await;
+        assert!(outcome.is_err());
+        assert!(matches!(
+            backend.get("/channels/raced").await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            enforce_access(&e, &caller, "relay", "db").await,
+            Err(Error::AccessDenied(_))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn role_lacking_connector_is_denied_at_the_proxy() {
-        // The control plane denies before any relay is contacted — a relay that would accept the
-        // channel is irrelevant (Requirement 14.7-14.8).
-        let e = enf(Some(vec!["db-admin".into()]), false);
-        let result = enforce_access(&e, "alice", "db", &["viewer".to_string()]).await;
-        assert!(matches!(result, Err(Error::AccessDenied(_))));
+    async fn absent_current_role_and_unknown_target_are_denied() -> pw_test_support::TestResult {
+        let e = enf().await?;
+        assert!(matches!(
+            enforce_access(&e, &caller(&["deleted-role"]), "relay", "db").await,
+            Err(Error::AccessDenied(_)),
+        ));
+        assert!(matches!(
+            enforce_access(&e, &caller(&["admin"]), "relay", "ghost").await,
+            Err(Error::NotFound(_)),
+        ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn unknown_app_is_denied_fail_closed() {
-        // required_roles_for -> None (catalog/def unavailable) must deny (Requirement 14.10).
-        let e = enf(None, false);
-        assert!(enforce_access(&e, "alice", "ghost", &["admin".to_string()])
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn empty_required_roles_allow_any_member() {
-        let e = enf(Some(Vec::new()), false);
-        assert!(enforce_access(&e, "alice", "open", &["viewer".to_string()])
-            .await
-            .is_ok());
-    }
-
-    #[tokio::test]
-    async fn active_lock_denies_even_with_a_permitted_role() {
-        let e = enf(Some(Vec::new()), true);
-        assert!(enforce_access(&e, "alice", "open", &["viewer".to_string()])
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn no_resolver_skips_rbac_but_lock_still_applies() {
-        // Deployment opt-out of RBAC (no resolver): access is allowed, but a configured lock store
-        // still gates.
-        let allowed = Enforcement {
-            resolver: None,
-            locks: Some(Arc::new(StubLocks { locked: false })),
-            audit: None,
-            recording_terminator: None,
-        };
-        assert!(enforce_access(&allowed, "alice", "x", &[]).await.is_ok());
-        let locked = Enforcement {
-            resolver: None,
-            locks: Some(Arc::new(StubLocks { locked: true })),
-            audit: None,
-            recording_terminator: None,
-        };
-        assert!(enforce_access(&locked, "alice", "x", &[]).await.is_err());
+    async fn missing_authority_never_opts_out_of_enforcement() -> pw_test_support::TestResult {
+        let mut e = enf().await?;
+        e.locks = None;
+        assert!(matches!(
+            enforce_access(&e, &caller(&["admin"]), "relay", "db").await,
+            Err(Error::Unavailable(_)),
+        ));
+        assert!(matches!(
+            enforce_lock(&e, "alice").await,
+            Err(Error::Unavailable(_))
+        ));
+        e.resolver = None;
+        assert!(matches!(
+            enforce_access(&e, &caller(&["admin"]), "relay", "db").await,
+            Err(Error::Unavailable(_)),
+        ));
+        Ok(())
     }
 
     struct KnownApps {
@@ -906,62 +1834,84 @@ mod enforcement_tests {
     }
     #[async_trait]
     impl TargetResolver for KnownApps {
+        async fn http_upstream(&self, _relay_cn: &str, _target: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
         async fn targets_for(&self, _cn: &str) -> Vec<String> {
             self.apps.clone()
         }
-        async fn required_roles_for(&self, target: &str) -> Option<Vec<String>> {
-            self.apps.iter().any(|a| a == target).then(Vec::new)
+        async fn contains_target(&self, target: &str) -> Result<bool> {
+            Ok(self.apps.iter().any(|a| a == target))
+        }
+        async fn authorize_target(
+            &self,
+            _relay_cn: &str,
+            target: &str,
+            _caller: &pw_identity::CertIdentity,
+        ) -> Result<AdmissionChecks> {
+            if self.apps.iter().any(|a| a == target) {
+                Err(Error::unavailable("test resolver has no backend authority"))
+            } else {
+                Err(Error::not_found("unknown target"))
+            }
         }
     }
 
     #[tokio::test]
-    async fn cert_route_wins_over_sni() {
+    async fn cert_route_wins_over_sni() -> pw_test_support::TestResult {
         let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps {
             apps: vec!["web".into()],
         }));
         assert_eq!(
             resolve_app_target(&r, Some("db"), Some("web"))
-                .await
+                .await?
                 .as_deref(),
             Some("db")
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn sni_naming_a_known_app_is_the_target() {
+    async fn sni_naming_a_known_app_is_the_target() -> pw_test_support::TestResult {
         let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps {
             apps: vec!["web.cluster".into()],
         }));
         assert_eq!(
             resolve_app_target(&r, None, Some("web.cluster"))
-                .await
+                .await?
                 .as_deref(),
             Some("web.cluster")
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn unknown_sni_is_not_a_target() {
+    async fn unknown_sni_is_not_a_target() -> pw_test_support::TestResult {
         // e.g. the proxy's own hostname on a bare SSH/Kube connection — bare access is unaffected.
         let r: Option<Arc<dyn TargetResolver>> = Some(Arc::new(KnownApps {
             apps: vec!["web".into()],
         }));
         assert_eq!(
-            resolve_app_target(&r, None, Some("proxy.cluster")).await,
+            resolve_app_target(&r, None, Some("proxy.cluster")).await?,
             None
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn no_resolver_never_derives_a_sni_target() {
-        assert_eq!(resolve_app_target(&None, None, Some("web")).await, None);
+    async fn missing_catalog_cannot_fall_back_to_bare_relay() {
+        assert!(matches!(
+            resolve_app_target(&None, None, Some("web")).await,
+            Err(Error::Unavailable(_)),
+        ));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pw_test_support::TestResult;
+    use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
+    use pw_test_support::{required, TestResult};
     use rustls::pki_types::ServerName;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -973,79 +1923,129 @@ mod tests {
         server_key: PrivateKeyDer<'static>,
         client_chain: Vec<CertificateDer<'static>>,
         client_key: PrivateKeyDer<'static>,
-        ca_cert: rcgen::Certificate,
-        ca_key: rcgen::KeyPair,
+        ca: CertAuthority,
+        ca_pem: String,
+        view: pw_ca::TrustView,
+        backend: Arc<dyn Backend>,
+    }
+
+    fn fixture_request(
+        cn: &str,
+        roles: &[&str],
+        route: Option<pw_identity::RouteToApp>,
+    ) -> TlsCertReq {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        TlsCertReq {
+            host_binding: None,
+            operation_id: format!(
+                "proxy-fixture:{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            actor: "test".into(),
+            username: cn.into(),
+            roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+            traits: Default::default(),
+            cluster: "test".into(),
+            ttl: std::time::Duration::from_secs(3600),
+            expires: None,
+            renewable: false,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: route,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: None,
+            mfa_verified: false,
+            route_to_database: None,
+            checks: Vec::new(),
+        }
+    }
+
+    fn fixture_material(
+        pair: pw_ca::CertPair,
+    ) -> TestResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        let cert = CertificateDer::from(pw_ca::pem_to_der(&pair.cert_pem)?);
+        let mut reader = std::io::BufReader::new(pair.key_pem.as_bytes());
+        let key = required(
+            rustls_pemfile::private_key(&mut reader)?,
+            "fixture private key",
+        )?;
+        Ok((vec![cert], key))
     }
 
     impl Pki {
-        /// Mint a CA-signed client cert carrying `OID_ROUTE_TO_APP` = a pathway route. Mirrors how
-        /// `pw_ca` encodes the extension (JSON content under the custom OID).
-        fn cert_with_route(
+        async fn cert_with_route(
             &self,
             cn: &str,
             route_name: &str,
         ) -> TestResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-            use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair};
-            let key = KeyPair::generate()?;
-            let mut params = CertificateParams::new(Vec::new())?;
-            let mut dn = DistinguishedName::new();
-            dn.push(DnType::CommonName, cn);
-            params.distinguished_name = dn;
             let route = pw_identity::RouteToApp {
                 name: route_name.into(),
                 session_id: "s".into(),
                 target_port: 0,
                 cluster: "test".into(),
             };
-            let oid: Vec<u64> = pw_identity::OID_ROUTE_TO_APP
-                .split('.')
-                .map(str::parse)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            params
-                .custom_extensions
-                .push(CustomExtension::from_oid_content(
-                    &oid,
-                    serde_json::to_vec(&route)?,
-                ));
-            let cert = params.signed_by(&key, &self.ca_cert, &self.ca_key)?;
-            Ok((
-                vec![CertificateDer::from(cert.der().to_vec())],
-                PrivateKeyDer::try_from(key.serialize_der())?,
-            ))
+            fixture_material(
+                self.ca
+                    .issue_tls(fixture_request(cn, &["admin"], Some(route)))
+                    .await?,
+            )
+        }
+
+        async fn cert_with_roles(
+            &self,
+            cn: &str,
+            roles: &[&str],
+        ) -> TestResult<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+            fixture_material(self.ca.issue_tls(fixture_request(cn, roles, None)).await?)
+        }
+
+        fn ingress(&self) -> TestResult<Ingress> {
+            let ingress = Ingress::new(
+                self.server_chain.clone(),
+                self.server_key.clone_key(),
+                vec![self.ca_der.clone()],
+            )?;
+            ingress.reload_ca_trust(&self.view, Vec::new())?;
+            Ok(ingress)
         }
     }
 
-    fn make_pki() -> TestResult<Pki> {
-        use rcgen::{
-            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
-        };
-        let ca_key = KeyPair::generate()?;
-        let mut ca_params = CertificateParams::new(Vec::new())?;
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "test CA");
-        ca_params.distinguished_name = dn;
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key)?;
+    async fn make_pki() -> TestResult<Pki> {
+        make_pki_with_policy(pw_ca::RotationPolicy::default()).await
+    }
 
-        let server_key = KeyPair::generate()?;
-        let server_params = CertificateParams::new(vec!["localhost".to_string()])?;
-        let server_cert = server_params.signed_by(&server_key, &ca_cert, &ca_key)?;
-
-        let client_key = KeyPair::generate()?;
-        let mut client_params = CertificateParams::new(Vec::new())?;
-        let mut cdn = DistinguishedName::new();
-        cdn.push(DnType::CommonName, "test-cluster/relay-1");
-        client_params.distinguished_name = cdn;
-        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key)?;
-
+    async fn make_pki_with_policy(policy: pw_ca::RotationPolicy) -> TestResult<Pki> {
+        let backend: Arc<dyn Backend> = pw_backend::MemoryBackend::new();
+        let ca = CertAuthority::load_or_init_with_policy(
+            "test",
+            Encryptor::from_master(b"proxy-fixture")?,
+            backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend.clone())),
+            policy,
+        )
+        .await?;
+        let (server_chain, server_key) = fixture_material(
+            ca.issue_tls(fixture_request("localhost", &["proxy"], None))
+                .await?,
+        )?;
+        let (client_chain, client_key) = fixture_material(
+            ca.issue_tls(fixture_request("test-cluster/relay-1", &["relay"], None))
+                .await?,
+        )?;
+        let view = ca.trust_view(CaType::Tls).await?;
+        let ca_pem = view.public_keys().concat();
+        let ca_der = CertificateDer::from(pw_ca::pem_to_der(&ca_pem)?);
         Ok(Pki {
-            ca_der: CertificateDer::from(ca_cert.der().to_vec()),
-            server_chain: vec![CertificateDer::from(server_cert.der().to_vec())],
-            server_key: PrivateKeyDer::try_from(server_key.serialize_der())?,
-            client_chain: vec![CertificateDer::from(client_cert.der().to_vec())],
-            client_key: PrivateKeyDer::try_from(client_key.serialize_der())?,
-            ca_cert,
-            ca_key,
+            ca_der,
+            server_chain,
+            server_key,
+            client_chain,
+            client_key,
+            ca,
+            ca_pem,
+            view,
+            backend,
         })
     }
 
@@ -1074,11 +2074,7 @@ mod tests {
     }
 
     async fn spawn_ingress(pki: &Pki) -> TestResult<(std::net::SocketAddr, Arc<Ingress>)> {
-        let ingress = Arc::new(Ingress::new(
-            pki.server_chain.clone(),
-            pki.server_key.clone_key(),
-            vec![pki.ca_der.clone()],
-        )?);
+        let ingress = Arc::new(pki.ingress()?);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let ing = ingress.clone();
@@ -1129,6 +2125,195 @@ mod tests {
         Ok((n == 1).then_some(buf[0]))
     }
 
+    async fn handshake_once(
+        ingress: &Ingress,
+        config: rustls::ClientConfig,
+        local_only: bool,
+    ) -> TestResult<bool> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let serve = async {
+            let (tcp, _) = listener.accept().await?;
+            let accepted = if local_only {
+                ingress.accept_local(tcp).await
+            } else {
+                ingress.accept(tcp).await
+            };
+            if let Ok(mut accepted) = accepted {
+                accepted.stream.write_all(&[1]).await?;
+                accepted.stream.shutdown().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let (server, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(serve, handshake_read_byte(addr, config))
+        })
+        .await?;
+        server?;
+        Ok(matches!(client, Ok(Some(1))))
+    }
+
+    struct MonitoredIngress {
+        ingress: Ingress,
+        backend: Arc<dyn Backend>,
+        local: pw_backend::authority::AuthorityWatch,
+        _remote: pw_backend::authority::AuthorityWatch,
+    }
+
+    async fn monitored_ingress(local: &Pki, remote: &Pki) -> TestResult<MonitoredIngress> {
+        use pw_backend::{authority::AuthorityWatch, Item, Snapshot};
+        let backend = local.backend.clone();
+        backend
+            .create(Item::new(
+                "/test/trust/local",
+                local.ca_der.as_ref().to_vec(),
+            ))
+            .await?;
+        backend
+            .create(Item::new(
+                "/test/trust/remote",
+                remote.ca_der.as_ref().to_vec(),
+            ))
+            .await?;
+        let local_status = AuthorityStatus::default();
+        let remote_status = AuthorityStatus::default();
+        let (mut local_watch, local_snapshot) = AuthorityWatch::open(
+            backend.clone(),
+            "/test/trust/local",
+            local_status.clone(),
+            Vec::new(),
+        )
+        .await?;
+        let (mut remote_watch, remote_snapshot) = AuthorityWatch::open(
+            backend.clone(),
+            "/test/trust/remote",
+            remote_status.clone(),
+            Vec::new(),
+        )
+        .await?;
+        let ingress = Ingress::new(
+            local.server_chain.clone(),
+            local.server_key.clone_key(),
+            vec![local.ca_der.clone()],
+        )?;
+        ingress.bind_authority(backend.clone(), local_status.clone(), remote_status.clone())?;
+        let conditions = |snapshot: Snapshot| {
+            snapshot
+                .items
+                .into_iter()
+                .map(|item| Condition::Revision {
+                    key: item.key,
+                    revision: item.revision,
+                })
+                .collect()
+        };
+        ingress.reload_ca_trust(&local.view, conditions(local_snapshot))?;
+        ingress.reload_tunnel_trust(
+            std::slice::from_ref(&remote.view),
+            conditions(remote_snapshot),
+        )?;
+        local_watch.applied()?;
+        remote_watch.applied()?;
+        tokio::select! {
+            result = local_watch.next() => {
+                result?;
+                return Err("unexpected local trust mutation during startup".into());
+            }
+            result = remote_watch.next() => {
+                result?;
+                return Err("unexpected remote trust mutation during startup".into());
+            }
+            result = async { tokio::try_join!(local_status.wait_ready(), remote_status.wait_ready()) } => {
+                result?;
+            }
+        }
+        Ok(MonitoredIngress {
+            ingress,
+            backend,
+            local: local_watch,
+            _remote: remote_watch,
+        })
+    }
+
+    #[tokio::test]
+    async fn local_listener_cannot_select_federated_trust_with_alpn() -> TestResult {
+        let local = make_pki().await?;
+        let remote = make_pki().await?;
+        let fixture = monitored_ingress(&local, &remote).await?;
+        let config = |client: &Pki| -> TestResult<rustls::ClientConfig> {
+            let mut config = client_config(
+                &local.ca_der,
+                pw_mux::ALPN_TUNNEL_TLS,
+                Some((client.client_chain.clone(), client.client_key.clone_key())),
+            )?;
+            config.alpn_protocols.push(b"http/1.1".to_vec());
+            Ok(config)
+        };
+        assert!(handshake_once(&fixture.ingress, config(&remote)?, false).await?);
+        assert!(handshake_once(&fixture.ingress, config(&local)?, true).await?);
+        assert!(!handshake_once(&fixture.ingress, config(&remote)?, true).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tls_reload_preserves_the_other_authority_fence() -> TestResult {
+        for revoke_local in [false, true] {
+            let local = make_pki().await?;
+            let remote = make_pki().await?;
+            let fixture = monitored_ingress(&local, &remote).await?;
+            let client = if revoke_local { &local } else { &remote };
+            let config = || {
+                client_config(
+                    &local.ca_der,
+                    pw_mux::ALPN_TUNNEL_TLS,
+                    Some((client.client_chain.clone(), client.client_key.clone_key())),
+                )
+            };
+            assert!(handshake_once(&fixture.ingress, config()?, false).await?);
+            let (revoked, surviving) = if revoke_local {
+                ("/test/trust/local", "/test/trust/remote")
+            } else {
+                ("/test/trust/remote", "/test/trust/local")
+            };
+            fixture.backend.delete(revoked).await?;
+            // Reload the other source before the revoked source's monitor receives its event.
+            let item = fixture.backend.get(surviving).await?;
+            let checks = vec![Condition::Revision {
+                key: item.key,
+                revision: item.revision,
+            }];
+            if revoke_local {
+                fixture
+                    .ingress
+                    .reload_tunnel_trust(std::slice::from_ref(&remote.view), checks)?;
+            } else {
+                fixture.ingress.reload_ca_trust(&local.view, checks)?;
+            }
+            assert!(!handshake_once(&fixture.ingress, config()?, false).await?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trust_monitor_loss_cancels_client_hello_wait() -> TestResult {
+        let pki = make_pki().await?;
+        let fixture = monitored_ingress(&pki, &pki).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _client = TcpStream::connect(listener.local_addr()?).await?;
+        let (tcp, _) = listener.accept().await?;
+        let pending = fixture.ingress.accept_local(tcp);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => return Err("TLS admission completed without a ClientHello".into()),
+            _ = std::future::ready(()) => {}
+        }
+        drop(fixture.local);
+        let result = tokio::time::timeout(std::time::Duration::from_millis(250), pending).await?;
+        assert!(matches!(result, Err(Error::Unavailable(_))));
+        Ok(())
+    }
+
     async fn connect(
         addr: std::net::SocketAddr,
         config: rustls::ClientConfig,
@@ -1140,9 +2325,9 @@ mod tests {
         connector.connect(name, tcp).await
     }
 
-    #[test]
-    fn empty_cluster_ca_is_rejected() -> TestResult {
-        let pki = make_pki()?;
+    #[tokio::test]
+    async fn empty_cluster_ca_is_rejected() -> TestResult {
+        let pki = make_pki().await?;
         let result = Ingress::new(pki.server_chain, pki.server_key, vec![]);
         assert!(matches!(result, Err(Error::BadParameter(_))));
         Ok(())
@@ -1150,7 +2335,7 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_alpn_without_client_cert_is_rejected() -> TestResult {
-        let pki = make_pki()?;
+        let pki = make_pki().await?;
         let (addr, _ing) = spawn_ingress(&pki).await?;
         // Tunnel ALPN but no client cert -> mTLS must reject; the client never sees the sentinel.
         let cfg = client_config(&pki.ca_der, pw_mux::ALPN_TUNNEL_TLS, None)?;
@@ -1164,7 +2349,7 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_alpn_with_valid_client_cert_succeeds() -> TestResult {
-        let pki = make_pki()?;
+        let pki = make_pki().await?;
         let (addr, _ing) = spawn_ingress(&pki).await?;
         let cfg = client_config(
             &pki.ca_der,
@@ -1182,186 +2367,373 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_tunnel_roots_gate_leaf_certs() -> TestResult {
-        use rcgen::{
-            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
-        };
-        let pki = make_pki()?;
+        let pki = make_pki().await?;
+        let leaf = make_pki().await?;
         let (addr, ingress) = spawn_ingress(&pki).await?;
-
-        // A separate "leaf" CA (NOT the cluster CA) and a client cert signed by it.
-        let leaf_ca_key = KeyPair::generate()?;
-        let mut ca_params = CertificateParams::new(Vec::new())?;
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "leaf CA");
-        ca_params.distinguished_name = dn;
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let leaf_ca = ca_params.self_signed(&leaf_ca_key)?;
-        let leaf_ca_der = CertificateDer::from(leaf_ca.der().to_vec());
-
-        let leaf_key = KeyPair::generate()?;
-        let mut lp = CertificateParams::new(Vec::new())?;
-        let mut ldn = DistinguishedName::new();
-        ldn.push(DnType::CommonName, "leaf-east");
-        lp.distinguished_name = ldn;
-        let leaf_cert = lp.signed_by(&leaf_key, &leaf_ca, &leaf_ca_key)?;
-        let leaf_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
-        let leaf_client_key = PrivateKeyDer::try_from(leaf_key.serialize_der())?;
-
-        // Client trusts the cluster CA for the server cert; presents the leaf cert as client auth.
-        let mk_cfg = || {
+        let config = || {
             client_config(
                 &pki.ca_der,
                 pw_mux::ALPN_TUNNEL_TLS,
-                Some((leaf_chain.clone(), leaf_client_key.clone_key())),
+                Some((leaf.client_chain.clone(), leaf.client_key.clone_key())),
             )
         };
-
-        // Before reload: the leaf CA is not trusted on the tunnel listener -> rejected.
-        assert!(
-            !matches!(handshake_read_byte(addr, mk_cfg()?).await, Ok(Some(1))),
-            "leaf cert must be rejected before its CA is added"
-        );
-
-        // Add the leaf host CA -> accepted.
-        ingress.reload_tunnel_roots(vec![leaf_ca_der.clone()])?;
-        assert_eq!(
-            handshake_read_byte(addr, mk_cfg()?).await?,
-            Some(1),
-            "leaf cert must be accepted once its CA is trusted"
-        );
-
-        // Remove it again (leaf disabled/revoked) -> rejected.
-        ingress.reload_tunnel_roots(vec![])?;
-        assert!(
-            !matches!(handshake_read_byte(addr, mk_cfg()?).await, Ok(Some(1))),
-            "leaf cert must be rejected after its CA is removed"
-        );
+        assert!(!matches!(
+            handshake_read_byte(addr, config()?).await,
+            Ok(Some(1))
+        ));
+        ingress.reload_tunnel_trust(std::slice::from_ref(&leaf.view), Vec::new())?;
+        assert_eq!(handshake_read_byte(addr, config()?).await?, Some(1));
+        ingress.reload_tunnel_trust(&[], Vec::new())?;
+        assert!(!matches!(
+            handshake_read_byte(addr, config()?).await,
+            Ok(Some(1))
+        ));
         Ok(())
     }
 
     #[tokio::test]
     async fn open_cfg_trusts_client_cert_from_rotated_ca_after_reload() -> TestResult {
-        use rcgen::{
-            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
-        };
-        let pki = make_pki()?;
+        let pki = make_pki().await?;
         let (addr, ingress) = spawn_ingress(&pki).await?;
-
-        // Simulate CA rotation: a newly-active cluster CA key (CA2) and a client cert signed by it.
-        let ca2_key = KeyPair::generate()?;
-        let mut ca_params = CertificateParams::new(Vec::new())?;
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "rotated CA");
-        ca_params.distinguished_name = dn;
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca2 = ca_params.self_signed(&ca2_key)?;
-        let ca2_der = CertificateDer::from(ca2.der().to_vec());
-
-        let c_key = KeyPair::generate()?;
-        let mut cp = CertificateParams::new(Vec::new())?;
-        let mut cdn = DistinguishedName::new();
-        cdn.push(DnType::CommonName, "alice");
-        cp.distinguished_name = cdn;
-        let c_cert = cp.signed_by(&c_key, &ca2, &ca2_key)?;
-        let c_chain = vec![CertificateDer::from(c_cert.der().to_vec())];
-        let c_client_key = PrivateKeyDer::try_from(c_key.serialize_der())?;
-
-        // Open ALPN, presenting the CA2-signed client cert (server cert still trusted via cluster CA1).
-        let mk_cfg = || {
+        pki.ca
+            .prepare_rotation(CaType::Tls, "proxy-rotation", "test", Vec::new())
+            .await?;
+        let prepared = pki.ca.trust_view(CaType::Tls).await?;
+        ingress.reload_ca_trust(&prepared, Vec::new())?;
+        pki.ca
+            .commit_rotation(CaType::Tls, "proxy-rotation", "test", Vec::new())
+            .await?;
+        let (chain, key) = pki.cert_with_roles("alice", &["admin"]).await?;
+        let config = || {
             client_config(
                 &pki.ca_der,
                 pw_mux::ALPN_AUTH,
-                Some((c_chain.clone(), c_client_key.clone_key())),
+                Some((chain.clone(), key.clone_key())),
             )
         };
-
-        // Before rotation reload: CA2 is not a trusted client root on open_cfg -> rejected.
-        assert!(
-            !matches!(handshake_read_byte(addr, mk_cfg()?).await, Ok(Some(1))),
-            "client cert from the rotated CA must be rejected before the reload"
-        );
-
-        // Reload the active cluster CA set (old + newly-rotated) -> the new cert verifies.
-        ingress.reload_ca_roots(vec![pki.ca_der.clone(), ca2_der.clone()])?;
-        assert_eq!(
-            handshake_read_byte(addr, mk_cfg()?).await?,
-            Some(1),
-            "client cert from the rotated CA must be accepted after the active-CA reload"
-        );
-
-        // Fail closed: an empty active-CA set is refused (never serve unverified).
-        assert!(ingress.reload_ca_roots(vec![]).is_err());
+        assert!(!matches!(
+            handshake_read_byte(addr, config()?).await,
+            Ok(Some(1))
+        ));
+        let committed = pki.ca.trust_view(CaType::Tls).await?;
+        // Committed trust accepts both signers while the old-root server remains
+        // verifiable by clients whose finite old-only view is still live.
+        ingress.reload_ca_trust(&committed, Vec::new())?;
+        assert_eq!(handshake_read_byte(addr, config()?).await?, Some(1));
+        assert!(ingress.reload_ca_trust(&pki.view, Vec::new()).is_err());
         Ok(())
     }
 
-    /// A mock auth upstream that resolves identity from the request using the REAL
-    /// `pw_identity::identity_from_trusted_header`, then replies `200 <username>` or `401`. This lets
-    /// the end-to-end guardrail assert the composed proxy TLS → forwarder → identity path
-    /// (Requirement 9.3): forged headers are stripped and only the proxy-vouched cert yields identity.
-    async fn spawn_identity_echo_auth() -> TestResult<String> {
+    #[tokio::test]
+    async fn tls_and_kube_retire_old_clients_without_reconciliation() -> TestResult {
+        use std::time::{Duration, SystemTime};
+        let policy = pw_ca::RotationPolicy::new(
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )?;
+        let pki = make_pki_with_policy(policy).await?;
+        let ingress = pki.ingress()?;
+        pki.ca
+            .prepare_rotation(CaType::Tls, "wire-retirement", "test", Vec::new())
+            .await?;
+        let prepared = pki.ca.trust_view(CaType::Tls).await?;
+        ingress.reload_ca_trust(&prepared, Vec::new())?;
+        pki.ca
+            .commit_rotation(CaType::Tls, "wire-retirement", "test", Vec::new())
+            .await?;
+        let (new_chain, new_key) = pki.cert_with_roles("new-relay", &["relay"]).await?;
+        assert!(
+            !handshake_once(
+                &ingress,
+                client_config(
+                    &pki.ca_der,
+                    pw_mux::ALPN_AUTH,
+                    Some((new_chain.clone(), new_key.clone_key())),
+                )?,
+                false
+            )
+            .await?
+        );
+        let committed = pki.ca.trust_view(CaType::Tls).await?;
+        let server = pki
+            .ca
+            .issue_tls(fixture_request("localhost", &["proxy"], None))
+            .await?;
+        ingress.reload_ca_trust(&committed, Vec::new())?;
+        let current_root = CertificateDer::from(pw_ca::pem_to_der(required(
+            committed.public_keys().first(),
+            "committed TLS root",
+        )?)?);
+        let old_config = |root, alpn| {
+            client_config(
+                root,
+                alpn,
+                Some((pki.client_chain.clone(), pki.client_key.clone_key())),
+            )
+        };
+        let new_config =
+            |root, alpn| client_config(root, alpn, Some((new_chain.clone(), new_key.clone_key())));
+        for alpn in [
+            pw_mux::ALPN_AUTH,
+            pw_mux::ALPN_PROXY_KUBE,
+            pw_mux::ALPN_TUNNEL_TLS,
+        ] {
+            assert!(handshake_once(&ingress, old_config(&pki.ca_der, alpn)?, false).await?);
+            assert!(handshake_once(&ingress, new_config(&pki.ca_der, alpn)?, false).await?);
+        }
+        let cutoff = required(committed.overlap_deadline(), "committed cutoff")?;
+        if let Ok(remaining) = cutoff.duration_since(SystemTime::now()) {
+            tokio::time::sleep(remaining + Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            pki.ca.rotation_status(CaType::Tls).await?.phase,
+            pw_ca::RotationPhase::Committed
+        );
+        assert!(
+            !handshake_once(&ingress, new_config(&pki.ca_der, pw_mux::ALPN_AUTH)?, false).await?
+        );
+        let current = pki.ca.trust_view(CaType::Tls).await?;
+        assert!(
+            ingress.reload_ca_trust(&current, Vec::new()).is_err(),
+            "new-only trust cannot be published with an old-root serving certificate"
+        );
+        ingress.reload_server_identity_for_trust(
+            &server.cert_pem,
+            &server.key_pem,
+            &current,
+            Vec::new(),
+        )?;
+        for alpn in [
+            pw_mux::ALPN_AUTH,
+            pw_mux::ALPN_PROXY_KUBE,
+            pw_mux::ALPN_TUNNEL_TLS,
+        ] {
+            assert!(!handshake_once(&ingress, old_config(&current_root, alpn)?, false).await?);
+            assert!(handshake_once(&ingress, new_config(&current_root, alpn)?, false).await?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn held_http_connection_closes_at_finite_trust_expiry() -> TestResult {
+        use std::time::{Duration, SystemTime};
+        let pki = make_pki_with_policy(pw_ca::RotationPolicy::new(
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )?)
+        .await?;
+        let ingress = pki.ingress()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 1024];
-                    loop {
-                        let n = match sock.read(&mut tmp).await {
-                            Ok(n) => n,
-                            Err(error) => {
-                                tracing::debug!(%error, "identity echo read failed");
-                                return;
-                            }
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    let head = String::from_utf8_lossy(&buf);
-                    let mut hm = http::HeaderMap::new();
-                    for line in head.lines() {
-                        // Match the header name case-insensitively but preserve the (case-sensitive)
-                        // base64 value verbatim.
-                        if let Some((name, val)) = line.split_once(": ") {
-                            if name.eq_ignore_ascii_case("x-pathward-verified-cert") {
-                                match val.trim().parse() {
-                                    Ok(value) => {
-                                        hm.insert(pw_identity::HEADER_VERIFIED_CERT, value);
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(%error, "identity fixture rejected malformed header");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let (status, body) = match pw_identity::identity_from_trusted_header(&hm) {
-                        Ok(id) => (200, id.identity.username),
-                        Err(_) => (401, "unauthenticated".to_string()),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    if let Err(error) = sock.write_all(resp.as_bytes()).await {
-                        tracing::debug!(%error, "identity echo write failed");
-                        return;
-                    }
-                    if let Err(error) = sock.shutdown().await {
-                        tracing::debug!(%error, "identity echo shutdown failed");
-                    }
-                });
+        let address = listener.local_addr()?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        let router = axum::Router::new().route(
+            "/proof",
+            axum::routing::get(move || {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { "ok" }
+            }),
+        );
+        let server = async {
+            let (tcp, _) = listener
+                .accept()
+                .await
+                .map_err(|error| Error::unavailable(error.to_string()))?;
+            let accepted = ingress.accept(tcp).await?;
+            let transport = accepted.transport_context().clone();
+            auth_proxy::handle_auth_conn(accepted.stream, router, transport).await
+        };
+        let client = async {
+            let mut tls = connect(
+                address,
+                client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None)?,
+            )
+            .await?;
+            let request = b"GET /proof HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            tls.write_all(request).await?;
+            let mut headers = Vec::new();
+            let mut byte = [0];
+            while !headers.ends_with(b"\r\n\r\n") {
+                tls.read_exact(&mut byte).await?;
+                headers.push(byte[0]);
+                assert!(headers.len() < 4096);
             }
-        });
-        Ok(format!("127.0.0.1:{}", addr.port()))
+            assert!(headers.starts_with(b"HTTP/1.1 200"));
+            let mut body = [0; 2];
+            tls.read_exact(&mut body).await?;
+            assert_eq!(&body, b"ok");
+            if let Ok(remaining) = pki.view.valid_until().duration_since(SystemTime::now()) {
+                tokio::time::sleep(remaining + Duration::from_millis(20)).await;
+            }
+            if tls.write_all(request).await.is_ok() {
+                assert!(!matches!(tls.read(&mut byte).await, Ok(1)));
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        client?;
+        assert!(server.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn independent_recovery_survives_live_expiry_without_cross_authorization() -> TestResult {
+        use std::time::{Duration, SystemTime};
+        async fn request(
+            ingress: &Ingress,
+            config: rustls::ClientConfig,
+            auth: axum::Router,
+            recovery: axum::Router,
+        ) -> TestResult<(u16, String)> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let server = async {
+                let (tcp, _) = listener
+                    .accept()
+                    .await
+                    .map_err(|error| Error::unavailable(error.to_string()))?;
+                let accepted = ingress.accept(tcp).await?;
+                dispatch(
+                    accepted,
+                    auth,
+                    Some(recovery),
+                    &Arc::new(pw_tunnel::RelayPool::new()),
+                    None,
+                    None,
+                    &Enforcement::default(),
+                )
+                .await;
+                Ok::<_, Error>(())
+            };
+            let (server, client) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, auth_path_request(address, config, false))
+            })
+            .await?;
+            server?;
+            client
+        }
+        let pki = make_pki().await?;
+        let ingress = pki.ingress()?;
+        let anchor = pki.ca.recovery_anchor().await?;
+        let recovery_root = CertificateDer::from(pw_ca::pem_to_der(&anchor)?);
+        let recovery_request = |name: &str| pw_ca::RecoveryTlsReq {
+            operation_id: format!("recovery-wire:{name}"),
+            actor: "test".into(),
+            name: name.into(),
+            dns_names: vec!["localhost".into()],
+            ttl: Duration::from_secs(60),
+            checks: Vec::new(),
+        };
+        let server = pki
+            .ca
+            .issue_recovery_tls(recovery_request("localhost"))
+            .await?;
+        let (peer_chain, peer_key) =
+            fixture_material(pki.ca.issue_recovery_tls(recovery_request("peer")).await?)?;
+        ingress.reload_recovery(
+            &server.cert_pem,
+            &server.key_pem,
+            std::slice::from_ref(&anchor),
+            Vec::new(),
+            SystemTime::now() + Duration::from_secs(60),
+        )?;
+        let auth = axum::Router::new().route(
+            "/auth/v1/whoami",
+            axum::routing::get(|| async { "normal authority" }),
+        );
+        let recovery = axum::Router::new().route(
+            "/auth/v1/ca/trust",
+            axum::routing::get(|| async { "recovery only" }),
+        );
+        assert_eq!(
+            request(
+                &ingress,
+                client_config(
+                    &pki.ca_der,
+                    pw_mux::ALPN_AUTH,
+                    Some((pki.client_chain.clone(), pki.client_key.clone_key()))
+                )?,
+                auth.clone(),
+                recovery.clone()
+            )
+            .await?
+            .0,
+            200
+        );
+        assert!(
+            !handshake_once(
+                &ingress,
+                client_config(
+                    &pki.ca_der,
+                    pw_mux::ALPN_AUTH,
+                    Some((peer_chain.clone(), peer_key.clone_key()))
+                )?,
+                false
+            )
+            .await?
+        );
+        assert!(
+            !handshake_once(
+                &ingress,
+                client_config(
+                    &recovery_root,
+                    pw_mux::ALPN_CA_RECOVERY,
+                    Some((pki.client_chain.clone(), pki.client_key.clone_key()))
+                )?,
+                false
+            )
+            .await?
+        );
+        assert!(
+            !handshake_once(
+                &ingress,
+                client_config(&recovery_root, pw_mux::ALPN_CA_RECOVERY, None)?,
+                false
+            )
+            .await?
+        );
+        assert!(pki.view.check(pki.view.valid_until()).is_err());
+        assert!(
+            !handshake_once(
+                &ingress,
+                client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None)?,
+                false
+            )
+            .await?
+        );
+        let recovery_config = || {
+            client_config(
+                &recovery_root,
+                pw_mux::ALPN_CA_RECOVERY,
+                Some((peer_chain.clone(), peer_key.clone_key())),
+            )
+        };
+        assert!(handshake_once(&ingress, recovery_config()?, false).await?);
+        let mut mixed = recovery_config()?;
+        mixed.alpn_protocols = vec![
+            pw_mux::ALPN_AUTH.to_vec(),
+            pw_mux::ALPN_CA_RECOVERY.to_vec(),
+            pw_mux::ALPN_PROXY_KUBE.to_vec(),
+        ];
+        let (status, body) = request(&ingress, mixed, auth, recovery).await?;
+        assert_eq!(status, 404);
+        assert!(!body.contains("normal authority"));
+        ingress.reload_recovery(
+            &server.cert_pem,
+            &server.key_pem,
+            &[anchor],
+            Vec::new(),
+            SystemTime::now() + Duration::from_millis(100),
+        )?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!handshake_once(&ingress, recovery_config()?, false).await?);
+        Ok(())
     }
 
     async fn auth_path_request(
@@ -1374,6 +2746,7 @@ mod tests {
         if forged_header {
             // The client forges the trusted header; the forwarder must strip it before injecting.
             req.push_str("x-pathward-verified-cert: FORGED-CERT\r\n");
+            req.push_str("x-pathward-client-ip: 203.0.113.9\r\n");
         }
         req.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
         tls.write_all(req.as_bytes()).await?;
@@ -1399,13 +2772,8 @@ mod tests {
 
     #[tokio::test]
     async fn auth_path_injects_verified_identity_and_strips_forged_header() -> TestResult {
-        let pki = make_pki()?;
-        let ingress = Arc::new(Ingress::new(
-            pki.server_chain.clone(),
-            pki.server_key.clone_key(),
-            vec![pki.ca_der.clone()],
-        )?);
-        let auth_addr = spawn_identity_echo_auth().await?;
+        let pki = make_pki().await?;
+        let ingress = Arc::new(pki.ingress()?);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let proxy_addr = listener.local_addr()?;
@@ -1414,11 +2782,33 @@ mod tests {
         let sd = shutdown.clone();
         let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
+        let auth_router = axum::Router::new().route(
+            "/auth/v1/whoami",
+            axum::routing::get(
+                |axum::Extension(transport): axum::Extension<pw_identity::TransportContext>,
+                 headers: axum::http::HeaderMap| async move {
+                    assert!(!headers.contains_key("x-pathward-verified-cert"));
+                    assert!(!headers.contains_key("x-pathward-client-ip"));
+                    assert_eq!(
+                        transport.source_ip(),
+                        Some(std::net::Ipv4Addr::LOCALHOST.into())
+                    );
+                    match transport
+                        .auth_context()
+                        .and_then(|context| context.certificate())
+                    {
+                        Some(cert) => (axum::http::StatusCode::OK, cert.identity.username.clone()),
+                        None => (axum::http::StatusCode::UNAUTHORIZED, String::new()),
+                    }
+                },
+            ),
+        );
         tokio::spawn(async move {
             if let Err(error) = serve(
                 ing,
                 &proxy_addr.to_string(),
-                auth_addr,
+                auth_router,
+                None,
                 pool,
                 None,
                 None,
@@ -1466,7 +2856,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_alpn_without_client_cert_succeeds() -> TestResult {
-        let pki = make_pki()?;
+        let pki = make_pki().await?;
         let (addr, _ing) = spawn_ingress(&pki).await?;
         // Browser-style: http/1.1 ALPN (the open listener no longer advertises h2), no client cert
         // -> must succeed.
@@ -1480,136 +2870,258 @@ mod tests {
         Ok(())
     }
 
-    async fn echo_server() -> TestResult<std::net::SocketAddr> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, _) = match listener.accept().await {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        tracing::debug!(%error, "echo test listener stopped");
-                        return;
-                    }
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match sock.read(&mut buf).await {
-                            Ok(0) => break,
-                            Err(error) => {
-                                tracing::debug!(%error, "echo test read failed");
-                                break;
-                            }
-                            Ok(n) => {
-                                if let Err(error) = sock.write_all(&buf[..n]).await {
-                                    tracing::debug!(%error, "echo test write failed");
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        Ok(addr)
+    #[derive(Clone, Copy)]
+    enum RemoteRevocationCase {
+        App,
+        KubeUpgrade,
+        AccountApp,
+        AccountKube,
+        MissingStopped,
     }
 
-    struct AcceptAny;
-    #[async_trait::async_trait]
-    impl pw_tunnel::ChannelVerifier for AcceptAny {
-        async fn verify(&self, _cert_der: &[u8]) -> Result<pw_identity::RouteToApp> {
-            Ok(pw_identity::RouteToApp {
-                name: "app".into(),
-                session_id: "s".into(),
-                target_port: 0,
-                cluster: "test".into(),
-            })
+    async fn read_test_http_head<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> TestResult<Vec<u8>> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len() == 8192 {
+                return Err("test HTTP head too large".into());
+            }
+            head.push(stream.read_u8().await?);
         }
+        Ok(head)
     }
-    struct EchoBridge {
-        addr: std::net::SocketAddr,
+
+    async fn run_test_forwarded<H: pw_identity::forwarded::ForwardedHandler>(
+        tls: tokio_rustls::client::TlsStream<TcpStream>,
+        ca: String,
+        handler: Arc<H>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> TestResult {
+        let mut session =
+            pw_identity::forwarded::establish(tls, pw_tunnel::generate_host_key()?, &[ca], handler)
+                .await?;
+        tokio::select! {
+            result = session.wait_closed() => result?,
+            _ = stop.cancelled() => session.close().await?,
+        }
+        Ok(())
     }
-    #[async_trait::async_trait]
-    impl pw_tunnel::ChannelBridge for EchoBridge {
-        async fn bridge(
-            &self,
-            mut stream: Box<dyn pw_tunnel::RwStream>,
-            _route: pw_identity::RouteToApp,
-        ) -> Result<()> {
-            let mut upstream = TcpStream::connect(self.addr)
-                .await
-                .map_err(|e| Error::unavailable(format!("dial: {e}")))?;
-            tokio::io::copy_bidirectional(&mut *stream, &mut upstream)
-                .await
-                .map_err(|e| Error::unavailable(format!("bridge: {e}")))?;
-            Ok(())
+
+    /// A real socket whose cleanup cannot produce physical-stop proof.
+    struct UnprovenStopHandler {
+        runtime: pw_session::guard::SessionRuntime,
+        upstream: std::net::SocketAddr,
+        cleanup_started: Arc<tokio::sync::Notify>,
+    }
+
+    impl pw_identity::forwarded::ForwardedHandler for UnprovenStopHandler {
+        async fn handle(&self, channel: pw_identity::forwarded::ForwardedChannel) -> Result<()> {
+            pw_session::forwarded::serve(
+                &self.runtime,
+                channel,
+                |guard, mut stream, _assertion| async move {
+                    let upstream = Arc::new(tokio::sync::Mutex::new(
+                        TcpStream::connect(self.upstream)
+                            .await
+                            .map_err(Error::unavailable)?,
+                    ));
+                    let held = upstream.clone();
+                    let started = self.cleanup_started.clone();
+                    let guard = guard.with_cleanup(async move {
+                        let _socket = held;
+                        started.notify_one();
+                        std::future::pending::<Result<()>>().await
+                    });
+                    guard
+                        .run_until_cancelled(async move {
+                            let mut upstream = upstream.lock().await;
+                            tokio::io::copy_bidirectional(&mut stream, &mut *upstream)
+                                .await
+                                .map_err(Error::unavailable)?;
+                            Ok(())
+                        })
+                        .await
+                },
+            )
+            .await
+        }
+
+        async fn shutdown(&self) -> Result<()> {
+            self.runtime.shutdown().await
         }
     }
 
     #[tokio::test]
     async fn full_relay_path_user_through_proxy_to_upstream() -> TestResult {
-        let pki = make_pki()?;
-        let ingress = Arc::new(Ingress::new(
-            pki.server_chain.clone(),
-            pki.server_key.clone_key(),
-            vec![pki.ca_der.clone()],
-        )?);
+        exercise_remote_revocation(RemoteRevocationCase::App).await
+    }
+
+    #[tokio::test]
+    async fn kube_upgrade_through_proxy_stops_before_cross_replica_lock_success() -> TestResult {
+        exercise_remote_revocation(RemoteRevocationCase::KubeUpgrade).await
+    }
+
+    #[tokio::test]
+    async fn account_deletion_closes_live_app_and_denies_stale_authority() -> TestResult {
+        exercise_remote_revocation(RemoteRevocationCase::AccountApp).await
+    }
+
+    #[tokio::test]
+    async fn account_deletion_closes_forwarded_kube_and_denies_stale_authority() -> TestResult {
+        exercise_remote_revocation(RemoteRevocationCase::AccountKube).await
+    }
+
+    #[tokio::test]
+    async fn missing_remote_stopped_proof_errors_without_undoing_lock() -> TestResult {
+        exercise_remote_revocation(RemoteRevocationCase::MissingStopped).await
+    }
+
+    async fn exercise_remote_revocation(case: RemoteRevocationCase) -> TestResult {
+        let pki = make_pki().await?;
+        let is_kube = matches!(
+            case,
+            RemoteRevocationCase::KubeUpgrade | RemoteRevocationCase::AccountKube
+        );
+        let deletes_account = matches!(
+            case,
+            RemoteRevocationCase::AccountApp | RemoteRevocationCase::AccountKube
+        );
+        let missing_stopped = matches!(case, RemoteRevocationCase::MissingStopped);
+        let cleanup_started = Arc::new(tokio::sync::Notify::new());
+        let ingress = Arc::new(pki.ingress()?);
         let pool = Arc::new(pw_tunnel::RelayPool::new());
-        let echo = echo_server().await?;
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let echo = upstream.local_addr()?;
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, _) = upstream.accept().await?;
+            if is_kube {
+                let head = read_test_http_head(&mut stream).await?;
+                assert!(String::from_utf8_lossy(&head)
+                    .to_ascii_lowercase()
+                    .contains("impersonate-user: client\r\n"));
+                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n").await?;
+            }
+            let mut bytes = [0u8; 4096];
+            loop {
+                let count = stream.read(&mut bytes).await?;
+                if count == 0 {
+                    return TestResult::Ok(());
+                }
+                stream.write_all(&bytes[..count]).await?;
+            }
+        });
 
         // Start the proxy.
         let l = TcpListener::bind("127.0.0.1:0").await?;
         let proxy_addr = l.local_addr()?;
         drop(l);
         let shutdown = tokio_util::sync::CancellationToken::new();
-        {
+        let mut enforcement = super::enforcement_tests::enf_for(&["db"]).await?;
+        let replica_backend = required(enforcement.backend.clone(), "proxy backend")?;
+        let replica_audit = required(enforcement.audit.clone(), "proxy audit")?;
+        if is_kube {
+            let roles = pw_rbac::BackendRoleStore::new(
+                replica_backend.clone(),
+                replica_audit.clone(),
+                Vec::new(),
+            )
+            .await?;
+            enforcement.checker = Some(roles.checker());
+        }
+        let proxy_task = {
             let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
             tokio::spawn(async move {
-                if let Err(error) = serve(
+                serve(
                     ing,
                     &proxy_addr.to_string(),
-                    "127.0.0.1:1".into(),
+                    axum::Router::new(),
+                    None,
                     p,
                     None,
                     None,
-                    Enforcement::default(),
+                    enforcement,
                     sd,
                 )
                 .await
-                {
-                    tracing::debug!(%error, "relay-path test proxy stopped");
-                }
-            });
-        }
+            })
+        };
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        // Relay dials the proxy over pathward-tunnel-tls (mTLS) and runs the SSH server.
-        {
+        // The real application relay authenticates the proxy and monitors forwarded ownership.
+        let relay_stop = tokio_util::sync::CancellationToken::new();
+        let relay_task = {
             let ca = pki.ca_der.clone();
-            let chain = pki.client_chain.clone();
-            let key = pki.client_key.clone_key();
+            let ca_pem = pki.ca_pem.clone();
+            let (chain, key) = if is_kube {
+                pki.cert_with_roles("kube-agent", &["kube-relay"]).await?
+            } else {
+                (pki.client_chain.clone(), pki.client_key.clone_key())
+            };
+            let cleanup_started = cleanup_started.clone();
+            let stop = relay_stop.clone();
             tokio::spawn(async move {
-                let result: TestResult = async {
-                    let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
-                    let connector = TlsConnector::from(Arc::new(cfg));
-                    let tcp = TcpStream::connect(proxy_addr).await?;
-                    let name = ServerName::try_from("localhost")?;
-                    let tls = connector.connect(name, tcp).await?;
-                    let relay_cfg = Arc::new(pw_tunnel::RelayConfig {
-                        verifier: Arc::new(AcceptAny),
-                        bridge: Arc::new(EchoBridge { addr: echo }),
-                    });
-                    let host_key = pw_tunnel::generate_host_key()?;
-                    pw_tunnel::serve_relay(tls, host_key, relay_cfg).await?;
-                    Ok(())
+                let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
+                let connector = TlsConnector::from(Arc::new(cfg));
+                let tcp = TcpStream::connect(proxy_addr).await?;
+                let name = ServerName::try_from("localhost")?;
+                let tls = connector.connect(name, tcp).await?;
+                match case {
+                    RemoteRevocationCase::App | RemoteRevocationCase::AccountApp => {
+                        let bridge = Arc::new(pw_app::relay::AppBridge::new(
+                            std::collections::BTreeMap::from([(
+                                "db".into(),
+                                pw_app::AppSpec {
+                                    uri: format!("tcp://{echo}"),
+                                    tcp_ports: Vec::new(),
+                                    tls_ca_pems: Vec::new(),
+                                },
+                            )]),
+                        )?);
+                        run_test_forwarded(tls, ca_pem, bridge, stop).await
+                    }
+                    RemoteRevocationCase::KubeUpgrade | RemoteRevocationCase::AccountKube => {
+                        // Independent relay authority: only the forwarded STOP can carry the
+                        // source replica's lock to this upgraded Kubernetes connection.
+                        let backend: Arc<dyn pw_backend::Backend> =
+                            pw_backend::MemoryBackend::new();
+                        let audit: Arc<dyn pw_audit::Log> =
+                            Arc::new(pw_audit::BackendLog::new(backend.clone()));
+                        let roles =
+                            pw_rbac::BackendRoleStore::new(backend.clone(), audit, Vec::new())
+                                .await?;
+                        let locks =
+                            Arc::new(pw_locks::BackendLockStore::new(backend.clone()).await?);
+                        let authorizer = Arc::new(pw_kube::KubeAuthorizer {
+                            backend,
+                            roles,
+                            locks,
+                            cluster: pw_rbac::KubeCluster {
+                                name: "prod".into(),
+                                labels: Default::default(),
+                            },
+                            role_kube_groups: Default::default(),
+                        });
+                        let handler = Arc::new(pw_kube::relay::KubeChannelHandler::new(Arc::new(
+                            pw_kube::relay::KubeRelayConfig {
+                                authorizer,
+                                upstream_addr: echo.to_string(),
+                                audit: None,
+                            },
+                        )));
+                        run_test_forwarded(tls, ca_pem, handler, stop).await
+                    }
+                    RemoteRevocationCase::MissingStopped => {
+                        let handler = Arc::new(UnprovenStopHandler {
+                            runtime: pw_session::guard::SessionRuntime::forwarded(),
+                            upstream: echo,
+                            cleanup_started,
+                        });
+                        run_test_forwarded(tls, ca_pem, handler, stop).await
+                    }
                 }
-                .await;
-                if let Err(error) = result {
-                    tracing::debug!(%error, "relay-path fixture stopped");
-                }
-            });
-        }
+            })
+        };
         // Wait for the relay to register in the pool.
         for _ in 0..50 {
             if !pool.is_empty() {
@@ -1623,230 +3135,221 @@ mod tests {
         );
 
         // User connects via pathward-proxy-app and exchanges data end-to-end.
-        let cfg = client_config(
-            &pki.ca_der,
-            pw_mux::ALPN_PROXY_APP,
-            Some((pki.client_chain.clone(), pki.client_key.clone_key())),
-        )?;
+        let routed_client = if is_kube {
+            pki.cert_with_roles("client", &["admin"]).await?
+        } else {
+            pki.cert_with_route("client", "db").await?
+        };
+        let stale_client = (routed_client.0.clone(), routed_client.1.clone_key());
+        let alpn = if is_kube {
+            pw_mux::ALPN_PROXY_KUBE
+        } else {
+            pw_mux::ALPN_PROXY_APP
+        };
+        let cfg = client_config(&pki.ca_der, alpn, Some(routed_client))?;
         let connector = TlsConnector::from(Arc::new(cfg));
         let tcp = TcpStream::connect(proxy_addr).await?;
         let name = ServerName::try_from("localhost")?;
         let mut tls = connector.connect(name, tcp).await?;
+        if is_kube {
+            tls.write_all(b"POST /api/v1/namespaces/default/pods/p/exec HTTP/1.1\r\nHost: kube\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nContent-Length: 0\r\n\r\n").await?;
+            tls.flush().await?;
+            let head = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_test_http_head(&mut tls),
+            )
+            .await??;
+            assert!(head.starts_with(b"HTTP/1.1 101 "));
+        }
         tls.write_all(b"hello through relay").await?;
         tls.flush().await?;
-
         let mut buf = [0u8; 64];
         let n =
             tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf)).await??;
         assert_eq!(&buf[..n], b"hello through relay");
-        shutdown.cancel();
-        Ok(())
-    }
 
-    /// A generic [`pw_tunnel::ChannelHandler`] that echoes raw channel bytes — stands in for the
-    /// in-VM `serve_ssh` server so this test exercises the proxy's pathway routing + `open_raw` path
-    /// without the russh cert-auth round-trip (covered in `services/ssh`).
-    struct RawEchoHandler;
-    #[async_trait::async_trait]
-    impl pw_tunnel::ChannelHandler for RawEchoHandler {
-        async fn handle(&self, mut stream: Box<dyn pw_tunnel::RwStream>) -> Result<()> {
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = stream
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| Error::unavailable(format!("read: {e}")))?;
-                if n == 0 {
-                    return Ok(());
-                }
-                stream
-                    .write_all(&buf[..n])
-                    .await
-                    .map_err(|e| Error::unavailable(format!("write: {e}")))?;
-            }
+        if deletes_account {
+            let accounts = pw_adminops::accounts::AccountLifecycle::new(
+                replica_backend.clone(),
+                replica_audit.clone(),
+                None,
+            )?;
+            accounts
+                .deactivate(
+                    pw_adminops::accounts::AccountDeactivation::DeleteScim("client"),
+                    "operator",
+                    "proxy-account-deletion",
+                    Vec::new(),
+                )
+                .await?;
+
+            let stale_cfg = client_config(&pki.ca_der, alpn, Some(stale_client))?;
+            let stale_connector = TlsConnector::from(Arc::new(stale_cfg));
+            let stale_tcp = TcpStream::connect(proxy_addr).await?;
+            let mut stale_tls = stale_connector
+                .connect(ServerName::try_from("localhost")?, stale_tcp)
+                .await?;
+            stale_tls.write_all(b"stale authority").await?;
+            let mut stale_buf = [0u8; 32];
+            let stale_result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                stale_tls.read(&mut stale_buf),
+            )
+            .await?;
+            assert!(
+                matches!(&stale_result, Ok(0))
+                    || matches!(
+                        &stale_result,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                            )
+                    ),
+                "stale account authority must not reestablish a stream: {stale_result:?}"
+            );
         }
-    }
 
-    #[tokio::test]
-    async fn proxy_ssh_routes_to_specific_pathway_tunnel() -> TestResult {
-        let pki = make_pki()?;
-        let ingress = Arc::new(Ingress::new(
-            pki.server_chain.clone(),
-            pki.server_key.clone_key(),
-            vec![pki.ca_der.clone()],
-        )?);
-        let pool = Arc::new(pw_tunnel::RelayPool::new());
-
-        let l = TcpListener::bind("127.0.0.1:0").await?;
-        let proxy_addr = l.local_addr()?;
-        drop(l);
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        {
-            let (ing, p, sd) = (ingress.clone(), pool.clone(), shutdown.clone());
-            tokio::spawn(async move {
-                if let Err(error) = serve(
-                    ing,
-                    &proxy_addr.to_string(),
-                    "127.0.0.1:1".into(),
-                    p,
-                    None,
-                    None,
-                    Enforcement::default(),
-                    sd,
+        if !deletes_account {
+            // A different replica must not report lock success while this authenticated stream lives.
+            let replica = pw_locks::BackendLockStore::new(replica_backend.clone()).await?;
+            let lock = tokio::spawn(async move {
+                pw_locks::LockStore::create_audited(
+                    &replica,
+                    pw_locks::Lock::new("client", "incident"),
+                    replica_audit,
+                    pw_audit::AuditIntent::new(
+                        pw_audit::AuditEvent::new("lock.created")
+                            .for_operation("proxy-live-lock", "commit"),
+                        Vec::new(),
+                        None,
+                    ),
                 )
                 .await
-                {
-                    tracing::debug!(%error, "proxy-ssh test proxy stopped");
-                }
             });
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        // In-VM agent for pathway "pw-1": dial via tunnel-tls with a cert routed to pathway/pw-1, and
-        // serve raw channels. The proxy keys it in the pool under "pathway/pw-1".
-        {
-            let (chain, key) = pki.cert_with_route("alice", "pathway/pw-1")?;
-            let ca = pki.ca_der.clone();
-            tokio::spawn(async move {
-                let result: TestResult = async {
-                    let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
-                    let connector = TlsConnector::from(Arc::new(cfg));
-                    let tcp = TcpStream::connect(proxy_addr).await?;
-                    let name = ServerName::try_from("localhost")?;
-                    let tls = connector.connect(name, tcp).await?;
-                    let host_key = pw_tunnel::generate_host_key()?;
-                    pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await?;
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = result {
-                    tracing::debug!(%error, "pw-1 relay fixture stopped");
-                }
-            });
-        }
-        for _ in 0..50 {
-            if pool.contains("pathway/pw-1") {
-                break;
+            if missing_stopped {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    cleanup_started.notified(),
+                )
+                .await?;
+                assert!(
+                    !lock.is_finished(),
+                    "incomplete cleanup must not acknowledge lock success"
+                );
             }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let result = lock.await?;
+            if missing_stopped {
+                assert!(
+                    matches!(result, Err(Error::Unavailable(_))),
+                    "missing STOPPED must return an error: {result:?}"
+                );
+                let fresh = pw_locks::BackendLockStore::new(replica_backend).await?;
+                assert!(matches!(
+                    pw_locks::LockStore::check_guarded(&fresh, "client").await,
+                    Err(Error::AccessDenied(_))
+                ));
+            } else {
+                result?;
+            }
         }
+        let stopped =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tls.read(&mut buf)).await?;
         assert!(
-            pool.contains("pathway/pw-1"),
-            "in-VM agent must register as pathway/pw-1"
+            matches!(&stopped, Ok(0))
+                || matches!(&stopped,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset))
         );
-
-        // A second, unrelated pathway tunnel exists too — the proxy must route to the RIGHT one.
-        {
-            let (chain, key) = pki.cert_with_route("bob", "pathway/pw-2")?;
-            let ca = pki.ca_der.clone();
-            tokio::spawn(async move {
-                let result: TestResult = async {
-                    let cfg = client_config(&ca, pw_mux::ALPN_TUNNEL_TLS, Some((chain, key)))?;
-                    let connector = TlsConnector::from(Arc::new(cfg));
-                    let tcp = TcpStream::connect(proxy_addr).await?;
-                    let name = ServerName::try_from("localhost")?;
-                    let tls = connector.connect(name, tcp).await?;
-                    let host_key = pw_tunnel::generate_host_key()?;
-                    pw_tunnel::serve_relay_with(tls, host_key, Arc::new(RawEchoHandler)).await?;
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = result {
-                    tracing::debug!(%error, "pw-2 relay fixture stopped");
-                }
-            });
-        }
-        for _ in 0..50 {
-            if pool.contains("pathway/pw-2") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
-
-        // User connects via proxy-ssh with a cert routed to pathway/pw-1; bytes echo through it.
-        let (uchain, ukey) = pki.cert_with_route("alice", "pathway/pw-1")?;
-        let cfg = client_config(&pki.ca_der, pw_mux::ALPN_PROXY_SSH, Some((uchain, ukey)))?;
-        let connector = TlsConnector::from(Arc::new(cfg));
-        let tcp = TcpStream::connect(proxy_addr).await?;
-        let name = ServerName::try_from("localhost")?;
-        let mut tls = connector.connect(name, tcp).await?;
-        tls.write_all(b"ssh-bytes-to-pw1").await?;
-        tls.flush().await?;
-        let mut buf = [0u8; 32];
-        let n =
-            tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut buf)).await??;
-        assert_eq!(&buf[..n], b"ssh-bytes-to-pw1");
+        tokio::time::timeout(std::time::Duration::from_secs(1), upstream_task).await???;
         shutdown.cancel();
+        relay_stop.cancel();
+        relay_task.await??;
+        proxy_task.await??;
         Ok(())
     }
 
     #[tokio::test]
-    async fn serve_routes_pathward_auth_to_upstream() -> TestResult {
-        let pki = make_pki()?;
-        let ingress = Arc::new(Ingress::new(
-            pki.server_chain.clone(),
-            pki.server_key.clone_key(),
-            vec![pki.ca_der.clone()],
-        )?);
-
-        // Stub auth upstream: read the request, reply with a canned HTTP response.
-        let auth = TcpListener::bind("127.0.0.1:0").await?;
-        let auth_addr = format!("127.0.0.1:{}", auth.local_addr()?.port());
-        tokio::spawn(async move {
-            let result: TestResult = async {
-                let (mut sock, _) = auth.accept().await?;
-                let mut buf = [0u8; 256];
-                let bytes_read = sock.read(&mut buf).await?;
-                if bytes_read == 0 {
-                    return Err(
-                        std::io::Error::other("auth fixture received EOF before request").into(),
-                    );
+    async fn routed_user_cannot_register_guest_without_runtime_authority() -> TestResult {
+        let pki = make_pki().await?;
+        let ingress = Arc::new(pki.ingress()?);
+        let pool = Arc::new(pw_tunnel::RelayPool::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        drop(listener);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let enforcement =
+            super::enforcement_tests::enf_for(&["pathway/pw-1"]).await?;
+        let proxy = {
+            let pool = pool.clone();
+            let shutdown = shutdown.clone();
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                serve(ingress, &address.to_string(), axum::Router::new(), None,
+                    pool, None, None, enforcement, shutdown).await
+            }))
+        };
+        let tcp = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match TcpStream::connect(address).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
                 }
-                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
-                    .await?;
-                sock.shutdown().await?;
-                Ok(())
             }
-            .await;
-            if let Err(error) = result {
-                tracing::debug!(%error, "auth upstream fixture stopped");
-            }
-        });
+        }).await?;
+        // A valid, application-routed user certificate is not a delegated guest
+        // identity and cannot bootstrap a runtime registration on its own.
+        let identity = pki.cert_with_route("alice", "pathway/pw-1").await?;
+        let config = client_config(&pki.ca_der, pw_mux::ALPN_TUNNEL_TLS, Some(identity))?;
+        let mut tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost")?, tcp).await?;
+        let mut byte = [0u8; 1];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3), tls.read(&mut byte),
+        ).await?;
+        assert!(
+            matches!(&result, Ok(0)) || matches!(&result, Err(error)
+                if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset)),
+            "user identity reached guest registration without runtime authority: {result:?}",
+        );
+        assert!(!pool.contains("pathway/pw-1"));
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(3), proxy).await???;
+        Ok(())
+    }
 
-        // Start the proxy.
+    #[tokio::test]
+    async fn serve_routes_anonymous_pathward_auth_in_process() -> TestResult {
+        let pki = make_pki().await?;
+        let ingress = Arc::new(pki.ingress()?);
+        let auth_router =
+            axum::Router::new().route("/auth/v1/ca/certs", axum::routing::get(|| async { "hi" }));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let proxy_addr = listener.local_addr()?;
-        drop(listener); // free the port for serve() to bind
+        drop(listener);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let sd = shutdown.clone();
-        let ing = ingress.clone();
         let pool = Arc::new(pw_tunnel::RelayPool::new());
         tokio::spawn(async move {
-            if let Err(error) = serve(
-                ing,
+            let _ = serve(
+                ingress,
                 &proxy_addr.to_string(),
-                auth_addr,
+                auth_router,
+                None,
                 pool,
                 None,
                 None,
                 Enforcement::default(),
                 sd,
             )
-            .await
-            {
-                tracing::debug!(%error, "auth-routing test proxy stopped");
-            }
+            .await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-        // Connect through the proxy with ALPN pathward-auth and send a request.
         let cfg = client_config(&pki.ca_der, pw_mux::ALPN_AUTH, None)?;
         let connector = TlsConnector::from(Arc::new(cfg));
         let tcp = TcpStream::connect(proxy_addr).await?;
         let name = ServerName::try_from("localhost")?;
         let mut tls = connector.connect(name, tcp).await?;
-        // Real auth clients send `Connection: close`; the HTTP-aware forwarder honors it and closes
-        // after the response so `read_to_end` observes EOF (a keep-alive request would hang).
         tls.write_all(b"GET /auth/v1/ca/certs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .await?;
         let mut resp = Vec::new();
@@ -1855,10 +3358,7 @@ mod tests {
             tls.read_to_end(&mut resp),
         )
         .await??;
-        assert!(
-            resp.starts_with(b"HTTP/1.1 200 OK"),
-            "proxy must forward pathward-auth to the upstream"
-        );
+        assert!(resp.starts_with(b"HTTP/1.1 200"));
         assert!(resp.ends_with(b"hi"));
         shutdown.cancel();
         Ok(())

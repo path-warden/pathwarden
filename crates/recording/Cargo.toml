@@ -15,12 +15,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
 parking_lot = { workspace = true }
-dashmap = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 pw-test-support = { path = "../test-support" }
 pw-backend-sqlite = { path = "../backend-sqlite" }
 pw-backend-pg = { path = "../backend-pg" }

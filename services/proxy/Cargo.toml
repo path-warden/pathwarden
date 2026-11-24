@@ -16,7 +16,12 @@ pw-audit = { path = "../../crates/audit" }
 pw-backend = { path = "../../crates/backend" }
 pw-pathways-remote = { path = "../../crates/pathways-remote" }
 pw-database = { path = "../../crates/database" }
+pw-session = { path = "../../crates/session" }
+pw-authclient = { path = "../../crates/authclient" }
+pw-app = { path = "../app" }
 pw-rbac = { path = "../../crates/rbac" }
+pw-ca = { path = "../../crates/ca" }
+pw-federation = { path = "../../crates/federation" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -33,10 +38,13 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = { workspace = true }
 base64 = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
 rcgen = { workspace = true }
 async-trait = { workspace = true }
-serde_json = { workspace = true }
 pw-identity = { path = "../../crates/identity" }
+pw-kube = { path = "../kube" }
+pw-adminops = { path = "../../crates/adminops" }

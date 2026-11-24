@@ -77,7 +77,7 @@ The whole control plane is a single binary, **`pathward-server`**.
 
 ### Prerequisites
 - **Rust 1.96+** (stable). Install via [rustup](https://rustup.rs).
-- A Unix-like OS (Linux/macOS). `openssl` is handy for testing.
+- A Unix-like OS (Linux/macOS) with a C toolchain for native dependencies, including AWS-LC for SAML. The SAML integration tests also require the `openssl` executable to generate disposable keys and certificates.
 
 ### Build from source
 ```bash
@@ -113,9 +113,8 @@ bootstrap admin certificate:
 ```bash
 export PATHWARD_JOIN_TOKEN=dev-secret
 export PATHWARD_PROXY_LISTEN_ADDR=127.0.0.1:8443
-export PATHWARD_AUTH_LISTEN_ADDR=127.0.0.1:3025
 export PATHWARD_DEBUG_LISTEN_ADDR=127.0.0.1:3434
-export PATHWARD_BOOTSTRAP_ADMIN_DIR=./admin        # writes admin-cert.pem / admin-key.pem
+export PATHWARD_BOOTSTRAP_ADMIN_DIR=./admin        # writes admin-cert.pem, admin-key.pem, trust.json, bootstrap-ca.pem
 export PATHWARD_ENCRYPTION_KEY=$(openssl rand -hex 32)   # seals CA keys at rest
 
 ./target/release/pathward-server
@@ -128,7 +127,7 @@ default `localhost`):
 ```bash
 ./target/release/relay \
   --proxy-addr localhost:8443 --proxy-sni localhost \
-  --token dev-secret --node-name relay-1 \
+  --token dev-secret --node-name relay-1 --ca ./admin/bootstrap-ca.pem \
   --app-name web --app-uri http://127.0.0.1:8080
 ```
 
@@ -138,22 +137,45 @@ The relay joins, registers itself in inventory, and opens the reverse tunnel. Th
 **3. Log in as a user and get credentials:**
 
 ```bash
-./target/release/pathward --auth-addr 127.0.0.1:3025 login --token dev-secret --node-name laptop
-./target/release/pathward --auth-addr 127.0.0.1:3025 whoami           # decodes your cert identity
-./target/release/pathward --auth-addr 127.0.0.1:3025 app --name web   # mint an app JWT
-./target/release/pathward --auth-addr 127.0.0.1:3025 ssh alice@node-1 # mint an SSH cert + print the ssh command
+./target/release/pathward --proxy-addr localhost:8443 login --token dev-secret --node-name laptop --ca ./admin/bootstrap-ca.pem
+./target/release/pathward --proxy-addr localhost:8443 whoami           # decodes your cert identity
+./target/release/pathward --proxy-addr localhost:8443 app --name web   # mint an app JWT
+./target/release/pathward --proxy-addr localhost:8443 ssh alice@node-1 # mint an SSH cert + print the ssh command
 ```
 
 Credentials are stored under `~/.pathward/keys/<cluster>/` (private keys `0600`).
+Enrollment requires an out-of-band root CA (`--ca`, or `PATHWARD_ROOT_CA` for agents and login).
+The local bootstrap directory supplies it for this single-host example. Remote deployments must
+provision the anchor before joining; no client fetches its initial trust over unverified TLS.
 
 **4. Administer the cluster** with the bootstrap admin cert:
 
 ```bash
-CTL="./target/release/pathwardctl --auth-addr 127.0.0.1:3025 --cert ./admin/admin-cert.pem"
+CTL="./target/release/pathwardctl --proxy-addr localhost:8443 --cert ./admin/admin-cert.pem --key ./admin/admin-key.pem --trust ./admin/trust.json"
 $CTL lock create --user alice --reason "incident-123"   # instant revocation
 $CTL audit --kind lock.created                          # read the audit log
-$CTL ca rotate --ca-type tls                            # graceful CA key rotation
+$CTL ca rotate --ca-type tls                            # prepare a durable rotation
+$CTL ca status --ca-type tls                            # phase, deadlines, pending consumers
 ```
+
+`bootstrap-ca.pem` authenticates initial enrollment only. Successful enrollment installs
+private `trust.json`: a finite signed trust view plus an independently enrolled recovery
+credential. Normal requests never fall back to the bootstrap root or an expired view.
+Keep `trust.json` private alongside the source key; legacy stores without it require
+authenticated re-enrollment. Operators use `--trust`, not the former `--ca` flag.
+
+Rotation progresses through `Stable`, `Prepared`, `Committed`, `Retiring`, and `Retired`.
+Prepared keys do not authorize traffic. The proxy durably retains its old-root serving
+identity until all issued old-only views have expired, including across restart, then
+presents its staged replacement. The fixed overlap cutoff rejects old authentication
+keys even when cleanup or consumer acknowledgements are incomplete. Recovery failures
+leave expired consumers unready; historical recording keys never re-enter live trust.
+
+`pathward kube` now runs an owned loopback proxy with a short-lived derived Kubernetes
+identity; `--proxy` selects the remote relay route using the logged-in identity. Keep
+the process running while using its generated kubeconfig. The kubeconfig contains only
+the local endpoint, not reusable credentials or a static CA bundle. Held connections
+close at their original source/trust deadline; refreshing trust does not extend them.
 
 ---
 
@@ -166,7 +188,6 @@ flags and variables for each binary.
 | Variable | Default | Purpose |
 |---|---|---|
 | `PATHWARD_CLUSTER_NAME` | `pathwarden` | Cluster name (embedded in certs). |
-| `PATHWARD_AUTH_LISTEN_ADDR` | `0.0.0.0:3025` | Auth service bind (fronted by the proxy in prod). |
 | `PATHWARD_PROXY_LISTEN_ADDR` | `0.0.0.0:443` | The single public TLS port. |
 | `PATHWARD_PROXY_PUBLIC_ADDR` | `localhost` | Public hostname; its host part becomes the proxy cert hostname **and** the WebAuthn RP ID. |
 | `PATHWARD_DEBUG_LISTEN_ADDR` | `127.0.0.1:3434` | Health/metrics/log-level (keep on localhost). |
@@ -202,7 +223,7 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `role create <name> --allow <resource[,resource]:action[,action]>…` / `role ls` / `role rm <name>` — manage editable RBAC roles (the same roles the admin console edits).
 - `pathway list` / `pathway delete <id>` — administer Pathways across all owners.
 - `federation …` — trusted-cluster (root/leaf) operations (`token`, `ls`, `rm`, `join`, `trusted`, `untrust`). `token` prints the join token plus the leaf-join coordinates (cluster name, root + tunnel address).
-- `relay create --node-name <n> --role <r,…> --app <name=uri> [--ttl-secs <n>]` / `relay ls` — provision a relay: stores it in the cluster, mints a single-use, expiring join token, and prints the generated relay YAML + token (the same operation the admin console's **Add Relay** performs).
+- `relay create (--config <relay.yaml> | --node-name <n> --app <name=uri>…) --role <r,…> [--ttl-secs <n>]` / `relay ls` — provision a relay from the same strict YAML consumed by the relay runtime, or from explicit node/app arguments. The modes are mutually exclusive. The command stores the definition, mints a single-use expiring join token, and prints generated YAML + token.
 
 ### Admin web console (`/web`)
 - The control plane serves a SvelteKit admin console on the proxy ingress (`https://<proxy>/web/`). Its **Resources** area shows a summary (counts of Relays, Connectors, Pathways, Remote clusters) and a page per type, with guided creation flows: **Add Relay** (mints a single-use join token + generates the relay YAML, shown once), **Add Pathway**, and a **Remote clusters** flow that assembles a full leaf-join config (Helm values + `pathwardctl federation join`).

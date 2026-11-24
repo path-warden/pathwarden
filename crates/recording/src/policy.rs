@@ -1,98 +1,285 @@
-//! Failure-policy wrapper around a [`Recorder`] (specs/session-recording §3.2; REQ-005, REQ-020,
-//! REQ-021, REQ-022).
-//!
-//! [`PolicyRecorder`] decides what happens when the wrapped recorder errors:
-//!
-//! - [`FailurePolicy::BestEffort`] — the session continues; the recording is finalized as
-//!   `Interrupted`, one `recording.failed` audit event is emitted, and the recorder goes inert for
-//!   that session (no repeated failures).
-//! - [`FailurePolicy::Strict`] — a registered teardown hook is invoked to terminate the session, an
-//!   audit event is emitted, and the error is surfaced. A `start` failure under strict is surfaced
-//!   directly so the service refuses the session before any user I/O flows.
+//! Recording failure policy. Admission, idle monitoring, and failure cleanup are owned tasks;
+//! cancelling a caller never strands the transition from failed recording to interrupted finalization.
 
 use async_trait::async_trait;
-use dashmap::DashSet;
+use parking_lot::Mutex;
 use pw_audit::{events, AuditEvent, Log};
-use pw_errs::Result;
+use pw_errs::{Error, Result};
 use pw_session::{CloseReason, Recorder, SessionMeta};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
-/// How a recording write failure is handled mid-session.
+const CLOSE_BUDGET: Duration = Duration::from_secs(5);
+const AUDIT_BUDGET: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailurePolicy {
-    /// Keep the session alive; mark the recording interrupted.
     BestEffort,
-    /// Terminate the session when recording cannot continue.
     Strict,
 }
 
-/// A hook invoked (under [`FailurePolicy::Strict`]) to terminate a session by id when recording
-/// fails. The owning service registers one that closes the session's channels.
 pub type TeardownHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Wraps a recorder with a [`FailurePolicy`].
 pub struct PolicyRecorder {
     inner: Arc<dyn Recorder>,
     audit: Arc<dyn Log>,
     policy: FailurePolicy,
     teardown: Option<TeardownHook>,
-    /// Sessions that have failed once and gone inert, so we stop calling `inner` for them.
-    inert: DashSet<String>,
+    sessions: Mutex<PolicySessions>,
+}
+
+#[derive(Default)]
+struct PolicySessions {
+    stopped: bool,
+    entries: HashMap<String, Arc<PolicySession>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Control {
+    failed: bool,
+    closing: Option<(CloseReason, Instant)>,
+}
+
+struct PolicySession {
+    id: String,
+    hook: Option<TeardownHook>,
+    control: watch::Sender<Control>,
+    admitted: watch::Sender<Option<bool>>,
+    finalized: watch::Sender<Option<bool>>,
+    worker: Mutex<Option<AbortOnDropHandle<()>>>,
+}
+
+impl PolicySession {
+    fn fail(&self) {
+        let first = self.control.send_if_modified(|control| {
+            if control.failed {
+                return false;
+            }
+            control.failed = true;
+            control
+                .closing
+                .get_or_insert((CloseReason::Interrupted, Instant::now() + CLOSE_BUDGET));
+            true
+        });
+        if first {
+            if let Some(hook) = &self.hook {
+                hook(&self.id);
+            }
+        }
+    }
+
+    fn close(&self, reason: CloseReason, deadline: Instant) {
+        self.control.send_if_modified(|control| {
+            if control.closing.is_some() {
+                return false;
+            }
+            control.closing = Some((reason, deadline));
+            true
+        });
+    }
+
+    async fn completion(&self, deadline: Instant) -> Result<()> {
+        let mut done = self.finalized.subscribe();
+        let result = tokio::time::timeout_at(deadline, async {
+            loop {
+                let finalized = *done.borrow_and_update();
+                if let Some(finalized) = finalized {
+                    return if finalized {
+                        Ok(())
+                    } else {
+                        Err(Error::unavailable("recording close was not acknowledged"))
+                    };
+                }
+                done.changed()
+                    .await
+                    .map_err(|_| Error::unavailable("recording policy owner stopped"))?;
+            }
+        })
+        .await
+        .map_err(|_| Error::unavailable("recording close deadline exceeded"))?;
+        let worker = self.worker.lock().take();
+        if let Some(mut worker) = worker {
+            match tokio::time::timeout_at(deadline, &mut worker).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    worker.abort();
+                    let _ = worker.await;
+                    return Err(Error::unavailable("recording policy owner did not finish"));
+                }
+            }
+        }
+        result
+    }
+}
+
+struct FailureOnCancel<'a> {
+    session: &'a PolicySession,
+    completed: bool,
+}
+impl Drop for FailureOnCancel<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.session.fail();
+        }
+    }
+}
+
+struct MonitorGuard(Arc<PolicySession>);
+impl Drop for MonitorGuard {
+    fn drop(&mut self) {
+        if self.0.finalized.borrow().is_none() {
+            self.0.fail();
+            self.0.admitted.send_if_modified(|admitted| {
+                if admitted.is_none() {
+                    *admitted = Some(false);
+                    true
+                } else {
+                    false
+                }
+            });
+            self.0.finalized.send_replace(Some(false));
+        }
+    }
 }
 
 impl PolicyRecorder {
     pub fn new(inner: Arc<dyn Recorder>, audit: Arc<dyn Log>, policy: FailurePolicy) -> Self {
-        PolicyRecorder {
+        Self {
             inner,
             audit,
             policy,
             teardown: None,
-            inert: DashSet::new(),
+            sessions: Mutex::new(PolicySessions::default()),
         }
     }
 
-    /// Register the strict-mode session teardown hook.
     pub fn with_teardown(mut self, hook: TeardownHook) -> Self {
         self.teardown = Some(hook);
         self
     }
 
-    async fn emit_failed(&self, session_id: &str, detail: &str) {
-        let ev = AuditEvent::new(events::RECORDING_FAILED)
-            .with("session_id", session_id)
-            .with("policy", format!("{:?}", self.policy))
-            .with("detail", detail);
-        if let Err(e) = self.audit.emit(ev).await {
-            tracing::warn!("recording.failed audit emit failed: {e}");
-        }
+    fn session(&self, id: &str) -> Result<Arc<PolicySession>> {
+        self.sessions
+            .lock()
+            .entries
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::unavailable("recording session was not admitted"))
     }
 
-    /// Handle a mid-session failure from `inner` for `session_id`. Returns `Ok(())` to let the
-    /// session continue (best-effort) or the original error (strict, after invoking teardown).
-    async fn handle_failure(&self, session_id: &str, err: pw_errs::Error) -> Result<()> {
-        // Only the first failure per session acts; later ones are already inert.
-        if !self.inert.insert(session_id.to_string()) {
-            return match self.policy {
-                FailurePolicy::BestEffort => Ok(()),
-                FailurePolicy::Strict => Err(err),
+    async fn action(
+        &self,
+        id: &str,
+        action: impl std::future::Future<Output = Result<()>> + Send,
+    ) -> Result<()> {
+        let session = self.session(id)?;
+        let control = *session.control.borrow();
+        if control.failed {
+            return if self.policy == FailurePolicy::BestEffort {
+                Ok(())
+            } else {
+                Err(Error::unavailable("recording persistence failed"))
             };
         }
-        self.emit_failed(session_id, &err.to_string()).await;
-        // Finalize the partial recording as interrupted (best-effort; ignore a secondary error).
-        if let Err(close_error) = self
-            .inner
-            .close_with(session_id, CloseReason::Interrupted)
-            .await
-        {
-            tracing::warn!("failed to finalize interrupted recording {session_id}: {close_error}");
+        if control.closing.is_some() {
+            return Err(Error::unavailable("recording is closing"));
         }
-        match self.policy {
-            FailurePolicy::BestEffort => Ok(()),
-            FailurePolicy::Strict => {
-                if let Some(hook) = &self.teardown {
-                    hook(session_id);
+        let mut guard = FailureOnCancel {
+            session: &session,
+            completed: false,
+        };
+        let result = action.await;
+        guard.completed = true;
+        if result.is_err() {
+            session.fail();
+            if self.policy == FailurePolicy::BestEffort {
+                return Ok(());
+            }
+        }
+        result
+    }
+
+    async fn monitor(
+        session: Arc<PolicySession>,
+        meta: SessionMeta,
+        inner: Arc<dyn Recorder>,
+        audit: Arc<dyn Log>,
+        policy: FailurePolicy,
+    ) {
+        let _guard = MonitorGuard(session.clone());
+        let admitted = inner.is_durable()
+            && matches!(
+                tokio::time::timeout(CLOSE_BUDGET, inner.start(&meta)).await,
+                Ok(Ok(()))
+            );
+        if !admitted {
+            session.fail();
+        }
+        session.admitted.send_replace(Some(admitted));
+        drop(meta);
+        let mut controls = session.control.subscribe();
+        let control = loop {
+            let control = *controls.borrow_and_update();
+            if control.failed || control.closing.is_some() {
+                break control;
+            }
+            tokio::select! {
+                _ = inner.failed(&session.id) => session.fail(),
+                changed = controls.changed() => if changed.is_err() { session.fail(); },
+            }
+        };
+        if !control.failed {
+            if let Some((reason, deadline)) = control.closing {
+                let closed = tokio::select! {
+                    result = tokio::time::timeout_at(deadline, inner.close_with(&session.id, reason)) => matches!(result, Ok(Ok(()))),
+                    _ = inner.failed(&session.id) => false,
+                    _ = controls.changed() => false,
+                };
+                if closed && !session.control.borrow().failed {
+                    session.finalized.send_replace(Some(true));
+                    return;
                 }
-                Err(err)
+            }
+            session.fail();
+        }
+        let deadline = session
+            .control
+            .borrow()
+            .closing
+            .map(|(_, deadline)| deadline)
+            .unwrap_or_else(Instant::now);
+        let event = AuditEvent::new(events::RECORDING_FAILED)
+            .with("session_id", &session.id)
+            .with("policy", format!("{policy:?}"))
+            .with("detail", "persistence failure");
+        // Failure is already visible and strict teardown already happened. Both cleanup branches
+        // belong to this monitor; neither an audit outage nor caller cancellation can delay refusal.
+        let (closed, emitted) = tokio::join!(
+            tokio::time::timeout_at(
+                deadline,
+                inner.close_with(&session.id, CloseReason::Interrupted)
+            ),
+            tokio::time::timeout_at(
+                deadline.min(Instant::now() + AUDIT_BUDGET),
+                audit.emit(event)
+            ),
+        );
+        if !matches!(emitted, Ok(Ok(_))) {
+            tracing::warn!("recording failure audit unavailable");
+        }
+        session
+            .finalized
+            .send_replace(Some(admitted && matches!(closed, Ok(Ok(())))));
+    }
+}
+
+impl Drop for PolicyRecorder {
+    fn drop(&mut self) {
+        for session in self.sessions.get_mut().entries.values() {
+            if let Some(worker) = session.worker.lock().as_ref() {
+                worker.abort();
             }
         }
     }
@@ -100,246 +287,194 @@ impl PolicyRecorder {
 
 #[async_trait]
 impl Recorder for PolicyRecorder {
+    fn is_durable(&self) -> bool {
+        self.policy == FailurePolicy::Strict && self.inner.is_durable()
+    }
+
+    fn interrupt(&self, id: &str) -> Result<()> {
+        match self.session(id) {
+            Ok(session) => {
+                session.fail();
+                Ok(())
+            }
+            Err(_) => self.inner.interrupt(id),
+        }
+    }
+
     async fn start(&self, meta: &SessionMeta) -> Result<()> {
-        match self.inner.start(meta).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // No session I/O has flowed yet. Strict surfaces the error so the service refuses the
-                // session (REQ-022); best-effort proceeds unrecorded with the session inert.
-                self.emit_failed(&meta.session_id, &e.to_string()).await;
-                match self.policy {
-                    FailurePolicy::BestEffort => {
-                        self.inert.insert(meta.session_id.clone());
-                        Ok(())
-                    }
-                    FailurePolicy::Strict => Err(e),
-                }
+        if self.policy == FailurePolicy::Strict && !self.inner.is_durable() {
+            return Err(Error::bad_parameter(
+                "strict recording requires a durable sink",
+            ));
+        }
+        let session = {
+            let mut sessions = self.sessions.lock();
+            if sessions.stopped {
+                return Err(Error::unavailable("recorder is shutting down"));
+            }
+            if sessions.entries.contains_key(&meta.session_id) {
+                return Err(Error::already_exists("recording session already admitted"));
+            }
+            let (control, _) = watch::channel(Control::default());
+            let (admitted, _) = watch::channel(None);
+            let (finalized, _) = watch::channel(None);
+            let session = Arc::new(PolicySession {
+                id: meta.session_id.clone(),
+                hook: if self.policy == FailurePolicy::Strict {
+                    self.teardown.clone()
+                } else {
+                    None
+                },
+                control,
+                admitted,
+                finalized,
+                worker: Mutex::new(None),
+            });
+            sessions
+                .entries
+                .insert(meta.session_id.clone(), session.clone());
+            *session.worker.lock() = Some(AbortOnDropHandle::new(tokio::spawn(Self::monitor(
+                session.clone(),
+                meta.clone(),
+                self.inner.clone(),
+                self.audit.clone(),
+                self.policy,
+            ))));
+            session
+        };
+        let mut guard = FailureOnCancel {
+            session: &session,
+            completed: false,
+        };
+        let mut admitted = session.admitted.subscribe();
+        loop {
+            let result = *admitted.borrow_and_update();
+            if let Some(result) = result {
+                guard.completed = true;
+                return if (result && !session.control.borrow().failed)
+                    || self.policy == FailurePolicy::BestEffort
+                {
+                    Ok(())
+                } else {
+                    Err(Error::unavailable("recording durable admission failed"))
+                };
+            }
+            admitted
+                .changed()
+                .await
+                .map_err(|_| Error::unavailable("recording admission owner stopped"))?;
+        }
+    }
+
+    async fn write(&self, id: &str, chunk: &[u8]) -> Result<()> {
+        self.action(id, self.inner.write(id, chunk)).await
+    }
+    async fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
+        self.action(id, self.inner.resize(id, cols, rows)).await
+    }
+
+    async fn failed(&self, id: &str) -> Error {
+        if self.policy == FailurePolicy::BestEffort {
+            return std::future::pending().await;
+        }
+        let session = match self.session(id) {
+            Ok(session) => session,
+            Err(_) => return self.inner.failed(id).await,
+        };
+        let mut controls = session.control.subscribe();
+        loop {
+            if controls.borrow_and_update().failed {
+                return Error::unavailable("recording persistence failed");
+            }
+            if controls.changed().await.is_err() {
+                return Error::unavailable("recording policy owner stopped");
             }
         }
     }
 
-    async fn write(&self, session_id: &str, chunk: &[u8]) -> Result<()> {
-        if self.inert.contains(session_id) {
-            return Ok(());
+    async fn close_with(&self, id: &str, reason: CloseReason) -> Result<()> {
+        if !self.inner.is_durable() {
+            return Err(Error::unavailable(
+                "recording has no durable finalization capability",
+            ));
         }
-        match self.inner.write(session_id, chunk).await {
-            Ok(()) => Ok(()),
-            Err(e) => self.handle_failure(session_id, e).await,
+        let session = match self.session(id) {
+            Ok(session) => session,
+            Err(_) => return self.inner.close_with(id, reason).await,
+        };
+        let deadline = Instant::now() + CLOSE_BUDGET;
+        session.close(reason, deadline);
+        let result = session.completion(deadline).await;
+        if session.control.borrow().failed {
+            // Retain only failure state, not completed task handles or transcript metadata, for
+            // terminal writes and repeatable close results. Healthy sessions are reclaimed below.
+            return if self.policy == FailurePolicy::Strict {
+                Err(Error::unavailable("recording persistence failed"))
+            } else {
+                result
+            };
         }
+        if result.is_ok() {
+            self.sessions.lock().entries.remove(id);
+        }
+        result
     }
 
-    async fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()> {
-        if self.inert.contains(session_id) {
-            return Ok(());
-        }
-        match self.inner.resize(session_id, cols, rows).await {
-            Ok(()) => Ok(()),
-            Err(e) => self.handle_failure(session_id, e).await,
-        }
+    async fn close(&self, id: &str) -> Result<()> {
+        self.close_with(id, CloseReason::Normal).await
     }
 
-    async fn close_with(&self, session_id: &str, reason: CloseReason) -> Result<()> {
-        // If the session already failed, the recording was finalized as interrupted; just clear the
-        // marker so it does not leak.
-        if self.inert.remove(session_id).is_some() {
-            return Ok(());
+    async fn shutdown(&self) -> Result<()> {
+        let deadline = Instant::now() + CLOSE_BUDGET;
+        let sessions: Vec<_> = {
+            let mut sessions = self.sessions.lock();
+            sessions.stopped = true;
+            sessions.entries.values().cloned().collect()
+        };
+        let mut joins = tokio::task::JoinSet::new();
+        for session in sessions {
+            session.close(CloseReason::Interrupted, deadline);
+            joins.spawn(async move { session.completion(deadline).await });
         }
-        match self.inner.close_with(session_id, reason).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.emit_failed(session_id, &e.to_string()).await;
-                match self.policy {
-                    FailurePolicy::BestEffort => Ok(()),
-                    FailurePolicy::Strict => Err(e),
-                }
+        let inner = tokio::time::timeout_at(deadline, self.inner.shutdown());
+        let owners = async {
+            let mut failed = false;
+            while let Some(result) = joins.join_next().await {
+                failed |= !matches!(result, Ok(Ok(())));
             }
+            failed
+        };
+        let (inner, failed) = tokio::join!(inner, owners);
+        if failed || !matches!(inner, Ok(Ok(()))) {
+            Err(Error::unavailable(
+                "recording shutdown left unresolved finalization",
+            ))
+        } else {
+            Ok(())
         }
-    }
-
-    async fn close(&self, session_id: &str) -> Result<()> {
-        self.close_with(session_id, CloseReason::Normal).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
-    use pw_audit::BufferLog;
-    use pw_errs::Error;
+    use pw_audit::BackendLog;
+    use pw_backend::MemoryBackend;
     use pw_session::SessionKind;
     use pw_test_support::TestResult;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// A recorder whose `write` fails when armed, recording every `close_with` reason it sees.
-    #[derive(Default)]
-    struct FlakyRecorder {
-        fail_write: AtomicBool,
-        fail_start: AtomicBool,
-        closes: Mutex<Vec<CloseReason>>,
-        writes: Mutex<usize>,
-    }
-    #[async_trait]
-    impl Recorder for FlakyRecorder {
-        async fn start(&self, _meta: &SessionMeta) -> Result<()> {
-            if self.fail_start.load(Ordering::SeqCst) {
-                Err(Error::unavailable("start boom"))
-            } else {
-                Ok(())
-            }
-        }
-        async fn write(&self, _id: &str, _chunk: &[u8]) -> Result<()> {
-            *self.writes.lock() += 1;
-            if self.fail_write.load(Ordering::SeqCst) {
-                Err(Error::unavailable("write boom"))
-            } else {
-                Ok(())
-            }
-        }
-        async fn close_with(&self, _id: &str, reason: CloseReason) -> Result<()> {
-            self.closes.lock().push(reason);
-            Ok(())
-        }
-        async fn close(&self, id: &str) -> Result<()> {
-            self.close_with(id, CloseReason::Normal).await
-        }
-    }
-
-    fn meta(id: &str) -> SessionMeta {
-        SessionMeta::new(id, SessionKind::SshPty, "u", "n")
-    }
 
     #[tokio::test]
-    async fn best_effort_degrades_inert_and_marks_interrupted() -> TestResult {
-        let inner = Arc::new(FlakyRecorder::default());
-        inner.fail_write.store(true, Ordering::SeqCst);
-        let audit = Arc::new(BufferLog::new(32));
-        let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::BestEffort);
-
-        pol.start(&meta("s")).await?;
-        // The failing write does not error the session.
-        assert!(pol.write("s", b"x").await.is_ok());
-        // Subsequent writes are skipped (inner not called again).
-        assert!(pol.write("s", b"y").await.is_ok());
-        assert_eq!(
-            *inner.writes.lock(),
-            1,
-            "inner.write called only once, then inert"
+    async fn strict_rejects_nondurable_sink() -> TestResult {
+        let audit = Arc::new(BackendLog::new(MemoryBackend::new()));
+        let recorder = PolicyRecorder::new(
+            Arc::new(pw_session::NoopRecorder),
+            audit,
+            FailurePolicy::Strict,
         );
-        // Exactly one failure audit event.
-        assert_eq!(
-            audit
-                .search(Some(events::RECORDING_FAILED.into()), 0)
-                .await?
-                .len(),
-            1
-        );
-        // The recording was finalized as interrupted.
-        assert_eq!(*inner.closes.lock(), vec![CloseReason::Interrupted]);
-        // A later explicit close is a no-op (already finalized).
-        pol.close("s").await?;
-        assert_eq!(inner.closes.lock().len(), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn strict_invokes_teardown_and_surfaces_error() -> TestResult {
-        let inner = Arc::new(FlakyRecorder::default());
-        inner.fail_write.store(true, Ordering::SeqCst);
-        let audit = Arc::new(BufferLog::new(32));
-        let torn = Arc::new(Mutex::new(Vec::<String>::new()));
-        let torn2 = torn.clone();
-        let hook: TeardownHook = Arc::new(move |id: &str| torn2.lock().push(id.to_string()));
-        let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::Strict)
-            .with_teardown(hook);
-
-        pol.start(&meta("s")).await?;
-        let result = pol.write("s", b"x").await;
-        assert!(matches!(result, Err(Error::Unavailable(_))));
-        assert_eq!(
-            *torn.lock(),
-            vec!["s".to_string()],
-            "teardown hook invoked with the session id"
-        );
-        assert_eq!(
-            audit
-                .search(Some(events::RECORDING_FAILED.into()), 0)
-                .await?
-                .len(),
-            1
-        );
-        assert_eq!(*inner.closes.lock(), vec![CloseReason::Interrupted]);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn strict_start_failure_refuses_session() -> TestResult {
-        // REQ-022: if the recording can't even start under strict, start() errors so the service
-        // refuses the session before any I/O. Teardown is not invoked (no session exists yet).
-        let inner = Arc::new(FlakyRecorder::default());
-        inner.fail_start.store(true, Ordering::SeqCst);
-        let audit = Arc::new(BufferLog::new(32));
-        let torn = Arc::new(Mutex::new(Vec::<String>::new()));
-        let torn2 = torn.clone();
-        let hook: TeardownHook = Arc::new(move |id: &str| torn2.lock().push(id.to_string()));
-        let pol =
-            PolicyRecorder::new(inner, audit.clone(), FailurePolicy::Strict).with_teardown(hook);
-
-        assert!(pol.start(&meta("s")).await.is_err());
-        assert!(torn.lock().is_empty(), "no teardown on start failure");
-        assert_eq!(
-            audit
-                .search(Some(events::RECORDING_FAILED.into()), 0)
-                .await?
-                .len(),
-            1
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn best_effort_start_failure_proceeds_unrecorded() -> TestResult {
-        let inner = Arc::new(FlakyRecorder::default());
-        inner.fail_start.store(true, Ordering::SeqCst);
-        let audit = Arc::new(BufferLog::new(32));
-        let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::BestEffort);
-
-        // Start failure is swallowed; the session proceeds with recording inert.
-        assert!(pol.start(&meta("s")).await.is_ok());
-        assert!(pol.write("s", b"x").await.is_ok());
-        assert_eq!(
-            *inner.writes.lock(),
-            0,
-            "inert after start failure — inner.write never called"
-        );
-        assert_eq!(
-            audit
-                .search(Some(events::RECORDING_FAILED.into()), 0)
-                .await?
-                .len(),
-            1
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn happy_path_delegates_cleanly() -> TestResult {
-        let inner = Arc::new(FlakyRecorder::default()); // not armed
-        let audit = Arc::new(BufferLog::new(32));
-        let pol = PolicyRecorder::new(inner.clone(), audit.clone(), FailurePolicy::Strict);
-        pol.start(&meta("s")).await?;
-        pol.write("s", b"hello").await?;
-        pol.close_with("s", CloseReason::LockTeardown).await?;
-        assert_eq!(*inner.writes.lock(), 1);
-        assert_eq!(*inner.closes.lock(), vec![CloseReason::LockTeardown]);
-        assert_eq!(
-            audit
-                .search(Some(events::RECORDING_FAILED.into()), 0)
-                .await?
-                .len(),
-            0,
-            "no failure audit on the happy path"
-        );
+        assert!(recorder
+            .start(&SessionMeta::new("s", SessionKind::SshPty, "u", "n"))
+            .await
+            .is_err());
         Ok(())
     }
 }

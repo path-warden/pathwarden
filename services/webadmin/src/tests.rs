@@ -5,141 +5,75 @@
 #![cfg(test)]
 
 use crate::router;
-use crate::state::{AdminState, ConnectorInfo};
+use crate::state::AdminState;
 use async_trait::async_trait;
 use axum::body::Body;
 use http::{Request, StatusCode};
-use pw_audit::{BufferLog, Log};
-use pw_backend::{Item, MemoryBackend};
+use pw_audit::{AuditEvent, AuditIntent, AuditReceipt, BackendLog, Log, ReleaseRef};
+use pw_backend::{Backend, Batch, BatchReceipt, Item, MemoryBackend};
+use pw_ca::Issuer;
 use pw_config::{ConfigHandle, PathwayLimitsConfig, PathwaysConfig, Root};
-use pw_identity::{CertIdentity, Traits};
+use pw_credentials::{CredentialAuthority, CredentialAuthorityDeps, TtlCaps};
+use pw_errs::Result as PwResult;
+use pw_identity::Traits;
 use pw_locks::BackendLockStore;
 use pw_metrics::Metrics;
-use pw_pathways::{BackendRegistry, DelegatedCreds, Delegator, MockBackend};
+use pw_pathways::{BackendRegistry, MockBackend};
 use pw_pathways_remote::HostRegistry;
 use pw_pathways_svc::{
     ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy, PathwayStore,
 };
 use pw_rbac::{
-    Action, BackendRoleStore, Checker, LabelSelector, ResourceKind, Role, RoleChecker, RoleStore,
-    Rule,
+    Action, BackendRoleStore, Checker, LabelSelector, ResourceKind, Role, RoleStore, Rule,
 };
-use pw_test_support::{required, TestResult};
+use pw_test_support::{anonymous_transport_context, required, TestResult};
 use pw_tunnel::RelayPool;
-use pw_websession::{Session, SessionManager, ValidateResult};
+use pw_websession::{CompletedLogin, SessionManager};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 
-/// A stateful in-memory `SessionManager` for tests: `issue` mints a token and stores the session;
-/// `validate` looks it up; `revoke` removes it (so a revoked/logged-out token then fails). Pre-seeded
-/// with `admin-tok` (admin) and `user-tok` (viewer) so the existing gating tests still work.
-struct StubSessions {
-    sessions: std::sync::Mutex<std::collections::HashMap<String, Session>>,
-    revoked: std::sync::Mutex<Vec<String>>,
-    counter: std::sync::atomic::AtomicU64,
-}
+pub(crate) mod saml;
 
-impl StubSessions {
-    fn new() -> Self {
-        let mut m = std::collections::HashMap::new();
-        m.insert(
-            "admin-tok".to_string(),
-            session("sess-admin", "root", &["admin"]),
-        );
-        m.insert(
-            "user-tok".to_string(),
-            session("sess-user", "alice", &["viewer"]),
-        );
-        StubSessions {
-            sessions: std::sync::Mutex::new(m),
-            revoked: std::sync::Mutex::new(Vec::new()),
-            counter: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-}
+const FIXTURE_BROWSER_NONCE: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn session(id: &str, user: &str, roles: &[&str]) -> Session {
-    Session {
-        id: id.into(),
-        username: user.into(),
-        roles: roles.iter().map(|s| s.to_string()).collect(),
-        traits: Traits::new(),
-        issued_at: SystemTime::now(),
-        expires_at: SystemTime::now() + Duration::from_secs(3600),
-        renewed_at: None,
-        connector_id: String::new(),
-    }
+/// Forwards audit operations while allowing deletion-failure tests to inject stage/accept errors.
+struct DeleteFaultLog {
+    inner: BackendLog,
+    fail_stage: bool,
+    fail_accept: bool,
 }
-
 #[async_trait]
-impl SessionManager for StubSessions {
-    async fn issue(
-        &self,
-        username: &str,
-        roles: Vec<String>,
-        traits: Traits,
-        ttl: Duration,
-        connector_id: &str,
-    ) -> pw_errs::Result<(String, Session)> {
-        let n = self
-            .counter
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let token = format!("issued-{n}");
-        let now = SystemTime::now();
-        let s = Session {
-            id: format!("sess-{username}-{n}"),
-            username: username.to_string(),
-            roles,
-            traits,
-            issued_at: now,
-            expires_at: now + ttl,
-            renewed_at: None,
-            connector_id: connector_id.to_string(),
-        };
-        self.sessions
-            .lock()
-            .map_err(|_| pw_errs::Error::internal("stub session mutex poisoned"))?
-            .insert(token.clone(), s.clone());
-        Ok((token, s))
+impl Log for DeleteFaultLog {
+    async fn emit(&self, event: AuditEvent) -> PwResult<AuditReceipt> {
+        self.inner.emit(event).await
     }
-    async fn validate(&self, token: &str) -> pw_errs::Result<ValidateResult> {
-        let s = self
-            .sessions
-            .lock()
-            .map_err(|_| pw_errs::Error::internal("stub session mutex poisoned"))?
-            .get(token)
-            .cloned()
-            .ok_or_else(|| pw_errs::Error::unauthenticated("unknown token"))?;
-        Ok(ValidateResult {
-            session: s,
-            renewed_token: None,
-        })
+    async fn stage(&self, intent: AuditIntent, batch: Batch) -> PwResult<BatchReceipt> {
+        if self.fail_stage && intent.event.kind == "webuser.deleted" {
+            return Err(pw_errs::Error::unavailable("injected delete stage failure"));
+        }
+        self.inner.stage(intent, batch).await
     }
-    async fn renew(&self, _id: &str) -> pw_errs::Result<(String, Session)> {
-        Err(pw_errs::Error::internal("unused"))
+    async fn accept(&self, release: &ReleaseRef) -> PwResult<AuditReceipt> {
+        if self.fail_accept && release.phase == "commit" {
+            return Err(pw_errs::Error::unavailable(
+                "injected delete acceptance failure",
+            ));
+        }
+        self.inner.accept(release).await
     }
-    async fn revoke(&self, session_id: &str) -> pw_errs::Result<()> {
-        self.revoked
-            .lock()
-            .map_err(|_| pw_errs::Error::internal("stub revoked-session mutex poisoned"))?
-            .push(session_id.to_string());
-        // Remove the token whose session has this id, so subsequent validation fails.
-        self.sessions
-            .lock()
-            .map_err(|_| pw_errs::Error::internal("stub session mutex poisoned"))?
-            .retain(|_, s| s.id != session_id);
-        Ok(())
+    async fn commit(&self, intent: AuditIntent, batch: Batch) -> PwResult<AuditReceipt> {
+        self.inner.commit(intent, batch).await
     }
-    async fn revoke_all(&self, username: &str) -> pw_errs::Result<()> {
-        self.sessions
-            .lock()
-            .map_err(|_| pw_errs::Error::internal("stub session mutex poisoned"))?
-            .retain(|_, s| s.username != username);
-        Ok(())
+    async fn check_release(&self, release: &ReleaseRef) -> PwResult<AuditReceipt> {
+        self.inner.check_release(release).await
     }
-    async fn get_by_id(&self, _session_id: &str) -> pw_errs::Result<Session> {
-        Err(pw_errs::Error::not_found("unused"))
+    fn is_bound_to(&self, backend: &dyn Backend) -> bool {
+        self.inner.is_bound_to(backend)
+    }
+    async fn search(&self, kind: Option<String>, limit: usize) -> PwResult<Vec<AuditEvent>> {
+        self.inner.search(kind, limit).await
     }
 }
 
@@ -149,56 +83,18 @@ cluster_name: test-cluster
 proxy:
   listen_addr: "0.0.0.0:443"
   public_addr: "cluster.example.com:443"
-  auth_addr: "localhost:3025"
   join_token: "super-secret"
 pathways:
   enabled: true
   max_total: 50
 "#;
 
-async fn state() -> TestResult<(Arc<AdminState>, Arc<StubSessions>)> {
+async fn state() -> TestResult<(Arc<AdminState>, Arc<pw_websession::Manager>)> {
     state_inner(None, true, None).await
 }
 
-/// State for an ephemeral-CA (dev) cluster, where federation mutations must be refused.
-async fn state_ephemeral_ca() -> TestResult<(Arc<AdminState>, Arc<StubSessions>)> {
+async fn state_ephemeral_ca() -> TestResult<(Arc<AdminState>, Arc<pw_websession::Manager>)> {
     state_inner(None, false, None).await
-}
-
-/// A no-op delegator so the mock-backed orchestrator can provision without a real CA.
-struct StubDelegator;
-#[async_trait]
-impl Delegator for StubDelegator {
-    async fn delegate(
-        &self,
-        _owner: &CertIdentity,
-        _roles: Vec<String>,
-        _pathway_id: &str,
-        _ttl: Duration,
-    ) -> pw_errs::Result<DelegatedCreds> {
-        Ok(DelegatedCreds {
-            cert_pem: "cert".into(),
-            key_pem: "key".into(),
-            ca_pem: "ca".into(),
-        })
-    }
-}
-
-/// An RBAC role (named `admin`, matching the test admin session) that may create pathways it owns.
-fn admin_pathway_role() -> Role {
-    let mut owner = std::collections::BTreeMap::new();
-    owner.insert("owner".to_string(), "{{internal.username}}".to_string());
-    Role {
-        name: "admin".into(),
-        allow: vec![Rule {
-            resources: vec![ResourceKind::Pathway],
-            actions: vec![Action::Create, Action::Read, Action::Delete, Action::List],
-            labels: LabelSelector(owner),
-        }],
-        deny: Vec::new(),
-        session_ttl: None,
-        require_mfa: false,
-    }
 }
 
 fn pathways_cfg() -> PathwaysConfig {
@@ -212,7 +108,7 @@ fn pathways_cfg() -> PathwaysConfig {
             max_disk_mib: 0,
             max_per_owner: 10,
             egress_modes: vec!["unrestricted".into(), "restricted".into()],
-            delegatable_roles: vec![],
+            delegatable_roles: vec!["viewer".into()],
         },
     );
     PathwaysConfig {
@@ -223,75 +119,295 @@ fn pathways_cfg() -> PathwaysConfig {
         ..Default::default()
     }
 }
-
-/// Build a mock-backed orchestrator so the create-pathway handler can be exercised end-to-end.
-fn build_orch(backend: Arc<MemoryBackend>) -> TestResult<Arc<Orchestrator>> {
-    let mut registry = BackendRegistry::new();
-    registry.register(Arc::new(MockBackend::new("mock")));
-    let locks = Arc::new(BackendLockStore::new(backend.clone()));
-    let rbac: Arc<dyn Checker> = Arc::new(RoleChecker::new(vec![admin_pathway_role()]));
-    Ok(Arc::new(Orchestrator::new(OrchestratorDeps {
-        backends: registry,
-        store: PathwayStore::new(backend.clone()),
-        rbac,
-        locks,
-        audit: Arc::new(BufferLog::new(256)),
-        delegator: Arc::new(StubDelegator),
-        readiness: Arc::new(ImmediateReadiness),
-        policy: PathwayPolicy::from_config(&pathways_cfg())?,
-        proxy_addr: "pathwarden-server:8443".into(),
-        proxy_sni: "pathwarden-server".into(),
-        readiness_timeout: Duration::from_millis(200),
-        default_backend: Some("mock".into()),
-        config: None,
-    })))
-}
-
-/// State whose pathways orchestrator is live (mock backend), for create-pathway tests.
-async fn state_with_pathways() -> TestResult<(Arc<AdminState>, Arc<StubSessions>)> {
+async fn state_with_pathways() -> TestResult<(Arc<AdminState>, Arc<pw_websession::Manager>)> {
     let backend = MemoryBackend::new();
-    let orch = build_orch(backend.clone())?;
-    state_inner(None, true, Some(orch)).await
+    let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+    state_inner_with(
+        backend,
+        audit,
+        None,
+        true,
+        None,
+        true,
+        ConnectorSource::Backend,
+    )
+    .await
 }
 
 async fn state_inner(
     health: Option<Arc<dyn crate::HealthSource>>,
     persistent_ca: bool,
     pathways: Option<Arc<Orchestrator>>,
-) -> TestResult<(Arc<AdminState>, Arc<StubSessions>)> {
+) -> TestResult<(Arc<AdminState>, Arc<pw_websession::Manager>)> {
     let backend = MemoryBackend::new();
-    let roles = BackendRoleStore::new(backend.clone(), Vec::new()).await?;
+    let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+    state_inner_with(
+        backend,
+        audit,
+        health,
+        persistent_ca,
+        pathways,
+        false,
+        ConnectorSource::Backend,
+    )
+    .await
+}
+
+enum ConnectorSource {
+    Backend,
+    Static,
+    Trusted(reqwest::Url),
+    Saml { metadata_url: String, pin: String },
+}
+
+async fn state_inner_with(
+    backend: Arc<MemoryBackend>,
+    audit: Arc<dyn Log>,
+    health: Option<Arc<dyn crate::HealthSource>>,
+    persistent_ca: bool,
+    pathways: Option<Arc<Orchestrator>>,
+    build_pathways: bool,
+    connector_source: ConnectorSource,
+) -> TestResult<(Arc<AdminState>, Arc<pw_websession::Manager>)> {
+    let roles = BackendRoleStore::new(
+        backend.clone(),
+        audit.clone(),
+        vec![Role {
+            name: "viewer".into(),
+            allow: vec![Rule {
+                resources: vec![ResourceKind::User, ResourceKind::Cluster],
+                actions: vec![Action::Read, Action::List],
+                labels: LabelSelector::default(),
+            }],
+            deny: vec![],
+            session_ttl: None,
+            require_mfa: false,
+        }],
+    )
+    .await?;
     let checker: Arc<dyn Checker> = roles.checker();
-    let sessions = Arc::new(StubSessions::new());
     let health = health.unwrap_or_else(|| {
         Arc::new(crate::BackendHealth {
             backend: backend.clone(),
         })
     });
     let root = Root::from_yaml_str(ROOT_YAML)?;
+    let web_users = Arc::new(pw_webuser::WebUserStore::new(
+        backend.clone(),
+        4,
+        audit.clone(),
+    )?);
+    let root_roles = if build_pathways {
+        vec!["admin".into(), "viewer".into()]
+    } else {
+        vec!["admin".into()]
+    };
+    web_users
+        .put(
+            "root",
+            root_roles.clone(),
+            "pw",
+            "test-seed",
+            "test-seed-root",
+            Vec::new(),
+        )
+        .await?;
+    web_users
+        .put(
+            "alice",
+            vec!["viewer".into()],
+            "pw",
+            "test-seed",
+            "test-seed-alice",
+            Vec::new(),
+        )
+        .await?;
+    let providers = Arc::new(pw_sso::registry::ProviderRegistry::new());
+    let mut connector_resource: pw_sso::resource::SsoConnectorResource = serde_json::from_value(
+        if let ConnectorSource::Saml { metadata_url, .. } = &connector_source {
+            serde_json::json!({
+                "schema_version": 1, "name": "saml", "revision": 0, "enabled": true, "kind": "saml",
+                "metadata_url": metadata_url, "issuer": saml::ISSUER, "audience": saml::AUDIENCE,
+                "assertion_consumer_url": saml::ACS, "binding": "http_post", "test_mode": true,
+                "signing_certificates": ["test-pin"], "require_signed_assertions": true,
+                "use_email_name_id": true,
+                "mappings": [{"claim": "groups", "value": "operators", "roles": ["admin"]}]
+            })
+        } else { serde_json::json!({
+            "schema_version": 1, "name": "default", "revision": 0, "enabled": true, "kind": "oidc",
+            "issuer": "https://idp.example.com", "client_id": "client", "client_secret": "test-secret",
+            "redirect_uri": "https://proxy/web/sso/default/callback", "scopes": ["openid", "email"],
+            "username_claim": "sub", "groups_claim": "groups",
+            "mappings": [{"claim": "groups", "value": "admins", "roles": ["admin"]}],
+            "endpoints": {"authorization": "https://idp.example.com/authorize", "token": "https://idp.example.com/token", "jwks": "https://idp.example.com/jwks"}
+        }) },
+    )?;
+    let backend_dyn: Arc<dyn pw_backend::Backend> = backend.clone();
+    let factory: Arc<dyn pw_sso::registry::ProviderFactory> = match &connector_source {
+        ConnectorSource::Trusted(logout_url) => {
+            connector_resource.logout_policy = pw_sso::resource::LogoutPolicy::OidcRpInitiated;
+            Arc::new(TrustedSsoFactory { logout_url: logout_url.clone() })
+        }
+        _ => Arc::new(crate::OidcProviderFactory),
+    };
+    let secret = match &connector_source {
+        ConnectorSource::Saml { pin, .. } => ("test-pin".into(), pin.clone()),
+        _ => ("test-secret".into(), "secret".into()),
+    };
+    let static_connectors = match connector_source {
+        ConnectorSource::Backend => {
+            pw_adminops::sso::put_connector(
+                &backend_dyn,
+                &connector_resource,
+                &["admin".to_string(), "viewer".to_string()]
+                    .into_iter()
+                    .collect(),
+                &audit,
+                "fixture",
+                "fixture-connector",
+                Vec::new(),
+            )
+            .await?;
+            Vec::new()
+        }
+        ConnectorSource::Static | ConnectorSource::Trusted(_) | ConnectorSource::Saml { .. } => vec![connector_resource],
+    };
+    let resolver = pw_sso::registry::SecretMapResolver::new([secret])?;
+    providers
+        .start_backend(
+            backend_dyn.clone(),
+            audit.clone(),
+            static_connectors.clone(),
+            ["admin".to_string(), "viewer".to_string()]
+                .into_iter()
+                .collect(),
+            Arc::new(resolver),
+            factory,
+        )
+        .await?;
+    let connectors = pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?;
+    let locks = Arc::new(BackendLockStore::new(backend.clone()).await?);
+    let policy = Arc::new(pw_auth::ControlPlaneSessionPolicy {
+        cluster: "test-cluster".into(),
+        roles: roles.clone(),
+        locks: locks.clone(),
+        web_users: web_users.clone(),
+        providers: providers.clone(),
+        connectors,
+        scim: pw_scim::ScimStore::new(backend.clone(), audit.clone())?,
+        static_connectors: Arc::new(static_connectors),
+        group_role_bindings: Default::default(),
+        max_ttl: Duration::from_secs(12 * 3600),
+    });
+    let ca = Arc::new(
+        pw_ca::CertAuthority::load_or_init(
+            "test-cluster",
+            pw_ca::Encryptor::from_master(b"unit-key")?,
+            backend.clone(),
+            audit.clone(),
+        )
+        .await?,
+    );
+    let sessions = Arc::new(pw_websession::Manager::new(
+        backend.clone(),
+        ca.clone(),
+        "test-cluster",
+        audit.clone(),
+        policy,
+    )?);
+    sessions.activate_remediation(None).await?;
+    for (user, selector, roles_for_identity) in [
+        ("root", "admin-tok", root_roles),
+        ("alice", "user-tok", vec!["viewer".into()]),
+    ] {
+        let authority = web_users
+            .verify_authority(user, "pw")
+            .await?
+            .ok_or("seed login failed")?;
+        let op = format!("fixture-login-{user}");
+        let transport = anonymous_transport_context(Some("192.0.2.7".parse()?)).await?;
+        let source_binding = transport.browser_binding(FIXTURE_BROWSER_NONCE)?;
+        let context = sessions
+            .complete_login(
+                &op,
+                CompletedLogin {
+                    identity: pw_identity::Identity {
+                        username: user.into(),
+                        roles: roles_for_identity,
+                        traits: Traits::new(),
+                        mfa_verified: false,
+                    },
+                    connector_id: "local".into(),
+                    authentication_methods: vec!["password".into()],
+                    oidc_subject_binding: None,
+                    source_binding,
+                    source_ip: Some("192.0.2.7".parse()?),
+                    credential_expires_at: SystemTime::now() + Duration::from_secs(3600),
+                    flow_id: op.clone(),
+                    checks: vec![authority.check],
+                    login_token_id: None,
+                },
+            )
+            .await?;
+        let (token, _) = sessions.issue(&op, &context).await?;
+        backend
+            .put(Item::new(
+                format!("/webadmin_test/tokens/{selector}"),
+                token.into_bytes(),
+            ))
+            .await?;
+    }
+    let pathways = if build_pathways {
+        let mut registry = BackendRegistry::new();
+        registry.register(Arc::new(MockBackend::new("mock")));
+        let credentials = Arc::new(CredentialAuthority::new(CredentialAuthorityDeps {
+            ca: ca.clone(),
+            backend: backend.clone(),
+            audit: audit.clone(),
+            locks: locks.clone(),
+            roles: roles.clone(),
+            checker: checker.clone(),
+            trust: Arc::new(pw_federation::TrustStore::new(backend.clone())),
+            web_sessions: Some(sessions.clone()),
+            cluster: "test-cluster".into(),
+            caps: TtlCaps::default(),
+        })?);
+        Some(Arc::new(Orchestrator::new(OrchestratorDeps {
+            admission: pw_pathways_svc::AdmissionPolicy::Development,
+            profile_config_checks: Vec::new(),
+            backends: registry,
+            store: PathwayStore::new(backend.clone(), audit.clone()),
+            rbac: checker.clone(),
+            locks: locks.clone(),
+            audit: audit.clone(),
+            delegator: credentials,
+            readiness: Arc::new(ImmediateReadiness),
+            policy: PathwayPolicy::from_config(&pathways_cfg())?,
+            proxy_addr: "pathwarden-server:8443".into(),
+            proxy_sni: "pathwarden-server".into(),
+            readiness_timeout: Duration::from_millis(200),
+            default_backend: Some("mock".into()),
+            config: None,
+        })))
+    } else {
+        pathways
+    };
     let st = Arc::new(AdminState {
         sessions: sessions.clone(),
         checker,
         roles: roles.clone() as Arc<dyn RoleStore>,
         relays: Arc::new(RelayPool::new()),
-        hosts: Arc::new(HostRegistry::new()),
+        hosts: Arc::new(HostRegistry::new(backend.clone())),
         pathways,
-        connectors: Arc::new(vec![ConnectorInfo {
-            name: "default".into(),
-            issuer: "https://idp.example.com".into(),
-            scopes: "openid email".into(),
-            username_claim: "sub".into(),
-            claim_key: "groups".into(),
-            login_path: "/web/sso/oidc/default/login".into(),
-            callback_path: "/web/sso/oidc/default/callback".into(),
-        }]),
-        config: Arc::new(ConfigHandle::new(root, backend.clone())),
+        providers,
+        config: Arc::new(ConfigHandle::new(root, backend.clone(), audit.clone()).await?),
         metrics: Arc::new(Metrics::new()),
-        audit: Arc::new(BufferLog::new(256)) as Arc<dyn Log>,
+        audit: audit.clone(),
         backend: backend.clone(),
         recordings: Arc::new(pw_recording::RecordingStore::new(backend.clone())),
-        locks: Arc::new(BackendLockStore::new(backend.clone())),
-        web_users: Arc::new(pw_webuser::WebUserStore::new(backend, 4)),
+        locks,
+        web_users,
+        assignment_writers: Arc::new(Default::default()),
         health,
         cluster: "test-cluster".into(),
         persistent_ca,
@@ -301,7 +417,53 @@ async fn state_inner(
     Ok((st, sessions))
 }
 
-/// Issue a request. `auth` selects the session token; `csrf` adds a matching cookie+header pair.
+async fn state_with_delete_fault(
+    fail_stage: bool,
+    fail_accept: bool,
+) -> TestResult<(Arc<AdminState>, Arc<pw_websession::Manager>)> {
+    let backend = MemoryBackend::new();
+    let audit: Arc<dyn Log> = Arc::new(DeleteFaultLog {
+        inner: BackendLog::new(backend.clone()),
+        fail_stage,
+        fail_accept,
+    });
+    state_inner_with(
+        backend,
+        audit,
+        None,
+        true,
+        None,
+        false,
+        ConnectorSource::Backend,
+    )
+    .await
+}
+
+async fn resolve_auth(st: &Arc<AdminState>, auth: &str) -> TestResult<String> {
+    let selector = auth.strip_prefix("pathward_session=").unwrap_or(auth);
+    if selector == "admin-tok" || selector == "user-tok" {
+        let item = st
+            .backend
+            .get(&format!("/webadmin_test/tokens/{selector}"))
+            .await?;
+        return Ok(String::from_utf8(item.value)?);
+    }
+    Ok(selector.to_string())
+}
+
+async fn request_with_transport(
+    builder: http::request::Builder,
+    body: Body,
+    nonce: &str,
+) -> TestResult<http::Request<Body>> {
+    let context = anonymous_transport_context(Some("192.0.2.7".parse()?)).await?;
+    let source_binding = context.browser_binding(nonce)?;
+    let mut request = builder.body(body)?;
+    request.extensions_mut().insert(context);
+    request.extensions_mut().insert(source_binding);
+    Ok(request)
+}
+
 async fn call(
     st: Arc<AdminState>,
     method: &str,
@@ -312,7 +474,11 @@ async fn call(
 ) -> TestResult<(StatusCode, serde_json::Value)> {
     let mut cookies = Vec::new();
     if let Some(tok) = auth {
-        cookies.push(format!("pathward_session={tok}"));
+        cookies.push(format!(
+            "pathward_session={}",
+            resolve_auth(&st, tok).await?
+        ));
+        cookies.push(format!("__Host-pathward_browser={FIXTURE_BROWSER_NONCE}"));
     }
     if csrf {
         cookies.push("csrf=tok123".to_string());
@@ -322,13 +488,20 @@ async fn call(
         builder = builder.header("cookie", cookies.join("; "));
     }
     if csrf {
-        builder = builder.header("x-csrf-token", "tok123");
+        builder = builder
+            .header("x-csrf-token", "tok123")
+            .header("idempotency-key", uuid::Uuid::new_v4().to_string());
     }
     let req = match body {
-        Some(b) => builder
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&b)?))?,
-        None => builder.body(Body::empty())?,
+        Some(b) => {
+            request_with_transport(
+                builder.header("content-type", "application/json"),
+                Body::from(serde_json::to_vec(&b)?),
+                FIXTURE_BROWSER_NONCE,
+            )
+            .await?
+        }
+        None => request_with_transport(builder, Body::empty(), FIXTURE_BROWSER_NONCE).await?,
     };
     let resp = router(st).oneshot(req).await?;
     let status = resp.status();
@@ -341,7 +514,6 @@ async fn call(
     Ok((status, json))
 }
 
-/// Like [`call`], but returns the raw status, headers, and body bytes (for non-JSON responses).
 async fn call_raw(
     st: Arc<AdminState>,
     method: &str,
@@ -350,9 +522,15 @@ async fn call_raw(
 ) -> TestResult<(StatusCode, http::HeaderMap, Vec<u8>)> {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = auth {
-        builder = builder.header("cookie", format!("pathward_session={tok}"));
+        builder = builder.header(
+            "cookie",
+            format!(
+                "pathward_session={}; __Host-pathward_browser={FIXTURE_BROWSER_NONCE}",
+                resolve_auth(&st, tok).await?
+            ),
+        );
     }
-    let req = builder.body(Body::empty())?;
+    let req = request_with_transport(builder, Body::empty(), FIXTURE_BROWSER_NONCE).await?;
     let resp = router(st).oneshot(req).await?;
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -369,21 +547,69 @@ async fn seed_recording(st: &Arc<AdminState>, id: &str, output: &[u8]) -> TestRe
     let meta = pw_session::SessionMeta::new(id, pw_session::SessionKind::SshPty, "alice", "node-1")
         .with_geometry(80, 24);
     rec.start(&meta).await?;
+
     rec.write(id, output).await?;
     rec.close(id).await?;
     Ok(())
 }
+async fn issue_test_session(st: &Arc<AdminState>, user: &str) -> TestResult<String> {
+    let authority = st
+        .web_users
+        .authority(user)
+        .await?
+        .ok_or("missing test user")?;
+    let op = format!("test-session-{user}");
+    let transport = anonymous_transport_context(Some("192.0.2.7".parse()?)).await?;
+    let context = st
+        .sessions
+        .complete_login(
+            &op,
+            CompletedLogin {
+                identity: pw_identity::Identity {
+                    username: user.into(),
+                    roles: authority.user.roles.clone(),
+                    traits: Traits::new(),
+                    mfa_verified: false,
+                },
+                connector_id: "local".into(),
+                authentication_methods: vec!["password".into()],
+                oidc_subject_binding: None,
+                source_binding: transport.browser_binding(FIXTURE_BROWSER_NONCE)?,
+                source_ip: Some("192.0.2.7".parse()?),
+                credential_expires_at: SystemTime::now() + Duration::from_secs(3600),
+                flow_id: op.clone(),
+                checks: vec![authority.check],
+                login_token_id: None,
+            },
+        )
+        .await?;
+    Ok(st.sessions.issue(&op, &context).await?.0)
+}
 
-fn caller_with_roles(user: &str, roles: &[&str]) -> crate::Caller {
-    crate::Caller {
+async fn caller_with_roles(
+    st: &Arc<AdminState>,
+    user: &str,
+    roles: &[&str],
+) -> TestResult<crate::Caller> {
+    let token = if user == "root" {
+        resolve_auth(st, "admin-tok").await?
+    } else {
+        issue_test_session(st, user).await?
+    };
+    let validated = st.sessions.validate(&token).await?;
+    let context = validated.context;
+    let admission = st.sessions.authorize(&context, user).await?;
+    Ok(crate::Caller {
         identity: pw_identity::Identity {
             username: user.into(),
             roles: roles.iter().map(|s| s.to_string()).collect(),
             traits: Traits::new(),
             mfa_verified: false,
         },
-        session_id: format!("sess-{user}"),
-    }
+        context,
+        session_id: validated.session.id,
+        admission,
+    })
 }
 
 #[tokio::test]
@@ -535,22 +761,53 @@ async fn authorize_recording_grant_and_deny() -> TestResult {
     let (st, _) = state().await?;
     // Grant Recording read/list to an editable "auditor" role, refreshing the checker live.
     st.roles
-        .put(Role {
-            name: "auditor".into(),
-            allow: vec![Rule {
-                resources: vec![ResourceKind::Recording],
-                actions: vec![Action::Read, Action::List],
-                labels: LabelSelector::default(),
-            }],
-            deny: Vec::new(),
-            session_ttl: None,
-            require_mfa: false,
-        })
+        .put_audited(
+            Role {
+                name: "auditor".into(),
+                allow: vec![Rule {
+                    resources: vec![ResourceKind::Recording],
+                    actions: vec![Action::Read, Action::List],
+                    labels: LabelSelector::default(),
+                }],
+                deny: Vec::new(),
+                session_ttl: None,
+                require_mfa: false,
+            },
+            st.audit.clone(),
+            AuditIntent::new(
+                AuditEvent::new("role.upserted")
+                    .with("role", "auditor")
+                    .with("actor", "fixture")
+                    .for_operation("fixture-role-auditor", "commit"),
+                Vec::new(),
+                None,
+            ),
+        )
         .await?;
 
-    let admin = caller_with_roles("root", &["admin"]);
-    let auditor = caller_with_roles("carol", &["auditor"]);
-    let nobody = caller_with_roles("mallory", &["viewer"]);
+    st.web_users
+        .put(
+            "carol",
+            vec!["auditor".into()],
+            "pw",
+            "fixture",
+            "fixture-carol",
+            Vec::new(),
+        )
+        .await?;
+    st.web_users
+        .put(
+            "mallory",
+            vec!["viewer".into()],
+            "pw",
+            "fixture",
+            "fixture-mallory",
+            Vec::new(),
+        )
+        .await?;
+    let admin = caller_with_roles(&st, "root", &["admin"]).await?;
+    let auditor = caller_with_roles(&st, "carol", &["auditor"]).await?;
+    let nobody = caller_with_roles(&st, "mallory", &["viewer"]).await?;
 
     assert!(
         crate::handlers::authorize_recording(&st, &admin, Action::List, "*")
@@ -632,12 +889,20 @@ async fn admin_get_succeeds() -> TestResult {
 #[tokio::test]
 async fn session_bootstrap_sets_csrf_cookie() -> TestResult {
     let (st, _) = state().await?;
-    let resp = router(st)
+    let resp = router(st.clone())
         .oneshot(
-            Request::builder()
-                .uri("/admin/v1/session")
-                .header("cookie", "pathward_session=admin-tok")
-                .body(Body::empty())?,
+            request_with_transport(
+                Request::builder().uri("/admin/v1/session").header(
+                    "cookie",
+                    format!(
+                        "pathward_session={}; __Host-pathward_browser={FIXTURE_BROWSER_NONCE}",
+                        resolve_auth(&st, "admin-tok").await?
+                    ),
+                ),
+                Body::empty(),
+                FIXTURE_BROWSER_NONCE,
+            )
+            .await?,
         )
         .await?;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -647,10 +912,7 @@ async fn session_bootstrap_sets_csrf_cookie() -> TestResult {
     )?
     .to_str()?;
     // The SPA reads this to drive the double-submit; it is session-bound and SameSite=Strict.
-    assert!(
-        set_cookie.starts_with("csrf=sess-admin"),
-        "got: {set_cookie}"
-    );
+    assert!(set_cookie.starts_with("csrf="), "got: {set_cookie}");
     assert!(set_cookie.contains("SameSite=Strict"));
     Ok(())
 }
@@ -791,15 +1053,19 @@ async fn pathways_empty_when_disabled() -> TestResult {
 #[tokio::test]
 async fn users_are_projected_to_typed_records() -> TestResult {
     let (st, _) = state().await?;
-    // Seed a SCIM user the way the auth service stores them.
-    st.backend
-        .put(Item::new(
-            "/scim_users/default/alice",
-            serde_json::to_vec(
-                &serde_json::json!({ "userName": "alice", "displayName": "Alice" }),
-            )?,
-        ))
-        .await?;
+    let scim = pw_scim::ScimStore::new(st.backend.clone(), st.audit.clone())?;
+    scim.create_user(
+        pw_scim::ScimUser {
+            name: "alice".into(),
+            display_name: "Alice".into(),
+            external_id: String::new(),
+            active: true,
+        },
+        "test",
+        "projected-user-alice",
+        Vec::new(),
+    )
+    .await?;
     let (status, body) = call(st, "GET", "/admin/v1/users", Some("admin-tok"), false, None).await?;
     assert_eq!(status, StatusCode::OK);
     let users = required(body.as_array(), "user list")?;
@@ -861,9 +1127,12 @@ async fn scim_user_and_group_create_delete_and_binding() -> TestResult {
     )
     .await?;
     assert_eq!(s3, StatusCode::OK);
-    let stored = st.backend.get("/group_bindings/eng").await?;
-    let roles: Vec<String> = serde_json::from_slice(&stored.value)?;
-    assert_eq!(roles, vec!["developer".to_string(), "viewer".to_string()]);
+    let scim = pw_scim::ScimStore::new(st.backend.clone(), st.audit.clone())?;
+    let binding = required(scim.binding("eng").await?, "accepted group binding")?;
+    assert_eq!(
+        binding.roles,
+        vec!["developer".to_string(), "viewer".to_string()]
+    );
 
     // Delete user + group.
     let (s4, _) = call(
@@ -1109,6 +1378,7 @@ async fn webuser_create_list_update_delete_with_audit() -> TestResult {
     assert_eq!(s3, StatusCode::OK);
     let text = list.to_string();
     assert!(text.contains("ops"));
+
     assert!(!text.contains("$2") && !text.contains("password"));
 
     // Update password + roles.
@@ -1171,6 +1441,114 @@ async fn webuser_create_list_update_delete_with_audit() -> TestResult {
 }
 
 #[tokio::test]
+async fn scim_deletion_revokes_local_browser_session_across_reactivation() -> TestResult {
+    let (st, sessions) = state().await?;
+    st.web_users
+        .put(
+            "ops",
+            vec!["viewer".into()],
+            "pw",
+            "seed",
+            "seed-ops",
+            Vec::new(),
+        )
+        .await?;
+    let scim = pw_scim::ScimStore::new(st.backend.clone(), st.audit.clone())?;
+    let user = pw_scim::ScimUser {
+        name: "ops".into(),
+        display_name: String::new(),
+        external_id: String::new(),
+        active: true,
+    };
+    scim.put_user(user.clone(), "seed", "scim-ops", Vec::new())
+        .await?;
+    let token = issue_test_session(&st, "ops").await?;
+    sessions.validate(&token).await?;
+    let (status, body) = call(
+        st.clone(),
+        "DELETE",
+        "/admin/v1/users/ops",
+        Some("admin-tok"),
+        true,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(sessions.validate(&token).await.is_err());
+    scim.put_user(user, "seed", "reactivate-ops", Vec::new())
+        .await?;
+    assert_eq!(
+        st.web_users.verify("ops", "pw").await?,
+        Some(vec!["viewer".into()])
+    );
+    assert!(sessions.validate(&token).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn webuser_delete_revokes_sessions_when_audit_acceptance_fails() -> TestResult {
+    let (st, sessions) = state_with_delete_fault(false, true).await?;
+    st.web_users
+        .put(
+            "ops",
+            vec!["viewer".into()],
+            "pw",
+            "seed",
+            "seed-webuser",
+            Vec::new(),
+        )
+        .await?;
+    let token = issue_test_session(&st, "ops").await?;
+
+    let (status, _) = call(
+        st.clone(),
+        "DELETE",
+        "/admin/v1/webusers/ops",
+        Some("admin-tok"),
+        true,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st.web_users.verify("ops", "pw").await?, None);
+    assert!(sessions.validate(&token).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn webuser_delete_does_not_revoke_sessions_when_deletion_fails_before_stage() -> TestResult {
+    let (st, sessions) = state_with_delete_fault(true, false).await?;
+    st.web_users
+        .put(
+            "ops",
+            vec!["viewer".into()],
+            "pw",
+            "seed",
+            "seed-webuser",
+            Vec::new(),
+        )
+        .await?;
+    let token = issue_test_session(&st, "ops").await?;
+
+    let (status, _) = call(
+        st.clone(),
+        "DELETE",
+        "/admin/v1/webusers/ops",
+        Some("admin-tok"),
+        true,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        st.web_users.verify("ops", "pw").await?,
+        Some(vec!["viewer".to_string()])
+    );
+    assert!(sessions.validate(&token).await.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn webuser_routes_reject_non_admin_and_unauth() -> TestResult {
     let (st, _) = state().await?;
     let (s401, _) = call(st.clone(), "GET", "/admin/v1/webusers", None, false, None).await?;
@@ -1206,7 +1584,7 @@ async fn config_put_applies_live_subset() -> TestResult {
     // The live snapshot reflects it.
     assert_eq!(
         required(
-            st.config.snapshot().pathways.as_ref(),
+            st.config.snapshot()?.pathways.as_ref(),
             "pathways configuration",
         )?
         .max_total,
@@ -1247,7 +1625,7 @@ async fn lock_create_list_and_delete() -> TestResult {
     .await?;
     assert_eq!(s1, StatusCode::OK);
     // The lock is active and appears in the listing.
-    assert!(st.locks.check("mallory").await.is_err());
+    assert!(st.locks.check_guarded("mallory").await.is_err());
     let (sl, locks) = call(
         st.clone(),
         "GET",
@@ -1272,7 +1650,7 @@ async fn lock_create_list_and_delete() -> TestResult {
     )
     .await?;
     assert_eq!(s2, StatusCode::OK);
-    assert!(st.locks.check("mallory").await.is_ok());
+    assert!(st.locks.check_guarded("mallory").await.is_ok());
     let (_, locks) = call(st, "GET", "/admin/v1/locks", Some("admin-tok"), false, None).await?;
     assert!(required(locks.as_array(), "lock list after deletion")?.is_empty());
     Ok(())
@@ -1313,9 +1691,12 @@ async fn console_app_serves_public_spa_and_gates_api() -> TestResult {
     // The API is still gated even within the merged console app, and keeps the strict CSP header.
     let resp = app
         .oneshot(
-            Request::builder()
-                .uri("/admin/v1/relays")
-                .body(Body::empty())?,
+            request_with_transport(
+                Request::builder().uri("/admin/v1/relays"),
+                Body::empty(),
+                FIXTURE_BROWSER_NONCE,
+            )
+            .await?,
         )
         .await?;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
@@ -1335,7 +1716,7 @@ async fn console_app_serves_public_spa_and_gates_api() -> TestResult {
 async fn logout_revokes_session() -> TestResult {
     let (st, sessions) = state().await?;
     let (status, _) = call(
-        st,
+        st.clone(),
         "POST",
         "/admin/v1/logout",
         Some("admin-tok"),
@@ -1344,14 +1725,10 @@ async fn logout_revokes_session() -> TestResult {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        sessions
-            .revoked
-            .lock()
-            .map_err(|_| std::io::Error::other("revoked-session mutex poisoned"))?
-            .as_slice(),
-        &["sess-admin".to_string()]
-    );
+    assert!(sessions
+        .validate(&resolve_auth(&st, "admin-tok").await?)
+        .await
+        .is_err());
     Ok(())
 }
 
@@ -1395,7 +1772,14 @@ async fn no_endpoint_leaks_secrets() -> TestResult {
     let (st, _) = state().await?;
     // Seed a web user so the webusers listing is exercised against hash leakage.
     st.web_users
-        .put("ops", vec!["admin".into()], "s3cret-pw")
+        .put(
+            "ops",
+            vec!["admin".into()],
+            "s3cret-pw",
+            "test-actor",
+            "test-seed-ops",
+            Vec::new(),
+        )
         .await?;
     for uri in [
         "/admin/v1/config",
@@ -1448,17 +1832,25 @@ async fn mutations_are_audited_with_actor() -> TestResult {
 
 /// Build the merged web app (login + console) sharing one session manager and backend, with a
 /// seeded `root`/`pw` admin web user. Returns the app and the shared sessions.
-async fn web_harness() -> TestResult<(axum::Router, Arc<StubSessions>)> {
+async fn web_harness() -> TestResult<(axum::Router, Arc<pw_websession::Manager>)> {
     let (admin_state, sessions) = state().await?;
-    // Login (WebState) and management (AdminState) share one web-user store.
-    let web_users = admin_state.web_users.clone();
-    web_users.put("root", vec!["admin".into()], "pw").await?;
+    Ok((web_router(admin_state, &sessions)?, sessions))
+}
+
+fn web_router(admin_state: Arc<AdminState>, sessions: &Arc<pw_websession::Manager>) -> TestResult<axum::Router> {
     let web = Arc::new(crate::WebState {
+        backend: admin_state.backend.clone(),
         sessions: sessions.clone(),
-        web_users,
-        connectors: admin_state.connectors.clone(),
-        oidc: Arc::new(Vec::new()),
-        login_state: Arc::new(crate::LoginStateStore::new(
+        web_users: admin_state.web_users.clone(),
+        device_logins: Arc::new(pw_websession::device_login::DeviceLoginStore::new(
+            admin_state.backend.clone(),
+            admin_state.audit.clone(),
+        )?),
+        providers: admin_state.providers.clone(),
+        roles: admin_state.roles.clone(),
+        audit: admin_state.audit.clone(),
+        metrics: admin_state.metrics.clone(),
+        login_transactions: Arc::new(pw_sso::transaction::LoginTransactionStore::new(
             admin_state.backend.clone(),
             Duration::from_secs(300),
         )),
@@ -1466,9 +1858,9 @@ async fn web_harness() -> TestResult<(axum::Router, Arc<StubSessions>)> {
         login_ttl: Duration::from_secs(3600),
         cluster: "test-cluster".into(),
     });
-    let app = crate::web_app(web, Some(crate::console_app(admin_state)));
-    Ok((app, sessions))
+    Ok(crate::web_app(web, Some(crate::console_app(admin_state))))
 }
+
 
 async fn send(
     app: &axum::Router,
@@ -1481,12 +1873,18 @@ async fn send(
     if let Some(c) = cookie {
         b = b.header("cookie", c);
     }
-    let req = match json {
-        Some(f) => b
-            .header("content-type", "application/json")
-            .body(Body::from(f.to_string()))?,
-        None => b.body(Body::empty())?,
+    let nonce = cookie
+        .and_then(|c| c.split("__Host-pathward_browser=").nth(1))
+        .and_then(|v| v.split(';').next())
+        .unwrap_or(FIXTURE_BROWSER_NONCE);
+    let body = match json {
+        Some(f) => {
+            b = b.header("content-type", "application/json");
+            Body::from(f.to_string())
+        }
+        None => Body::empty(),
     };
+    let req = request_with_transport(b, body, nonce).await?;
     Ok(app.clone().oneshot(req).await?)
 }
 
@@ -1500,6 +1898,213 @@ fn set_cookie(resp: &http::Response<Body>) -> TestResult<Option<String>> {
         .get(http::header::SET_COOKIE)
         .map(|value| value.to_str().map(String::from).map_err(Into::into))
         .transpose()
+}
+
+fn cookie_header(resp: &http::Response<Body>) -> TestResult<String> {
+    resp.headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .map(|value| {
+            Ok(value
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("empty set-cookie")?
+                .to_string())
+        })
+        .collect::<TestResult<Vec<_>>>()
+        .map(|cookies| cookies.join("; "))
+}
+
+/// Test-only provider used to exercise the callback-to-session boundary without an IdP.
+/// Its RP-initiated logout target is deliberately an unbound loopback port: the configured
+/// upstream is unavailable, while local logout must still complete.
+struct TrustedSsoProvider {
+    logout_url: reqwest::Url,
+}
+
+#[async_trait]
+impl pw_sso::registry::SsoProvider for TrustedSsoProvider {
+    async fn begin(
+        &self,
+        request: pw_sso::registry::BeginLogin,
+    ) -> std::result::Result<pw_sso::registry::LoginStart, pw_sso::registry::ProviderError> {
+        Ok(pw_sso::registry::LoginStart {
+            redirect: reqwest::Url::parse(&format!(
+                "https://trusted.example/authorize?state={}&nonce={}",
+                request.state, request.nonce
+            ))
+            .map_err(|error| pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Configuration,
+                message: error.to_string(),
+            })?,
+            state_cookie: None,
+            saml_request: None,
+        })
+    }
+
+    async fn complete(
+        &self,
+        callback: pw_sso::registry::CallbackInput,
+    ) -> std::result::Result<pw_sso::registry::Authentication, pw_sso::registry::ProviderError>
+    {
+        if callback.code.as_deref() != Some("trusted-code")
+            || callback.expected_nonce.as_deref().is_none()
+        {
+            return Err(pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Token,
+                message: "trusted fixture rejected callback".into(),
+            });
+        }
+        Ok(pw_sso::registry::Authentication {
+            username: "root".into(),
+            roles: vec!["admin".into()],
+            traits: Traits::new(),
+            auth_context: pw_sso::registry::AuthContext {
+                methods: vec!["oidc".into(), "mfa".into()],
+                provider_context: Some("fixture-mfa".into()),
+                oidc_subject_binding: Some("ab".repeat(32)),
+                workforce_upstream_id: None,
+            },
+            connector: "default".into(),
+        })
+    }
+
+    async fn diagnose(&self) -> pw_sso::registry::DiagnosticReport {
+        pw_sso::registry::DiagnosticReport {
+            connector: "default".into(),
+            passed: true,
+            category: None,
+        }
+    }
+
+    async fn candidate_trust_digest(&self) -> pw_errs::Result<ring::digest::Digest> {
+        Ok(ring::digest::digest(
+            &ring::digest::SHA256,
+            b"trusted-test-provider",
+        ))
+    }
+
+    fn logout_redirect(&self) -> Option<reqwest::Url> {
+        Some(self.logout_url.clone())
+    }
+}
+struct TrustedSsoFactory {
+    logout_url: reqwest::Url,
+}
+
+#[async_trait]
+impl pw_sso::registry::ProviderFactory for TrustedSsoFactory {
+    async fn build(
+        &self,
+        _resource: &pw_sso::resource::SsoConnectorResource,
+        _secrets: pw_sso::registry::ResolvedConnectorSecrets,
+    ) -> pw_errs::Result<Arc<dyn pw_sso::registry::SsoProvider>> {
+        Ok(Arc::new(TrustedSsoProvider {
+            logout_url: self.logout_url.clone(),
+        }))
+    }
+}
+async fn trusted_sso_harness() -> TestResult<(axum::Router, Arc<pw_websession::Manager>)> {
+    let logout_url = reqwest::Url::parse("https://trusted.example/logout")?;
+    trusted_sso_harness_with_logout_url(logout_url).await
+}
+
+async fn trusted_sso_harness_with_logout_url(
+    logout_url: reqwest::Url,
+) -> TestResult<(axum::Router, Arc<pw_websession::Manager>)> {
+    let backend = MemoryBackend::new();
+    let audit = Arc::new(BackendLog::new(backend.clone()));
+    let (admin_state, sessions) = state_inner_with(
+        backend, audit, None, true, None, false, ConnectorSource::Trusted(logout_url),
+    ).await?;
+    Ok((web_router(admin_state, &sessions)?, sessions))
+}
+
+async fn send_form(
+    app: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    nonce: &str,
+    form: &str,
+) -> TestResult<http::Response<Body>> {
+    let req = request_with_transport(
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded"),
+        Body::from(form.to_string()),
+        nonce,
+    )
+    .await?;
+    Ok(app.clone().oneshot(req).await?)
+}
+async fn send_query(
+    app: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    nonce: &str,
+) -> TestResult<http::Response<Body>> {
+    let req = request_with_transport(
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("cookie", cookie),
+        Body::empty(),
+        nonce,
+    )
+    .await?;
+    Ok(app.clone().oneshot(req).await?)
+}
+
+#[tokio::test]
+async fn local_login_requires_session_and_browser_nonce_pair() -> TestResult {
+    let (app, _) = web_harness().await?;
+    let login = send(
+        &app,
+        "POST",
+        "/web/auth/login",
+        None,
+        Some(&creds("root", "pw")),
+    )
+    .await?;
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookies = cookie_header(&login)?;
+    let session = required(
+        cookies
+            .split("; ")
+            .find(|cookie| cookie.starts_with("pathward_session=")),
+        "issued session cookie",
+    )?;
+
+    // A copied session cookie is not sufficient: `send` supplies no browser cookie here.
+    let copied_only = send(&app, "GET", "/admin/v1/session", Some(session), None).await?;
+    assert_eq!(copied_only.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_nonce = format!("{session}; __Host-pathward_browser={FIXTURE_BROWSER_NONCE}");
+    let wrong_pair = send(&app, "GET", "/admin/v1/session", Some(&wrong_nonce), None).await?;
+    assert_eq!(wrong_pair.status(), StatusCode::UNAUTHORIZED);
+
+    let protected = send(&app, "GET", "/admin/v1/session", Some(&cookies), None).await?;
+    assert_eq!(protected.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a05_portal_session_does_not_grant_console_or_skip_csrf() -> TestResult {
+    let (app, _) = web_harness().await?;
+    let resp=send(&app,"POST","/web/auth/login",None,Some(&creds("alice","pw"))).await?;
+    let cookies=cookie_header(&resp)?;
+    let bootstrap=send(&app,"GET","/web/api/session",Some(&cookies),None).await?;
+    assert_eq!(bootstrap.status(),StatusCode::OK);
+    assert!(required(set_cookie(&bootstrap)?,"missing csrf")?.starts_with("csrf="));
+    assert_eq!(send(&app,"GET","/admin/v1/session",Some(&cookies),None).await?.status(),StatusCode::FORBIDDEN);
+    let body=serde_json::json!({"expected_revision":3,"command":{"op":"launch","kind":"app","id":"work","upstream_id":"00u-test"}}).to_string();
+    let path="/web/api/okta/test/work/governance/portal";
+    assert_eq!(send(&app,"POST",path,None,Some(&body)).await?.status(),StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app,"POST",path,Some(&cookies),Some(&body)).await?.status(),StatusCode::FORBIDDEN);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1516,12 +2121,19 @@ async fn login_valid_issues_session_cookie_and_204() -> TestResult {
     // SPA login: 204 + Set-Cookie (no redirect; the client navigates).
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     let cookie = required(set_cookie(&resp)?, "session cookie set")?;
-    assert!(
-        cookie.starts_with("pathward_session=issued-"),
-        "got: {cookie}"
-    );
+    assert!(cookie.starts_with("pathward_session="), "got: {cookie}");
     assert!(
         cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax")
+    );
+    let cookies = cookie_header(&resp)?;
+    assert!(cookies.contains("pathward_session="));
+    let browser = cookies
+        .split("; ")
+        .find(|value| value.starts_with("__Host-pathward_browser="))
+        .ok_or("browser binding cookie set")?;
+    assert_eq!(
+        browser.trim_start_matches("__Host-pathward_browser=").len(),
+        64
     );
     // No placeholder `=username` cookie.
     assert!(!cookie.contains("pathward_session=root;"));
@@ -1532,16 +2144,19 @@ async fn login_valid_issues_session_cookie_and_204() -> TestResult {
 async fn login_throttles_repeated_failures() -> TestResult {
     // A tight limiter: 2 attempts/window. The 3rd failed attempt is throttled with 429.
     let (admin_state, sessions) = state().await?;
-    admin_state
-        .web_users
-        .put("root", vec!["admin".into()], "pw")
-        .await?;
     let web = Arc::new(crate::WebState {
+        backend: admin_state.backend.clone(),
         sessions,
         web_users: admin_state.web_users.clone(),
-        connectors: Arc::new(Vec::new()),
-        oidc: Arc::new(Vec::new()),
-        login_state: Arc::new(crate::LoginStateStore::new(
+        device_logins: Arc::new(pw_websession::device_login::DeviceLoginStore::new(
+            admin_state.backend.clone(),
+            admin_state.audit.clone(),
+        )?),
+        providers: Arc::new(pw_sso::registry::ProviderRegistry::new()),
+        roles: admin_state.roles.clone(),
+        audit: admin_state.audit.clone(),
+        metrics: admin_state.metrics.clone(),
+        login_transactions: Arc::new(pw_sso::transaction::LoginTransactionStore::new(
             admin_state.backend.clone(),
             Duration::from_secs(300),
         )),
@@ -1656,7 +2271,6 @@ async fn login_invalid_is_401_with_no_cookie() -> TestResult {
 #[tokio::test]
 async fn end_to_end_login_then_authorized_console_call() -> TestResult {
     let (app, _) = web_harness().await?;
-    // Log in, capture the issued session token.
     let resp = send(
         &app,
         "POST",
@@ -1666,17 +2280,12 @@ async fn end_to_end_login_then_authorized_console_call() -> TestResult {
     )
     .await?;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    let cookie = required(set_cookie(&resp)?, "session cookie set")?;
-    let token = required(cookie.split(';').next(), "session cookie token")?
-        .trim_start_matches("pathward_session=")
-        .to_string();
-
-    // The cookie authenticates a gated console call, which also sets the csrf cookie.
+    let issued_cookies = cookie_header(&resp)?;
     let resp = send(
         &app,
         "GET",
         "/admin/v1/session",
-        Some(&format!("pathward_session={token}")),
+        Some(&issued_cookies),
         None,
     )
     .await?;
@@ -1689,7 +2298,7 @@ async fn end_to_end_login_then_authorized_console_call() -> TestResult {
         &app,
         "POST",
         "/web/auth/logout",
-        Some(&format!("pathward_session={token}")),
+        Some(&issued_cookies),
         None,
     )
     .await?;
@@ -1699,7 +2308,7 @@ async fn end_to_end_login_then_authorized_console_call() -> TestResult {
         &app,
         "GET",
         "/admin/v1/session",
-        Some(&format!("pathward_session={token}")),
+        Some(&issued_cookies),
         None,
     )
     .await?;
@@ -1716,23 +2325,65 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
             issuer: "https://okta.example.com".into(),
             client_id: "client-1".into(),
             client_secret: "shhh".into(),
-            redirect_uri: "https://proxy/web/sso/oidc/okta/callback".into(),
+            redirect_uri: "https://proxy/web/sso/okta/callback".into(),
             scopes: "openid email".into(),
             username_claim: "email".into(),
             claim_key: "groups".into(),
-            claim_mappings: vec![],
+            claim_mappings: vec![pw_config::ClaimMappingConfig {
+                claim: "groups".into(),
+                value: "admins".into(),
+                roles: vec!["admin".into()],
+            }],
             authorization_endpoint: Some("https://okta.example.com/authorize".into()),
             token_endpoint: Some("https://okta.example.com/token".into()),
             jwks_uri: Some("https://okta.example.com/jwks".into()),
         }],
+        resources: Vec::new(),
     };
-    let (oidc, infos) = crate::build_connectors(&sso_cfg).await;
     let web = Arc::new(crate::WebState {
+        backend: admin_state.backend.clone(),
         sessions,
         web_users: admin_state.web_users.clone(),
-        connectors: Arc::new(infos),
-        oidc: Arc::new(oidc),
-        login_state: Arc::new(crate::LoginStateStore::new(
+        device_logins: Arc::new(pw_websession::device_login::DeviceLoginStore::new(
+            admin_state.backend.clone(),
+            admin_state.audit.clone(),
+        )?),
+        providers: {
+            let providers = Arc::new(pw_sso::registry::ProviderRegistry::new());
+            let role_names = ["admin".to_string()].into_iter().collect();
+            let mut resources = sso_cfg.to_resources(&role_names)?;
+            let resource = required(resources.first_mut(), "backend SSO resource")?;
+            resource.revision = 0;
+            pw_adminops::sso::put_connector(
+                &admin_state.backend,
+                resource,
+                &role_names,
+                &admin_state.audit,
+                "fixture",
+                "sso-test-connector",
+                Vec::new(),
+            )
+            .await?;
+            let resolver = pw_sso::registry::SecretMapResolver::new([
+                ("shhh".into(), "shhh".into()),
+                ("test-secret".into(), "secret".into()),
+            ])?;
+            providers
+                .start_backend(
+                    admin_state.backend.clone(),
+                    admin_state.audit.clone(),
+                    Vec::new(),
+                    role_names,
+                    Arc::new(resolver),
+                    Arc::new(crate::OidcProviderFactory),
+                )
+                .await?;
+            providers
+        },
+        roles: admin_state.roles.clone(),
+        audit: admin_state.audit.clone(),
+        metrics: admin_state.metrics.clone(),
+        login_transactions: Arc::new(pw_sso::transaction::LoginTransactionStore::new(
             admin_state.backend.clone(),
             Duration::from_secs(300),
         )),
@@ -1743,8 +2394,8 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
     let app = crate::web_app(web, None);
 
     // Login redirects to the IdP authorization endpoint with a state param.
-    let resp = send(&app, "GET", "/web/sso/oidc/okta/login", None, None).await?;
-    assert_eq!(resp.status(), StatusCode::FOUND);
+    let resp = send(&app, "GET", "/web/sso/okta/login", None, None).await?;
+    let sso_cookies = cookie_header(&resp)?;
     let loc = required(
         resp.headers().get(http::header::LOCATION),
         "SSO redirect location",
@@ -1753,13 +2404,30 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
     assert!(loc.starts_with("https://okta.example.com/authorize?"));
     assert!(loc.contains("state="));
     assert!(loc.contains("client_id=client-1"));
+    let state = required(
+        loc.split("state=")
+            .nth(1)
+            .and_then(|tail| tail.split('&').next()),
+        "SSO state query value",
+    )?
+    .to_string();
+    let error_callback = format!(
+        "/web/sso/okta/callback?error=access_denied&error_description=raw-secret&state={state}"
+    );
+    let resp = send(&app, "GET", &error_callback, Some(&sso_cookies), None).await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await?;
+    assert!(!String::from_utf8_lossy(&bytes).contains("raw-secret"));
+    let replay = format!("/web/sso/okta/callback?code=x&state={state}");
+    let resp = send(&app, "GET", &replay, Some(&sso_cookies), None).await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // A callback with an unknown state is rejected (no IdP call attempted).
     let resp = send(
         &app,
         "GET",
-        "/web/sso/oidc/okta/callback?code=x&state=bogus",
-        None,
+        "/web/sso/okta/callback?code=x&state=bogus",
+        Some(&sso_cookies),
         None,
     )
     .await?;
@@ -1771,27 +2439,261 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await?;
     let text = String::from_utf8_lossy(&bytes);
     assert!(text.contains("\"okta\""), "got: {text}");
-    assert!(text.contains("/web/sso/oidc/okta/login"));
+    assert!(text.contains("/web/sso/okta/login"));
     // Never leaks the client secret.
     assert!(!text.contains("shhh"));
     Ok(())
 }
 
 #[tokio::test]
+async fn sso_callback_consumes_transaction_and_binds_session_to_browser() -> TestResult {
+    let (app, sessions) = trusted_sso_harness().await?;
+    let start = send(&app, "GET", "/web/sso/default/login", None, None).await?;
+    assert_eq!(start.status(), StatusCode::FOUND);
+    let start_cookies = cookie_header(&start)?;
+    let location =
+        required(start.headers().get(http::header::LOCATION), "SSO redirect")?.to_str()?;
+    let state = required(
+        location
+            .split("state=")
+            .nth(1)
+            .and_then(|tail| tail.split('&').next()),
+        "SSO transaction state",
+    )?;
+    let flow_cookie = format!("__Host-pathward_flow_{state}=");
+    let browser_nonce = required(
+        start_cookies
+            .split("; ")
+            .find_map(|c| c.strip_prefix(flow_cookie.as_str())),
+        "per-transaction browser nonce",
+    )?;
+    assert_ne!(browser_nonce, FIXTURE_BROWSER_NONCE);
+    // A real browser keeps both cookies when a second tab begins before the first returns.
+    let second_start = send(
+        &app,
+        "GET",
+        "/web/sso/default/login",
+        Some(&start_cookies),
+        None,
+    )
+    .await?;
+    let second_cookies = cookie_header(&second_start)?;
+    let cookie_jar = format!("{start_cookies}; {second_cookies}");
+
+    let callback = send_query(
+        &app,
+        &format!("/web/sso/default/callback?state={state}&code=trusted-code"),
+        &cookie_jar,
+        browser_nonce,
+    )
+    .await?;
+    assert_eq!(callback.status(), StatusCode::FOUND);
+    assert_eq!(
+        callback
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/web/admin")
+    );
+    let issued = cookie_header(&callback)?;
+    assert!(issued.contains("pathward_session=eyJ"));
+    let issued_nonce = required(
+        issued
+            .split("; ")
+            .find_map(|cookie| cookie.strip_prefix("__Host-pathward_browser=")),
+        "SSO callback browser nonce",
+    )?;
+    assert_eq!(issued_nonce, browser_nonce);
+    let protected = send(&app, "GET", "/admin/v1/session", Some(&issued), None).await?;
+    assert_eq!(protected.status(), StatusCode::OK);
+    let session_token = required(
+        issued.split("; ").find_map(|cookie| cookie.strip_prefix("pathward_session=")),
+        "issued session",
+    )?;
+    let login = sessions.validate(session_token).await?;
+    assert!(login.context.authentication_methods().iter().any(|method| method == "mfa"));
+    assert!(!login.context.identity().mfa_verified, "ordinary SSO is not an action-bound step-up");
+
+    // The consumed transaction cannot mint another session on callback replay.
+    let replay = send_query(
+        &app,
+        &format!("/web/sso/default/callback?state={state}&code=trusted-code"),
+        &start_cookies,
+        browser_nonce,
+    )
+    .await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    assert!(set_cookie(&replay)?.is_none());
+
+    // A transaction started in this browser cannot be completed from a different nonce.
+    assert!(!second_cookies.contains(browser_nonce));
+    let second_location = required(
+        second_start.headers().get(http::header::LOCATION),
+        "second SSO redirect",
+    )?
+    .to_str()?;
+    let second_state = required(
+        second_location
+            .split("state=")
+            .nth(1)
+            .and_then(|tail| tail.split('&').next()),
+        "second SSO state",
+    )?;
+    let mismatch = send_form(
+        &app,
+        "/web/sso/default/callback",
+        &start_cookies,
+        browser_nonce,
+        &format!("state={second_state}&code=trusted-code"),
+    )
+    .await?;
+    assert_eq!(mismatch.status(), StatusCode::FORBIDDEN);
+    assert!(set_cookie(&mismatch)?.is_none());
+    let second_prefix = format!("__Host-pathward_flow_{second_state}=");
+    let second_nonce = required(
+        second_cookies
+            .split("; ")
+            .find_map(|c| c.strip_prefix(second_prefix.as_str())),
+        "second tab nonce",
+    )?;
+    let second_finish = send_form(
+        &app,
+        "/web/sso/default/callback",
+        &cookie_jar,
+        second_nonce,
+        &format!("state={second_state}&code=trusted-code"),
+    )
+    .await?;
+    assert_eq!(second_finish.status(), StatusCode::FOUND);
+    let second_session = cookie_header(&second_finish)?;
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/admin/v1/session",
+            Some(&second_session),
+            None
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_revokes_local_session_before_unavailable_upstream_redirect() -> TestResult {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    let port = socket.local_addr()?.port();
+    let logout_url = reqwest::Url::parse(&format!(
+        "https://127.0.0.1:{port}/unavailable-logout"
+    ))?;
+    let (app, _) = trusted_sso_harness_with_logout_url(logout_url.clone()).await?;
+    let start = send(&app, "GET", "/web/sso/default/login", None, None).await?;
+    let flow_cookies = cookie_header(&start)?;
+    let location = required(start.headers().get(http::header::LOCATION), "SSO redirect")?
+        .to_str()?;
+    let state = required(
+        location
+            .split("state=")
+            .nth(1)
+            .and_then(|tail| tail.split('&').next()),
+        "SSO transaction state",
+    )?;
+    let flow_cookie = format!("__Host-pathward_flow_{state}=");
+    let browser_nonce = required(
+        flow_cookies
+            .split("; ")
+            .find_map(|cookie| cookie.strip_prefix(flow_cookie.as_str())),
+        "browser nonce",
+    )?;
+    let callback = send_query(
+        &app,
+        &format!("/web/sso/default/callback?state={state}&code=trusted-code"),
+        &flow_cookies,
+        browser_nonce,
+    )
+    .await?;
+    assert_eq!(callback.status(), StatusCode::FOUND);
+    let session_cookies = cookie_header(&callback)?;
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/admin/v1/session",
+            Some(&session_cookies),
+            None,
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+
+    let logout = send(
+        &app,
+        "POST",
+        "/web/auth/logout",
+        Some(&session_cookies),
+        None,
+    )
+    .await?;
+    assert_eq!(logout.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        logout
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some(logout_url.as_str())
+    );
+    assert!(
+        required(set_cookie(&logout)?, "logout clearing cookie")?.contains("Max-Age=0")
+    );
+    let connection = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await;
+    assert!(
+        matches!(connection, Ok(Err(_))),
+        "offline upstream unexpectedly accepted a TCP connection: {connection:?}"
+    );
+
+    // The configured upstream is intentionally offline; regardless of redirect failure, the
+    // original local cookie is no longer accepted by the protected resource.
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/admin/v1/session",
+            Some(&session_cookies),
+            None,
+        )
+        .await?
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+#[tokio::test]
+
 async fn login_works_without_console_mounted() -> TestResult {
     // web_app with console = None still serves login (admin_ui disabled case).
     let (admin_state, sessions) = state().await?;
-    let web_users = Arc::new(pw_webuser::WebUserStore::new(
-        admin_state.backend.clone(),
-        4,
-    ));
-    web_users.put("root", vec!["admin".into()], "pw").await?;
+    let web_users = admin_state.web_users.clone();
     let web = Arc::new(crate::WebState {
+        backend: admin_state.backend.clone(),
         sessions,
         web_users,
-        connectors: Arc::new(Vec::new()),
-        oidc: Arc::new(Vec::new()),
-        login_state: Arc::new(crate::LoginStateStore::new(
+        device_logins: Arc::new(pw_websession::device_login::DeviceLoginStore::new(
+            admin_state.backend.clone(),
+            admin_state.audit.clone(),
+        )?),
+        providers: Arc::new(pw_sso::registry::ProviderRegistry::new()),
+        roles: admin_state.roles.clone(),
+        audit: admin_state.audit.clone(),
+        metrics: admin_state.metrics.clone(),
+        login_transactions: Arc::new(pw_sso::transaction::LoginTransactionStore::new(
             admin_state.backend.clone(),
             Duration::from_secs(300),
         )),
@@ -2075,6 +2977,24 @@ async fn create_relay_rejects_out_of_range_ttl() -> TestResult {
 }
 
 #[tokio::test]
+async fn create_relay_rejects_multi_use_tokens() -> TestResult {
+    let (st, _) = state().await?;
+    let mut body = relay_body("relay-1");
+    body["multi_use"] = serde_json::json!(true);
+    let (status, _) = call(
+        st,
+        "POST",
+        "/admin/v1/relays",
+        Some("admin-tok"),
+        true,
+        Some(body),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[tokio::test]
 async fn create_relay_needs_csrf() -> TestResult {
     let (st, _) = state().await?;
     let (status, _) = call(
@@ -2108,23 +3028,81 @@ async fn create_pathway_disabled_returns_404() -> TestResult {
 }
 
 #[tokio::test]
-async fn create_pathway_succeeds_and_returns_dto() -> TestResult {
-    // With a live mock-backed orchestrator, the handler synthesizes a CertIdentity from the admin
-    // caller, creates the pathway, and returns its DTO (owner = the admin session user).
+async fn pathway_backend_options_are_registered_and_defaulted() -> TestResult {
     let (st, _) = state_with_pathways().await?;
     let (status, body) = call(
         st,
+        "GET",
+        "/admin/v1/pathways/backends",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["backends"], serde_json::json!(["mock"]));
+    assert_eq!(body["default_backend"], "mock");
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_pathway_succeeds_and_returns_dto() -> TestResult {
+    // The live browser session is delegated by the shared CredentialAuthority; the resulting
+    // Pathway remains owned by the authenticated session user.
+    let (st, sessions) = state_with_pathways().await?;
+    let token = String::from_utf8(
+        st.backend
+            .get("/webadmin_test/tokens/admin-tok")
+            .await?
+            .value,
+    )?;
+    let parent = sessions.validate(&token).await?.context;
+    let (status, body) = call(
+        st.clone(),
         "POST",
         "/admin/v1/pathways",
         Some("admin-tok"),
         true,
-        Some(serde_json::json!({ "backend": "mock", "network": "in_memory", "roles": [] })),
+        Some(serde_json::json!({ "backend": "mock", "network": "in_memory", "roles": ["viewer"] })),
     )
     .await?;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["backend"], "mock");
     assert_eq!(body["owner"], "root");
     assert_eq!(body["status"], "ready");
+    let pathway_id = body["id"].as_str().ok_or("pathway id missing")?;
+    let ca = pw_ca::CertAuthority::load_or_init(
+        "test-cluster",
+        pw_ca::Encryptor::from_master(b"unit-key")?,
+        st.backend.clone(),
+        st.audit.clone(),
+    )
+    .await?;
+    let operation_id = body["operation_id"]
+        .as_str()
+        .ok_or("operation id missing")?;
+    let operation = ca.operation_status(operation_id, "root").await?;
+    let certificate = operation
+        .public_certificate
+        .ok_or("missing Pathway credential")?;
+    let der = rustls::pki_types::CertificateDer::from(pw_ca::pem_to_der(&certificate)?);
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in ca.ca_certs(pw_ca::CaType::Tls).await? {
+        roots.add(rustls::pki_types::CertificateDer::from(pw_ca::pem_to_der(
+            &ca,
+        )?))?;
+    }
+    rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()?
+        .verify_client_cert(&der, &[], rustls::pki_types::UnixTime::now())?;
+    let identity = pw_identity::parse_cert_der(der.as_ref())?;
+    assert_eq!(identity.identity.username, "root");
+    assert_eq!(identity.identity.roles, ["viewer"]);
+    assert!(!identity.renewable);
+    assert!(identity.not_after <= parent.expires_at().min(parent.source_expires_at()));
+    let route = identity.route_to_app.ok_or("missing Pathway scope")?;
+    assert_eq!(route.name, format!("pathway/{pathway_id}"));
+    assert_eq!(route.session_id, pathway_id);
     Ok(())
 }
 
@@ -2142,10 +3120,39 @@ async fn resources_summary_reports_counts() -> TestResult {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["connectors"], 1);
-    assert_eq!(body["relays"], 0);
-    assert_eq!(body["pathways"], 0);
-    assert_eq!(body["remote_clusters"], 0);
+    assert_eq!(body["connectors"]["count"], 1);
+    assert_eq!(body["relays"]["count"], 0);
+    assert_eq!(body["pathways"]["count"], 0);
+    assert_eq!(body["remote_clusters"]["count"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resources_summary_preserves_counts_when_one_source_fails() -> TestResult {
+    let (st, _) = state().await?;
+    seed_bot(&st, "bot-1", &["app"], SystemTime::now()).await?;
+    st.backend
+        .put(Item::new(
+            "/remote_clusters/broken",
+            b"not valid json".to_vec(),
+        ))
+        .await?;
+
+    let (status, body) = call(
+        st,
+        "GET",
+        "/admin/v1/resources/summary",
+        Some("admin-tok"),
+        false,
+        None,
+    )
+    .await?;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["connectors"]["count"], 1);
+    assert!(body["connectors"]["error"].is_null());
+    assert!(body["remote_clusters"]["count"].is_null());
+    assert!(body["remote_clusters"]["error"].is_string());
     Ok(())
 }
 
@@ -2200,5 +3207,93 @@ async fn connector_agents_lists_bots_and_empty_is_ok() -> TestResult {
         "stale connector agent",
     )?;
     assert_eq!(stale["online"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_connector_sources_do_not_starve_readiness() -> TestResult {
+    let (state, _) = state().await?;
+    let roles = ["admin".to_string(), "viewer".to_string()]
+        .into_iter()
+        .collect();
+    let resources: Vec<_> =
+        pw_sso::registry::load_backend_resources(&state.backend, &state.audit, &roles)
+            .await?
+            .into_iter()
+            .map(|authority| authority.resource)
+            .collect();
+    let connector = resources
+        .first()
+        .ok_or("missing conflicting connector fixture")?;
+    let binding = (connector.name.clone(), connector.revision);
+    let providers = pw_sso::registry::ProviderRegistry::new();
+    let resolver =
+        pw_sso::registry::SecretMapResolver::new([("test-secret".into(), "secret".into())])?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        providers.start_backend(
+            state.backend.clone(),
+            state.audit.clone(),
+            resources,
+            roles,
+            Arc::new(resolver),
+            Arc::new(crate::OidcProviderFactory),
+        ),
+    )
+    .await?;
+    assert!(result.is_err(), "conflicting sources unexpectedly started");
+    assert!(
+        providers
+            .provider_authority(&binding.0, binding.1)
+            .await
+            .is_err(),
+        "conflicting connector obtained usable provider authority"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_sso_connector_issues_a_usable_browser_session() -> TestResult {
+    let backend = MemoryBackend::new();
+    let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+    let (state, sessions) = state_inner_with(
+        backend,
+        audit,
+        None,
+        true,
+        None,
+        false,
+        ConnectorSource::Static,
+    )
+    .await?;
+    let authority = state.providers.provider_authority("default", 0).await?;
+    let transport = anonymous_transport_context(Some("192.0.2.7".parse()?)).await?;
+    let operation = "static-connector-login";
+    let context = sessions
+        .complete_login(
+            operation,
+            CompletedLogin {
+                identity: pw_identity::Identity {
+                    username: "root".into(),
+                    roles: vec!["admin".into()],
+                    traits: Traits::new(),
+                    mfa_verified: false,
+                },
+                connector_id: "default".into(),
+                authentication_methods: vec!["oidc".into()],
+                oidc_subject_binding: None,
+                source_binding: transport.browser_binding(FIXTURE_BROWSER_NONCE)?,
+                source_ip: Some("192.0.2.7".parse()?),
+                credential_expires_at: SystemTime::now() + Duration::from_secs(3600),
+                flow_id: operation.into(),
+                checks: authority.checks.conditions().to_vec(),
+                login_token_id: None,
+            },
+        )
+        .await?;
+    let (token, _) = sessions.issue(operation, &context).await?;
+    let validated = sessions.validate(&token).await?;
+    assert_eq!(validated.context.source_identity().username, "root");
+    assert_eq!(validated.context.connector_id(), "default");
     Ok(())
 }

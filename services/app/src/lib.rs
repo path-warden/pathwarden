@@ -7,14 +7,13 @@
 //! - [`ConnLimiter`] enforces pre-auth per-IP and post-auth per-username connection caps
 //!   (Requirement 13.5).
 //!
-//! The HTTP reverse-proxy (JWT injection + header/redirect rewrites) and the TCP pipe compose these
-//! with the reverse-tunnel `Upstream`/`ChannelVerifier` traits and the app JWT issuance endpoint.
+//! The guarded Hyper reverse proxy replaces reserved headers with fresh authenticated app
+//! assertions; TCP apps retain an owned bidirectional pipe over authenticated relay channels.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 pub mod http_proxy;
 pub mod relay;
-pub mod session;
 
 use parking_lot::Mutex;
 use pw_errs::{Error, Result};
@@ -48,42 +47,62 @@ pub struct AppSpec {
     pub uri: String,
     #[serde(default)]
     pub tcp_ports: Vec<TcpPort>,
+    /// Explicit trust roots for HTTPS upstreams, independent of cluster tunnel trust.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_ca_pems: Vec<String>,
 }
 
 /// Resolve the upstream address to dial for `target_port` (the port from the verified app cert's
 /// `RouteToApp`). For single-port apps `target_port == 0` means "use the URI as-is".
 pub fn pick_dial_target(app: &AppSpec, target_port: u16) -> Result<String> {
     let (scheme, host, uri_port) = parse_uri(&app.uri)?;
-
-    if app.tcp_ports.is_empty() {
-        // Single-port app: honor the URI; a non-zero target must match the URI's port.
-        if target_port == 0 {
-            return Ok(app.uri.clone());
-        }
-        match uri_port {
-            Some(p) if p == target_port => Ok(app.uri.clone()),
-            _ => Err(Error::bad_parameter(format!(
-                "target_port {target_port} does not match single-port app"
-            ))),
-        }
+    if validate_port(uri_port, target_port, app.tcp_ports.iter().cloned())? {
+        Ok(format!("{scheme}{host}:{target_port}"))
     } else {
-        // Multi-port app: target must fall within a declared range; rewrite the port.
-        if app.tcp_ports.iter().any(|tp| tp.contains(target_port)) {
-            Ok(format!("{scheme}{host}:{target_port}"))
+        Ok(app.uri.clone())
+    }
+}
+
+/// Check a certificate's port against enrollment without allocating a routing spec or dial URI.
+pub fn validate_target_port(
+    uri: &str,
+    target_port: u16,
+    ports: impl IntoIterator<Item = TcpPort>,
+) -> Result<()> {
+    let (_, _, uri_port) = parse_uri(uri)?;
+    validate_port(uri_port, target_port, ports).map(|_| ())
+}
+
+/// Returns whether the enrollment is multi-port and therefore needs a rewritten dial URI.
+fn validate_port(
+    uri_port: Option<u16>,
+    target_port: u16,
+    ports: impl IntoIterator<Item = TcpPort>,
+) -> Result<bool> {
+    let mut ports = ports.into_iter().peekable();
+    if ports.peek().is_none() {
+        if target_port == 0 || uri_port == Some(target_port) {
+            Ok(false)
         } else {
             Err(Error::bad_parameter(format!(
-                "target_port {target_port} not in tcp_ports"
+                "target_port {target_port} does not match single-port app"
             )))
         }
+    } else if ports.any(|port| port.contains(target_port)) {
+        Ok(true)
+    } else {
+        Err(Error::bad_parameter(format!(
+            "target_port {target_port} not in tcp_ports"
+        )))
     }
 }
 
 /// Parse a `scheme://host[:port]` URI into `(scheme_prefix, host, port)`. `scheme_prefix` keeps the
 /// trailing `://` so callers can rebuild the URI.
-fn parse_uri(uri: &str) -> Result<(String, String, Option<u16>)> {
-    let (scheme, rest) = match uri.split_once("://") {
-        Some((s, r)) => (format!("{s}://"), r),
-        None => (String::new(), uri),
+fn parse_uri(uri: &str) -> Result<(&str, &str, Option<u16>)> {
+    let (scheme, rest) = match uri.find("://") {
+        Some(index) => uri.split_at(index + 3),
+        None => ("", uri),
     };
     // Strip any path component.
     let authority = rest.split('/').next().unwrap_or(rest);
@@ -92,9 +111,9 @@ fn parse_uri(uri: &str) -> Result<(String, String, Option<u16>)> {
             let port = port_str
                 .parse::<u16>()
                 .map_err(|_| Error::bad_parameter(format!("invalid port in uri: {uri}")))?;
-            Ok((scheme, host.to_string(), Some(port)))
+            Ok((scheme, host, Some(port)))
         }
-        None => Ok((scheme, authority.to_string(), None)),
+        None => Ok((scheme, authority, None)),
     }
 }
 
@@ -157,6 +176,7 @@ mod tests {
         AppSpec {
             uri: uri.to_string(),
             tcp_ports: Vec::new(),
+            tls_ca_pems: Vec::new(),
         }
     }
 
@@ -187,6 +207,7 @@ mod tests {
     fn multi_port_target_in_range_rewrites_port() -> TestResult {
         let app = AppSpec {
             uri: "tcp://db.internal".to_string(),
+            tls_ca_pems: Vec::new(),
             tcp_ports: vec![TcpPort {
                 port: 5432,
                 end_port: 5439,
@@ -203,6 +224,7 @@ mod tests {
     fn multi_port_out_of_range_is_bad_parameter() {
         let app = AppSpec {
             uri: "tcp://db.internal".to_string(),
+            tls_ca_pems: Vec::new(),
             tcp_ports: vec![TcpPort {
                 port: 5432,
                 end_port: 5439,
@@ -218,6 +240,7 @@ mod tests {
     fn multi_port_single_entry_range() -> TestResult {
         let app = AppSpec {
             uri: "tcp://svc".to_string(),
+            tls_ca_pems: Vec::new(),
             tcp_ports: vec![TcpPort {
                 port: 8080,
                 end_port: 0,

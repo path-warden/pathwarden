@@ -11,10 +11,15 @@ path = "src/main.rs"
 
 [dependencies]
 pw-errs = { path = "../../crates/errs" }
+pw-config = { path = "../../crates/config" }
 pw-authclient = { path = "../../crates/authclient" }
+pw-ca = { path = "../../crates/ca" }
+pw-identity = { path = "../../crates/identity" }
 pw-upgrade = { path = "../../crates/upgrade" }
 pw-rbac = { path = "../../crates/rbac" }
 pw-database = { path = "../../crates/database" }
+pw-adminops = { path = "../../crates/adminops" }
+pw-sso = { path = "../../crates/sso" }
 tokio = { workspace = true }
 http = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
@@ -22,8 +27,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 base64 = { workspace = true }
+jsonwebtoken = { workspace = true }
 
+uuid = { workspace = true, features = ["v4"] }
 [dev-dependencies]
 # Mints an ES256 keypair for the release sign/verify tests (same material the signing core expects).
 pw-ca = { path = "../../crates/ca" }
+pw-audit = { path = "../../crates/audit" }
+pw-backend = { path = "../../crates/backend" }
 pw-test-support = { path = "../../crates/test-support" }
+rcgen = { workspace = true }

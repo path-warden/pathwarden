@@ -1,115 +1,119 @@
 # pw-audit — Design
 
 ## Purpose
-`pw-audit` provides pathwarden's structured audit log: a trait defining the emit/search contract and
-an in-memory, bounded ring-buffer implementation. When the buffer fills, the oldest event is dropped
-and a synthetic `audit.buffer_overflow` event is recorded so a downstream reader can detect that a gap
-occurred rather than silently losing events. (design.md §3.8; Requirement 21.1-2.)
+`pw-audit` is the durable evidence and release-authorization layer over one transactional
+`pw_backend::Backend`. An audit operation has an immutable logical identity (`operation_id` +
+`phase`) and an immutable event identity (`event_id`, a canonical lowercase UUID). Durable
+preparation elects the first event candidate for that operation; retries recover that identity
+instead of creating a second event. A changed payload under an existing operation identity is a
+conflict.
 
-It also provides `MetricsLog`, a `Log` decorator that increments `pw_metrics::Metrics` counters as a
-side effect of emission (specs/admin-web-ui; Requirement 12.1). Because the audit log already records
-the relevant events at exactly the right call sites, wrapping it instruments the cumulative counters
-the admin console surfaces with zero handler churn.
+The crate also exposes `BufferLog` as a bounded diagnostic ring and `MetricsLog` as a decorator for
+a durable `Log`. `BufferLog` is deliberately not a durable workflow log and does not implement the
+`Log` trait.
 
 ## Public API
-**`mod events`** — well-known event-type string constants: `SESSION_START`, `SESSION_END`,
-`APP_SESSION_START`, `APP_SESSION_END`, `CERT_ISSUED`, `ACCESS_DENIED`, `AUTH_FAILURE`,
-`BOT_JOIN_FAILURE`, `CA_ROTATION`, `LOCK_CREATED`, `LOCK_DELETED`, `TUNNEL_RECONNECT`,
-`BUFFER_OVERFLOW` (`"audit.buffer_overflow"`). Pathways lifecycle and access events (specs/pathways;
-Requirement 13): `PATHWAY_CREATED` (`"pathway.created"`), `PATHWAY_READY` (`"pathway.ready"`),
-`PATHWAY_ACCESSED` (`"pathway.accessed"`), `PATHWAY_TERMINATED` (`"pathway.terminated"`),
-`PATHWAY_DENIED` (`"pathway.denied"`), `PATHWAY_FAILED` (`"pathway.failed"`).
 
-**`struct AuditEvent`** — `Serialize/Deserialize`, `Clone`, `PartialEq/Eq`:
-- `kind: String` (serialized as `"type"` via `#[serde(rename = "type")]`)
-- `time: SystemTime`
-- `fields: BTreeMap<String, String>` (`#[serde(default)]`)
-- `AuditEvent::new(kind: impl Into<String>) -> Self` — sets `time` to `SystemTime::now()`, empty
-  fields.
-- `AuditEvent::with(self, key: impl Into<String>, value: impl Into<String>) -> Self` — builder that
-  inserts one field and returns `self`.
+**`AuditEvent`** (`Serialize`/`Deserialize`, `Clone`, `PartialEq`/`Eq`):
+- `event_id: String`, `operation_id: String`, `phase: String`, `kind: String` (wire key `type`),
+  `time: SystemTime`, `fields: BTreeMap<String, String>`,
+  `committed_revision: Option<String>`.
+- `AuditEvent::new(kind: impl Into<String>) -> Self` creates a canonical UUID and uses it for the
+  initial `operation_id` and `event_id`; phase starts as `"emit"`.
+- `for_operation(self, operation_id: impl Into<String>, phase: impl Into<String>) -> Self` binds the
+  logical operation without deriving or replacing the candidate event UUID.
+- `with`, `at_revision`, `release_ref() -> ReleaseRef`, and `cursor() -> String` are available.
+  `cursor` is an opaque ascending-time pagination cursor, not a capability or write key.
+
+**`ReleaseRef`**: `{ operation_id: String, phase: String }`.
+
+**`AuditReceipt`**: `{ event_id, operation_id, phase, committed_revision, audit_revision,
+scope_hash }`; a receipt describes durable committed evidence.
+
+**`AuditIntent`**: `{ event: AuditEvent, checks: Vec<Condition>, expires: Option<SystemTime> }`.
+`AuditIntent::new(event, checks, expires)` and `release_ref()` are provided. Intent checks bind
+state revisions/authority; intent expiry guards the release.
 
 **`trait Log: Send + Sync`** (`#[async_trait]`):
-- `async fn emit(&self, event: AuditEvent) -> Result<()>`
-- `async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>>` — up to
-  `limit` recent events, optionally filtered by `kind`.
+```rust
+async fn emit(&self, event: AuditEvent) -> Result<AuditReceipt>;
+async fn stage(&self, intent: AuditIntent, batch: Batch) -> Result<BatchReceipt>;
+async fn accept(&self, release: &ReleaseRef) -> Result<AuditReceipt>;
+async fn commit(&self, intent: AuditIntent, batch: Batch) -> Result<AuditReceipt>;
+async fn check_release(&self, release: &ReleaseRef) -> Result<AuditReceipt>;
+fn is_bound_to(&self, backend: &dyn Backend) -> bool;
+async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>>;
+```
+`emit` records durable observation only; it is not release authorization. `commit` atomically
+publishes an intent's event with its state batch. `stage` commits pending state and leaves no
+success event or release authority. `accept` publishes the staged event only when staged bindings,
+checks, revisions, and expiry still hold. `check_release` verifies that accepted, non-observation
+evidence is still live and returns its receipt.
 
-**`struct BufferLog`** — in-memory bounded implementation:
-- `BufferLog::new(cap: usize) -> Self` (capacity floored to at least 1).
-- implements `Log`.
+**`BackendLog`**: `BackendLog::new(backend: Arc<dyn Backend>) -> Self`; durable `Log`
+implementation. **`MetricsLog`**: `MetricsLog::new(inner: Arc<dyn Log>, metrics:
+Arc<pw_metrics::Metrics>) -> Self`; delegates all durable operations and increments counters only
+after successful `emit`/`commit` for `cert.issued`, `auth.failure`, and `pathway.created`.
 
-**`struct MetricsLog`** — a `Log` decorator over an inner `Arc<dyn Log>` plus an
-`Arc<pw_metrics::Metrics>`:
-- `MetricsLog::new(inner: Arc<dyn Log>, metrics: Arc<pw_metrics::Metrics>) -> Self`.
-- implements `Log`: `emit` bumps the matching metrics counter for `cert.issued`, `auth.failure`, and
-  `pathway.created` events, then delegates to `inner.emit`; `search` delegates straight to `inner`.
+**`BufferLog`**: `BufferLog::new(cap: usize) -> Self`, plus inherent async
+`emit(&self, event: AuditEvent) -> Result<()>` and `search(&self, kind: Option<String>, limit:
+usize) -> Result<Vec<AuditEvent>>`. It cannot stage, accept, commit, check releases, or prove
+backend binding.
 
-## Architecture & Implementation
-- **State.** `BufferLog` holds `cap: usize` and `events: Mutex<VecDeque<AuditEvent>>` (a
-  `parking_lot::Mutex`, not async — locks are held only for the brief queue operations). `new` floors
-  `cap` to `max(1)` and pre-allocates the `VecDeque` to that capacity.
-- **`emit`.** Acquires the lock. If the queue is at capacity, it pops the oldest event from the front,
-  then decides whether to record an overflow marker: it inspects the current `back()` and, only if the
-  most recent event is **not** already a `BUFFER_OVERFLOW`, makes room (popping front again if still
-  full) and pushes a single `BUFFER_OVERFLOW` marker. This collapses a run of consecutive drops into
-  one marker per overflow "episode" rather than one per dropped event. Finally the new `event` is
-  pushed to the back.
-- **`search`.** Acquires the lock, iterates front-to-back (oldest-first), filters by `kind` when
-  `Some`, and `take`s `limit` items — where `limit == 0` is treated as unbounded (`usize::MAX`).
-  Returns cloned events.
-- **Concurrency.** All access is guarded by a single `parking_lot::Mutex`; the trait is async
-  (`#[async_trait]`) for interface uniformity, but the lock is synchronous and short-lived. `Log` is
-  `Send + Sync` so it can be shared across tasks behind an `Arc`.
-- **Encoding.** `AuditEvent` serializes `kind` under the JSON key `"type"`; `fields` defaults to empty
-  on deserialization. Lint posture: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`,
-  `#![forbid(unsafe_code)]`.
-- **`MetricsLog` decorator.** `emit` matches `event.kind` against three well-known strings —
-  `CERT_ISSUED` → `incr_cert_issued()`, `AUTH_FAILURE` → `incr_auth_failure()`, `PATHWAY_CREATED` →
-  `incr_pathway_created()` — bumping the `pw_metrics::Metrics` counter as a pure side effect, then
-  forwards the (unmodified) event to the inner `Log`. Any other kind bumps nothing. `search` is a
-  straight pass-through to the inner log; the decorator is purely about counting on the emit path.
-  Composing it around the cluster's real `Log` instruments the three counter sites without touching
-  the cert-issuance, auth, or Pathways-creation handlers — they already emit these audit events.
+## Durable architecture
+`BackendLog` stores prepared intents, release markers/guards, event bodies, and bounded index
+pointers in the same backend. `commit` uses immutable operation identity and an append-if-absent
+event primary key. The first durable preparation fixes the event candidate, timestamp, and
+fingerprint. The fingerprint includes the semantic intent, checks, expiry, and batch fingerprint;
+it excludes the candidate UUID and time, so a fresh same-operation retry can recover the original
+receipt. Reusing the operation identity with changed payload conflicts (`AlreadyExists`).
 
-## Key Design Decisions & Rationale
-- **Bounded ring buffer with overflow marker.** A fixed cap bounds memory; dropping the oldest event
-  on overflow keeps the most recent (most relevant) audit trail. The synthetic `BUFFER_OVERFLOW`
-  event makes data loss *observable* — a reader can detect gaps instead of being silently misled
-  (Requirement 21.1-2).
-- **One marker per overflow episode.** Checking whether `back()` is already a `BUFFER_OVERFLOW` avoids
-  spamming the buffer with markers when many events are dropped in a row, while still signaling that
-  loss occurred.
-- **`cap.max(1)`** guarantees the buffer can always hold at least one event, so `new(0)` is safe and
-  never produces a degenerate zero-capacity queue.
-- **`limit == 0` means "all".** A convenient sentinel so callers can request the full buffer without a
-  separate API.
-- **Trait-based contract (`Log`).** Decoupling the interface from `BufferLog` lets services depend on
-  the abstraction and allows a future durable/streaming backend to be swapped in. `MetricsLog` is the
-  first concrete payoff: a decorator over `Arc<dyn Log>` that adds metrics counting without modifying
-  `BufferLog` or any handler.
-- **Instrument via the audit path, not the handlers.** The three console counters (certs issued, auth
-  failures, Pathways created) correspond exactly to audit events already emitted at the right places.
-  Counting in a `Log` decorator rather than sprinkling `metrics.incr_*()` calls across the cert, auth,
-  and Pathways handlers keeps those handlers unchanged and guarantees the counter and the audit trail
-  can never drift apart — they are bumped from the same emission.
-- **`parking_lot::Mutex` over async lock.** Critical sections are tiny (push/pop on a `VecDeque`), so a
-  fast synchronous mutex avoids async-lock overhead and contention complexity.
+The stored release deadline is rounded down to the shared SQL millisecond TTL precision before
+preparation, on every backend. This prevents a legitimate durable guard from differing from its
+immutable intent after a SQL round trip and never extends authority. The request fingerprint
+retains the original expiry precision: changing even a sub-millisecond request deadline still
+conflicts with the accepted operation.
 
-## Dependencies
-- Internal: `pw-errs` (for `Result`), `pw-metrics` (`Metrics` counters bumped by `MetricsLog`).
-- External:
-  - `async-trait` — async methods on the `Log` trait.
-  - `parking_lot` — fast synchronous `Mutex` guarding the event queue.
-  - `serde` + `serde_json` — `AuditEvent` (de)serialization.
-  - `tokio` (dev-dependency) — async test runtime.
+State mutations cannot write audit-owned keys. Atomic commits add the intent checks and publication
+checks, including staged intent/marker/guard revisions and absent event/index keys. Staged flows
+write pending state first; `accept` binds the event's committed revision to the staged state and
+checks every `Put`/`Delete` binding before publishing. Release markers and expiry guards prevent
+replacement, extension, or use after expiry. The event primary key and index conditions prevent
+duplicate append; an accepted retry returns the original receipt. `scope_hash`, when present, is
+the digest of the exact authorized request scope and is returned in the receipt.
+
+`search_range(from: u64, to: u64, after: Option<&str>, limit: usize)` provides ascending-time
+bounded pagination. `search` uses recent or kind indexes. Both cap pages at 1024 events and 1 MiB
+of encoded/response data; `limit == 0` means at most those bounds, not unbounded output. Index
+pointers are read before event bodies and identity/size mismatches fail closed. Event fields reject
+secret material and unstructured payloads; serialized audit records are capped at 1 MiB.
+Byte counters such as `size_bytes` or `bytes_read` are accepted as unsigned 64-bit numeric
+metadata; raw byte payloads and secret-named fields remain rejected.
+
+## BufferLog limitations
+`BufferLog` is an in-memory diagnostic ring with `cap.clamp(1, 1024)`. It validates and bounds each
+event, then stores it behind a synchronous short-lived mutex. When full, it removes enough oldest
+entries to reserve space for a synthetic `audit.buffer_overflow` event and the newest event; with
+capacity one, only the overflow marker is retained for that full insertion. It does not persist,
+provide release authorization, or implement `Log`; its `search` is an oldest-first filtered read
+with the same bounded page-limit rule (`limit == 0` means at most 1024 entries).
+
+## Adverse-failure matrix
+
+| Failure | Durable result |
+|---|---|
+| Concurrent first commits | One immutable operation/event identity wins; retries recover its receipt. |
+| Same operation, changed semantic payload | `AlreadyExists`; original evidence/state is not overwritten. |
+| State revision/authority changed before commit or accept | Conditional commit/accept fails; no success release is published. |
+| Staged state replaced or deleted before accept | Accept fails closed; pending intent remains recoverable, with no success event. |
+| Release guard expires or is replaced | `check_release`/accept fails; expiry cannot be extended by a retry. |
+| Caller loses a commit response | Reissuing the same intent/batch recovers the durable receipt. |
+| Observation passed to `check_release` | Denied: observations are not workflow capabilities. |
+| Audit event/index exceeds bounds or mismatches | Operation fails rather than reading unbounded/corrupt data. |
 
 ## Testing
-The `#[cfg(test)]` module (using `#[tokio::test]`) covers:
-- `emit_and_search_roundtrip` — emit one event with a field, search by `kind`, confirm field value.
-- `search_filters_by_kind` — filtering by a specific `kind` vs. `None` (all) returns correct counts.
-- `overflow_drops_oldest_and_records_marker` — with `cap = 2`, emitting a third event drops the oldest
-  ("a"), records a `BUFFER_OVERFLOW` marker, and retains the newest ("c").
-- `metrics_log_counts_by_event_kind_and_delegates` — `MetricsLog` over a `BufferLog` + a real
-  `Metrics`: emitting two `cert.issued`, one `auth.failure`, one `pathway.created`, and one unrelated
-  `lock.created` bumps `certs_issued()`/`auth_failures()`/`pathways_created()` to `2`/`1`/`1` (the
-  unrelated event bumps nothing), and all five events still reach the inner log.
+Tests cover event round trips and validation, bounded BufferLog diagnostics, metrics delegation,
+staged pending state followed by acceptance, replaced staged/authority state denial, expiry and
+release checks, concurrent durable commits, lost-response recovery, changed-payload conflicts, and
+bounded indexed search on memory and PostgreSQL backends. A SQLite regression covers release and
+retry with sub-millisecond expiry while preserving exact immutable request identity.

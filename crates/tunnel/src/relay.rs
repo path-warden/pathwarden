@@ -16,6 +16,7 @@ use russh::Channel;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+use crate::connection::RelaySession;
 use crate::MAX_CERT_LEN;
 
 /// A bidirectional byte stream (e.g. an SSH channel).
@@ -166,6 +167,36 @@ pub async fn serve_relay_with_aux<R>(
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut session = establish_relay_with_aux(stream, ssh_key, handler, on_aux).await?;
+    session.wait_closed().await
+}
+
+/// An authenticated inner-SSH relay session.
+pub struct EstablishedRelay {
+    task: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+/// Establish and authenticate inner SSH, returning before the long-lived session closes.
+pub async fn establish_relay<R>(
+    stream: R,
+    ssh_key: russh::keys::PrivateKey,
+    handler: Arc<dyn ChannelHandler>,
+) -> Result<EstablishedRelay>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    establish_relay_with_aux(stream, ssh_key, handler, None).await
+}
+
+async fn establish_relay_with_aux<R>(
+    stream: R,
+    ssh_key: russh::keys::PrivateKey,
+    handler: Arc<dyn ChannelHandler>,
+    on_aux: Option<AuxChannelCb>,
+) -> Result<EstablishedRelay>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use russh::keys::key::PrivateKeyWithHashAlg;
     let config = Arc::new(russh::client::Config::default());
     let mut handle =
@@ -185,11 +216,55 @@ where
             Err(e) => tracing::warn!("relay aux (recording) channel open failed: {e}"),
         }
     }
-    // Run until the proxy closes the session; channels the proxy opens fire on the handler meanwhile.
-    handle
-        .await
-        .map_err(|e| Error::unavailable(format!("relay ssh session: {e}")))?;
-    Ok(())
+    let task = tokio::spawn(async move {
+        handle
+            .await
+            .map_err(|e| Error::unavailable(format!("relay ssh session: {e}")))
+    });
+    Ok(EstablishedRelay { task: Some(task) })
+}
+
+#[async_trait]
+impl crate::connection::RelaySession for EstablishedRelay {
+    async fn wait_closed(&mut self) -> Result<()> {
+        let task = self
+            .task
+            .as_mut()
+            .ok_or_else(|| Error::internal("relay SSH task already consumed"))?;
+        let result = task.await;
+        self.task.take();
+        result.map_err(|error| {
+            Error::internal(if error.is_panic() {
+                "relay SSH session task panicked"
+            } else {
+                "relay SSH session task was aborted unexpectedly"
+            })
+        })?
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<()> {
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        task.abort();
+        match task.await {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(Error::internal(if error.is_panic() {
+                "relay SSH session task panicked while closing"
+            } else {
+                "relay SSH session task failed while closing"
+            })),
+        }
+    }
+}
+
+impl Drop for EstablishedRelay {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 /// Run the relay's inner SSH server with the cert-routed app-relay behavior (verify each channel's

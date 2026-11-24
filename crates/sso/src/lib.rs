@@ -1,21 +1,19 @@
 //! SSO connector role mapping (design.md §3.9; Requirement 16.3-4).
 //!
-//! After an OIDC ID token is verified, every string claim is populated into the identity's
-//! [`Traits`]. [`map_roles`] then evaluates the connector's `claims_to_roles` rules in order and
-//! unions the matched roles. A rule matches when the named claim contains the rule's `value`, or any
-//! non-empty value when `value == "*"`. If no rule matches, the raw values of the `groups` claim are
-//! used as role names (backward-compatible). An empty result means login should be denied.
+//! After an OIDC ID token is verified, approved claims are populated into identity traits.
+//! [`map_roles`] evaluates explicit connector rules and unions the matched roles. An empty result
+//! means login is denied; external group names are never treated as local roles.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod diagnostic;
 pub mod oidc;
+pub mod registry;
+pub mod resource;
 
 use pw_identity::Traits;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-
-/// Default claim used for the no-rule-matched fallback.
-pub const DEFAULT_GROUPS_CLAIM: &str = "groups";
 
 /// One `claims_to_roles` rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,35 +23,21 @@ pub struct ClaimMapping {
     pub roles: Vec<String>,
 }
 
-/// Map identity traits to roles using ordered rules, with a `groups`-claim fallback.
-pub fn map_roles(rules: &[ClaimMapping], traits: &Traits, groups_claim: &str) -> Vec<String> {
+/// Map verified traits to roles using only explicit connector rules.
+pub fn map_roles(rules: &[ClaimMapping], traits: &Traits) -> Vec<String> {
     let mut roles: BTreeSet<String> = BTreeSet::new();
-    let mut matched = false;
-
     for rule in rules {
         if let Some(values) = traits.get(&rule.claim) {
             let hit = if rule.value == "*" {
                 !values.is_empty()
             } else {
-                values.iter().any(|v| v == &rule.value)
+                values.iter().any(|value| value == &rule.value)
             };
             if hit {
-                matched = true;
-                for r in &rule.roles {
-                    roles.insert(r.clone());
-                }
+                roles.extend(rule.roles.iter().cloned());
             }
         }
     }
-
-    if !matched {
-        if let Some(groups) = traits.get(groups_claim) {
-            for g in groups {
-                roles.insert(g.clone());
-            }
-        }
-    }
-
     roles.into_iter().collect()
 }
 
@@ -86,7 +70,7 @@ mod tests {
     fn exact_match_yields_roles() {
         let rules = vec![rule("groups", "engineering", &["viewer", "dev"])];
         let t = traits(&[("groups", &["engineering"])]);
-        let mut roles = map_roles(&rules, &t, DEFAULT_GROUPS_CLAIM);
+        let mut roles = map_roles(&rules, &t);
         roles.sort();
         assert_eq!(roles, vec!["dev", "viewer"]);
     }
@@ -95,7 +79,7 @@ mod tests {
     fn wildcard_matches_any_nonempty_value() {
         let rules = vec![rule("groups", "*", &["viewer"])];
         let t = traits(&[("groups", &["whatever"])]);
-        assert_eq!(map_roles(&rules, &t, DEFAULT_GROUPS_CLAIM), vec!["viewer"]);
+        assert_eq!(map_roles(&rules, &t), vec!["viewer"]);
     }
 
     #[test]
@@ -103,7 +87,7 @@ mod tests {
         let rules = vec![rule("groups", "*", &["viewer"])];
         let t = traits(&[("groups", &[])]);
         // No rule matched and groups is empty -> no roles.
-        assert!(map_roles(&rules, &t, DEFAULT_GROUPS_CLAIM).is_empty());
+        assert!(map_roles(&rules, &t).is_empty());
     }
 
     #[test]
@@ -113,24 +97,22 @@ mod tests {
             rule("department", "platform", &["dev", "admin"]),
         ];
         let t = traits(&[("groups", &["eng"]), ("department", &["platform"])]);
-        let mut roles = map_roles(&rules, &t, DEFAULT_GROUPS_CLAIM);
+        let mut roles = map_roles(&rules, &t);
         roles.sort();
         assert_eq!(roles, vec!["admin", "dev", "viewer"]);
     }
 
     #[test]
-    fn fallback_to_raw_groups_when_no_rule_matches() {
+    fn raw_groups_are_not_local_roles() {
         let rules = vec![rule("groups", "nonexistent", &["viewer"])];
         let t = traits(&[("groups", &["team-a", "team-b"])]);
-        let mut roles = map_roles(&rules, &t, DEFAULT_GROUPS_CLAIM);
-        roles.sort();
-        assert_eq!(roles, vec!["team-a", "team-b"]);
+        assert!(map_roles(&rules, &t).is_empty());
     }
 
     #[test]
     fn no_rules_and_no_groups_is_empty() {
         let t = traits(&[("email", &["a@example.com"])]);
-        assert!(map_roles(&[], &t, DEFAULT_GROUPS_CLAIM).is_empty());
+        assert!(map_roles(&[], &t).is_empty());
     }
 
     #[test]
@@ -138,7 +120,7 @@ mod tests {
         // A rule can match a claim other than groups (all string claims populate traits).
         let rules = vec![rule("department", "security", &["auditor"])];
         let t = traits(&[("department", &["security"])]);
-        assert_eq!(map_roles(&rules, &t, DEFAULT_GROUPS_CLAIM), vec!["auditor"]);
+        assert_eq!(map_roles(&rules, &t), vec!["auditor"]);
     }
 
     #[test]
@@ -152,3 +134,4 @@ mod tests {
         Ok(())
     }
 }
+pub mod transaction;

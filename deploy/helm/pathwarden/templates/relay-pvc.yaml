@@ -1,0 +1,17 @@
+{{- if and .Values.relay.persistence.enabled (not .Values.relay.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ printf "%s-relay-identity" (include "pathwarden.fullname" .) | quote }}
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.relay.persistence.storageClass }}
+  storageClassName: {{ .Values.relay.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.relay.persistence.size | quote }}
+{{- end }}

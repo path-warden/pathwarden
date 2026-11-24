@@ -1,37 +1,29 @@
 //! Kubernetes access service (design.md §3.10; Requirement 12).
 //!
-//! The service derives the caller's identity from the verified client certificate ([`verify`],
-//! Requirement 12.1), enforces the RBAC kube-access check, and forwards to the upstream API server
-//! ([`forward`]) with `Impersonate-User` and the de-duplicated union of `Impersonate-Group` headers
-//! mapped from the caller's pathwarden roles (Requirement 12.2). This module owns the role→groups
-//! mapping and the [`authorize_kube`] / [`serve_kube`] composition; the submodules own certificate
-//! verification and HTTP forwarding.
-//!
-//! Scaffold status (task 17.1): certificate-based identity, the RBAC kube check, and impersonating
-//! forwarding are implemented and unit-tested here. Wiring the service into the reverse tunnel
-//! (`pathward-proxy-kube` routing), inventory registration of the `kube_cluster` resource, and the
-//! `POST /kube/v1/kubeconfig` endpoint (Requirement 12.3) compose these pieces in the server binary
-//! and are tracked separately.
+//! The service derives caller identity from a consumed verified transport or forwarded channel,
+//! enforces current role and lock authority, and forwards to the upstream API server ([`forward`])
+//! with `Impersonate-User` and de-duplicated role-mapped `Impersonate-Group` headers. One shared
+//! session guard owns ordinary HTTP and upgraded I/O. [`serve_kube_transport`] handles co-located
+//! TLS; [`relay::KubeChannelHandler`] combines forwarded source authority with local admission.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 pub mod forward;
 pub mod relay;
-pub mod verify;
 
-use pw_errs::Result;
+use pw_errs::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Compute the de-duplicated union of Kubernetes groups for a caller's roles.
 pub fn impersonation_groups(
-    roles: &[String],
+    roles: impl IntoIterator<Item = impl AsRef<str>>,
     role_kube_groups: &BTreeMap<String, Vec<String>>,
 ) -> Vec<String> {
     let mut groups: BTreeSet<String> = BTreeSet::new();
     for role in roles {
-        if let Some(mapped) = role_kube_groups.get(role) {
+        if let Some(mapped) = role_kube_groups.get(role.as_ref()) {
             for g in mapped {
                 groups.insert(g.clone());
             }
@@ -43,7 +35,7 @@ pub fn impersonation_groups(
 /// Build the impersonation headers to attach to the upstream request.
 pub fn impersonation_headers(
     username: &str,
-    roles: &[String],
+    roles: impl IntoIterator<Item = impl AsRef<str>>,
     role_kube_groups: &BTreeMap<String, Vec<String>>,
 ) -> Vec<(String, String)> {
     let mut headers = vec![("Impersonate-User".to_string(), username.to_string())];
@@ -53,53 +45,72 @@ pub fn impersonation_headers(
     headers
 }
 
-/// Authorize a kube request and produce the impersonation headers to inject: enforce the RBAC
-/// kube-access check for `cluster` (Requirement 12.1), then return the `Impersonate-*` headers derived
-/// from the identity's roles (Requirement 12.2). Returns the RBAC error (`AccessDenied`) on denial, so
-/// no headers are produced and the caller does not forward the request.
-pub fn authorize_kube(
-    checker: &dyn pw_rbac::Checker,
-    id: &pw_identity::Identity,
-    cluster: &pw_rbac::KubeCluster,
-    role_kube_groups: &BTreeMap<String, Vec<String>>,
-) -> Result<Vec<(String, String)>> {
-    let groups = impersonation_groups(&id.roles, role_kube_groups);
-    checker.check_kube_access(id, cluster, &groups)?;
-    Ok(impersonation_headers(
-        &id.username,
-        &id.roles,
-        role_kube_groups,
-    ))
+/// Current policy and lock authority for a Kubernetes target.
+pub struct KubeAuthorizer {
+    pub backend: Arc<dyn pw_backend::Backend>,
+    pub roles: Arc<dyn pw_rbac::RoleStore>,
+    pub locks: Arc<dyn pw_locks::LockStore>,
+    pub cluster: pw_rbac::KubeCluster,
+    pub role_kube_groups: BTreeMap<String, Vec<String>>,
 }
 
-/// Serve one kube API connection end-to-end: derive identity from the presented client certificate
-/// (`cert_der`, verified against the cluster CA), enforce the RBAC kube-access check for `cluster`,
-/// and — on success — forward `downstream` to the upstream API server at `upstream_addr`, injecting
-/// the caller's impersonation headers on every request (Requirement 12.1-12.2). When `audit` is set,
-/// exec/port-forward requests emit `kube.exec`/`kube.exec.end`/`kube.portforward` events carrying the
-/// caller identity (Requirement 12.4). A denied request returns before any bytes reach the upstream.
+impl KubeAuthorizer {
+    /// Derive groups only from current roles; a deleted role cannot retain impersonation scope.
+    pub async fn authorize(
+        &self,
+        id: &pw_identity::Identity,
+    ) -> Result<(
+        Vec<(String, String)>,
+        pw_backend::authority::AdmissionChecks,
+    )> {
+        let mut checks = self.locks.check_guarded(&id.username).await?;
+        let authority = self.roles.authority(&id.roles).await?;
+        let headers =
+            impersonation_headers(&id.username, authority.roles.keys(), &self.role_kube_groups);
+        checks.extend(authority.check_access(
+            id,
+            pw_rbac::ResourceKind::KubeCluster,
+            pw_rbac::Action::Read,
+            &self.cluster.labels,
+        )?);
+        Ok((headers, checks))
+    }
+}
+
+/// Serve a co-located kube connection after TLS has completed and yielded a verified transport
+/// context. The transport context is the sole source of [`AuthContext`]; callers must not construct
+/// one from forwarded certificate bytes.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_kube<D>(
+pub async fn serve_kube_transport<D>(
     downstream: D,
-    cert_der: &[u8],
-    verifier: &verify::KubeCertVerifier,
-    checker: &dyn pw_rbac::Checker,
-    cluster: &pw_rbac::KubeCluster,
-    role_kube_groups: &BTreeMap<String, Vec<String>>,
-    upstream_addr: &str,
+    transport: &pw_identity::TransportContext,
+    authorizer: Arc<KubeAuthorizer>,
+    runtime: &pw_session::guard::SessionRuntime,
+    upstream_addr: String,
     audit: Option<Arc<dyn pw_audit::Log>>,
 ) -> Result<()>
 where
-    D: AsyncRead + AsyncWrite + Unpin,
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let id = verifier.verify(cert_der)?;
-    let headers = authorize_kube(checker, &id, cluster, role_kube_groups)?;
-    let ctx = audit.map(|log| forward::KubeAuditCtx {
+    let context = transport
+        .auth_context()
+        .cloned()
+        .ok_or_else(|| Error::unauthenticated("kube requires a verified client TLS certificate"))?;
+    let audit = audit.map(|log| forward::KubeAuditCtx {
         log,
-        user: id.username.clone(),
-        cluster: cluster.name.clone(),
+        user: context.identity().username.clone(),
+        cluster: authorizer.cluster.name.clone(),
     });
-    forward::serve_kube_http(downstream, upstream_addr, &headers, ctx.as_ref()).await
+    forward::serve_kube_http_guarded(
+        downstream,
+        upstream_addr,
+        authorizer,
+        context,
+        runtime,
+        audit,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -160,7 +171,7 @@ mod tests {
     }
 
     use pw_identity::{Identity, Traits};
-    use pw_rbac::{Action, KubeCluster, LabelSelector, ResourceKind, Role, RoleChecker, Rule};
+    use pw_rbac::{Action, BackendRoleStore, KubeCluster, LabelSelector, ResourceKind, Role, Rule};
 
     fn kube_role() -> Role {
         Role {
@@ -192,13 +203,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn authorize_allows_and_returns_impersonation_headers() -> TestResult {
+    pub(crate) async fn authorizer(
+        role_kube_groups: BTreeMap<String, Vec<String>>,
+    ) -> TestResult<KubeAuthorizer> {
+        let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
+        let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let roles = BackendRoleStore::new(backend.clone(), audit, vec![kube_role()]).await?;
+        let locks = Arc::new(pw_locks::BackendLockStore::new(backend.clone()).await?);
+        Ok(KubeAuthorizer {
+            backend,
+            roles,
+            locks,
+            cluster: cluster(),
+            role_kube_groups,
+        })
+    }
+    /// Build a verified transport context from a completed mutual-TLS handshake. Keeping this
+    /// fixture here lets protocol tests exercise the public transport entrypoint without
+    /// manufacturing an `AuthContext` from certificate bytes.
+    pub(crate) async fn authenticated_transport() -> TestResult<pw_identity::TransportContext> {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate()?;
+        let ca = ca_params.self_signed(&ca_key)?;
+        let server_key = KeyPair::generate()?;
+        let server = CertificateParams::new(vec!["kube.test".into()])?.signed_by(
+            &server_key,
+            &ca,
+            &ca_key,
+        )?;
+        let client_key = KeyPair::generate()?;
+        let mut client_params = CertificateParams::new(Vec::<String>::new())?;
+        let mut name = DistinguishedName::new();
+        name.push(DnType::CommonName, "alice");
+        client_params.distinguished_name = name;
+        client_params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 66208, 1, 6],
+                br#"["kube-dev"]"#.to_vec(),
+            ));
+        client_params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 66208, 1, 12],
+                serde_json::to_vec(&[pw_backend::Condition::Absent {
+                    key: pw_locks::revocation::subject_key("alice"),
+                }])?,
+            ));
+        let client = client_params.signed_by(&client_key, &ca, &ca_key)?;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.der().to_vec()))?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone())).build()?;
+        let server = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+            )?;
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(client.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der())),
+            )?;
+        Ok(pw_test_support::transport_context(server, client, "kube.test", None).await?)
+    }
+
+    #[tokio::test]
+    async fn authorize_allows_and_returns_impersonation_headers() -> TestResult {
         // Requirement 12.1-12.2: an identity with a kube role passes the RBAC check and gets the
         // Impersonate-User + mapped Impersonate-Group headers.
-        let checker = RoleChecker::new(vec![kube_role()]);
         let m = map(&[("kube-dev", &["developers", "viewers"])]);
-        let headers = authorize_kube(&checker, &ident("alice", &["kube-dev"]), &cluster(), &m)?;
+        let authorizer = authorizer(m).await?;
+        let (headers, checks) = authorizer.authorize(&ident("alice", &["kube-dev"])).await?;
+        checks
+            .commit(|conditions| {
+                let backend = &authorizer.backend;
+                async move { backend.watermark(&conditions).await }
+            })
+            .await?;
         assert!(headers.contains(&("Impersonate-User".to_string(), "alice".to_string())));
         assert_eq!(
             headers
@@ -210,12 +301,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn authorize_denies_without_kube_access() {
+    #[tokio::test]
+    async fn authorize_denies_without_kube_access() -> TestResult {
         // Deny-by-default: an identity lacking the kube role is refused, yielding no headers.
-        let checker = RoleChecker::new(vec![kube_role()]);
         let m = map(&[("kube-dev", &["developers"])]);
-        let res = authorize_kube(&checker, &ident("mallory", &["other"]), &cluster(), &m);
+        let authorizer = authorizer(m).await?;
+        let res = authorizer.authorize(&ident("mallory", &["other"])).await;
         assert!(matches!(res, Err(pw_errs::Error::AccessDenied(_))));
+        Ok(())
     }
 }

@@ -6,51 +6,62 @@
 //! reverse tunnel, with the renewal loop) composes these with `pw-authclient` against the auth
 //! endpoints.
 //!
-//! Files written (atomically, mode 0600): `tls-cert.pem`, `tls-key.pem`, `tls-ca-cert.pem`, and
-//! `token-hash` (so a changed join token forces a re-join).
+//! Files written atomically with mode 0600: `tls-cert.pem`, `tls-key.pem`, `trust-enrollment.json`,
+//! and `token-hash` (so a changed join token forces a re-join).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+pub mod applications;
 pub mod forward;
+pub mod identity;
+pub mod supervisor;
 
 use pw_errs::{Error, Result};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const CERT_FILE: &str = "tls-cert.pem";
 const KEY_FILE: &str = "tls-key.pem";
-const CA_FILE: &str = "tls-ca-cert.pem";
+const TRUST_FILE: &str = "trust-enrollment.json";
 const HASH_FILE: &str = "token-hash";
 
 /// A connector's on-disk credential set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The trust enrollment is a signed, finite snapshot plus an independently
+/// authenticated recovery identity.  It intentionally has no `Debug` impl.
+#[derive(Clone)]
 pub struct Credentials {
     pub cert_pem: String,
     pub key_pem: String,
-    pub ca_cert_pem: String,
+    pub trust: pw_authclient::TrustEnrollment,
     pub token_hash: String,
 }
 
 impl Credentials {
-    /// The certificate's `notAfter`, parsed from the PEM.
     pub fn not_after(&self) -> Result<SystemTime> {
         let der = pw_ca::pem_to_der(&self.cert_pem)?;
         let parsed = pw_identity::parse_cert_der(&der)?;
         Ok(parsed.not_after)
     }
 
-    /// Whether the certificate is already expired relative to `now`.
     pub fn is_expired(&self, now: SystemTime) -> Result<bool> {
         Ok(now >= self.not_after()?)
     }
 
-    /// Whether the certificate should be renewed: it is within `interval` of expiry (or expired).
     pub fn needs_renewal(&self, now: SystemTime, interval: Duration) -> Result<bool> {
         Ok(now + interval >= self.not_after()?)
+    }
+
+    pub fn trust_view(&self, cluster: &str, now: SystemTime) -> Result<pw_ca::TrustView> {
+        self.trust.live_view(cluster, now)
     }
 }
 
 /// Reads and writes [`Credentials`] under a destination directory.
+#[derive(Clone)]
 pub struct CredentialStore {
     dir: PathBuf,
 }
@@ -60,13 +71,15 @@ impl CredentialStore {
         CredentialStore { dir: dir.into() }
     }
 
-    /// Persist credentials atomically (temp file → fsync-less rename), each file mode 0600.
+    /// Persist each credential file with fsync, atomic replacement, and mode 0600.
     pub fn save(&self, creds: &Credentials) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| Error::internal(format!("create dir: {e}")))?;
         write_atomic(&self.dir.join(CERT_FILE), creds.cert_pem.as_bytes())?;
         write_atomic(&self.dir.join(KEY_FILE), creds.key_pem.as_bytes())?;
-        write_atomic(&self.dir.join(CA_FILE), creds.ca_cert_pem.as_bytes())?;
+        let trust = serde_json::to_vec(&creds.trust)
+            .map_err(|error| Error::internal(format!("encode trust enrollment: {error}")))?;
+        write_atomic(&self.dir.join(TRUST_FILE), &trust)?;
         write_atomic(&self.dir.join(HASH_FILE), creds.token_hash.as_bytes())?;
         Ok(())
     }
@@ -79,29 +92,26 @@ impl CredentialStore {
         }
         let cert_pem = read(&cert_path)?;
         let key_pem = read(&self.dir.join(KEY_FILE))?;
-        let ca_cert_pem = read(&self.dir.join(CA_FILE))?;
-        let hash_path = self.dir.join(HASH_FILE);
-        let token_hash = match std::fs::read_to_string(&hash_path) {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => {
-                return Err(Error::not_found(format!(
-                    "read {}: {error}",
-                    hash_path.display()
-                )))
-            }
-        };
+        let trust_bytes = std::fs::read(self.dir.join(TRUST_FILE))
+            .map_err(|e| Error::not_found(format!("read trust enrollment: {e}")))?;
+        let trust = serde_json::from_slice(&trust_bytes)
+            .map_err(|error| Error::bad_parameter(format!("decode trust enrollment: {error}")))?;
+        let token_hash = read(&self.dir.join(HASH_FILE))?;
+        if token_hash.is_empty() {
+            return Err(Error::bad_parameter(
+                "empty persisted connector token binding",
+            ));
+        }
         Ok(Some(Credentials {
             cert_pem,
             key_pem,
-            ca_cert_pem,
+            trust,
             token_hash,
         }))
     }
 
-    /// Decide the startup action given stored creds, the current join token hash, and the renewal
-    /// interval (Requirement 7.3): re-join if no creds, a changed token, an unparseable/expired
-    /// cert; otherwise renew.
+    /// Join only without stored credentials or after an explicit token change.
+    /// An expired or malformed same-token identity fails closed without rejoining.
     pub fn startup_action(
         &self,
         current_token_hash: &str,
@@ -113,51 +123,54 @@ impl CredentialStore {
                 if creds.token_hash != current_token_hash {
                     return Ok(StartupAction::Join);
                 }
-                match creds.is_expired(now) {
-                    Ok(true) | Err(_) => Ok(StartupAction::Join),
-                    Ok(false) => Ok(StartupAction::Renew(creds)),
+                if creds.is_expired(now)? {
+                    return Err(Error::access_denied("stored connector credentials expired"));
                 }
+                Ok(StartupAction::Renew(creds))
             }
         }
     }
 }
 
 /// What the connector should do on startup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum StartupAction {
-    /// No valid credentials — join the cluster with the token.
+    /// No stored credentials or an explicit token change — join with the token.
     Join,
     /// Valid credentials exist — renew immediately and continue.
     Renew(Credentials),
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).map_err(|e| Error::internal(format!("write tmp: {e}")))?;
-    set_mode_0600(&tmp)?;
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| Error::internal(format!("write tmp: {e}")))?;
+    file.write_all(data)
+        .map_err(|e| Error::internal(format!("write tmp: {e}")))?;
+    file.sync_all()
+        .map_err(|e| Error::internal(format!("sync tmp: {e}")))?;
     std::fs::rename(&tmp, path).map_err(|e| Error::internal(format!("rename: {e}")))?;
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| Error::internal(format!("sync parent: {e}")))?;
+    }
     Ok(())
 }
-
-/// Atomically write an app's issued cert+key into `dir` (created if missing), both mode 0600 — the
-/// single atomic writer, so a partially-written credential is never observed (Requirement 11.4).
-pub fn write_app_creds(dir: &str, cert: &str, key: &str) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| Error::internal(format!("create {dir}: {e}")))?;
-    write_atomic(&Path::new(dir).join("tls-cert.pem"), cert.as_bytes())?;
-    write_atomic(&Path::new(dir).join("tls-key.pem"), key.as_bytes())?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_mode_0600(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| Error::internal(format!("chmod: {e}")))
-}
-
-#[cfg(not(unix))]
-fn set_mode_0600(_path: &Path) -> Result<()> {
-    Ok(())
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::internal(format!("create parent: {e}")))?;
+    }
+    write_atomic(path, data)
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -170,6 +183,7 @@ mod tests {
     use super::*;
     use pw_ca::{CertAuthority, Encryptor, Issuer, TlsCertReq};
     use pw_test_support::{required, TestResult};
+    use std::sync::Arc;
 
     fn temp_dir(tag: &str) -> TestResult<PathBuf> {
         let nanos = SystemTime::now()
@@ -188,11 +202,24 @@ mod tests {
         }
     }
 
-    async fn issue_cert(ttl: Duration) -> TestResult<(String, String)> {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k")?)?;
+    async fn issue_cert(
+        ttl: Duration,
+    ) -> TestResult<(String, String, pw_authclient::TrustEnrollment)> {
+        let backend = pw_backend::MemoryBackend::new();
+        let ca = CertAuthority::load_or_init(
+            "test",
+            Encryptor::from_master(b"k")?,
+            backend.clone(),
+            Arc::new(pw_audit::BackendLog::new(backend)),
+        )
+        .await?;
         let pair = ca
             .issue_tls(TlsCertReq {
+                operation_id: "connector-issue-cert".into(),
+                actor: "system".into(),
+                expires: None,
                 username: "bot".into(),
+                checks: Vec::new(),
                 roles: vec!["bot".into()],
                 traits: Default::default(),
                 cluster: "test".into(),
@@ -205,26 +232,46 @@ mod tests {
                 bot_instance: None,
                 generation: None,
                 mfa_verified: false,
+                host_binding: None,
                 route_to_database: None,
             })
             .await?;
-        Ok((pair.cert_pem, pair.key_pem))
+        let recovery = ca
+            .issue_recovery_tls(pw_ca::RecoveryTlsReq {
+                operation_id: "connector-recovery-cert".into(),
+                actor: "system".into(),
+                name: "connector".into(),
+                dns_names: Vec::new(),
+                ttl: Duration::from_secs(3600),
+                checks: Vec::new(),
+            })
+            .await?;
+        let trust = pw_authclient::TrustEnrollment::new(
+            ca.trust_view(pw_ca::CaType::Tls).await?,
+            ca.recovery_anchor().await?,
+            recovery.cert_pem,
+            recovery.key_pem,
+        )?;
+        Ok((pair.cert_pem, pair.key_pem, trust))
     }
 
     #[tokio::test]
     async fn save_and_load_roundtrip() -> TestResult {
         let dir = temp_dir("roundtrip")?;
-        let (cert, key) = issue_cert(Duration::from_secs(3600)).await?;
+        let (cert, key, trust) = issue_cert(Duration::from_secs(3600)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
-            ca_cert_pem: "ca".into(),
+            trust,
             token_hash: "abc123".into(),
         };
         let store = CredentialStore::new(&dir);
         store.save(&creds)?;
         let loaded = required(store.load()?, "saved connector credentials")?;
-        assert_eq!(loaded, creds);
+        assert_eq!(loaded.cert_pem, creds.cert_pem);
+        assert_eq!(loaded.key_pem, creds.key_pem);
+        assert_eq!(loaded.token_hash, creds.token_hash);
+        assert_eq!(loaded.trust.view_version(), creds.trust.view_version());
         cleanup(&dir)?;
         Ok(())
     }
@@ -234,11 +281,11 @@ mod tests {
     async fn saved_files_are_mode_0600() -> TestResult {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("perms")?;
-        let (cert, key) = issue_cert(Duration::from_secs(3600)).await?;
+        let (cert, key, trust) = issue_cert(Duration::from_secs(3600)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
-            ca_cert_pem: "ca".into(),
+            trust,
             token_hash: "h".into(),
         };
         CredentialStore::new(&dir).save(&creds)?;
@@ -261,11 +308,11 @@ mod tests {
 
     #[tokio::test]
     async fn needs_renewal_within_interval() -> TestResult {
-        let (cert, key) = issue_cert(Duration::from_secs(600)).await?; // 10 min
+        let (cert, key, trust) = issue_cert(Duration::from_secs(600)).await?; // 10 min
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
-            ca_cert_pem: "ca".into(),
+            trust,
             token_hash: "h".into(),
         };
         let now = SystemTime::now();
@@ -280,11 +327,11 @@ mod tests {
     #[tokio::test]
     async fn startup_action_rejoin_on_token_change() -> TestResult {
         let dir = temp_dir("rejoin")?;
-        let (cert, key) = issue_cert(Duration::from_secs(3600)).await?;
+        let (cert, key, trust) = issue_cert(Duration::from_secs(3600)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
-            ca_cert_pem: "ca".into(),
+            trust,
             token_hash: "old-hash".into(),
         };
         let store = CredentialStore::new(&dir);
@@ -296,27 +343,42 @@ mod tests {
             StartupAction::Renew(_)
         ));
         // Changed token hash -> re-join.
-        assert_eq!(store.startup_action("new-hash", now)?, StartupAction::Join);
+        assert!(matches!(
+            store.startup_action("new-hash", now)?,
+            StartupAction::Join
+        ));
         cleanup(&dir)?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn startup_action_rejoin_on_expired_cert() -> TestResult {
+    async fn persisted_identity_failure_never_implicitly_rejoins() -> TestResult {
         let dir = temp_dir("expired")?;
-        // 1-second cert; wait until it's expired.
-        let (cert, key) = issue_cert(Duration::from_secs(1)).await?;
+        let (cert, key, trust) = issue_cert(Duration::from_secs(1)).await?;
         let creds = Credentials {
             cert_pem: cert,
             key_pem: key,
-            ca_cert_pem: "ca".into(),
+            trust,
             token_hash: "h".into(),
         };
         let store = CredentialStore::new(&dir);
         store.save(&creds)?;
         // Evaluate at a time well past expiry.
         let future = SystemTime::now() + Duration::from_secs(120);
-        assert_eq!(store.startup_action("h", future)?, StartupAction::Join);
+        assert!(matches!(
+            store.startup_action("h", future),
+            Err(Error::AccessDenied(_))
+        ));
+        let mut corrupt = creds;
+        corrupt.cert_pem = "invalid certificate".into();
+        store.save(&corrupt)?;
+        assert!(store.startup_action("h", future).is_err());
+        assert!(matches!(
+            store.startup_action("rotated-token", future)?,
+            StartupAction::Join
+        ));
+        std::fs::remove_file(dir.join(HASH_FILE))?;
+        assert!(store.startup_action("rotated-token", future).is_err());
         cleanup(&dir)?;
         Ok(())
     }

@@ -49,90 +49,62 @@ directories). See [`examples/config/connector.yaml`](../../examples/config/conne
 ## Architecture & Implementation
 `main()` initializes tracing and runs `run().await`, mapping to an `ExitCode`.
 
-`run()`:
-0. **Resolve config.** `load_connector_config(--config)` (or an empty
-   `ConnectorConfig`), then `resolve_connector(file, overrides)` applies CLI
-   overrides + defaults into a `ResolvedConnector { proxy_addr, proxy_sni, bot_name,
-   dest_dir, renew_secs, apps: [(name, roles)], forwards: [(app, listen_addr)] }`.
-   `bot_name` is required; app/forward names are validated `[A-Za-z0-9_-]` here, so
-   downstream code can trust they cannot escape `dest_dir`.
-1. **Bootstrap.** `bootstrap(proxy_addr)` builds a `pw_authclient::Client`,
-   fetches `GET /auth/v1/ca/certs`, and pins the first CA PEM via `set_ca`.
-2. **Credential store + startup decision.** `CredentialStore::new(dest_dir)`.
-   `token_hash = hex_sha256(token)`. `store.startup_action(token_hash, now)`
-   returns either:
-   - `StartupAction::Join` → `join(client, cli)`: `POST /auth/v1/join` with
-     `{"token", "bot_name"}`, parsing `cert_pem`/`key_pem`/`ca_cert_pem`/
-     `token_hash` into `Credentials`.
-   - `StartupAction::Renew(existing)` → `renew(client, existing)`, falling back to
-     the existing creds if renewal fails.
-3. **Save** the resulting `Credentials` to the dest dir.
-4. **Per-app issuance.** `issue_app_credentials` (see below) for every resolved app.
-5. **Once mode.** If `--once`, return now.
-6. **Forward listeners.** `spawn_forwards` brings up one local-forward listener per
-   resolved forward (after the SIGINT handler installs the `CancellationToken`).
-7. **Renewal loop.** Loop: sleep `renew_secs` (or exit on cancel), `renew`, save,
-   and re-issue per-app certs. Save/renew failures are logged, not fatal.
+`run()` resolves the file/flag/default configuration and reads the configured CA
+anchor before constructing `IdentityClient`. It does not fetch unverified trust.
 
-**Forward mode** (`spawn_forwards` → `run_forward_listener`): the forwards were
-already parsed and validated during config resolution (`config::parse_forward` /
-`valid_app_name` — the app name is interpolated into the credential path, so
-`../etc` / `a/b` are rejected as a path-traversal defense). `run_forward_listener`
-binds the local address and, per accepted connection, spawns a task that:
-1. `read_app_creds(dest_dir, app)` reads the cluster CA (`<dest>/tls-ca-cert.pem`)
-   and the app's `<dest>/<app>/tls-cert.pem` + `tls-key.pem` **per connection**, so
-   credential renewals are picked up without restarting the listener (synchronous
-   `std::fs` is acceptable here: small local files, off the accept loop);
-2. `forward::proxy_app_client_config(ca, cert, key)` builds the rustls client config
-   (verify the proxy cert against the cluster CA, present the app cert, ALPN
-   `pathward-proxy-app`);
-3. `forward::bridge(local, proxy_addr, proxy_sni, config)` dials the proxy, completes
-   the proxy-app TLS handshake, and `copy_bidirectional`s the local stream ↔ the
-   tunnel.
-A bad `--forward` entry is logged and skipped so the remaining forwards still come
-up; a per-connection failure is logged and the connection dropped.
+`CredentialStore::startup_action` permits token join only for absent credentials
+or an explicit token change. Restored same-token credentials are validated and
+renewed through their authenticated identity; expiry, corruption, generation
+failure, or denial never falls back to token join. Missing token bindings fail
+closed rather than looking like token rotation.
 
-**Renewal** (`renew`): builds an `Authorization: Bearer <base64(DER)>` from the
-current cert and `POST /auth/v1/issue/tls` with `{"renew": true}`, returning new
-cert/key while carrying forward the existing `ca_cert_pem` and `token_hash`.
+`CredentialSupervisor` owns bot renewal, independent application workers,
+credential publication, aggregate health, forward listeners, and accepted
+forward tasks. SIGINT/SIGTERM cancel the root and wait for its children. `--once`
+exits after initialization. Retry exhaustion and permanent identity failures
+produce a nonzero exit instead of a detached retry loop.
 
-**Per-app issuance** (`issue_app_credentials` → `issue_one_app`): for each resolved
-`(name, roles)` app (parsed/validated during config resolution), a two-step
-flow:
-1. **Impersonate** — `POST /auth/v1/issue/tls/impersonate` with `{"roles": […]}`
-   using the bot cert as bearer, yielding an impersonated cert.
-2. **App cert** — `POST /auth/v1/issue/tls/app` with `{"app_name": name}` using
-   the *impersonated* cert as bearer, yielding the app cert/key.
+**Bot renewal:** the earlier configured renewal interval or certificate-derived
+deadline starts renewal. After the initial attempt, exactly seven retries use
+1/2/4/8/16/32/60-second delays, even for rate-limited responses. The source
+certificate's expiry preempts scheduled waits, pending Auth work, and backoff.
+Renewal is authenticated with the bot key and certificate, not a raw-certificate
+bearer and not the join token.
 
-The result is written to `<dest_dir>/<app>/tls-cert.pem` (and `tls-key.pem`,
-chmod `0600` on Unix). Per-app failures are logged and skipped (resilient
-isolation) so one bad app doesn't abort the connector. App certs are re-issued
-after every successful bot-cert renewal (ordering matters: the impersonation
-chains off the fresh bot cert).
+**Application issuance:** bot → impersonated identity → application certificate
+uses authenticated, source/target-bound durable operations. Each application
+refreshes 30 seconds before its own expiry and independently retries at 2 seconds
+doubling to 300 seconds. In resilient mode an affected application does not stop
+other applications. At expiry its snapshot is withdrawn and readiness drops, but
+an already-running refresh or scheduled retry continues while its bot remains
+valid. A verified expired recovery result is retired without installation before
+creating a fresh issuance operation.
 
-Helpers: `bearer_of` builds a bearer header from a PEM cert; `field` extracts a
-required JSON string; `hex_sha256` hashes the token to a hex digest via `ring`.
+**Forwarding:** required listeners are owned by the supervisor; accepted
+connections capture the current immutable bot and application snapshots.
+`forward::bridge(local, proxy_addr, proxy_sni, config, expires_at)` verifies proxy
+TLS and bounds dial, handshake, and byte copying by the minimum captured source
+expiry. The 30-second refresh lead does not deny still-valid credentials.
+Source expiry closes existing connections and prevents new upstream admission.
+Successful credential replacement serves new connections; it never replays
+bytes from an expired connection.
 
 ## Key Design Decisions & Rationale
-- **Join-once, renew-forever.** The credential store decides Join vs. Renew from
-  the persisted token hash, so restarts reuse existing credentials and only join
-  when needed — avoiding redundant joins and token replay.
+- **Explicit enrollment, authenticated renewal.** Restarts reuse valid same-token
+  credentials. Identity failures stop rather than silently consuming the join token.
 - **Token never persisted in clear.** Only `hex_sha256(token)` is used to key the
   store/decide startup; the raw token stays in env/args.
 - **Impersonate→app two-hop.** Per-app roles are granted via an impersonated cert
   that then issues the app cert, so each app's credential carries exactly its
   declared roles rather than the bot's full set — least privilege per app.
-- **Resilient per-app isolation.** In the long-running path, a per-app issuance
-  failure is logged and skipped; in `--once` mode the same code runs but the
-  process exits after one pass (used by tests).
-- **Re-issue after renewal.** App certs are regenerated after each bot renewal so
-  downstream creds never outlive the bot identity they chain from.
+- **Independent application lifecycle.** Resilient workers retry independently;
+  non-resilient application failures stop the connector. Refresh timing is not a
+  source-expiry extension or early invalidation rule.
 - **Forward mode keeps the front service transport-agnostic.** The connector hosts
   the local plain-TCP listener and owns the proxy-app TLS tunnel, so the service in
-  front of it needs no certificate or proxy knowledge. Credentials are reloaded per
-  connection (rather than cached) so renewals are picked up live, and the forward
-  `app` name is validated against `[A-Za-z0-9_-]` so it cannot escape the credential
-  directory. The forward path **never** disables certificate verification.
+  front of it needs no certificate or proxy knowledge. Each connection captures
+  current immutable credentials and their source expiry; renewal cannot extend
+  a live stream. The forward path never disables certificate verification.
 - **0600 key files.** App private keys are chmod-restricted on Unix.
 - **Hardened lints.** `#![deny(clippy::unwrap_used, expect_used, panic)]` and
   `#![forbid(unsafe_code)]`.
@@ -159,12 +131,3 @@ through a connector forward to the relay-side target recorder. The auth API path
 `/issue/tls`, `/issue/tls/impersonate`, `/issue/tls/app`) are validated by the Auth
 Service tests.
 
-## Re-join on renewal (specs/resources-console)
-
-The renewal loop **re-joins** the cluster each interval (calling `/auth/v1/join` with the configured
-token) rather than only renewing the certificate. Re-joining refreshes the server-side bot record's
-`last_join_time`, so the admin console's Connectors (agents) page can show an accurate online/last-seen
-state. If a re-join momentarily fails, the loop **falls back to a plain credential renewal**, and the
-forward listeners reload credentials per connection — so forwarding is never interrupted for a bot that
-still holds valid roles/permissions. Re-join cadence is `renew_secs` (default 1800s), comfortably
-inside the console's 1h online window.

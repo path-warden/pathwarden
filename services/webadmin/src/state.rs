@@ -14,21 +14,7 @@ use pw_rbac::{Checker, RoleStore};
 use pw_recording::RecordingStore;
 use pw_tunnel::RelayPool;
 use pw_websession::SessionManager;
-use serde::Serialize;
 use std::sync::Arc;
-
-/// A read-only, secret-free projection of a configured SSO connector (Requirement 6.2). Populated
-/// from cluster config at assembly time; never carries the client secret.
-#[derive(Debug, Clone, Serialize)]
-pub struct ConnectorInfo {
-    pub name: String,
-    pub issuer: String,
-    pub scopes: String,
-    pub username_claim: String,
-    pub claim_key: String,
-    pub login_path: String,
-    pub callback_path: String,
-}
 
 /// Everything the admin API handlers need. All handles are shared (`Arc`) with the running services.
 pub struct AdminState {
@@ -38,7 +24,7 @@ pub struct AdminState {
     pub relays: Arc<RelayPool>,
     pub hosts: Arc<HostRegistry>,
     pub pathways: Option<Arc<Orchestrator>>,
-    pub connectors: Arc<Vec<ConnectorInfo>>,
+    pub providers: Arc<pw_sso::registry::ProviderRegistry>,
     pub config: Arc<ConfigHandle>,
     pub metrics: Arc<Metrics>,
     pub audit: Arc<dyn Log>,
@@ -47,6 +33,7 @@ pub struct AdminState {
     pub recordings: Arc<RecordingStore>,
     pub locks: Arc<dyn LockStore>,
     /// Local web-user store for console login + management (specs/admin-console-completion).
+    pub assignment_writers: std::sync::Arc<pw_adminops::okta::assignment::Writers>,
     pub web_users: Arc<pw_webuser::WebUserStore>,
     /// Live service-health source for the dashboard overview (Requirement 8).
     pub health: Arc<dyn HealthSource>,

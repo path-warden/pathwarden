@@ -39,7 +39,7 @@ Snapshot and rendering:
   - `pub fn to_prometheus(&self) -> String`
 
 Source trait:
-- `#[async_trait] pub trait MetricsSource: Send + Sync { async fn snapshot(&self) -> MetricsSnapshot; }`
+- `#[async_trait] pub trait MetricsSource: Send + Sync { async fn snapshot(&self) -> pw_errs::Result<MetricsSnapshot>; }`
 
 ## Architecture & Implementation
 - **Counters.** `Metrics` is three `AtomicU64`s incremented with `Relaxed` ordering — they are
@@ -100,17 +100,20 @@ There are two distinct write/read paths that meet only inside a `MetricsSnapshot
   sentinel field.
 - **`BTreeMap` breakdowns.** Deterministic ordering yields stable JSON and Prometheus output, which is
   friendlier to diffing, caching, and test assertions than a hash-ordered map.
-- **Deliberately dependency-light (serde + async-trait only).** Keeping the crate leaf-level — with no
-  dependency on `pw-tunnel` or the Pathways crates — avoids compile-time coupling and a potential
+- **Deliberately dependency-light (serde + async-trait + pw-errs only).** Keeping the crate leaf-level —
+  with no dependency on `pw-tunnel` or the Pathways crates — avoids compile-time coupling and a
   dependency cycle; callers adapt their own types into the small `HostUtil` / `PathwayMetric` /
   string primitives.
 - **One `MetricsSource` for two endpoints.** Sharing the trait between the debug `/metrics` exposition
-  and the admin `/admin/v1/metrics` JSON guarantees both report identical numbers.
+  and the admin `/admin/v1/metrics` JSON guarantees both report identical numbers when the
+  authoritative snapshot succeeds; `pw_errs::Result` preserves storage failures instead of exposing
+  fabricated zero gauges.
 
 ## Dependencies
 - Internal: none (intentionally leaf-level). The counter-increment wiring lives in `pw-audit`'s
   `MetricsLog`, which depends on this crate — not the other way around.
-- External: `serde` (derive on `MetricsSnapshot`), `async-trait` (the `MetricsSource` trait).
+- External: `serde` (derive on `MetricsSnapshot`), `async-trait` (the `MetricsSource` trait),
+  `pw-errs` (fallible snapshot result).
 - Dev: `tokio` (async test runtime).
 
 ## Testing

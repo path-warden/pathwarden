@@ -1,0 +1,169 @@
+use crate::constants::status_code;
+use crate::error::SamlError;
+use crate::xml::any_uri::is_absolute_uri_reference;
+
+/// Top-level `StatusCode` value.
+///
+/// Core §3.2.2.2 allows only these four URIs. For logout, Core §3.7.3.2 says
+/// it reports only the session authority's own session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopLevelStatusCode {
+    /// `urn:oasis:names:tc:SAML:2.0:status:Success`.
+    Success,
+    /// `urn:oasis:names:tc:SAML:2.0:status:Requester`.
+    Requester,
+    /// `urn:oasis:names:tc:SAML:2.0:status:Responder`.
+    Responder,
+    /// `urn:oasis:names:tc:SAML:2.0:status:VersionMismatch`.
+    VersionMismatch,
+}
+
+impl TopLevelStatusCode {
+    /// Absolute URI carried in `StatusCode/@Value`.
+    pub fn as_uri(self) -> &'static str {
+        match self {
+            Self::Success => status_code::SUCCESS,
+            Self::Requester => status_code::REQUESTER,
+            Self::Responder => status_code::RESPONDER,
+            Self::VersionMismatch => status_code::VERSION_MISMATCH,
+        }
+    }
+
+    pub(crate) fn from_uri(uri: &str) -> Option<Self> {
+        [
+            Self::Success,
+            Self::Requester,
+            Self::Responder,
+            Self::VersionMismatch,
+        ]
+        .into_iter()
+        .find(|code| code.as_uri() == uri)
+    }
+}
+
+/// Optional second-level `StatusCode`.
+///
+/// [`Self::partial_logout`] is Core §3.7.3.2 `PartialLogout`. Other absolute
+/// URIs go through [`Self::try_new`]. A code read from a received response
+/// holds the peer's `Value` unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SubordinateStatusCode {
+    uri: String,
+}
+
+impl SubordinateStatusCode {
+    /// `urn:oasis:names:tc:SAML:2.0:status:PartialLogout`.
+    pub fn partial_logout() -> Self {
+        Self {
+            uri: status_code::PARTIAL_LOGOUT.to_string(),
+        }
+    }
+
+    /// `urn:oasis:names:tc:SAML:2.0:status:UnknownPrincipal`.
+    ///
+    /// A name identifier management responder may answer with it when it does
+    /// not recognize the identifier.
+    pub fn unknown_principal() -> Self {
+        Self {
+            uri: status_code::UNKNOWN_PRINCIPAL.to_string(),
+        }
+    }
+
+    /// `urn:oasis:names:tc:SAML:2.0:status:NoAuthnContext`.
+    ///
+    /// An identity provider may answer with it under top-level `Responder`
+    /// when it cannot meet a [`crate::RequestedAuthnContext`].
+    pub fn no_authn_context() -> Self {
+        Self {
+            uri: status_code::NO_AUTHN_CONTEXT.to_string(),
+        }
+    }
+
+    /// Wrap an absolute status-code URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SamlError::Invalid`] when `uri` has whitespace, contains `&`,
+    /// `"`, `'`, `<`, or `>`, or is not an absolute URI reference.
+    pub fn try_new(uri: impl Into<String>) -> Result<Self, SamlError> {
+        let uri = uri.into();
+        if uri.chars().any(char::is_whitespace)
+            || uri
+                .chars()
+                .any(|character| matches!(character, '&' | '"' | '\'' | '<' | '>'))
+            || !is_absolute_uri_reference(&uri)
+        {
+            return Err(SamlError::Invalid(
+                "subordinate status code must be a non-empty absolute URI without whitespace or XML attribute markup"
+                    .into(),
+            ));
+        }
+        Ok(Self { uri })
+    }
+
+    pub(crate) fn received(uri: &str) -> Self {
+        Self {
+            uri: uri.to_string(),
+        }
+    }
+
+    /// URI carried in the nested `StatusCode/@Value`.
+    pub fn as_uri(&self) -> &str {
+        &self.uri
+    }
+}
+
+/// Top-level `StatusCode` and an optional subordinate code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    top_level: TopLevelStatusCode,
+    subordinate: Option<SubordinateStatusCode>,
+}
+
+impl Status {
+    /// Top-level `Success` and no subordinate code.
+    pub fn success() -> Self {
+        Self::from_top_level(TopLevelStatusCode::Success)
+    }
+
+    /// Top-level `Requester` and no subordinate code.
+    pub fn requester() -> Self {
+        Self::from_top_level(TopLevelStatusCode::Requester)
+    }
+
+    /// Top-level `Responder` and no subordinate code.
+    pub fn responder() -> Self {
+        Self::from_top_level(TopLevelStatusCode::Responder)
+    }
+
+    /// Top-level `VersionMismatch` and no subordinate code.
+    pub fn version_mismatch() -> Self {
+        Self::from_top_level(TopLevelStatusCode::VersionMismatch)
+    }
+
+    pub(crate) fn from_top_level(top_level: TopLevelStatusCode) -> Self {
+        Self {
+            top_level,
+            subordinate: None,
+        }
+    }
+
+    /// Nest a subordinate `StatusCode` under the top-level code.
+    ///
+    /// A later call replaces the previous subordinate code.
+    #[must_use]
+    pub fn with_subordinate(mut self, subordinate: SubordinateStatusCode) -> Self {
+        self.subordinate = Some(subordinate);
+        self
+    }
+
+    /// Top-level status code.
+    pub fn top_level(&self) -> TopLevelStatusCode {
+        self.top_level
+    }
+
+    /// Subordinate status code, when one was supplied.
+    pub fn subordinate(&self) -> Option<&SubordinateStatusCode> {
+        self.subordinate.as_ref()
+    }
+}

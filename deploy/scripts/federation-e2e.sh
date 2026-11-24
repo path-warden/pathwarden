@@ -119,6 +119,8 @@ common_args=(
     --set "server.adminUiEnabled=true"
     --set "server.pathways.enabled=false"
     --set "relay.replicas=0" --set "connector.replicas=0"
+    --set "relay.config.existingConfigMap=unused-relay-config"
+    --set "relay.config.key=relay.yaml"
     --wait --timeout 5m
 )
 

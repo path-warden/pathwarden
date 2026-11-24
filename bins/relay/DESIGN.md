@@ -14,7 +14,7 @@ truth); CLI flags override individual fields, and built-in defaults fill the res
 always comes from `--token` / `PATHWARD_JOIN_TOKEN` so it can stay in a Kubernetes Secret rather than
 a mounted ConfigMap.
 
-Config file schema (`config.rs`, `RelayConfig`, `#[serde(deny_unknown_fields)]`):
+Config file schema (`pw_config::relay::RelayConfig`, `#[serde(deny_unknown_fields)]`):
 
 ```yaml
 proxy_addr: "pathwarden.example.com:443"   # default 127.0.0.1:443
@@ -33,69 +33,57 @@ optional overrides `--proxy-addr` / `--proxy-sni` / `--node-name` / `--app-name`
 latter pair, given together, replace the file's `apps` with a single app). See
 [`examples/config/relay.yaml`](../../examples/config/relay.yaml).
 
+For an HTTPS upstream, put complete PEM CA bundles in that app's `tls_ca_pems` list; YAML
+block scalars preserve PEM newlines. These roots are independent of `--ca`/cluster tunnel
+trust. Empty, invalid or absent HTTPS roots fail construction before tunnel readiness.
+The URI hostname is verified and used for SNI; TCP plus TLS handshake has one 10-second
+deadline. There is no system-root fallback, insecure verifier, or plaintext retry.
+Use file-based app entries for HTTPS: the `--app-name`/`--app-uri` shortcut replaces the
+entry and does not inherit its roots. The create-relay API preserves `tls_ca_pems` in generated
+YAML; when using a UI/CLI without a roots field, populate the YAML before deployment.
+
 `RUST_LOG` controls the `tracing-subscriber` filter (default `info`).
 
 ## Architecture & Implementation
 `main()` initializes tracing and runs `run().await`, mapping the result to an
 `ExitCode`.
 
-`run()`:
-0. **Resolve config.** `load_relay_config(--config)` (or an empty `RelayConfig` if
-   `--config` is absent), then `resolve_relay(file, overrides)` applies the CLI
-   overrides and defaults, producing a `ResolvedRelay { proxy_addr, proxy_sni,
-   node_name, apps }`. Resolution errors (e.g. no app, an empty app field,
-   `--app-name` without `--app-uri`) abort before any network call.
-1. **Bootstrap CA.** Builds a `pw_authclient::Client` against the resolved
-   `proxy_addr` with no CA pinned, then `GET /auth/v1/ca/certs`, decodes the
-   `certs` array, and pins the first CA PEM via `client.set_ca(...)`. Subsequent
-   calls are over the verified TLS path.
-2. **Join.** `POST /auth/v1/join` with `{"token", "node_name"}`; parses
-   `cert_pem`, `key_pem`, and `ca_cert_pem` from the response — the relay's own
-   certificate.
-3. **App spec.** Builds a `BTreeMap<String, AppSpec>` from the resolved `apps`
-   (each `AppEntry` → `AppSpec { uri, tcp_ports }`, single config ports mapped to
-   single-port `TcpPort`s).
-4. **Shutdown.** Creates a `CancellationToken`; a signal task cancels it on
-   SIGINT (`ctrl_c`).
-5. **Heartbeat.** `spawn_heartbeat` registers **every** app and re-registers all
-   of them on a loop: `PUT /auth/v1/resources/app/default/{app_name}` with
-   `{"addr": app_uri, "ttl_secs": 600}`, repeating every `INVENTORY_TTL_SECS/2`
-   (300s) until shutdown. Failures are logged and retried; success logs a debug
-   heartbeat.
-6. **Run tunnel.** `pw_app::relay::run_relay(proxy_addr, proxy_sni, cert_pem,
-   key_pem, [ca_cert_pem], apps, shutdown)` opens and maintains the reverse SSH
-   tunnel, reconnecting as needed and bridging proxied connections to the app's
-   upstream URI (HTTP/TCP). This call blocks until shutdown.
+`run()` resolves immutable process configuration, translates app or Kubernetes settings into a
+protocol-specific `RelayEndpointDialer`, and constructs one `pw_tunnel::RelaySupervisor`. The
+supervisor owns durable identity bootstrap and renewal, DNS refresh, one authenticated tunnel per
+configured proxy endpoint, bounded dial stages, jittered retry, inventory heartbeat, health state,
+and cancellation. The binary only adapts configuration and translates a terminal supervisor outcome
+into process exit status.
 
-Helpers `string_field` / `string_array` extract required JSON values and error
-on missing fields.
+Relay identity generations are stored below `--identity-dir` (default
+`/var/lib/pathwarden/relay`). Kubernetes mounts a writable identity volume there while retaining a
+read-only root filesystem. Relay YAML is read once at startup; operator changes continue to use the
+immutable ConfigMap rollout.
+
+App and Kubernetes modes both use the same supervisor contract. Their only difference is the
+`RelayEndpointDialer`: `AppRelayDialer` creates app channel handlers and `KubeRelayDialer` creates
+Kubernetes channel handlers. Each authenticated generation also constructs the inventory and audit
+clients from that immutable identity snapshot.
 
 ## Key Design Decisions & Rationale
-- **Single outbound connection.** The relay only dials the proxy
-  (`--proxy-addr`); all reachability is via the reverse tunnel, so the protected
-  app needs no inbound firewall rules. This is the core security posture of
-  pathwarden.
-- **TOFU-style CA bootstrap then pin.** The first request fetches the cluster CA
-  and pins it before joining, so the join (which carries the token) runs over a
-  verified TLS channel rather than blindly trusting the proxy.
-- **TTL-based inventory with half-TTL heartbeat.** Registering with a 600s TTL
-  and re-registering every 300s gives the control plane automatic cleanup of dead
-  relays while comfortably beating expiry under transient failures.
-- **Heartbeat decoupled from the tunnel.** Inventory registration runs in its own
-  task so tunnel reconnects and heartbeats fail/retry independently.
-- **Config file as source of truth; secret stays in env.** Non-secret settings
-  live in a versionable YAML file (mounted from a ConfigMap in Kubernetes); only
-  the join token is passed via `--token`/env (a Secret), so the ConfigMap never
-  carries a credential.
-- **Multiple apps per process.** The config `apps` list maps to `run_relay`'s app
-  map, and the heartbeat registers each; a single-app file (one list entry) is the
-  common case and still keeps each relay's failure domain small.
+- **Desired endpoint set.** The relay dials every configured proxy endpoint; all protected-resource
+  reachability remains outbound through reverse tunnels.
+- **Durable verified identity.** Bootstrap and renewal are supervisor responsibilities. Complete,
+  validated identity generations are persisted atomically and each dial pins one immutable
+  generation.
+- **Heartbeat gates readiness.** An authenticated endpoint is ready only after successful inventory
+  registration. Periodic heartbeat maintains the 600-second inventory lease.
+- **Config file as source of truth; secret stays in env.** Non-secret settings live in immutable YAML
+  mounted from a ConfigMap. The join token enters only through `--token`/env, and config changes
+  require rollout rather than file watching.
+- **One supervisor in both modes.** App and Kubernetes entry points share identity, retry, health,
+  and cancellation behavior; protocol-specific dialers retain their channel handling.
 - **Hardened lints.** `#![deny(clippy::unwrap_used, expect_used, panic)]` and
   `#![forbid(unsafe_code)]`.
 
 ## Dependencies
 Internal: `pw-errs`, `pw-authclient` (`Client`), `pw-app`
-(`relay::run_relay`, `AppSpec`, `TcpPort`). External: `clap` (derive + env),
+(`relay::AppRelayDialer`, `AppSpec`, `TcpPort`). External: `clap` (derive + env),
 `serde` + `serde_yaml` (config file), `tokio`, `tokio-util` (CancellationToken),
 `serde_json`, `http`, `tracing`, `tracing-subscriber`.
 

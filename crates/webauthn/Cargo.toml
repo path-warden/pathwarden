@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 pw-errs = { path = "../errs" }
 pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
 async-trait = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }

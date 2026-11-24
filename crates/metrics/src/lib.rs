@@ -23,6 +23,8 @@ pub struct Metrics {
     auth_certs_issued: AtomicU64,
     auth_failures: AtomicU64,
     pathways_created: AtomicU64,
+    sso_successes: AtomicU64,
+    sso_failures: AtomicU64,
     okta_delivery_failures: AtomicU64,
     okta_assignments_drained: AtomicU64,
 }
@@ -47,12 +49,28 @@ impl Metrics {
         self.pathways_created.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_sso_result(&self, success: bool) {
+        let counter = if success {
+            &self.sso_successes
+        } else {
+            &self.sso_failures
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn incr_okta_delivery_failure(&self) {
         self.okta_delivery_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn incr_okta_assignment_drained(&self) {
         self.okta_assignments_drained.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn sso_results(&self) -> (u64, u64) {
+        (
+            self.sso_successes.load(Ordering::Relaxed),
+            self.sso_failures.load(Ordering::Relaxed),
+        )
     }
 
     pub fn certs_issued(&self) -> u64 {
@@ -98,6 +116,8 @@ pub struct MetricsSnapshot {
     pub auth_certs_issued: u64,
     pub auth_failures: u64,
     pub pathways_created: u64,
+    pub sso_successes: u64,
+    pub sso_failures: u64,
     #[serde(default)]
     pub okta_delivery_failures: u64,
     #[serde(default)]
@@ -139,6 +159,8 @@ impl MetricsSnapshot {
             auth_certs_issued: m.certs_issued(),
             auth_failures: m.auth_failures(),
             pathways_created: m.pathways_created(),
+            sso_successes: m.sso_results().0,
+            sso_failures: m.sso_results().1,
             okta_delivery_failures: m.okta_delivery_failures.load(Ordering::Relaxed),
             okta_assignments_drained: m.okta_assignments_drained.load(Ordering::Relaxed),
         }
@@ -186,6 +208,18 @@ impl MetricsSnapshot {
             "pathwarden_connectors_configured",
             "Configured SSO connectors",
             self.connectors_configured as u64,
+        );
+        counter(
+            &mut out,
+            "pathwarden_sso_results_total",
+            "Successful SSO authentications",
+            self.sso_successes,
+        );
+        counter(
+            &mut out,
+            "pathwarden_sso_failures_total",
+            "Failed SSO authentications",
+            self.sso_failures,
         );
         counter(&mut out, "pathwarden_okta_delivery_failures_total", "Accepted assignment delivery failure observations", self.okta_delivery_failures);
         counter(&mut out, "pathwarden_okta_assignments_drained_total", "Accepted terminal assignment drain transitions", self.okta_assignments_drained);
@@ -237,7 +271,7 @@ impl MetricsSnapshot {
 /// source of truth.
 #[async_trait]
 pub trait MetricsSource: Send + Sync {
-    async fn snapshot(&self) -> MetricsSnapshot;
+    async fn snapshot(&self) -> pw_errs::Result<MetricsSnapshot>;
 }
 
 #[cfg(test)]

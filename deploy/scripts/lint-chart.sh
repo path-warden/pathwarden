@@ -8,13 +8,19 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 require_tools helm
 
-log "helm lint (default values)"
-helm lint "$CHART_DIR"
+relay_config=(
+    --set relay.config.existingConfigMap=operator-relay-v1
+    --set relay.config.key=relay.yaml
+)
 
-log "helm template (default values)"
-helm template "$RELEASE" "$CHART_DIR" >/dev/null
+log "helm lint (external relay config)"
+helm lint "$CHART_DIR" "${relay_config[@]}"
+
+log "helm template (external relay config)"
+helm template "$RELEASE" "$CHART_DIR" "${relay_config[@]}" >/dev/null
 
 log "helm template (NodePort override)"
-helm template "$RELEASE" "$CHART_DIR" --set server.service.type=NodePort >/dev/null
+helm template "$RELEASE" "$CHART_DIR" "${relay_config[@]}" \
+    --set server.service.type=NodePort >/dev/null
 
 log "chart validation passed"

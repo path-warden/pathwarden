@@ -13,14 +13,20 @@
 use crate::{Granted, TokenKind};
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use pw_audit::{AuditEvent, AuditIntent, Log, ReleaseRef};
+use pw_backend::{Backend, Batch, Condition, Item, Mutation};
 use pw_errs::{Error, Result};
-use std::time::SystemTime;
+use ring::digest::{Context, SHA256};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The prefix every Kubernetes ServiceAccount subject carries: `system:serviceaccount:<ns>:<name>`.
 const SA_PREFIX: &str = "system:serviceaccount:";
+const AUTHORITY_KEY: &str = "/join_tokens/authority/kubernetes";
 
-/// A configured Kubernetes ServiceAccount join token: what a presented SA JWT must satisfy and what
-/// it grants. Every field is operator configuration; nothing is minted at runtime.
+/// Operator configuration for Kubernetes delegated joins. Private fields deliberately keep the
+/// verification material out of serialized authority records.
+#[derive(Clone)]
 pub struct K8sJoinToken {
     issuer: String,
     audiences: Vec<String>,
@@ -28,18 +34,67 @@ pub struct K8sJoinToken {
     allowed_subjects: Vec<String>,
     roles: Vec<String>,
     impersonate_roles: Vec<String>,
+    binding: Option<K8sBinding>,
+    authority: Option<(Arc<dyn Backend>, Arc<dyn Log>)>,
 }
 
-/// The outcome of a successful Kubernetes join: the standard [`Granted`] plus the matched subject
-/// (`namespace:serviceaccount`) for the audit trail (REQ-164).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct K8sBinding {
+    authority_revision: String,
+    release: ReleaseRef,
+    fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthorityRecord {
+    fingerprint: String,
+    release: ReleaseRef,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct K8sGrant {
-    pub granted: Granted,
-    pub subject: String,
+    granted: Granted,
+    subject: String,
+    expires: SystemTime,
+    token_digest: String,
+    binding: Option<K8sBinding>,
+}
+
+impl K8sGrant {
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+    pub fn expires(&self) -> SystemTime {
+        self.expires
+    }
+    pub fn into_prepared(self, ctx: &crate::JoinCtx) -> Result<crate::PreparedJoin> {
+        ctx.validate()?;
+        if ctx.method != crate::JoinMethod::Kubernetes
+            || !matches!(ctx.target, crate::JoinTarget::KubernetesServiceAccount(_))
+        {
+            return Err(Error::access_denied(
+                "k8s proof requires service account target",
+            ));
+        }
+        let binding = self
+            .binding
+            .ok_or_else(|| Error::access_denied("k8s proof is not bound"))?;
+        if digest(&ctx.token) != self.token_digest {
+            return Err(Error::access_denied("k8s proof token mismatch"));
+        }
+        let mut prepared = crate::PreparedJoin::static_source(
+            self.granted,
+            ctx,
+            false,
+            AUTHORITY_KEY.to_string(),
+            binding.authority_revision,
+            Some(self.expires),
+        );
+        prepared.delegated_subject = Some(self.subject);
+        Ok(prepared)
+    }
 }
 
 impl K8sJoinToken {
-    /// Build a token from the cluster's JWKS and the operator's issuer/audience/subject/role policy.
     pub fn new(
         issuer: impl Into<String>,
         audiences: Vec<String>,
@@ -54,12 +109,11 @@ impl K8sJoinToken {
             allowed_subjects,
             roles,
             impersonate_roles: Vec::new(),
+            binding: None,
+            authority: None,
         }
     }
 
-    /// Build from a JWKS supplied as a JSON document (e.g. the output of
-    /// `kubectl get --raw /openid/v1/jwks`). A malformed JWKS is a `bad_parameter` error so the caller
-    /// can fail fast at startup rather than silently disabling the method.
     pub fn from_jwks_json(
         issuer: impl Into<String>,
         audiences: Vec<String>,
@@ -67,21 +121,217 @@ impl K8sJoinToken {
         allowed_subjects: Vec<String>,
         roles: Vec<String>,
     ) -> Result<Self> {
-        let jwks: JwkSet = serde_json::from_str(jwks_json)
+        let jwks = serde_json::from_str(jwks_json)
             .map_err(|e| Error::bad_parameter(format!("k8s join JWKS: {e}")))?;
         Ok(Self::new(issuer, audiences, jwks, allowed_subjects, roles))
     }
 
-    /// Roles a resource joining with this token may later impersonate (parity with the secret path).
     pub fn with_impersonate(mut self, roles: Vec<String>) -> Self {
         self.impersonate_roles = roles;
         self
     }
 
-    /// Verify `jwt` offline and, on success, return the grant and matched subject. Every failure is
-    /// an `AccessDenied` with a fixed reason token; the raw JWT never appears in an error (REQ-165).
-    pub fn validate(&self, jwt: &str, _now: SystemTime) -> Result<K8sGrant> {
-        // 1. kid → JWKS key (REQ-153).
+    fn fingerprint(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            &self.issuer,
+            &self.audiences,
+            &self.jwks,
+            &self.allowed_subjects,
+            &self.roles,
+            &self.impersonate_roles,
+        ))
+        .map_err(|_| Error::internal("k8s authority fingerprint"))?;
+        Ok(hex::encode(ring::digest::digest(&SHA256, &bytes).as_ref()))
+    }
+
+    /// Atomically bind this configuration to the canonical mutable authority record.
+    pub async fn bind(
+        mut self,
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+        operation_id: &str,
+        actor: &str,
+    ) -> Result<Self> {
+        if !audit.is_bound_to(backend.as_ref()) {
+            return Err(Error::access_denied("join audit is not bound to backend"));
+        }
+        if operation_id.is_empty() || actor.is_empty() {
+            return Err(Error::bad_parameter("k8s authorization identity is empty"));
+        }
+        let fingerprint = self.fingerprint()?;
+        let existing = backend.get(AUTHORITY_KEY).await;
+        let (revision, release) = match existing {
+            Ok(item) => {
+                let record: AuthorityRecord = serde_json::from_slice(&item.value)
+                    .map_err(|_| Error::access_denied("invalid k8s authority"))?;
+                let receipt = audit.check_release(&record.release).await?;
+                if record.fingerprint == fingerprint && receipt.committed_revision == item.revision
+                {
+                    (item.revision, record.release)
+                } else {
+                    self.replace_authority(
+                        &backend,
+                        &audit,
+                        operation_id,
+                        actor,
+                        &fingerprint,
+                        Some(item.revision),
+                    )
+                    .await?
+                }
+            }
+            Err(Error::NotFound(_)) => {
+                self.replace_authority(&backend, &audit, operation_id, actor, &fingerprint, None)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        self.binding = Some(K8sBinding {
+            authority_revision: revision,
+            release,
+            fingerprint,
+        });
+        self.authority = Some((backend, audit));
+        Ok(self)
+    }
+
+    pub async fn authorize_recovery(
+        &self,
+        ctx: &crate::JoinCtx,
+        operation: &crate::JoinOperation,
+    ) -> Result<()> {
+        ctx.validate()?;
+        if ctx.method != crate::JoinMethod::Kubernetes
+            || !matches!(ctx.target, crate::JoinTarget::KubernetesServiceAccount(_))
+        {
+            return Err(Error::access_denied(
+                "k8s recovery requires service account target",
+            ));
+        }
+        let grant = self.validate(&ctx.token, SystemTime::now())?;
+        let binding = grant
+            .binding
+            .as_ref()
+            .ok_or_else(|| Error::access_denied("k8s proof is not bound"))?;
+        let (backend, audit) = self
+            .authority
+            .as_ref()
+            .ok_or_else(|| Error::access_denied("k8s authority is not bound"))?;
+        let item = backend.get(AUTHORITY_KEY).await?;
+        let receipt = audit.check_release(&binding.release).await?;
+        if item.revision != binding.authority_revision
+            || receipt.committed_revision != item.revision
+            || operation.source_authority_key() != Some(AUTHORITY_KEY)
+            || operation.source_revision() != binding.authority_revision
+            || operation.actor() != ctx.actor()
+            || operation.request_hash() != super::operation::request_hash(ctx)
+            || grant.expires() < operation.expires()
+            || Some(grant.subject()) != operation.delegated_subject()
+            || &grant.granted != operation.granted()
+        {
+            return Err(Error::access_denied(
+                "Kubernetes join authorization changed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn replace_authority(
+        &self,
+        backend: &Arc<dyn Backend>,
+        audit: &Arc<dyn Log>,
+        operation_id: &str,
+        actor: &str,
+        fingerprint: &str,
+        prior: Option<String>,
+    ) -> Result<(String, ReleaseRef)> {
+        let release = ReleaseRef {
+            operation_id: operation_id.into(),
+            phase: "startup-authorization".into(),
+        };
+        let record = AuthorityRecord {
+            fingerprint: fingerprint.to_owned(),
+            release: release.clone(),
+        };
+        let value =
+            serde_json::to_vec(&record).map_err(|_| Error::internal("k8s authority encode"))?;
+        let check = prior.as_ref().map_or(
+            Condition::Absent {
+                key: AUTHORITY_KEY.into(),
+            },
+            |revision| Condition::Revision {
+                key: AUTHORITY_KEY.into(),
+                revision: revision.clone(),
+            },
+        );
+        let event = AuditEvent::new("k8s.join.startup_authorized")
+            .for_operation(operation_id, "startup-authorization")
+            .with("actor", actor)
+            .with("authority_key", AUTHORITY_KEY)
+            .with("fingerprint", fingerprint);
+        let receipt = audit
+            .commit(
+                AuditIntent::new(event, vec![], None),
+                Batch {
+                    operation_id: operation_id.into(),
+                    checks: vec![check],
+                    writes: vec![Mutation::Put(Item::new(AUTHORITY_KEY, value))],
+                },
+            )
+            .await?;
+        let item = backend.get(AUTHORITY_KEY).await?;
+        if item.revision != receipt.committed_revision {
+            return Err(Error::access_denied("k8s authority revision mismatch"));
+        }
+        let verified = audit.check_release(&release).await?;
+        if verified.committed_revision != item.revision {
+            return Err(Error::access_denied("k8s authority release mismatch"));
+        }
+        Ok((item.revision, release))
+    }
+
+    /// Disable Kubernetes joins while retaining no usable authority record.
+    pub async fn disable(
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+        operation_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        if operation_id.is_empty() || actor.is_empty() {
+            return Err(Error::bad_parameter("k8s authorization identity is empty"));
+        }
+        if !audit.is_bound_to(backend.as_ref()) {
+            return Err(Error::access_denied("join audit is not bound to backend"));
+        }
+        let item = match backend.get(AUTHORITY_KEY).await {
+            Ok(i) => i,
+            Err(Error::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let event = AuditEvent::new("k8s.join.startup_disabled")
+            .for_operation(operation_id, "startup-authorization")
+            .with("actor", actor)
+            .with("authority_key", AUTHORITY_KEY);
+        audit
+            .commit(
+                AuditIntent::new(event, vec![], None),
+                Batch {
+                    operation_id: operation_id.into(),
+                    checks: vec![Condition::Revision {
+                        key: AUTHORITY_KEY.into(),
+                        revision: item.revision.clone(),
+                    }],
+                    writes: vec![Mutation::Delete {
+                        key: AUTHORITY_KEY.into(),
+                        expected_revision: Some(item.revision),
+                    }],
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub fn validate(&self, jwt: &str, now: SystemTime) -> Result<K8sGrant> {
         let header = decode_header(jwt).map_err(|_| Error::access_denied("k8s_jwt_invalid"))?;
         let kid = header
             .kid
@@ -90,15 +340,13 @@ impl K8sJoinToken {
             .jwks
             .find(&kid)
             .ok_or_else(|| Error::access_denied("k8s_jwt_invalid"))?;
-
-        // 2. Algorithm pinned to the key type, not the header (REQ-168).
         let alg = algorithm_for_jwk(jwk)?;
         let key = DecodingKey::from_jwk(jwk)
             .map_err(|e| Error::internal(format!("k8s jwk decoding key: {e}")))?;
-
-        // 3. Signature + issuer + audience + expiry (REQ-154/155/156/157).
         let mut validation = Validation::new(alg);
         validation.algorithms = vec![alg];
+        // Enrollment uses the caller's authoritative clock and never extends JWT expiry by leeway.
+        validation.validate_exp = false;
         validation.set_issuer(&[self.issuer.as_str()]);
         if self.audiences.is_empty() {
             validation.validate_aud = false;
@@ -107,8 +355,17 @@ impl K8sJoinToken {
         }
         let data = decode::<serde_json::Value>(jwt, &key, &validation)
             .map_err(|_| Error::access_denied("k8s_jwt_invalid"))?;
-
-        // 4. Parse the ServiceAccount subject.
+        let exp = data
+            .claims
+            .get("exp")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::access_denied("k8s_jwt_invalid"))?;
+        let expires = UNIX_EPOCH
+            .checked_add(Duration::from_secs(exp))
+            .ok_or_else(|| Error::access_denied("k8s_jwt_invalid"))?;
+        if now >= expires {
+            return Err(Error::access_denied("k8s_jwt_invalid"));
+        }
         let sub = data
             .claims
             .get("sub")
@@ -116,13 +373,9 @@ impl K8sJoinToken {
             .ok_or_else(|| Error::access_denied("k8s_subject_not_allowed"))?;
         let subject =
             parse_sa_subject(sub).ok_or_else(|| Error::access_denied("k8s_subject_not_allowed"))?;
-
-        // 5. Allowlist match; empty allowlist denies everything (REQ-158/159/160, fail-closed).
         if !self.allowed_subjects.iter().any(|s| s == &subject) {
             return Err(Error::access_denied("k8s_subject_not_allowed"));
         }
-
-        // 6. Grant parity with the secret path (REQ-163). A delegated join is never a bot.
         Ok(K8sGrant {
             granted: Granted {
                 roles: self.roles.clone(),
@@ -131,8 +384,17 @@ impl K8sJoinToken {
                 kind: TokenKind::Node,
             },
             subject,
+            expires,
+            token_digest: digest(jwt),
+            binding: self.binding.clone(),
         })
     }
+}
+
+fn digest(value: &str) -> String {
+    let mut context = Context::new(&SHA256);
+    context.update(value.as_bytes());
+    hex::encode(context.finish().as_ref())
 }
 
 /// Derive the accepted signature algorithm **structurally from the JWK's key type** — never from the
@@ -166,10 +428,13 @@ fn parse_sa_subject(sub: &str) -> Option<String> {
 mod tests {
     use super::*;
     use base64::Engine;
+    use pw_audit::BackendLog;
+    use pw_backend::MemoryBackend;
     use pw_test_support::TestResult;
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
     use std::io;
+    use std::sync::Arc;
 
     const KID: &str = "k8s-key-1";
 
@@ -520,6 +785,165 @@ mod tests {
             algorithm_for_jwk(&oct).is_err(),
             "symmetric keys must be rejected"
         );
+        Ok(())
+    }
+    #[test]
+    fn unbound_proof_cannot_become_prepared_authority() -> TestResult {
+        let (jt, jwt) = token(&["pathwarden:agent"])?;
+        let grant = jt.validate(&jwt, SystemTime::now())?;
+        assert!(grant
+            .into_prepared(&crate::JoinCtx {
+                token: jwt,
+                method: crate::JoinMethod::Kubernetes,
+                target: crate::JoinTarget::KubernetesServiceAccount("node".into()),
+            })
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_substitution_is_denied_after_binding() -> TestResult {
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let (jt, jwt) = token(&["pathwarden:agent"])?;
+        let jt = jt
+            .bind(backend, audit, "k8s-test-substitution", "test")
+            .await?;
+        let grant = jt.validate(&jwt, SystemTime::now())?;
+        let other = format!("{jwt}x");
+        assert!(grant
+            .into_prepared(&crate::JoinCtx {
+                token: other,
+                method: crate::JoinMethod::Kubernetes,
+                target: crate::JoinTarget::KubernetesServiceAccount("node".into()),
+            })
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_expiry_is_denied() -> TestResult {
+        let (private_pem, jwk) = make_ec_key(KID)?;
+        let jt = K8sJoinToken::new(
+            "https://kubernetes.default.svc",
+            vec!["pathwarden".into()],
+            jwks_of(&[jwk])?,
+            vec!["pathwarden:agent".into()],
+            vec!["node".into()],
+        );
+        let mut claims = sa_claims(
+            "https://kubernetes.default.svc",
+            "pathwarden",
+            now_plus(3600)?,
+        );
+        if let Some(object) = claims.as_object_mut() {
+            object.remove("exp");
+        } else {
+            return Err(io::Error::other("claims object").into());
+        }
+        let jwt = sign_es256(&private_pem, KID, &claims)?;
+        assert!(jt.validate(&jwt, SystemTime::now()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binding_reuses_current_revision_and_rebinds_changes() -> TestResult {
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let (jt, _) = token(&["pathwarden:agent"])?;
+        let bound = jt
+            .clone()
+            .bind(backend.clone(), audit.clone(), "k8s-test-bind", "test")
+            .await?;
+        let first = backend.get(AUTHORITY_KEY).await?.revision;
+        let rebound = jt
+            .bind(backend.clone(), audit.clone(), "k8s-test-bind", "test")
+            .await?;
+        assert_eq!(first, backend.get(AUTHORITY_KEY).await?.revision);
+        let changed = K8sJoinToken::new(
+            "https://changed",
+            vec!["pathwarden".into()],
+            rebound.jwks.clone(),
+            rebound.allowed_subjects.clone(),
+            rebound.roles.clone(),
+        )
+        .bind(backend.clone(), audit.clone(), "k8s-test-change", "test")
+        .await?;
+        assert_ne!(first, backend.get(AUTHORITY_KEY).await?.revision);
+        assert!(bound.binding.is_some());
+        assert!(rebound.binding.is_some());
+        assert!(changed.binding.is_some());
+        K8sJoinToken::disable(backend.clone(), audit.clone(), "k8s-test-disable", "test").await?;
+        assert!(backend.get(AUTHORITY_KEY).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_requires_live_kubernetes_configuration_authority() -> TestResult {
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let (token, jwt) = token(&["pathwarden:agent"])?;
+        let bound = token
+            .bind(backend.clone(), audit.clone(), "recovery-bind", "test")
+            .await?;
+        let ctx = crate::JoinCtx {
+            token: jwt,
+            method: crate::JoinMethod::Kubernetes,
+            target: crate::JoinTarget::KubernetesServiceAccount("node".into()),
+        };
+        let prepared = bound
+            .validate(&ctx.token, SystemTime::now())?
+            .into_prepared(&ctx)?;
+        let operations = crate::JoinOperationStore::new(backend.clone(), audit.clone())?;
+        let operation = operations
+            .begin("k8s-recovery", &ctx, prepared, Duration::from_secs(60))
+            .await?;
+        bound.authorize_recovery(&ctx, &operation).await?;
+        K8sJoinToken::disable(backend, audit, "recovery-disable", "test").await?;
+        assert!(bound.authorize_recovery(&ctx, &operation).await.is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn authorized_service_account_reuse_keeps_distinct_node_targets_and_expiry() -> TestResult
+    {
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let (verifier, jwt) = token(&["pathwarden:agent"])?;
+        let verifier = verifier
+            .bind(backend.clone(), audit.clone(), "reuse-binding", "test")
+            .await?;
+        let operations = crate::JoinOperationStore::new(backend, audit)?;
+        let wrong = crate::JoinCtx {
+            token: jwt.clone(),
+            method: crate::JoinMethod::Token,
+            target: crate::JoinTarget::Node("node-a".into()),
+        };
+        assert!(verifier
+            .validate(&jwt, SystemTime::now())?
+            .into_prepared(&wrong)
+            .is_err());
+        let mut instances = Vec::new();
+        for name in ["node-a", "node-b"] {
+            let ctx = crate::JoinCtx {
+                token: jwt.clone(),
+                method: crate::JoinMethod::Kubernetes,
+                target: crate::JoinTarget::KubernetesServiceAccount(name.into()),
+            };
+            let grant = verifier.validate(&jwt, SystemTime::now())?;
+            let expires = grant.expires();
+            let prepared = grant.into_prepared(&ctx)?;
+            let operation = operations
+                .begin(name, &ctx, prepared, Duration::from_secs(7200))
+                .await?;
+            let consumed = operations.consume(&operation).await?;
+            assert_eq!(consumed.granted().kind, TokenKind::Node);
+            assert_eq!(consumed.granted().roles, vec!["node", "app"]);
+            assert!(consumed.expires() <= expires);
+            instances.push(consumed.instance_id().map(str::to_owned));
+            assert!(verifier.validate(&jwt, expires).is_err());
+        }
+        assert!(instances.iter().all(Option::is_some));
+        assert_ne!(instances[0], instances[1]);
         Ok(())
     }
 }

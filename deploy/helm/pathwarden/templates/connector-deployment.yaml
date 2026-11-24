@@ -8,6 +8,8 @@ metadata:
     app.kubernetes.io/component: connector
 spec:
   replicas: {{ .Values.connector.replicas }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "connector") | nindent 6 }}
@@ -28,7 +30,7 @@ spec:
         # against runAsNonRoot, so it must be given explicitly.
         runAsUser: 65532
         runAsGroup: 65532
-        # Group-own the creds emptyDir so the nonroot user can write credentials into it.
+        # Group-own the identity volume so the nonroot connector can persist its journal.
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
@@ -58,8 +60,10 @@ spec:
             - name: config
               mountPath: /etc/pathwarden
               readOnly: true
-            # The connector writes short-lived credentials here; an emptyDir keeps it writable under
-            # nonroot + readOnlyRootFilesystem (the image filesystem stays read-only).
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+            # Credentials, enrollment journal and trust survive Pod replacement.
             - name: creds
               mountPath: {{ .Values.connector.destDir | quote }}
           securityContext:
@@ -108,6 +112,14 @@ spec:
         - name: config
           configMap:
             name: {{ include "pathwarden.fullname" . }}-connector-config
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
         - name: creds
+          {{- if .Values.connector.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-connector-identity" (include "pathwarden.fullname" .)) .Values.connector.persistence.existingClaim | quote }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
 {{- end }}
