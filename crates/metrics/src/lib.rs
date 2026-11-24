@@ -23,6 +23,8 @@ pub struct Metrics {
     auth_certs_issued: AtomicU64,
     auth_failures: AtomicU64,
     pathways_created: AtomicU64,
+    okta_delivery_failures: AtomicU64,
+    okta_assignments_drained: AtomicU64,
 }
 
 impl Metrics {
@@ -43,6 +45,14 @@ impl Metrics {
     /// Record a created Pathway.
     pub fn incr_pathway_created(&self) {
         self.pathways_created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn incr_okta_delivery_failure(&self) {
+        self.okta_delivery_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn incr_okta_assignment_drained(&self) {
+        self.okta_assignments_drained.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn certs_issued(&self) -> u64 {
@@ -88,6 +98,10 @@ pub struct MetricsSnapshot {
     pub auth_certs_issued: u64,
     pub auth_failures: u64,
     pub pathways_created: u64,
+    #[serde(default)]
+    pub okta_delivery_failures: u64,
+    #[serde(default)]
+    pub okta_assignments_drained: u64,
 }
 
 impl MetricsSnapshot {
@@ -125,6 +139,8 @@ impl MetricsSnapshot {
             auth_certs_issued: m.certs_issued(),
             auth_failures: m.auth_failures(),
             pathways_created: m.pathways_created(),
+            okta_delivery_failures: m.okta_delivery_failures.load(Ordering::Relaxed),
+            okta_assignments_drained: m.okta_assignments_drained.load(Ordering::Relaxed),
         }
     }
 
@@ -171,6 +187,8 @@ impl MetricsSnapshot {
             "Configured SSO connectors",
             self.connectors_configured as u64,
         );
+        counter(&mut out, "pathwarden_okta_delivery_failures_total", "Accepted assignment delivery failure observations", self.okta_delivery_failures);
+        counter(&mut out, "pathwarden_okta_assignments_drained_total", "Accepted terminal assignment drain transitions", self.okta_assignments_drained);
         // Per-status Pathway gauges with a label.
         out.push_str("# HELP pathwarden_pathways Live Pathways by status\n# TYPE pathwarden_pathways gauge\n");
         for (status, count) in &self.pathways_by_status {

@@ -135,6 +135,57 @@ pub(super) fn view(version: u64, graph: &Graph) -> Value {
     json!({"version":version,"hierarchy":rows(graph)})
 }
 
+/// Count references that make a list part of a live hierarchy. The graph is
+/// scoped to one enrollment, so detaching these edges never changes another
+/// enrollment's lists.
+pub(super) fn reference_counts(graph: &Graph) -> (usize, usize) {
+    let nested = graph.edges.iter().map(|edge| edge.children.len()).sum();
+    let referenced = graph.edges.len() + nested;
+    (referenced, nested)
+}
+
+/// Remove hierarchy references while retaining every projected list and mirror
+/// observation. Mirrors are bookkeeping, not an independent teardown guard.
+pub(super) fn detach_all(graph: &mut Graph) {
+    graph.edges.clear();
+}
+
+pub(crate) async fn references(
+    ctx: &Governance<'_>,
+) -> Result<(usize, usize, u64, Condition)> {
+    let (policy, fence) = super::policy::snapshot(ctx).await?;
+    let (referenced, nested) = reference_counts(&policy.hierarchy);
+    Ok((referenced, nested, policy.version, fence))
+}
+
+pub(crate) async fn detach(
+    ctx: &Governance<'_>,
+    checks: AdmissionChecks,
+    expected_version: u64,
+) -> Result<()> {
+    let (mut policy, fence) = super::policy::snapshot(ctx).await?;
+    if policy.version != expected_version {
+        return Err(Error::already_exists("policy version changed"));
+    }
+    let (referenced, _) = reference_counts(&policy.hierarchy);
+    if referenced == 0 {
+        return Ok(());
+    }
+    detach_all(&mut policy.hierarchy);
+    policy.version = policy
+        .version
+        .checked_add(1)
+        .ok_or_else(|| Error::internal("policy version exhausted"))?;
+    ctx.save(
+        ctx.key("policy", "current"),
+        &policy,
+        checks,
+        vec![fence],
+        "okta.lifecycle.references_resolved",
+    )
+    .await
+}
+
 pub(super) async fn edit(
     ctx: &Governance<'_>,
     cmd: PolicyCommand,

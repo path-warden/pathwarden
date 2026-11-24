@@ -2,7 +2,7 @@
 //! exact-edge journal until the existing delivery engine can attest to withdrawal.
 use super::{
     assignment::{self, Desired, Edge, Phase, Run, Writers},
-    governance::Governance,
+    governance::{self, Governance},
     Integration, IntegrationMode, Lifecycle, Prerequisites, Privilege, RevisionTarget,
 };
 use pw_audit::{AuditEvent, AuditIntent};
@@ -11,6 +11,7 @@ use pw_errs::{Error, Result};
 use pw_okta_client::catalog::Kind;
 use serde::Deserialize;
 use serde_json::{json, Value};
+mod operations;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -26,6 +27,9 @@ enum Command {
         upstream_id: String,
     },
     Disable,
+    ResolveReferences {
+        expected_policy_version: u64,
+    },
     Reenroll {
         org_id: String,
         org_origin: String,
@@ -35,6 +39,7 @@ enum Command {
 
 #[derive(Default)]
 struct Inventory {
+    operations: operations::Counts,
     pending: usize,
     confirmed_drained: usize,
     oldest_since: Option<u64>,
@@ -46,6 +51,10 @@ struct Inventory {
 // Pause fences all creators of new edge keys. While paused and disabled the key set
 // cannot grow; per-item predicates then suffice to serialize terminal cleanup.
 async fn inventory(ctx: &Governance<'_>, details: bool) -> Result<Inventory> {
+    collect(ctx, details, None).await
+}
+
+async fn collect(ctx: &Governance<'_>, details: bool, snapshot: Option<(Lifecycle, u64)>) -> Result<Inventory> {
     let mut out = Inventory::default();
     for domain in ["app-edges", "group-edges"] {
         let prefix = ctx.physical(ctx.key(domain, ""))?;
@@ -54,6 +63,10 @@ async fn inventory(ctx: &Governance<'_>, details: bool) -> Result<Inventory> {
             let edge: Edge = ctx.accepted_item(&item).await?;
             if ctx.physical(assignment::key(ctx, &edge.kind, &edge.id, &edge.user))? != item.key {
                 return Err(Error::access_denied("assignment identity mismatch"));
+            }
+            if let Some((state, now)) = snapshot.filter(|_| edge.phase != Phase::Drained) {
+                let fence = out.operations.observe(ctx, &edge, &item.revision, state, now).await?;
+                out.checks.push(fence);
             }
             out.checks.push(Condition::Revision {
                 key: item.key,
@@ -177,7 +190,16 @@ async fn status(
     if details {
         checks.extend(ctx.lifecycle_admit(Privilege::ViewPersonalData).await?.1);
     }
-    let i = inventory(ctx, details).await?;
+    let now = super::governance::writes::clock()?;
+    let i = collect(ctx, details, Some((e.lifecycle, now))).await?;
+    let (references, nested, policy_version, policy_fence) = governance::hierarchy::references(ctx).await?;
+    let sync = if e.prerequisites.reader && e.prerequisites.worker {
+        Some(super::schedule::health(ctx.backend, ctx.audit, e).await?)
+    } else { None };
+    #[derive(Deserialize)]
+    struct CatalogTimes { version: u64, observed_at: u64 }
+    let (catalog, catalog_fence) = ctx.load::<CatalogTimes>(&ctx.key("catalog", "current")).await?;
+    let catalog_observed = catalog.as_ref().map(|c| c.observed_at);
     let subjects = super::identity::SubjectStore::new(ctx.backend.clone(), ctx.audit.clone())?
         .list(&e.cluster, &e.tenant, &e.integration_id)
         .await?;
@@ -185,19 +207,33 @@ async fn status(
         .iter()
         .filter(|s| s.disposition == super::identity::SubjectDisposition::Active)
         .count();
+    checks.add_conditions(vec![policy_fence, catalog_fence]);
     ctx.verify(checks, i.checks).await?;
     let writer = writers.for_enrollment(e).is_ok();
+    let missing_writer = !writer && i.pending != 0;
+    let last_error = if missing_writer { json!("writer_not_registered") }
+        else { json!(i.operations.last.map(|(_, failure)| failure)) };
     let (state, next) = match e.lifecycle {
         Lifecycle::Active if !e.enabled => ("enrolled", "prove and publish a fresh login candidate"),
-        Lifecycle::Active => ("active", "unassign intended workforce users, reconcile local denial, clear the login default, then pause"),
+        Lifecycle::Active if missing_writer => ("active", "restore the scoped writer registration; keep existing obligations"),
+        Lifecycle::Active if i.operations.failed != 0 => ("active", "inspect the delivery error and reconcile the affected obligation; do not retry an unknown write blindly"),
+        Lifecycle::Active if sync.as_ref().is_some_and(|s| s.stale) => ("active", "restore workforce observations before granting or repairing assignments"),
+        Lifecycle::Active => ("active", "monitor workforce freshness and outstanding assignments; no lifecycle action required"),
         Lifecycle::Paused if local_active != 0 => ("paused", "repeat pause at the current revision to complete local credential denial"),
         Lifecycle::Paused if i.pending != 0 && !writer => ("paused", "restore the scoped writer for readback; do not discard pending obligations"),
+        Lifecycle::Paused if i.operations.failed != 0 => ("paused", "restore readback and verify scope or ownership; retry revoke-only drain before disabling"),
         Lifecycle::Paused if i.pending != 0 => ("paused", "drain each exact obligation and independently confirm the direct assignment is absent"),
+        Lifecycle::Paused if references != 0 => ("paused", "resolve hierarchy references before disabling; lists will be retained"),
         Lifecycle::Paused => ("paused", "disable the enrollment; independent connectors and lists will be retained"),
         Lifecycle::Disabled => ("disabled", "remove deployment credentials or explicitly re-enroll the same organization and app"),
     };
     let mut result = json!({"state":state,"revision":e.revision,"generation":e.generation,"mode":e.mode,"tenant":e.tenant,"integration_id":e.integration_id,"org_id":e.org_id,"active_revision":e.active_revision,
-        "local_active_subjects":local_active,"retained_subjects":subjects.len(),"pending":i.pending,"drained":i.confirmed_drained,"oldest_obligation_since":if i.unknown_age {None} else {i.oldest_since},"writer_registered":writer,"next_action":next,
+        "local_active_subjects":local_active,"retained_subjects":subjects.len(),"pending":i.pending,"drained":i.confirmed_drained,"oldest_obligation_since":if i.unknown_age {None} else {i.oldest_since},"writer_registered":writer,"references":references,"nested_references":nested,"policy_fenced":true,"next_action":next,
+        "workforce_sync":sync,"catalog_version":catalog.as_ref().map(|c|c.version),"catalog_observed_at":catalog_observed,
+        "catalog_age_secs":catalog_observed.and_then(|t|now.checked_sub(t)),"policy_version":policy_version,
+        "pending_grants":i.operations.pending_grants,"confirmed_assignments":i.operations.confirmed,"unresolved_revokes":i.operations.revokes,
+        "oldest_unresolved_revoke_since":if i.operations.unknown_age {None} else {i.operations.oldest},
+        "failed_assignments":if missing_writer {i.pending} else {i.operations.failed},"last_error":last_error,
         "retained":["immutable subject identities","independent connectors and lists","prior receipts"],"deletes_upstream_objects":false});
     if details {
         result["obligations"] = Value::Array(i.details);
@@ -214,6 +250,9 @@ pub async fn command(ctx: &Governance<'_>, writers: &Writers, input: Value) -> R
         Privilege::Cleanup
     };
     let (mut e, mut checks) = ctx.lifecycle_admit(privilege).await?;
+    if matches!(cmd, Command::ResolveReferences { .. }) {
+        checks.extend(ctx.lifecycle_admit(Privilege::ManageRules).await?.1);
+    }
     match cmd {
         Command::Status { details } => return status(ctx, &e, checks, writers, details).await,
         Command::Pause if e.lifecycle == Lifecycle::Active => {
@@ -248,6 +287,7 @@ pub async fn command(ctx: &Governance<'_>, writers: &Writers, input: Value) -> R
                 checks,
                 desired: Desired {
                     same_decision: false,
+                    retain_nested: false, // Paused enrollment has no active local grants.
                     fresh_until: 0,
                 },
             }
@@ -258,13 +298,30 @@ pub async fn command(ctx: &Governance<'_>, writers: &Writers, input: Value) -> R
             result["delivery"] = json!(delivery);
             return Ok(result);
         }
+        Command::ResolveReferences {
+            expected_policy_version,
+        } if e.lifecycle == Lifecycle::Paused => {
+            let i = inventory(ctx, false).await?;
+            if i.pending != 0 {
+                return Err(Error::already_exists("drain and confirm assignments before resolving hierarchy references"));
+            }
+            checks.add_conditions(i.checks);
+            governance::hierarchy::detach(ctx, checks, expected_policy_version).await?;
+        }
         Command::Disable if e.lifecycle == Lifecycle::Paused => {
             let i = inventory(ctx, false).await?;
+            let (references, _, _, fence) = governance::hierarchy::references(ctx).await?;
+            if references != 0 {
+                return Err(Error::already_exists(
+                    "hierarchy references remain: resolve references before disabling",
+                ));
+            }
             if i.pending != 0 {
                 return Err(Error::already_exists(
                     "unresolved assignments: drain and confirm before disabling",
                 ));
             }
+            checks.add_conditions(vec![fence]);
             checks.add_conditions(i.checks);
             super::identity::SubjectStore::new(ctx.backend.clone(), ctx.audit.clone())?
                 .deny_paused(ctx)
