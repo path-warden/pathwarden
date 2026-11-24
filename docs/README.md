@@ -11,7 +11,8 @@ these pages stay honest as the code evolves.
 | [PathWarden vs Teleport](./pathwarden-vs-teleport.md) | Honest, verified capability comparison for teams evaluating a switch. |
 | [Teleport competitive evaluation](./teleport-competitive-evaluation.md) | Source-grounded architecture, capability, security, resilience, and competitive-gap analysis of the current working tree. |
 | [Migrating from Teleport](./migrating-from-teleport.md) | Import an existing Teleport RBAC config with `pathwardctl import`. |
-| [SAML and SSO](./saml.md) | OIDC natively; SAML via an OIDC-fronting broker, plus the native-SAML assessment. |
+| [SAML and SSO](./saml.md) | Configure native OIDC, Okta OIDC, GitHub OAuth and SAML login. |
+| [SSO provider parity with Teleport](./teleport-sso-provider-parity.md) | Provider coverage, authorization differences, Okta workforce operations, qualification limits and migration priorities. |
 | [Threat model](./threat-model.md) | Assets, trust boundaries, mitigations, and residual risks (v1.0 self-assessment). |
 | [Load & soak validation](./load-soak.md) | The load/soak harness, its measurement matrix and thresholds, and how to run it against Postgres-HA. |
 | [Versioning & upgrade policy](./versioning.md) | What MAJOR/MINOR/PATCH mean per surface, the supported skew, and how the auto-upgrade path enforces it. |
