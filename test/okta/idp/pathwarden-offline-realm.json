@@ -19,6 +19,18 @@
         "id.token.claim": "true"
       }
     }, {
+      "name": "pathwarden-department",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-usermodel-attribute-mapper",
+      "config": {
+        "user.attribute": "department",
+        "claim.name": "department",
+        "jsonType.label": "String",
+        "id.token.claim": "true",
+        "access.token.claim": "true",
+        "userinfo.token.claim": "true"
+      }
+    }, {
       "name": "pathwarden-audience",
       "protocol": "openid-connect",
       "protocolMapper": "oidc-audience-mapper",
@@ -109,13 +121,25 @@
     "config": {"loa-condition-level": "2", "loa-max-age": "0"}
   }],
   "users": [{
+    "id": "00000000-1111-4111-8111-000000000001",
     "username": "synthetic.operator",
     "enabled": true,
     "email": "operator@offline.invalid",
     "emailVerified": true,
+    "attributes": {"department": ["engineering"]},
     "firstName": "Synthetic",
     "lastName": "Operator",
     "credentials": [{"type": "password", "value": "synthetic-password", "temporary": false}]
+  }, {
+    "id": "00000000-1111-4111-8111-000000000003",
+    "username": "synthetic.finance",
+    "enabled": true,
+    "email": "finance@offline.invalid",
+    "emailVerified": true,
+    "attributes": {"department": ["finance"]},
+    "firstName": "Synthetic",
+    "lastName": "Finance",
+    "credentials": [{"type": "password", "value": "synthetic-finance-password", "temporary": false}]
   }, {
     "username": "synthetic.saml.operator",
     "enabled": true,
@@ -125,6 +149,17 @@
     "lastName": "Operator",
     "credentials": [{"type": "password", "value": "synthetic-saml-password", "temporary": false}]
   }, {
+    "username": "plain.saml",
+    "enabled": true, "email": "plain.saml@offline.invalid", "emailVerified": true,
+    "firstName": "Plain", "lastName": "SAML",
+    "credentials": [{"type": "password", "value": "synthetic-saml-password", "temporary": false}]
+  }, {
+    "username": "assured.saml",
+    "enabled": true, "email": "assured.saml@offline.invalid", "emailVerified": true,
+    "firstName": "Assured", "lastName": "SAML",
+    "credentials": [{"type": "password", "value": "synthetic-saml-password", "temporary": false}]
+  }, {
+    "id": "00000000-1111-4111-8111-000000000002",
     "username": "synthetic.publisher",
     "enabled": true,
     "email": "publisher@offline.invalid",

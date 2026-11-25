@@ -25,7 +25,8 @@ with subprocess.Popen(['chromedriver', '--port=9515'], stdout=subprocess.DEVNULL
             time.sleep(.1)
         session = call('/session', {'capabilities': {'alwaysMatch': {'browserName':'chrome',
             'acceptInsecureCerts':False, 'goog:chromeOptions': {'binary':'/usr/bin/chromium',
-                'args':['--headless', '--disable-dev-shm-usage', '--no-sandbox']}}}})['sessionId']
+                'args':['--headless', '--disable-dev-shm-usage', '--no-sandbox',
+                        '--disable-gpu', '--remote-debugging-pipe', '--disable-background-networking']}}}})['sessionId']
         route = '/session/' + session
         try:
             def observe():
@@ -36,7 +37,9 @@ with subprocess.Popen(['chromedriver', '--port=9515'], stdout=subprocess.DEVNULL
             call(route+'/url', {'url':base+'/web/login'})
             if observe() != [[401,None],401]: raise RuntimeError('fresh browser was not anonymous')
             call(route+'/url', {'url':os.environ.get('DEVICE_URL', f'{base}/web/sso/{name}/login')})
-            expected = [[200,'synthetic.'+name],200] if outcome == 'allow' else [[401,None],401]
+            subjects = {'org': 'sso:45f622992a19a393e361ead70381cc5febd2ad7f4f9ce14364b5583b3cedc021',
+                        'custom': 'sso:19b8ad5637600ee19a140084c60b1f35f51f1a238507b3714a57b665ca58f517'}
+            expected = [[200,subjects[name]],200] if outcome == 'allow' else [[401,None],401]
             if observe() != expected: raise RuntimeError(f'{name}: session or protected overview did not {outcome}')
             if outcome == 'deny' and not call(route+'/execute/sync', {'script':
                 "return location.pathname.endsWith('/callback') && document.body.innerText.includes('sso authentication failed')", 'args':[]}):

@@ -7,10 +7,11 @@ lab=$root/test/okta
 usage() {
     # Offline acceptance (all A01-A07 fixture lanes):
     #   bash scripts/run-okta-integration.sh acceptance IMAGE PATHWARD PATHWARDCTL
-    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance} IMAGE | {device|issuers} IMAGE PATHWARD | operator IMAGE PATHWARD PATHWARDCTL | acceptance IMAGE PATHWARD PATHWARDCTL' >&2
+    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance} IMAGE | {device|issuers} IMAGE PATHWARD | {cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
     exit 2
 }
-case "${1-}:$#" in workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|issuers:3|device:3|operator:4|acceptance:4) ;; *) usage;;
+case "${1-}:$#" in workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|issuers:3|device:3|operator:4|acceptance:4) ;;
+    *) usage ;;
 esac
 [[ ${2-} != -* ]] || usage
 mode=$1
@@ -21,7 +22,7 @@ if [[ -n $device_cli && ! -x $device_cli ]]; then
     echo 'OKTA-INTEGRATION: BLOCKED: device mode requires an executable local pathward CLI' >&2
     exit 2
 fi
-if [[ $mode == operator || $mode == acceptance ]]; then
+if [[ $mode == operator || $mode == acceptance || $mode == cross-provider ]]; then
     [[ -x $operator_cli ]] || usage
     operator_cli=$(realpath "$operator_cli")
 fi
@@ -221,7 +222,7 @@ PY
 "${clean[@]}" docker cp "$role_seed:/run/pathwarden/admin/bootstrap-ca.pem" "$work/fixture/cluster-ca.pem"
 python_image=$(grep '^python:' "$lab/images.lock")
 "${clean[@]}" docker run --rm -i --pull never --network "${project}_okta" \
-    -v "$work/fixture/cluster-ca.pem:/cluster-ca.pem:ro" -e ROLE_BOOTSTRAP=1 \
+    -v "$work/fixture/cluster-ca.pem:/cluster-ca.pem:ro" -e ROLE_BOOTSTRAP=1 -e "PATHWARD_OKTA_SCENARIO=$mode" \
     "$python_image" python -I - <"$lab/seed-operators.py"
 "${clean[@]}" docker rm -f "$role_seed" >/dev/null
 role_seed=''

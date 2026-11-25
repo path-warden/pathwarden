@@ -34,3 +34,42 @@ The scoped offline Clippy check passed with `--all-targets` for `pw-adminops`, `
 ## What this does not qualify
 
 A01–A03 and A05–A07 have separate tenant variants: real app setup, issuer claims and MFA, SCIM delivery, management scopes, inherited assignments, propagation and cleanup need a dedicated authorized **non-production** Okta organization. A04 is a local recovery contract. Synthetic failure and recovery times do not measure Okta propagation or imply a production SLA. A fixture journal cannot establish the state of a tenant.
+
+## Cross-provider regression (P01–P03)
+
+Run from the checkout used to build all three artifacts:
+
+```sh
+bash scripts/run-cross-provider-regression.sh "$SERVER_IMAGE" "$PATHWARD" "$PATHWARDCTL"
+```
+
+The [pinned pre-change comparison](teleport-sso-provider-parity.md#where-identical-looking-settings-produce-different-access) is the baseline: OIDC dropped `department` after role mapping; a callback late in its ten-minute window left little credential lifetime; GitHub read only the first 100 teams. The last case is still a limitation pending P08. These are source findings, not passing acceptance cases.
+
+The lane uses two synthetic users with identical roles (`admin`, `parity-status`) and different signed departments. The target is the actual `engineering/parity` integration. Engineering must read it and finance must receive HTTP 403 with both the browser session and the native TLS credential. A 401 or a missing target is not an acceptable negative result. The lane also checks that the browser retains its decision after cookie rotation, that an unmapped login obtains no session, and that an independent local administrator can lock a previously allowed principal.
+
+Offline run, 2026-11-25 UTC. Server image `sha256:4c6f5a25d13d58277e26bc0633ef5f2aa4dc2e99857c5dac04c303d11ee403c4`; SHA-256 of `pathward`: `3f0dbabec652f67b53a3a3100fbcdf396f9859d9dc9c64842743317b4bd7e60e`; `pathwardctl`: `457d17901820b5401c66dcd46067a44ed2b87f26ce5bccb6ac8417a0b4a0171b`.
+
+| Signed department | Browser before / after renewal | Native read | Web session issued → expires (UTC) | TLS notBefore → notAfter (UTC) |
+|---|---|---|---|---|
+| engineering | 200 / 200 | Revision 1 read; denied after lock while certificate still valid | 00:29:58 → 00:30:38 | 00:28:59 → 00:30:38 |
+| finance | 403 / 403 | HTTP 403 | 00:30:45 → 00:31:25 | 00:29:47 → 00:31:25 |
+
+Both sessions carried the `okta` connector and accepted `parity-status` role revision `440`. The unmapped user authenticated at the fixture IdP but received no session. The independent local administrator authenticated and applied the engineering lock. Certificate `notBefore` is backdated; it is not the web issue time.
+
+## Cross-provider rollout: P04 qualification checkpoint (2026-11-25 UTC)
+
+The same three artifacts passed the full offline A01–A07 run `20261125T003107Z-247445` at **00:38:56 UTC**. This includes org/custom issuers, encrypted cross-replica SAML, duplicate callback rejection, workforce reconciliation, fault recovery, governance and drain. The fixture reported five A06 writes with final assignments equal to baseline; A07 disabled revision `6`, restored baseline and denied the old issuer credential.
+
+No authorized non-production organization or separate tenant registrations were available. No tenant was contacted or changed. Provider propagation latency, tenant cleanup and live support remain unqualified.
+
+| Case | Status | Evidence required before a support claim |
+|---|---|---|
+| A01 | Not tenant-qualified | Cut over and roll back the tested registration; verify CLI and independent local recovery. |
+| A02 | Not tenant-qualified | Test org and custom issuer, signed metadata, encrypted cross-replica POST, fresh challenge, and positive **and** negative protected-resource decisions. |
+| A03 | Not tenant-qualified | Exercise real SCIM delivery and suspension without push. Record provider observation time separately from local denial. |
+| A04 | Passed offline; no tenant variant | The transport-policy and memory/SQLite fault lanes passed in this build. |
+| A05 | Not tenant-qualified | Independently verify observe-only operation makes no provider writes. |
+| A06 | Not tenant-qualified | Independently read the consented direct assignment before grant, after grant and after revoke; verify unrelated assignments did not change. |
+| A07 | Not tenant-qualified | Complete drain, compare assignments with the original snapshot, disable registrations, revoke keys and independently verify cleanup. |
+
+To qualify a build, the tenant owner must authorize the specific sandbox and separate login, push, reader and writer registrations in the [operator runbook](okta-operations.md). Keep credentials in the deployment secret store, not the acceptance record. Record the exact tested build and rerun affected cases after an identity or policy change.

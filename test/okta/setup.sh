@@ -173,7 +173,7 @@ if $assurance_mode; then
       binding: http_post
       mappings:
         - claim: username
-          value: synthetic.saml.operator
+          value: assured.saml
           roles: [admin]
 YAML
 fi

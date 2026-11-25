@@ -50,6 +50,13 @@ pub struct SsoConnectorResource {
     pub revision: u64,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    /// Explicitly reviewed maximum credential lifetime. `None` preserves the
+    /// legacy transaction-bound deadline and never lengthens existing policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ttl_secs: Option<u64>,
+    /// Whether verified protocol evidence expiry also caps local credentials.
+    #[serde(default = "enabled_by_default")]
+    pub cap_by_evidence_expiry: bool,
     #[serde(default)]
     pub logout_policy: LogoutPolicy,
     #[serde(flatten)]
@@ -114,6 +121,15 @@ pub struct OidcSpec {
     pub username_claim: String,
     #[serde(default = "default_groups_claim")]
     pub groups_claim: String,
+    /// Claims released as credential traits; mappings remain role-authority inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_allowlist: Vec<String>,
+    /// Stable signed subject claim. Defaults to OIDC `sub`.
+    #[serde(default = "default_subject_claim", skip_serializing_if = "is_default_subject_claim")]
+    pub stable_subject_claim: String,
+    /// Optional verified email claim, released only when explicitly configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_email_claim: Option<String>,
     #[serde(default)]
     pub mappings: Vec<ClaimMapping>,
     #[serde(default)]
@@ -142,6 +158,10 @@ pub struct GithubSpec {
     pub client_id: String,
     pub client_secret: SecretRef,
     pub redirect_uri: String,
+    #[serde(default = "default_github_server", skip_serializing_if = "is_default_github_server")]
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_allowlist: Vec<String>,
     #[serde(default)]
     pub organization_roles: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -188,6 +208,18 @@ pub struct SamlSpec {
     pub username_attribute: Option<String>,
     #[serde(default)]
     pub use_email_name_id: bool,
+    /// Explicit stable identifier attribute. NameID is never treated as stable implicitly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_subject_attribute: Option<String>,
+    /// Attribute permitted as a username label by connector policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_username_attribute: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_email_attribute: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_verified_email: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_allowlist: Vec<String>,
     #[serde(default)]
     pub mappings: Vec<ClaimMapping>,
     #[serde(default)]
@@ -196,6 +228,70 @@ pub struct SamlSpec {
     pub test_mode: bool,
 }
 
+fn default_subject_claim() -> String {
+    "sub".to_string()
+}
+fn is_default_subject_claim(value: &str) -> bool {
+    value == "sub"
+}
+
+fn default_github_server() -> String {
+    "github.com".to_string()
+}
+
+fn is_default_github_server(value: &str) -> bool {
+    value == "github.com"
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+
+pub fn is_protected_trait_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.starts_with("internal.")
+        || matches!(
+            lower.as_str(),
+            "username"
+                | "roles"
+                | "issuer"
+                | "subject"
+                | "stable_subject"
+                | "mfa_verified"
+                | "connector"
+                | "access_token"
+                | "id_token"
+                | "refresh_token"
+                | "client_secret"
+                | "authorization"
+                | "password"
+                | "assertion"
+                | "samlresponse"
+        )
+}
+fn validate_trait_allowlist(keys: &[String]) -> Result<()> {
+    if keys.len() > 64 {
+        return Err(Error::bad_parameter("trait allowlist exceeds 64 keys"));
+    }
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+        {
+            return Err(Error::bad_parameter("trait allowlist contains an invalid key"));
+        }
+        if is_protected_trait_key(key) || !seen.insert(key) {
+            return Err(Error::bad_parameter(
+                "trait allowlist contains a protected or duplicate key",
+            ));
+        }
+    }
+    Ok(())
+}
 fn default_scopes() -> Vec<String> {
     ["openid", "email", "profile", "groups"]
         .into_iter()
@@ -218,6 +314,16 @@ impl SsoConnectorResource {
                 "connector '{}' has unsupported schema version {}",
                 self.name, self.schema_version
             )));
+        }
+        if self.credential_ttl_secs == Some(0) {
+            return Err(Error::bad_parameter(
+                "connector credential_ttl_secs must be greater than zero",
+            ));
+        }
+        if !self.cap_by_evidence_expiry && self.credential_ttl_secs.is_none() {
+            return Err(Error::bad_parameter(
+                "disabling evidence expiry requires credential_ttl_secs",
+            ));
         }
         validate_name(&self.name)?;
         match (self.logout_policy, &self.spec) {
@@ -290,6 +396,8 @@ impl SsoConnectorResource {
             name: self.name.clone(),
             revision: self.revision,
             enabled: self.enabled,
+            credential_ttl_secs: self.credential_ttl_secs,
+            cap_by_evidence_expiry: self.cap_by_evidence_expiry,
             kind,
             issuer,
             mapping_count,
@@ -313,6 +421,9 @@ pub struct SsoConnectorSummary {
     pub name: String,
     pub revision: u64,
     pub enabled: bool,
+    pub credential_ttl_secs: Option<u64>,
+    #[serde(default = "enabled_by_default")]
+    pub cap_by_evidence_expiry: bool,
     pub kind: SsoConnectorKind,
     pub issuer: Option<String>,
     pub mapping_count: usize,
@@ -353,6 +464,23 @@ fn validate_oidc(spec: &OidcSpec, existing_roles: &BTreeSet<String>) -> Result<(
     require_nonempty("OIDC client ID", &spec.client_id)?;
     require_nonempty("OIDC username claim", &spec.username_claim)?;
     require_nonempty("OIDC groups claim", &spec.groups_claim)?;
+    require_nonempty("OIDC stable subject claim", &spec.stable_subject_claim)?;
+    if spec.stable_subject_claim == spec.username_claim
+        && spec.stable_subject_claim != "sub"
+    {
+        return Err(Error::bad_parameter(
+            "OIDC stable subject must not use the mutable username claim",
+        ));
+    }
+    if let Some(claim) = &spec.verified_email_claim {
+        require_nonempty("OIDC verified email claim", claim)?;
+        if claim == &spec.stable_subject_claim {
+            return Err(Error::bad_parameter(
+                "OIDC verified email claim must differ from stable subject",
+            ));
+        }
+    }
+    validate_trait_allowlist(&spec.trait_allowlist)?;
     validate_endpoint("OIDC issuer", &spec.issuer, spec.test_mode, false)?;
     validate_redirect(&spec.redirect_uri, spec.test_mode)?;
     if spec.scopes.is_empty() || !spec.scopes.iter().any(|scope| scope == "openid") {
@@ -403,6 +531,23 @@ fn validate_okta_issuer(issuer: &str) -> Result<()> {
 fn validate_github(spec: &GithubSpec, existing_roles: &BTreeSet<String>) -> Result<()> {
     require_nonempty("GitHub client ID", &spec.client_id)?;
     validate_redirect(&spec.redirect_uri, spec.test_mode)?;
+    require_nonempty("GitHub server", &spec.server)?;
+    if spec.server != "github.com" {
+        return Err(Error::bad_parameter(
+            "GitHub server must be github.com until GHES support is enabled",
+        ));
+    }
+    validate_trait_allowlist(&spec.trait_allowlist)?;
+    if let Some(key) = spec
+        .trait_allowlist
+        .iter()
+        .find(|key| !matches!(key.as_str(), "login" | "github_id" | "organizations" | "teams"))
+    {
+        return Err(Error::bad_parameter(format!(
+            "GitHub trait key '{}' is unsupported",
+            key
+        )));
+    }
     if spec.organization_roles.is_empty() && spec.team_roles.is_empty() {
         return Err(Error::bad_parameter(
             "GitHub connector must define an organization or team mapping",
@@ -432,6 +577,16 @@ fn validate_saml(spec: &SamlSpec, existing_roles: &BTreeSet<String>) -> Result<(
     if let Some(name) = &spec.username_attribute {
         require_nonempty("SAML username attribute", name)?;
     }
+    if let Some(name) = &spec.stable_subject_attribute {
+        require_nonempty("SAML stable subject attribute", name)?;
+    }
+    if let Some(name) = &spec.trusted_username_attribute {
+        require_nonempty("SAML trusted username attribute", name)?;
+    }
+    if let Some(name) = &spec.verified_email_attribute {
+        require_nonempty("SAML verified email attribute", name)?;
+    }
+    validate_trait_allowlist(&spec.trait_allowlist)?;
     validate_redirect(&spec.assertion_consumer_url, spec.test_mode)?;
     if spec.signing_certificates.is_empty() {
         return Err(Error::bad_parameter(
@@ -688,12 +843,79 @@ mod tests {
     }
 
     #[test]
+    fn trait_allowlist_rejects_protected_duplicate_and_invalid_keys() -> TestResult {
+        for allowlist in [
+            r#"["username"]"#,
+            r#"["department","department"]"#,
+            r#"["department/name"]"#,
+        ] {
+            let json = oidc_json("trait-boundary")
+                .replace("\"mappings\":", &format!("\"trait_allowlist\":{allowlist},\"mappings\":"));
+            let resource: SsoConnectorResource = serde_json::from_str(&json)?;
+            assert!(resource.validate(&roles()).is_err(), "accepted {allowlist}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_subject_and_email_projection_fields_round_trip() -> TestResult {
+        let json = oidc_json("projection")
+            .replace("\"mappings\":", "\"stable_subject_claim\":\"employee_id\",\"verified_email_claim\":\"email\",\"trait_allowlist\":[\"department\"],\"mappings\":");
+        let resource: SsoConnectorResource = serde_json::from_str(&json)?;
+        resource.validate(&roles())?;
+        let encoded = resource.encode_for_storage(&roles())?;
+        let decoded = SsoConnectorResource::decode_from_storage(&encoded, &roles())?;
+        assert_eq!(decoded, resource);
+        Ok(())
+    }
+
+    #[test]
+    fn saml_stable_subject_is_explicit_and_legacy_username_remains_valid() -> TestResult {
+        let json = r#"{
+            "schema_version":1,"name":"saml-stable","revision":1,"kind":"saml",
+            "metadata_url":"https://idp.example.com/metadata",
+            "issuer":"https://idp.example.com","audience":"pathwarden",
+            "assertion_consumer_url":"https://proxy.example.com/saml",
+            "signing_certificates":["secret/idp-cert"],"binding":"http_post",
+            "username_attribute":"display_name",
+            "stable_subject_attribute":"employee_id",
+            "trusted_username_attribute":"display_name",
+            "verified_email_attribute":"mail","allow_verified_email":true,
+            "trait_allowlist":["department"],
+            "mappings":[{"claim":"groups","value":"readers","roles":["viewer"]}]
+        }"#;
+        let resource: SsoConnectorResource = serde_json::from_str(json)?;
+        resource.validate(&roles())?;
+        Ok(())
+    }
+
+    #[test]
     fn summaries_and_debug_are_secret_free() -> TestResult {
         let resource: SsoConnectorResource = serde_json::from_str(&oidc_json("safe"))?;
         let summary = serde_json::to_string(&resource.summary())?;
         assert!(!summary.contains("secret/oidc"));
         assert!(!format!("{resource:?}").contains("secret/oidc"));
         assert_eq!(resource.summary().name, "safe");
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_credential_ttl_round_trips_and_zero_is_rejected() -> TestResult {
+        let mut resource: SsoConnectorResource =
+            serde_json::from_str(&oidc_json("reviewed"))?;
+        assert!(resource.cap_by_evidence_expiry);
+        resource.cap_by_evidence_expiry = false;
+        assert!(resource.validate(&roles()).is_err());
+        resource.credential_ttl_secs = Some(300);
+        resource.validate(&roles())?;
+        assert_eq!(resource.summary().credential_ttl_secs, Some(300));
+        assert!(!resource.summary().cap_by_evidence_expiry);
+        let encoded = resource.encode_for_storage(&roles())?;
+        let restored = SsoConnectorResource::decode_from_storage(&encoded, &roles())?;
+        assert_eq!(restored.credential_ttl_secs, Some(300));
+        assert!(!restored.cap_by_evidence_expiry);
+        resource.credential_ttl_secs = Some(0);
+        assert!(resource.validate(&roles()).is_err());
         Ok(())
     }
 

@@ -82,6 +82,15 @@ pub struct ScimStore {
     backend: Arc<dyn Backend>,
     audit: Arc<dyn Log>,
 }
+
+/// A new ordinary SSO principal cannot adopt a provisioned, suspended or deleted legacy user.
+pub fn unclaimed_alias(label: &str) -> Result<[Condition; 2]> {
+    Ok([
+        Condition::Absent { key: ScimStore::key(SCIM_USER_PREFIX, label)? },
+        Condition::Absent { key: ScimStore::tombstone(label)? },
+    ])
+}
+
 impl ScimStore {
     pub fn new(backend: Arc<dyn Backend>, audit: Arc<dyn Log>) -> Result<Self> {
         if !audit.is_bound_to(backend.as_ref()) {
@@ -353,6 +362,9 @@ impl ScimStore {
                 "inactive SCIM users require lifecycle transition",
             ));
         }
+        if user.name.starts_with("sso:") {
+            return Err(Error::access_denied("ordinary SSO principal namespace is reserved"));
+        }
         let key = Self::key(SCIM_USER_PREFIX, &user.name)?;
         let tomb = Self::tombstone(&user.name)?;
         let account = account_key(&user.name);
@@ -372,6 +384,9 @@ impl ScimStore {
             Err(e) => return Err(e),
         };
         let mut checks = caller_checks;
+        checks.push(Condition::Absent {
+            key: pw_locks::revocation::federated_alias_key(&user.name),
+        });
         checks.push(if create_only {
             Condition::Absent { key: key.clone() }
         } else {

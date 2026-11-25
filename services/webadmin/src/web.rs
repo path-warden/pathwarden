@@ -42,6 +42,42 @@ pub struct WebState {
     pub login_ttl: Duration,
     pub cluster: String,
 }
+/// Legacy connectors remain transaction-bound. A reviewed connector TTL opts in
+/// to a longer authority, still clamped by local and signed upstream caps.
+fn credential_authority_deadline_at(
+    now: std::time::SystemTime,
+    web_ttl: Duration,
+    transaction_until: std::time::SystemTime,
+    connector_ttl_secs: Option<u64>,
+    upstream_until_unix: Option<u64>,
+) -> std::time::SystemTime {
+    use std::time::UNIX_EPOCH;
+    let mut until = match connector_ttl_secs {
+        Some(seconds) => now
+            .checked_add(Duration::from_secs(seconds).min(web_ttl))
+            .unwrap_or(UNIX_EPOCH),
+        None => transaction_until,
+    };
+    if let Some(seconds) = upstream_until_unix {
+        until = until.min(UNIX_EPOCH.checked_add(Duration::from_secs(seconds)).unwrap_or(UNIX_EPOCH));
+    }
+    until
+}
+
+fn credential_authority_deadline(
+    web: &WebState,
+    transaction_until: std::time::SystemTime,
+    connector_ttl_secs: Option<u64>,
+    upstream_until_unix: Option<u64>,
+) -> std::time::SystemTime {
+    credential_authority_deadline_at(
+        std::time::SystemTime::now(),
+        web.login_ttl,
+        transaction_until,
+        connector_ttl_secs,
+        upstream_until_unix,
+    )
+}
 
 /// Build the unified web app: the SPA auth actions, the SPA static assets (login/portal/console UI),
 /// and the optional `/admin/v1` console API merged in. The SPA assets are served **always** — login
@@ -114,7 +150,7 @@ pub struct LoginForm {
 }
 
 /// Build the `Set-Cookie` value for the session token.
-fn session_cookie(token: &str) -> String {
+pub(super) fn session_cookie(token: &str) -> String {
     format!("{SESSION_COOKIE}={token}; HttpOnly; Secure; SameSite=Lax; Path=/")
 }
 
@@ -310,8 +346,10 @@ struct LoginConnector {
     name: String,
     login_path: String,
     default: bool,
+    /// Visible lifetime authority preview; absent means callback transaction-bound.
+    credential_ttl_secs: Option<u64>,
+    cap_by_evidence_expiry: bool,
 }
-
 async fn connectors(State(web): State<Arc<WebState>>) -> Response {
     let default = match pw_adminops::okta::login_default(&web.backend, &web.audit, &web.cluster).await {
         Ok(value) => value,
@@ -331,6 +369,8 @@ async fn connectors(State(web): State<Arc<WebState>>) -> Response {
             },
             name: connector.name,
             default: selected,
+            credential_ttl_secs: connector.credential_ttl_secs,
+            cap_by_evidence_expiry: connector.cap_by_evidence_expiry,
         });
     }
     if default.is_some() && !result.iter().any(|entry| entry.default) {
@@ -559,6 +599,7 @@ async fn sso_landing(
                 .into_response()
         }
     };
+    let staged_upstream_until = staged.authentication.auth_context.authority_until_unix;
     let mut response = release_federated_login(
         &web,
         &headers,
@@ -569,7 +610,17 @@ async fn sso_landing(
             authentication: staged.authentication,
             source_binding,
             device: staged.login_token_id,
-            expires_at: staged.expires_at_unix,
+            // SAML assertions are verified before staging. The transaction deadline
+            // only governs callback delivery; it must not shorten the reviewed
+            // connector authority granted by the web layer.
+            authority_until: credential_authority_deadline(
+                &web,
+                std::time::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(staged.expires_at_unix))
+                    .unwrap_or(std::time::UNIX_EPOCH),
+                summary.credential_ttl_secs,
+                staged_upstream_until,
+            ),
             consumed: staged.authority,
             managed_owner: authority.managed_owner,
             connector_revision: summary.revision,
@@ -585,7 +636,9 @@ struct VerifiedFlow {
     authentication: pw_sso::registry::Authentication,
     source_binding: String,
     device: Option<String>,
-    expires_at: u64,
+    /// Absolute authority deadline for the issued credential. This is deliberately
+    /// independent of the one-use transaction's consume-by deadline.
+    authority_until: std::time::SystemTime,
     consumed: pw_backend::Condition,
     managed_owner: Option<String>,
     connector_revision: u64,
@@ -601,6 +654,7 @@ async fn release_federated_login(
     flow: VerifiedFlow,
 ) -> Response {
     let mut auth = flow.authentication;
+    let mut workforce_bound = false;
     if let Some(owner) = flow.managed_owner.as_deref() {
         let (cluster, tenant, integration_id) =
             match pw_adminops::okta::login::owner_coordinates(owner) {
@@ -672,6 +726,7 @@ async fn release_federated_login(
             };
             checks.add_conditions(vec![subject_check]);
             auth.username = binding.subject;
+            workforce_bound = true;
         }
     }
     match web.roles.authority(&auth.roles).await {
@@ -708,12 +763,37 @@ async fn release_federated_login(
             }
         }
     }
-    let mut traits = auth.traits;
-    traits.insert("username".into(), vec![auth.username.clone()]);
-    let operation_id = crate::handlers::operation_id_for(headers, &auth.username, "session.issue");
-    let methods = auth.auth_context.methods;
     let response = checks
-        .commit(|conditions| {
+        .commit(|mut conditions| async move {
+            if flow.authority_until <= std::time::SystemTime::now() {
+                return Ok((StatusCode::FORBIDDEN, "authentication authority expired").into_response());
+            }
+            if !workforce_bound {
+                let context = &auth.auth_context;
+                let Some(issuer) = context.issuer.as_deref() else {
+                    return Ok((StatusCode::FORBIDDEN, "missing identity authority").into_response());
+                };
+                if context.stable_subject.is_none() && !context.methods.iter().any(|m| m == "saml") {
+                    return Ok((StatusCode::FORBIDDEN, "missing stable subject").into_response());
+                }
+                conditions.push(pw_locks::unclaimed_alias(&auth.username));
+                conditions.extend(pw_scim::unclaimed_alias(&auth.username)?);
+                match web.web_users.bind_federated(&auth.connector, issuer,
+                    context.stable_subject.as_deref(), &auth.username, &conditions).await {
+                    Ok((principal, fences)) => {
+                        conditions.extend(pw_scim::unclaimed_alias(&principal)?);
+                        auth.username = principal;
+                        conditions.extend(fences);
+                    }
+                    Err(pw_errs::Error::AccessDenied(_) | pw_errs::Error::AlreadyExists(_)) => {
+                        return Ok((StatusCode::FORBIDDEN, "identity binding requires review").into_response());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let mut traits = auth.traits;
+            traits.insert("username".into(), vec![auth.username.clone()]);
+            let operation_id = crate::handlers::operation_id_for(headers, &auth.username, "session.issue");
             let login = CompletedLogin {
                 identity: Identity {
                     username: auth.username,
@@ -724,16 +804,16 @@ async fn release_federated_login(
                     mfa_verified: false,
                 },
                 connector_id: auth.connector,
-                authentication_methods: methods,
+                authentication_methods: auth.auth_context.methods,
                 oidc_subject_binding: auth.auth_context.oidc_subject_binding,
                 source_ip: transport.source_ip(),
                 source_binding: flow.source_binding,
-                credential_expires_at: std::time::UNIX_EPOCH + Duration::from_secs(flow.expires_at),
+                credential_expires_at: flow.authority_until,
                 login_token_id: flow.device,
                 flow_id: operation_id.clone(),
                 checks: conditions,
             };
-            async move { Ok(issue_session_redirect(web, &operation_id, login, nonce).await) }
+            Ok(issue_session_redirect(web, &operation_id, login, nonce).await)
         })
         .await
         .unwrap_or_else(|_| {
@@ -976,6 +1056,7 @@ async fn sso_callback_inner(
             if authentication.connector != name {
                 return (StatusCode::FORBIDDEN, "sso authentication failed").into_response();
             }
+            let upstream_until = authentication.auth_context.authority_until_unix;
             release_federated_login(
                 &web,
                 &headers,
@@ -986,7 +1067,14 @@ async fn sso_callback_inner(
                     authentication,
                     source_binding: transaction.source_binding,
                     device: transaction.login_token_id,
-                    expires_at: transaction.expires_at_unix,
+                    authority_until: credential_authority_deadline(
+                        &web,
+                        std::time::UNIX_EPOCH
+                            .checked_add(Duration::from_secs(transaction.expires_at_unix))
+                            .unwrap_or(std::time::UNIX_EPOCH),
+                        summary.credential_ttl_secs,
+                        upstream_until,
+                    ),
                     consumed: transaction.authority,
                     managed_owner: provider_authority.managed_owner,
                     connector_revision: transaction.revision,
@@ -1071,4 +1159,23 @@ async fn logout(
         }
     }
     response
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn late_callback_only_extends_reviewed_authority() {
+        use std::time::UNIX_EPOCH;
+        let at = |minutes: u64| UNIX_EPOCH + Duration::from_secs(minutes * 60);
+        let hour = Duration::from_secs(3600);
+        let deadline = |ttl, upstream| credential_authority_deadline_at(at(9), hour, at(10), ttl, upstream);
+        assert_eq!(deadline(None, None), at(10));
+        assert_eq!(deadline(Some(3600), None), at(69));
+        assert_eq!(deadline(Some(7200), None), at(69));
+        assert_eq!(deadline(Some(3600), Some(14 * 60)), at(14));
+        assert_eq!(deadline(Some(3600), Some(8 * 60)), at(8));
+        assert_eq!(deadline(Some(3600), Some(u64::MAX)), UNIX_EPOCH);
+    }
 }

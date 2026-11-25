@@ -22,8 +22,13 @@ struct OidcConnector {
     pub scopes: String,
     pub endpoints: OidcEndpoints,
     pub username_claim: String,
+    pub stable_subject_claim: String,
+    pub verified_email_claim: Option<String>,
+    pub mapping_claims: BTreeSet<String>,
+    pub release_claims: BTreeSet<String>,
+    /// Default-on cap; disabling it requires a reviewed local credential lifetime.
+    pub cap_by_evidence_expiry: bool,
     pub claim_mappings: Vec<ClaimMapping>,
-    approved_claims: BTreeSet<String>,
     client: oidc::ProviderClient,
     /// A measured (candidate or managed) verifier must not refresh onto untested keys.
     measured_keys: tokio::sync::OnceCell<jsonwebtoken::jwk::JwkSet>,
@@ -66,11 +71,24 @@ impl OidcConnector {
         code: &str,
         expected_nonce: &str,
         pkce_verifier: Option<&str>,
-    ) -> Result<(String, Vec<String>, pw_sso::registry::AuthContext)> {
-        let (username, roles, context, _) = self
+    ) -> Result<(String, Vec<String>, pw_sso::registry::AuthContext, pw_identity::Traits)> {
+        let (username, roles, context, claims) = self
             .handle_callback_with_claims(code, expected_nonce, pkce_verifier)
             .await?;
-        Ok((username, roles, context))
+        let mut traits = project_claims(&claims, &self.release_claims)?;
+        if let Some((_, value)) =
+            verified_email_trait(&claims, self.verified_email_claim.as_deref())
+        {
+            if self.release_claims.contains("email") {
+                traits.insert("email".to_string(), vec![value]);
+            }
+        } else {
+            traits.remove("email");
+            if let Some(email_claim) = &self.verified_email_claim {
+                traits.remove(email_claim);
+            }
+        }
+        Ok((username, roles, context, traits))
     }
 
     async fn handle_callback_with_claims(
@@ -126,6 +144,16 @@ impl OidcConnector {
                 tracing::debug!("OIDC callback rejected: username claim");
                 Error::access_denied("oidc: id token missing username claim")
             })?;
+        let signed_email_verified = claims
+            .get("email_verified")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if [&self.username_claim, &self.stable_subject_claim].iter().any(|claim|
+            claim.as_str() == "email" || self.verified_email_claim.as_deref() == Some(claim.as_str()))
+            && !signed_email_verified
+        {
+            return Err(Error::access_denied("oidc: email username is not verified"));
+        }
         let acr_claim = claims.get("acr");
         let acr = acr_claim
             .and_then(|value| value.as_str())
@@ -135,8 +163,21 @@ impl OidcConnector {
                 "oidc: required authentication context was not satisfied",
             ));
         }
-        let traits = oidc::claims_to_traits(&claims, &self.approved_claims);
-        let roles = pw_sso::map_roles(&self.claim_mappings, &traits);
+        let mut mapping_traits = project_claims(&claims, &self.mapping_claims)?;
+        if let Some((key, value)) =
+            verified_email_trait(&claims, self.verified_email_claim.as_deref())
+        {
+            if let Some(email_claim) = &self.verified_email_claim {
+                mapping_traits.insert(email_claim.clone(), vec![value.clone()]);
+            }
+            mapping_traits.insert(key, vec![value]);
+        } else {
+            mapping_traits.remove("email");
+            if let Some(email_claim) = &self.verified_email_claim {
+                mapping_traits.remove(email_claim);
+            }
+        }
+        let roles = pw_sso::map_roles(&self.claim_mappings, &mapping_traits);
         let workforce_upstream_id = if self.is_okta {
             claims
                 .get("uid")
@@ -146,14 +187,18 @@ impl OidcConnector {
         } else {
             None
         };
-        let subject = claims
+        let oidc_subject = claims
             .get("sub")
             .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| Error::access_denied("oidc: id token missing subject"))?;
-        let subject_binding = oidc_subject_binding(&self.issuer, subject);
+            .filter(|value| !value.is_empty() && !value.contains('\0'))
+            .ok_or_else(|| Error::access_denied("oidc: token subject missing"))?;
+        let subject = claims
+            .get(&self.stable_subject_claim)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty() && !value.contains('\0'))
+            .ok_or_else(|| Error::access_denied("oidc: stable subject claim missing"))?;
+        let subject_binding = oidc_subject_binding(&self.issuer, oidc_subject);
         let auth_context = pw_sso::registry::AuthContext {
-            // An ACR is an issuer-specific class; its mere presence is not MFA.
             methods: if verified_mfa(&claims) {
                 vec!["oidc".into(), "mfa".into()]
             } else {
@@ -161,7 +206,13 @@ impl OidcConnector {
             },
             provider_context: acr,
             oidc_subject_binding: Some(subject_binding),
+            issuer: Some(self.issuer.clone()),
+            stable_subject: Some(subject.to_owned()),
             workforce_upstream_id,
+            authority_until_unix: self
+                .cap_by_evidence_expiry
+                .then(|| claims.get("exp").and_then(|value| value.as_u64()))
+                .flatten(),
         };
         Ok((username, roles, auth_context, claims))
     }
@@ -174,6 +225,60 @@ fn oidc_subject_binding(issuer: &str, subject: &str) -> String {
     context.update(&(subject.len() as u64).to_be_bytes());
     context.update(subject.as_bytes());
     hex::encode(context.finish().as_ref())
+}
+fn verified_email_trait(
+    claims: &serde_json::Value,
+    claim_name: Option<&str>,
+) -> Option<(String, String)> {
+    let verified = claims
+        .get("email_verified")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !verified {
+        return None;
+    }
+    let claim_name = claim_name.unwrap_or("email");
+    let value = claims.get(claim_name).and_then(|value| value.as_str())?;
+    (value.len() <= 256 && value.contains('@') && !value.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then(|| ("email".to_string(), value.to_string()))
+}
+fn project_claims(
+    claims: &serde_json::Value,
+    allowed: &BTreeSet<String>,
+) -> Result<pw_identity::Traits> {
+    const MAX_VALUES: usize = 32;
+    const MAX_VALUE_BYTES: usize = 256;
+    let mut traits = pw_identity::Traits::new();
+    let Some(map) = claims.as_object() else {
+        return Ok(traits);
+    };
+    for (key, value) in map.iter().filter(|(key, _)| allowed.contains(*key)) {
+        let values = match value {
+            serde_json::Value::String(value)
+                if !value.is_empty() && value.len() <= MAX_VALUE_BYTES =>
+            {
+                vec![value.clone()]
+            }
+            serde_json::Value::Array(values)
+                if !values.is_empty() && values.len() <= MAX_VALUES =>
+            {
+                let mut strings = Vec::with_capacity(values.len());
+                for value in values {
+                    let Some(value) = value.as_str() else {
+                        return Err(Error::access_denied("oidc: released trait is not string typed"));
+                    };
+                    if value.is_empty() || value.len() > MAX_VALUE_BYTES {
+                        return Err(Error::access_denied("oidc: released trait exceeds bounds"));
+                    }
+                    strings.push(value.to_string());
+                }
+                strings
+            }
+            _ => return Err(Error::access_denied("oidc: released trait has invalid shape")),
+        };
+        traits.insert(key.clone(), values);
+    }
+    Ok(traits)
 }
 
 fn valid_required_acr(required_acr: &[String]) -> bool {
@@ -215,6 +320,7 @@ fn verified_mfa(verified_id_token: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod assurance_tests {
+    use std::collections::BTreeSet;
     #[test]
     fn issuer_class_or_password_alone_is_not_mfa() {
         for claims in [
@@ -260,6 +366,46 @@ mod assurance_tests {
         assert!(super::valid_required_acr(&["urn:example:mfa".into()]));
         assert!(!super::valid_required_acr(&[]));
         assert!(!super::valid_required_acr(&["urn:example mfa".into()]));
+    }
+
+    #[test]
+    fn email_projection_requires_signed_verification() {
+        assert!(super::verified_email_trait(
+            &serde_json::json!({"email":"a@example.com"}),
+            None
+        )
+        .is_none());
+        assert!(super::verified_email_trait(
+            &serde_json::json!({"email":"a@example.com","email_verified":false}),
+            None
+        )
+        .is_none());
+        assert_eq!(
+            super::verified_email_trait(
+                &serde_json::json!({"mail":"a@example.com","email_verified":true}),
+                Some("mail")
+            ),
+            Some(("email".into(), "a@example.com".into()))
+        );
+    }
+
+    #[test]
+    fn release_projection_excludes_mapping_only_and_unverified_email() -> pw_errs::Result<()> {
+        let claims = serde_json::json!({
+            "mapped": "role-value",
+            "email": "a@example.com",
+            "email_verified": false
+        });
+        let mut mapping = BTreeSet::new();
+        mapping.insert("mapped".to_string());
+        let mut release = BTreeSet::new();
+        release.insert("email".to_string());
+        let mapped = super::project_claims(&claims, &mapping)?;
+        let released = super::project_claims(&claims, &release)?;
+        assert!(mapped.contains_key("mapped"));
+        assert!(!released.contains_key("mapped"));
+        assert!(super::verified_email_trait(&claims, None).is_none());
+        Ok(())
     }
 
     #[test]
@@ -322,7 +468,7 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             authentication,
             &self.allowed_algorithms,
             &self.scopes,
-            &self.approved_claims,
+            (&self.mapping_claims, &self.release_claims, &self.stable_subject_claim, &self.verified_email_claim),
             &self.claim_mappings,
             &self.username_claim,
         ))?;
@@ -376,15 +522,13 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
                     category: pw_sso::registry::ProviderErrorCategory::State,
                     message: "OIDC login nonce is unavailable".to_string(),
                 })?;
-        let (username, roles, auth_context) = self
+        let (username, roles, auth_context, traits) = self
             .handle_callback(code, nonce, callback.pkce_verifier.as_deref())
             .await
             .map_err(|_| pw_sso::registry::ProviderError {
                 category: pw_sso::registry::ProviderErrorCategory::Token,
                 message: "OIDC authentication failed".to_string(),
             })?;
-        let mut traits = pw_identity::Traits::new();
-        traits.insert("username".to_string(), vec![username.clone()]);
         Ok(pw_sso::registry::Authentication {
             username,
             roles,
@@ -474,6 +618,12 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
                 message: "OIDC step-up token omitted subject binding".to_string(),
             }
         })?;
+        let username = pw_webuser::federated_principal(
+            &self.name, &self.issuer, auth_context.stable_subject.as_deref(), &username,
+        ).map_err(|_| pw_sso::registry::ProviderError {
+            category: pw_sso::registry::ProviderErrorCategory::Mapping,
+            message: "invalid step-up subject".into(),
+        })?;
         Ok(pw_sso::registry::FreshAuthentication {
             username,
             subject_binding,
@@ -495,14 +645,20 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
 
 struct SamlConnector {
     name: String,
+    issuer: String,
     sp: opensaml::Saml<opensaml::Sp>,
     idp: opensaml::IdpDescriptor,
     required_authn_context: Vec<String>,
     username_attribute: Option<String>,
+    stable_subject_attribute: Option<String>,
+    trusted_username_attribute: Option<String>,
+    verified_email_attribute: Option<String>,
+    allow_verified_email: bool,
+    trait_allowlist: BTreeSet<String>,
     mappings: Vec<pw_sso::resource::ClaimMapping>,
     require_signed_assertions: bool,
+    cap_by_evidence_expiry: bool,
 }
-
 fn saml_login_name<'a>(
     attribute: Option<&str>,
     name_id: &'a opensaml::NameId,
@@ -521,6 +677,31 @@ fn saml_login_name<'a>(
         }
     };
     (!value.trim().is_empty()).then_some(value)
+}
+
+fn saml_trait_values(attribute: &opensaml::Attribute) -> std::result::Result<Vec<String>, ()> {
+    let values = attribute.values();
+    if values.is_empty() || values.len() > 32 {
+        return Err(());
+    }
+    let mut result = Vec::with_capacity(values.len());
+    for value in values {
+        let value = value.as_str();
+        if value.is_empty() || value.len() > 256 {
+            return Err(());
+        }
+        result.push(value.to_string());
+    }
+    Ok(result)
+}
+
+fn saml_single_attribute<'a>(
+    attributes: &'a opensaml::Attributes,
+    name: &str,
+) -> Option<&'a opensaml::Attribute> {
+    let mut matches = attributes.as_slice().iter().filter(|attribute| attribute.name() == name);
+    let attribute = matches.next()?;
+    matches.next().is_none().then_some(attribute)
 }
 fn requested_saml_authn_context(
     required: &[String],
@@ -585,6 +766,33 @@ fn saml_authn_instant_fresh(
         && now.as_nanos().checked_sub(instant).is_some_and(|age| {
             age <= std::time::Duration::from_secs(300).as_nanos()
         })
+}
+
+fn saml_authority_until_unix(
+    session: &opensaml::SsoSession,
+    cap_by_evidence_expiry: bool,
+) -> std::result::Result<Option<u64>, pw_sso::registry::ProviderError> {
+    let sessions = session
+        .authn_sessions()
+        .iter()
+        .filter_map(|authn| authn.not_on_or_after());
+    let evidence = session.not_on_or_after().filter(|_| cap_by_evidence_expiry);
+    sessions.chain(evidence).try_fold(None, |earliest: Option<u64>, instant| {
+        let at = parse_saml_deadline(instant.as_str()).ok_or_else(|| pw_sso::registry::ProviderError {
+            category: pw_sso::registry::ProviderErrorCategory::Protocol,
+            message: "SAML authority deadline could not be represented".into(),
+        })?;
+        Ok(Some(earliest.map_or(at, |previous| previous.min(at))))
+    })
+}
+
+fn parse_saml_deadline(instant: &str) -> Option<u64> {
+    time::OffsetDateTime::parse(
+        instant,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .and_then(|t| u64::try_from(t.unix_timestamp()).ok())
 }
 
 fn saml_authn_context_error() -> pw_sso::registry::ProviderError {
@@ -769,29 +977,58 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
             saml.created_at_unix,
         )?;
         let attributes = session.attributes();
-        let username = saml_login_name(self.username_attribute.as_deref(), session.name_id(), attributes)
-        .ok_or_else(|| pw_sso::registry::ProviderError {
-            category: pw_sso::registry::ProviderErrorCategory::Mapping,
-            message: "SAML assertion did not identify a single user".into(),
-        })?
-        .to_owned();
+        let username_attribute = self
+            .trusted_username_attribute
+            .as_deref()
+            .or(self.username_attribute.as_deref());
+        let username = saml_login_name(username_attribute, session.name_id(), attributes)
+            .ok_or_else(|| pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                message: "SAML assertion did not identify a single user".into(),
+            })?
+            .to_owned();
         let mut traits = pw_identity::Traits::new();
         let mut roles = BTreeSet::new();
-        for mapping in &self.mappings {
-            let Some(attribute) = attributes.get(&mapping.claim) else {
-                continue;
+        let values_for = |claim: &str| {
+            let email = claim == "email" || Some(claim) == self.verified_email_attribute.as_deref();
+            let source = if email {
+                let Some(name) = self.verified_email_attribute.as_deref().filter(|_| self.allow_verified_email) else {
+                    return Ok(None);
+                };
+                name
+            } else {
+                claim
             };
-            let values: Vec<String> = attribute
-                .values()
-                .iter()
-                .map(|value| value.as_str().to_string())
-                .collect();
-            let matched = mapping.value == "*" && !values.is_empty()
-                || values.iter().any(|value| value == &mapping.value);
-            if matched {
+            let mut found = attributes.as_slice().iter().filter(|a| a.name() == source);
+            let Some(attribute) = found.next() else { return Ok(None) };
+            let invalid = || pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                message: "SAML attribute was ambiguous, malformed or exceeded bounds".into(),
+            };
+            if found.next().is_some() {
+                return Err(invalid());
+            }
+            let values = saml_trait_values(attribute).map_err(|_| invalid())?;
+            if email && !(values.len() == 1 && values[0].contains('@')
+                && !values[0].chars().any(|c| c.is_whitespace() || c.is_control())) {
+                return Err(invalid());
+            }
+            Ok(Some(values))
+        };
+        for mapping in &self.mappings {
+            let Some(values) = values_for(&mapping.claim)? else { continue };
+            if mapping.value == "*" || values.contains(&mapping.value) {
                 roles.extend(mapping.roles.iter().cloned());
             }
-            traits.insert(mapping.claim.clone(), values);
+            // Before release allowlists, explicit mappings also selected the SAML traits.
+            if self.trait_allowlist.is_empty() && !pw_sso::resource::is_protected_trait_key(&mapping.claim) {
+                traits.insert(mapping.claim.clone(), values);
+            }
+        }
+        for claim in &self.trait_allowlist {
+            if let Some(values) = values_for(claim)? {
+                traits.insert(claim.clone(), values);
+            }
         }
         let roles: Vec<String> = roles.into_iter().collect();
         if roles.is_empty() {
@@ -800,9 +1037,25 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
                 message: "SAML attributes did not map to a local role".into(),
             });
         }
+        let stable_subject = self
+            .stable_subject_attribute
+            .as_deref()
+            .and_then(|claim| saml_single_attribute(attributes, claim))
+            .and_then(|attribute| {
+                let values = attribute.values();
+                (values.len() == 1)
+                    .then(|| values[0].as_str())
+                    .filter(|value| !value.is_empty() && !value.contains('\0'))
+                    .map(str::to_owned)
+            });
+        if self.stable_subject_attribute.is_some() && stable_subject.is_none() {
+            return Err(pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                message: "SAML configured stable subject was missing or ambiguous".into(),
+            });
+        }
         let workforce_upstream_id = if self.require_signed_assertions {
-            attributes
-                .get("uid")
+            saml_single_attribute(attributes, "uid")
                 .and_then(|attribute| {
                     let values = attribute.values();
                     (values.len() == 1)
@@ -821,7 +1074,13 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
                 methods: vec!["saml".into()],
                 provider_context: None,
                 oidc_subject_binding: None,
+                issuer: Some(self.issuer.clone()),
+                stable_subject,
                 workforce_upstream_id,
+                authority_until_unix: saml_authority_until_unix(
+                    &session,
+                    self.cap_by_evidence_expiry,
+                )?,
             },
             connector: self.name.clone(),
         })
@@ -852,6 +1111,8 @@ fn saml_configuration_error(error: opensaml::SamlError) -> Error {
 #[derive(Clone)]
 struct GithubConnector {
     name: String,
+    server: String,
+    trait_allowlist: BTreeSet<String>,
     client: oidc::ProviderClient,
     client_id: String,
     client_secret: String,
@@ -864,6 +1125,7 @@ struct GithubConnector {
 #[derive(serde::Deserialize)]
 struct GithubUser {
     login: String,
+    id: u64,
 }
 
 #[derive(serde::Deserialize)]
@@ -880,6 +1142,20 @@ struct GithubTeamOrganization {
 struct GithubTeam {
     slug: String,
     organization: GithubTeamOrganization,
+}
+
+fn release_github_trait(
+    values: &mut Vec<String>,
+    value: String,
+) -> std::result::Result<(), pw_sso::registry::ProviderError> {
+    if values.len() >= 32 || value.is_empty() || value.len() > 256 {
+        return Err(pw_sso::registry::ProviderError {
+            category: pw_sso::registry::ProviderErrorCategory::Mapping,
+            message: "GitHub released trait exceeds bounds".into(),
+        });
+    }
+    values.push(value);
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -962,15 +1238,22 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
                 provider_error(error, pw_sso::registry::ProviderErrorCategory::Mapping)
             })?;
         let mut roles = BTreeSet::new();
+        let mut traits = pw_identity::Traits::new();
         for organization in organizations {
             if let Some(mapped) = self.organization_roles.get(&organization.login) {
                 roles.extend(mapped.iter().cloned());
+            }
+            if self.trait_allowlist.contains("organizations") {
+                release_github_trait(traits.entry("organizations".into()).or_default(), organization.login)?;
             }
         }
         for team in teams {
             let key = format!("{}/{}", team.organization.login, team.slug);
             if let Some(mapped) = self.team_roles.get(&key) {
                 roles.extend(mapped.iter().cloned());
+            }
+            if self.trait_allowlist.contains("teams") {
+                release_github_trait(traits.entry("teams".into()).or_default(), key)?;
             }
         }
         if roles.is_empty() {
@@ -979,15 +1262,25 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
                 message: "GitHub membership did not map to a local role".into(),
             });
         }
+        let stable_subject = user.id.to_string();
+        if self.trait_allowlist.contains("login") {
+            release_github_trait(traits.entry("login".into()).or_default(), user.login.clone())?;
+        }
+        if self.trait_allowlist.contains("github_id") {
+            traits.insert("github_id".into(), vec![stable_subject.clone()]);
+        }
         Ok(pw_sso::registry::Authentication {
             username: user.login,
             roles: roles.into_iter().collect(),
-            traits: Default::default(),
+            traits,
             auth_context: pw_sso::registry::AuthContext {
                 methods: vec!["github".into()],
                 provider_context: None,
                 oidc_subject_binding: None,
+                issuer: Some(self.server.clone()),
+                stable_subject: Some(stable_subject),
                 workforce_upstream_id: None,
+                authority_until_unix: None,
             },
             connector: self.name.clone(),
         })
@@ -1100,11 +1393,18 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             return Ok(Arc::new(SamlConnector {
                 required_authn_context: spec.required_authn_context.clone(),
                 name: resource.name.clone(),
+                issuer: spec.issuer.clone(),
                 sp,
                 idp,
                 username_attribute: spec.username_attribute.clone(),
+                stable_subject_attribute: spec.stable_subject_attribute.clone(),
+                trusted_username_attribute: spec.trusted_username_attribute.clone(),
+                verified_email_attribute: spec.verified_email_attribute.clone(),
+                allow_verified_email: spec.allow_verified_email,
+                trait_allowlist: spec.trait_allowlist.iter().cloned().collect(),
                 mappings: spec.mappings.clone(),
                 require_signed_assertions: spec.require_signed_assertions,
+                cap_by_evidence_expiry: resource.cap_by_evidence_expiry,
             }));
         }
         if let pw_sso::resource::SsoConnectorSpec::Github(spec) = &resource.spec {
@@ -1113,6 +1413,8 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 .ok_or_else(|| Error::bad_parameter("GitHub client secret was not resolved"))?;
             return Ok(Arc::new(GithubConnector {
                 name: resource.name.clone(),
+                server: spec.server.clone(),
+                trait_allowlist: spec.trait_allowlist.iter().cloned().collect(),
                 client: oidc::ProviderClient::new(spec.test_mode)?,
                 client_id: spec.client_id.clone(),
                 client_secret: client_secret.expose().to_string(),
@@ -1226,11 +1528,16 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             scopes: spec.scopes.join(" "),
             endpoints,
             username_claim: spec.username_claim.clone(),
-            approved_claims: spec
+            stable_subject_claim: spec.stable_subject_claim.clone(),
+            verified_email_claim: spec.verified_email_claim.clone(),
+            cap_by_evidence_expiry: resource.cap_by_evidence_expiry,
+            mapping_claims: spec
                 .mappings
                 .iter()
                 .map(|mapping| mapping.claim.clone())
+                .chain(spec.verified_email_claim.iter().cloned())
                 .collect(),
+            release_claims: spec.trait_allowlist.iter().cloned().collect(),
             claim_mappings: spec
                 .mappings
                 .iter()

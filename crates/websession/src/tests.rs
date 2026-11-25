@@ -481,12 +481,20 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
     let m = manager().await?;
     let pending = m.device_logins.create_for(Some("fixture".into())).await?;
     let op = "device-accepted";
+    let callback = SystemTime::now();
+    let after_window = callback + Duration::from_secs(120);
     let mut completed = login(
         "alice",
         &["viewer"],
         op,
-        SystemTime::now() + Duration::from_secs(3600),
+        callback + Duration::from_secs(3600),
     );
+    let cap = completed.credential_expires_at;
+    completed.identity.traits.insert("department".into(), vec!["engineering".into()]);
+    let row = m.backend.get("/session_policy/alice").await?;
+    let mut policy: FixtureDecision = serde_json::from_slice(&row.value)?;
+    policy.identity.traits = completed.identity.traits.clone();
+    m.backend.put(Item::new(row.key, serde_json::to_vec(&policy)?)).await?;
     completed.login_token_id = Some(pending.token_id.clone());
     let mut wrong = login(
         "alice",
@@ -498,8 +506,11 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
     wrong.login_token_id = Some(pending.token_id.clone());
     assert!(m.complete_login("wrong-selection", wrong).await.is_err());
     let context = m.complete_login(op, completed).await?;
-    let (token, _) = m.issue(op, &context).await?;
-    assert!(m.validate(&token).await.is_ok());
+    let (token, session) = m.issue(op, &context).await?;
+    let issued = m.validate(&token).await?;
+    assert!(issued.context.expires_at() > std::time::UNIX_EPOCH + Duration::from_secs(pending.expires_at));
+    assert!(issued.context.expires_at() <= cap);
+    assert!(session.context.expires_at > after_window);
     assert!(m
         .device_logins
         .poll(&pending.token_id, &pending.token_id)
@@ -507,12 +518,18 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
         .is_err());
     let fulfilled = m
         .device_logins
-        .poll(&pending.token_id, &pending.poll_secret)
+        .poll_with_clock(&pending.token_id, &pending.poll_secret, || after_window)
         .await?;
     assert_eq!(fulfilled.status, "fulfilled");
     let cert = fulfilled
         .cert_pem
         .ok_or_else(|| Error::internal("missing device certificate"))?;
+    let certificate = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&cert)?)?;
+    assert!(
+        certificate.not_after
+            > std::time::UNIX_EPOCH + Duration::from_secs(pending.expires_at),
+        "certificate lifetime must outlive device delivery deadline"
+    );
     let trust = fulfilled
         .trust
         .ok_or_else(|| Error::internal("missing device enrollment"))?;
@@ -527,11 +544,28 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
         .ok_or_else(|| Error::internal("device credential has no verified authority"))?;
     assert_eq!(context.identity().username, "alice");
     assert_eq!(context.identity().roles, vec!["viewer"]);
+    assert!(certificate.not_after <= cap);
+    let (renewed, _) = m.renew("device-renew", &issued.context, &session.id).await?;
+    let renewed = m.validate(&renewed).await?;
+    assert_eq!(context.identity().traits["department"], ["engineering"]);
+    assert_eq!(context.identity().traits, renewed.context.identity().traits);
+    assert!(renewed.context.expires_at() <= cap);
     assert!(m
         .device_logins
         .poll(&pending.token_id, &pending.poll_secret)
         .await
         .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_device_poll_rejects_at_delivery_deadline() -> TestResult {
+    let m = manager().await?;
+    let pending = m.device_logins.create_for(Some("fixture".into())).await?;
+    let until = SystemTime::UNIX_EPOCH + Duration::from_secs(pending.expires_at);
+    let poll = |at| m.device_logins.poll_with_clock(&pending.token_id, &pending.poll_secret, move || at);
+    assert_eq!(poll(until - Duration::from_secs(1)).await?.status, "pending");
+    assert!(matches!(poll(until).await, Err(Error::Unauthenticated(_))));
     Ok(())
 }
 

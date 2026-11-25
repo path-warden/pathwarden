@@ -112,6 +112,8 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/roles/:name", put(handlers::update_role))
         .route("/admin/v1/roles/:name", delete(handlers::delete_role))
         .route("/admin/v1/users", get(handlers::list_users))
+        .route("/admin/v1/federated-aliases", get(handlers::list_federated_aliases))
+        .route("/admin/v1/federated-aliases/rebind", post(handlers::rebind_federated_alias))
         .route("/admin/v1/users", post(handlers::create_user))
         .route("/admin/v1/users/:name", delete(handlers::delete_user))
         .route("/admin/v1/groups", get(handlers::list_groups))

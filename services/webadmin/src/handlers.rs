@@ -1798,6 +1798,37 @@ pub struct UpdateWebUser {
     pub password: Option<String>,
 }
 
+pub async fn list_federated_aliases(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+) -> AdminResult<Json<Vec<pw_webuser::FederatedAlias>>> {
+    admin_read(&state, &caller, ResourceKind::User, Action::List, async {
+        Ok(Json(state.web_users.federated_aliases().await?))
+    }).await
+}
+
+
+pub async fn rebind_federated_alias(
+    State(state): State<Arc<AdminState>>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    Json(req): Json<pw_webuser::FederatedRebind>,
+) -> AdminResult<Json<Value>> {
+    let actor = caller.identity.username.clone();
+    let op = operation_id_for(&headers, &actor, "federated_alias.rebind");
+    let checks = admin_proof(&state, &caller, ResourceKind::User, Action::Write).await?;
+    let result = checks
+        .commit(|conditions| async move {
+            let (principal, _) = state
+                .web_users
+                .rebind_federated(&actor, &op, &req, &conditions)
+                .await?;
+            Ok(serde_json::json!({ "status": "rebound", "principal": principal }))
+        })
+        .await?;
+    Ok(Json(result))
+}
+
 pub async fn list_webusers(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
