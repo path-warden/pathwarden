@@ -26,7 +26,9 @@ for selection, expected in [
     conn.close()
 print("Device routing: matched, unmatched, withdrawn, explicit local and explicit unavailable verified")
 PY
-for target in test-entra test-oidc test-saml test-ghes; do
+targets=(test-entra test-oidc test-saml test-ghes)
+if [[ ${PATHWARD_KEYCLOAK_QUALIFICATION:-} == 1 ]]; then targets=(test-oidc); fi
+for target in "${targets[@]}"; do
   jq --arg name "$target" '.[]|select(.name==$name)' "$root/../cross-provider/candidates.json" >"$temp/connector.json"
   "${ctl[@]}" draft "$target" --expected-revision 0 --file /input/connector.json | jq -e '.revision==1 and .candidate_revision==1 and .active_revision==null' >/dev/null
   if "${ctl[@]}" publish "$target" --expected-revision 1 --candidate-revision 1 >"$temp/denied" 2>&1; then echo 'Untested activation granted' >&2; exit 1; fi
@@ -63,6 +65,7 @@ PY
     PATHWARD_DEVICE_AUTH=test-entra bash "$root/device.sh"
   fi
   if [[ $target == test-oidc ]]; then
+    "${compose[@]}" exec -T management node --input-type=module - <"$root/../okta/oidc-qualification-browser.mjs"
     ticket=$("${ctl[@]}" test "$target" --expected-revision 2 --candidate-revision 1 --web-url https://pw.test | jq -er .url)
     "${compose[@]}" exec -T -e TARGET="$target" -e HANDOFF="$ticket" -e STALE_DRAFT="$(jq -c . "$temp/connector.json")" management node --input-type=module - <"$root/candidates-browser.mjs"
     "${ctl[@]}" status "$target" |jq -e '.revision==3 and .active_revision==2' >/dev/null

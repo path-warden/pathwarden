@@ -40,7 +40,7 @@
         "access.token.claim": "false"
       }
     }],
-    "attributes": {"pkce.code.challenge.method": "S256"},
+    "attributes": {"pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "https://pw.test/web/auth/logout/return"},
     "redirectUris": ["https://pw.test/web/sso/okta/callback", "https://pw.test/web/sso/test-oidc/callback"],
     "webOrigins": ["https://pw.test"]
   }, {

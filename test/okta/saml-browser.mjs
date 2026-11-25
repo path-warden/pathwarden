@@ -254,11 +254,21 @@ try {
       }, 'new credentials required after signed provider logout');
       console.log('SAML: subsequent non-forced login required upstream credentials');
       console.log('SAML: HTTP-POST AuthnRequest and signed ACS callback authorized and revoked');
-    } finally {
+      await call('POST', `${sessionPath}/url`, {url: beginUrl});
+      await waitFor(async () => (await call('GET', `${sessionPath}/url`)).startsWith('https://idp.test:8443/'),
+        'SAML role-restricted login redirect');
+      await signIn('synthetic.saml.operator', secret);
+      await waitFor(async () => (await call('GET', `${sessionPath}/url`)).startsWith('https://pw.test/web/admin'),
+        'SAML role-restricted landing');
+      const restricted = await browserFetch('/admin/v1/overview');
+      if (restricted.status !== 403 || (await browserFetch('/web/api/session')).status !== 200) {
+        throw new Error('mapped SAML user reached a resource outside its role');
+      }
+      await logout();
+      console.log('SAML: mapped user was denied the admin resource by RBAC');
       held.socket.close();
-    }
+    } finally { held.socket.close(); }
     await call('DELETE', `/session/${session}`);
-    session = undefined;
     process.exit(0);
   }
   // The request URL is not browser proof. Send it through the real IdP in
@@ -275,7 +285,6 @@ try {
   await begin();
   await signIn('synthetic.operator', 'synthetic-password');
   await expectDenial(`${flowPath}/callback`);
-
   const bidi = await newBrowser(true);
   const firstTab = await call('GET', `${sessionPath}/window`);
   const first = new URL(await begin());

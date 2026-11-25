@@ -49,15 +49,25 @@ bash test/cross-provider/qualify.sh keycloak-oidc-v1
 
 Use `keycloak-saml-v1` for the signed SAML interoperability lane. The command captures the
 runner's actual output and writes `observed-offline` only for scenarios whose
-profile-specific candidate or SAML marker is present. Failed runs are `failed`;
-uninvoked rows are `not-run`. No catalog declaration is treated as observed
-evidence. The OIDC lane intentionally does not use the Okta routing checks.
+profile-specific candidate or protocol marker is present. Failed runs are `failed`;
+unselected rows retain their previous evidence for the same catalog version.
+No catalog declaration is treated as observed evidence. The OIDC lane checks
+normal mapped-user sign-in, protected-resource allow and denial, and logout. The
+SAML lane checks a signed callback, distinct mapped-user RBAC denial, and whether
+a new non-forced login requires credentials after logout.
+Callback rejection is not counted as protected-resource denial. These are browser
+observations against the disposable Keycloak realm, not Okta tenant evidence.
 
-The installed generic Keycloak fixture exercises candidate callback evidence
-for OIDC/SAML. The SAML interoperability lane additionally exercises ordinary login,
-protected access, and local-first logout; the next non-forced login must prompt for credentials.
-A rejected SAML callback does not prove resource denial. Rollover, MFA and teardown are not credited
-without their own evidence. Metadata or endpoint health is not a substitute for the same-browser login.
+The fixture's `test-oidc` connector is configured for OIDC RP-initiated logout with
+an exact registered post-logout callback. A test of that path must report the
+actual top-level browser navigation and Keycloak end-session response; discovery
+or a local cookie deletion is not sufficient. Rollover and teardown remain
+uncredited unless their protocol-specific marker and successful fixture cleanup
+are present in the same run.
+
+The `keycloak-oidc` lane runs only the generic OIDC candidate against its
+registered issuer. The separate `candidates` acceptance suite still runs all
+four candidate providers. Neither suite infers OIDC evidence from SAML.
 
 ## Evidence status
 
