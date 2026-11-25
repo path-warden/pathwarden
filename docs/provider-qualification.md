@@ -61,9 +61,16 @@ observations against the disposable Keycloak realm, not Okta tenant evidence.
 The fixture's `test-oidc` connector is configured for OIDC RP-initiated logout with
 an exact registered post-logout callback. A test of that path must report the
 actual top-level browser navigation and Keycloak end-session response; discovery
-or a local cookie deletion is not sufficient. Rollover and teardown remain
-uncredited unless their protocol-specific marker and successful fixture cleanup
-are present in the same run.
+or local cookie deletion is not sufficient. To exercise rollover, the fixture
+reimports the same realm with a new signing key. It checks the old and new public
+certificate fingerprints against the issuer's JWKS and repeats the browser login
+and protected-resource checks without restarting either Pathwarden replica. For
+OIDC the operator disables the old revision, tests a candidate against the new
+JWKS, and publishes that candidate. This is a planned cutover, not uninterrupted
+login across an unannounced key change. SAML uses a signed descriptor containing
+both assertion keys before the switch; it does not demonstrate old-key rejection
+after the overlap ends.
+Teardown checks project containers, networks, volumes, and local fixture files.
 
 The `keycloak-oidc` lane runs only the generic OIDC candidate against its
 registered issuer. The separate `candidates` acceptance suite still runs all
