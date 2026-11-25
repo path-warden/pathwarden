@@ -20,6 +20,7 @@ pub mod locks;
 pub mod relays;
 pub mod roles;
 pub mod okta;
+pub mod actions;
 pub mod sso;
 pub mod sso_command;
 mod sso_secret_policy;
