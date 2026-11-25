@@ -326,6 +326,7 @@ fn pathway_user_role() -> pw_rbac::Role {
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     }
 }
@@ -344,6 +345,7 @@ fn kube_user_role() -> pw_rbac::Role {
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     }
 }

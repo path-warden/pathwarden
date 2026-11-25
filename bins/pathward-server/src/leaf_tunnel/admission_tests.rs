@@ -104,6 +104,7 @@ fn role(name: &str, resource: ResourceKind, mfa: bool) -> Role {
         }],
         deny: Vec::new(),
         session_ttl: Some(30),
+        delegated_step_up: Vec::new(),
         require_mfa: mfa,
     }
 }

@@ -183,6 +183,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         }
     }

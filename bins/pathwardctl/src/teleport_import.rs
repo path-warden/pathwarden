@@ -232,6 +232,7 @@ fn translate_role(res: &serde_yaml::Value, name: &str) -> Result<(Role, Vec<Skip
         allow,
         deny,
         session_ttl,
+        delegated_step_up: Vec::new(),
         require_mfa,
     };
     role.validate()?;

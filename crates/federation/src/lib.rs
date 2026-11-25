@@ -1758,6 +1758,7 @@ mod tests {
             }],
             deny: vec![],
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let backend = MemoryBackend::new();
