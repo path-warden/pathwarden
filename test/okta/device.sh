@@ -39,6 +39,11 @@ expected=${PATHWARD_DEVICE_AUTH:-workforce}
 [[ $url == */web/sso/"$expected"/login\?login_token_id=* ]] || { echo 'Incorrect connector selection' >&2; exit 1; }
 # A copied browser link contains only the public token ID; it cannot poll.
 token_id=${url##*=}
+# Capture the device's public key before the browser authorizes issuance.
+csr_public=$(printf '%s\n' \
+  "SELECT convert_from(value,'UTF8')::jsonb->>'client_csr_pem' FROM kv WHERE key='/web_login_tokens/' || :'id';" |
+  "${compose[@]}" exec -T postgres psql -U pathwarden -At -v ON_ERROR_STOP=1 -v "id=$token_id" |
+  openssl req -noout -pubkey)
 ${compose[@]} exec -T -e TOKEN_ID="$token_id" provider python -I - <<'PY'
 import os, socket, ssl
 ctx = ssl.create_default_context(cafile="/tls/ca.pem")
@@ -63,6 +68,19 @@ fi
 "${compose[@]}" exec -T -e DEVICE_URL="$url" -e EXPECTED_SUBJECT="$subject" -e PARITY_DEPARTMENT="${PARITY_DEPARTMENT:-}" \
   management node --input-type=module - <"$root/device-browser.mjs"
 wait "$cli_pid"
+# The private key stays in the isolated device home. OpenSSL checks the local
+# key/certificate pair; only the public certificate crosses this process boundary.
+issued_public=$(docker run --rm --pull never --network none -v "$home_volume:/home:ro" \
+  "$(grep '^python:' "$root/images.lock")" python -Ic '
+import ssl
+from pathlib import Path
+profile = Path("/home/.pathward/keys/okta-offline")
+cert = profile / "tls-cert.pem"
+ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(cert, profile / "tls-key.pem")
+print(cert.read_text(), end="")
+' | openssl x509 -noout -pubkey)
+[[ $issued_public == "$csr_public" ]] || { echo 'device certificate does not match the pre-approval CSR' >&2; exit 1; }
+echo 'Device: signed certificate matches the pre-approval CSR and the local private key'
 profile_cli=(docker run --rm --pull never --network none --entrypoint /usr/local/bin/pathward-device -v "$binary" \
   -e HOME=/run/device-home -v "$home_volume:/run/device-home" "$PATHWARD_IMAGE" \
   --proxy-addr pw.test:443 --cluster okta-offline)
