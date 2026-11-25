@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "catalog_version": "2026-11-25",
-  "generated_at": "2026-11-25T22:59:56.592754+00:00",
+  "generated_at": "2026-11-25T23:21:42.880529+00:00",
   "live_qualified": false,
   "results": [
     {
@@ -106,8 +106,8 @@
         "logout": true,
         "mfa": false,
         "ordinary": true,
-        "rollover": false,
-        "teardown": false
+        "rollover": true,
+        "teardown": true
       },
       "negative_cases": [
         "wrong_issuer",
@@ -123,6 +123,10 @@
       "fixture_mode": "keycloak-oidc",
       "fixture_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
       "tested_build": "sha256:a65b90ee6e5714e0f7158691a6cd693bf616f590d17763815deabf6e9d74818b",
+      "realm_signer_sha256": {
+        "before": "64956f965f65d839d8ada213b13ea25237cbe1e25692d65381757bdbd05e7699",
+        "after": "44adf34bc40a2d3e75fadacc231f3f3eb602a7991729f7edcce9f29b4e03d646"
+      },
       "local_revocation_observed": true
     },
     {
@@ -149,8 +153,8 @@
         "logout": true,
         "mfa": false,
         "ordinary": true,
-        "rollover": false,
-        "teardown": false
+        "rollover": true,
+        "teardown": true
       },
       "negative_cases": [
         "bad_signature",
@@ -166,7 +170,11 @@
       "fixture_mode": "saml-interop",
       "fixture_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
       "tested_build": "sha256:a65b90ee6e5714e0f7158691a6cd693bf616f590d17763815deabf6e9d74818b",
-      "local_revocation_observed": true
+      "local_revocation_observed": true,
+      "realm_signer_sha256": {
+        "before": "c70aecf4ef154f09c187d3589ceac45d35aa93b5a6abb43feab2eb8c58fe1344",
+        "after": "7d9906516619bcdcf02f66837b8bf95e8fb0a723bc1e7e8688bcd4cb6f7c0c0f"
+      }
     },
     {
       "profile": "gitlab-oidc-v1",

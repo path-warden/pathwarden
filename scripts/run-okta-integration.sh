@@ -139,8 +139,26 @@ cleanup() {
         " >&2 2>/dev/null || :
     fi
     if [[ -n ${role_seed:-} ]] && ((started)); then "${clean[@]}" docker rm -f "$role_seed" >/dev/null 2>&1 || :; fi
-    if ((started)); then compose --profile '*' down --remove-orphans -v || rc=1; fi
-    rm -rf -- "$work"
+    if ((started)); then
+        compose --profile '*' down --remove-orphans -v || rc=1
+        # Include the CLI home volumes and one-off containers outside Compose.
+        local owned resource
+        local -a options
+        for resource in container network volume; do
+            options=(--filter "name=^/?${project}[-_]" -q)
+            if [[ $resource == container ]]; then options+=(-a); fi
+            if ! owned=$("${clean[@]}" docker "$resource" ls "${options[@]}"); then
+                rc=1
+            elif [[ -n $owned ]]; then
+                echo "Fixture teardown retained project $resource resources" >&2
+                rc=1
+            fi
+        done
+    fi
+    rm -rf -- "$work" || rc=1
+    if ((started && rc == 0)); then
+        echo "Fixture teardown: project containers, networks, volumes and local fixture files removed"
+    fi
     exit "$rc"
 }
 trap cleanup EXIT

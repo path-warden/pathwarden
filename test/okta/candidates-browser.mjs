@@ -55,7 +55,7 @@ try {
     console.log('Chromium: a web draft superseded the in-flight callback; no stale proof');
   } else {
     await until(async()=>{
-      const result=await text(), denial=result.match(/Candidate revision 1 failed: ([a-z_]+)/i);
+      const result=await text(), denial=result.match(/Candidate revision \d+ failed: ([a-z_]+)/i);
       if (denial) throw new Error(`candidate callback denied: ${denial[1]}`);
       if (result.includes('Candidate test failed')) {
         const stages=await call('POST',root+'/execute/sync',{script:`return {
@@ -65,7 +65,7 @@ try {
         };`,args:[]});
         throw new Error(`candidate callback denied before proof: ${JSON.stringify(stages)}`);
       }
-      return result.includes('Candidate revision 1 passed. Effective roles: admin.');
+      return result.includes(`Candidate revision ${process.env.CANDIDATE_REVISION ?? '1'} passed. Effective roles: admin.`);
     },'candidate verifier');
     if(process.env.TARGET==='test-oidc' && !(await text()).includes('released traits: department'))throw new Error('missing released trait explanation');
     console.log('Chromium: real callback mapped admin without replacing the operator session');

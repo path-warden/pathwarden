@@ -44,9 +44,9 @@ for target in "${targets[@]}"; do
   fi
   [[ $(events) == "$before" ]] || { echo 'Candidate issued a device credential' >&2; exit 1; }
   "${ctl[@]}" publish "$target" --expected-revision 1 --candidate-revision 1 --make-default |jq -e '.revision==2 and .active_revision==2 and .default' >/dev/null
-  if [[ $target == test-entra ]]; then
-    docker run --rm -i "${net[@]}" -v "$ca" "$python_image" python -I - <<'PY'
-import http.client, json, ssl, time
+  wait_published() {
+    docker run --rm -i "${net[@]}" -v "$ca" -e PUBLISHED_CONNECTOR="$target" "$python_image" python -I - <<'PY'
+import http.client, json, os, ssl, time
 ctx = ssl.create_default_context(cafile="/cluster-ca.pem")
 ctx.set_alpn_protocols(["http/1.1"])
 for host in ("pw-a.test", "pw-b.test"):
@@ -56,16 +56,20 @@ for host in ("pw-a.test", "pw-b.test"):
         try:
             conn.request("GET", "/web/auth/connectors")
             response = conn.getresponse()
-            if response.status == 200 and any(row["name"] == "test-entra" and row["default"] for row in json.load(response)): break
+            if response.status == 200 and any(row["name"] == os.environ["PUBLISHED_CONNECTOR"] and row["default"] for row in json.load(response)): break
         finally:
             conn.close()
         time.sleep(0.25)
-    else: raise SystemExit(host + ": published Entra connector not ready")
+    else: raise SystemExit(host + ": published connector not ready")
 PY
+  }
+  if [[ $target == test-entra || $target == test-oidc ]]; then wait_published; fi
+  if [[ $target == test-entra ]]; then
     PATHWARD_DEVICE_AUTH=test-entra bash "$root/device.sh"
   fi
   if [[ $target == test-oidc ]]; then
-    "${compose[@]}" exec -T management node --input-type=module - <"$root/../okta/oidc-qualification-browser.mjs"
+    oidc_browser() { "${compose[@]}" exec -T management node --input-type=module - <"$root/oidc-qualification-browser.mjs"; }
+    oidc_browser
     ticket=$("${ctl[@]}" test "$target" --expected-revision 2 --candidate-revision 1 --web-url https://pw.test | jq -er .url)
     "${compose[@]}" exec -T -e TARGET="$target" -e HANDOFF="$ticket" -e STALE_DRAFT="$(jq -c . "$temp/connector.json")" management node --input-type=module - <"$root/candidates-browser.mjs"
     "${ctl[@]}" status "$target" |jq -e '.revision==3 and .active_revision==2' >/dev/null
@@ -76,4 +80,16 @@ PY
   "${ctl[@]}" rollback "$target" --expected-revision 3 --candidate-revision 1 |jq -e '.revision==4 and .active_revision==4 and .default' >/dev/null
   "${ctl[@]}" disable "$target" --expected-revision 4 |jq -e '.revision==5 and (.enabled|not) and (.default|not)' >/dev/null
   echo "Candidate $target: stale and untested denied; verified callback, publish, default, rollback, disable"
+  if [[ $target == test-oidc && ${PATHWARD_KEYCLOAK_QUALIFICATION:-} == 1 ]]; then
+    # A changed JWKS changes the measured material. Requalify before enabling it.
+    bash "$root/rotate-realm-signer.sh"
+    "${ctl[@]}" draft "$target" --expected-revision 5 --file /input/connector.json |jq -e '.revision==6 and .candidate_revision==6' >/dev/null
+    ticket=$("${ctl[@]}" test "$target" --expected-revision 6 --candidate-revision 6 --web-url https://pw.test | jq -er .url)
+    "${compose[@]}" exec -T -e TARGET="$target" -e HANDOFF="$ticket" -e CANDIDATE_REVISION=6 management node --input-type=module - <"$root/candidates-browser.mjs"
+    "${ctl[@]}" publish "$target" --expected-revision 6 --candidate-revision 6 --make-default |jq -e '.revision==7 and .active_revision==7 and .default' >/dev/null
+    wait_published
+    oidc_browser
+    "${ctl[@]}" disable "$target" --expected-revision 7 |jq -e '.revision==8 and (.enabled|not)' >/dev/null
+    echo "OIDC: fresh login and resource authorization passed with the replacement realm signer"
+  fi
 done

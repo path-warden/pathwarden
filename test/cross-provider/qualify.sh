@@ -109,11 +109,12 @@ if [[ "$run_fixture" == 1 ]]; then
     if ! "${run[@]}" >"$lane_log" 2>&1; then
       echo "fixture lane $mode failed; no qualification status was credited" >&2
       # Only emit fixed-format diagnostics; the runner may have logged callback URLs.
-      grep -oE 'OKTA-INTEGRATION: BLOCKED: [A-Za-z -]+|bind: address already in use|port is already allocated|callback audit: [a-z]+|Offline operator fixture failed at line [0-9]+|HTTP [0-9]{3}|timeout: [A-Za-z -]+' "$lane_log" | sort -u >&2 || :
+      grep -oE 'OKTA-INTEGRATION: BLOCKED: [A-Za-z -]+|bind: address already in use|port is already allocated|callback audit: [a-z]+|Offline operator fixture failed at line [0-9]+|HTTP [0-9]{3}|stage=(issuer|other origin|callback|portal|other local page)|timeout: [A-Za-z -]+' "$lane_log" | sort -u >&2 || :
+      grep -xE 'OIDC: ordinary sign-in authorized mapped user|OIDC: subsequent non-forced login required upstream credentials|OIDC: mapped user reached the callback but was denied the admin resource by RBAC|Keycloak realm signer SHA256: [0-9a-f]{64} -> [0-9a-f]{64}|OIDC callback rejected: (token exchange|signing keys|signature or claims|nonce|username claim)' "$lane_log" >&2 || :
       passed=0
     fi
     python3 - "$out" "$lane_log" "$mode" "$profile" "$fixture_ref" "$tested_build" "$passed" <<'PY' || failed=1
-import json, pathlib, sys
+import json, pathlib, re, sys
 out, log, mode, wanted, fixture, build, passed = sys.argv[1:]
 text = pathlib.Path(log).read_text()
 data = json.loads(pathlib.Path(out).read_text())
@@ -133,11 +134,16 @@ else:
     revoked = allowed
     upstream = "SAML: subsequent non-forced login required upstream credentials" in text
     candidate = False
-qualified = passed == "1" and allowed and denied and revoked and upstream and (not oidc or candidate)
+teardown = "Fixture teardown: project containers, networks, volumes and local fixture files removed" in text
+rotation = re.search(r"^Keycloak realm signer SHA256: ([0-9a-f]{64}) -> ([0-9a-f]{64})$", text, re.M)
+rollover = (rotation is not None and rotation[1] != rotation[2] and
+            f"{protocol.upper()}: fresh login and resource authorization passed with the replacement realm signer" in text)
+qualified = passed == "1" and allowed and denied and revoked and upstream and teardown and rollover and (not oidc or candidate)
 row.update(fixture_mode=mode, fixture_image=fixture, tested_build=build,
            status="observed-offline" if qualified else "failed")
 if qualified:
-    row["observed_cases"].update(candidate=candidate, ordinary=allowed, allowed=allowed, denied=denied, logout=True)
+    row["observed_cases"].update(candidate=candidate, ordinary=allowed, allowed=allowed, denied=denied, logout=True, teardown=True, rollover=True)
+    row["realm_signer_sha256"] = {"before": rotation[1], "after": rotation[2]}
     row["local_revocation_observed"] = True
 pathlib.Path(out).write_text(json.dumps(data, indent=2) + "\n")
 if not qualified:

@@ -52,6 +52,19 @@ assurance_mode=false
 interop_mode=false
 if [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-assurance ]]; then assurance_mode=true; fi
 if [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-interop ]]; then interop_mode=true; fi
+rotation=false
+if $interop_mode || [[ ${PATHWARD_KEYCLOAK_QUALIFICATION:-} == 1 ]]; then rotation=true; fi
+next_descriptor=''
+if $rotation; then
+  next_key="$FIXTURE_DIR/realm-next.key"
+  next_cert="$FIXTURE_DIR/realm-next.crt"
+  if [[ ! -s "$next_key" || ! -s "$next_cert" ]]; then
+    openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj '/CN=Pathwarden offline next realm signer' \
+      -keyout "$next_key" -out "$next_cert" >/dev/null 2>&1
+  fi
+  next_b64=$(openssl x509 -in "$next_cert" -outform DER | base64 -w0)
+  next_descriptor="<md:KeyDescriptor use=\"signing\"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>$next_b64</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>"
+fi
 if [[ ! -s "$sp_signing_key" || ! -s "$sp_signing_cert" ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
     -subj '/CN=Pathwarden offline SAML SP' \
@@ -89,6 +102,7 @@ if [[ ! -s "$assertion_cert" || ! -s "$metadata_cert" || ! -s "$metadata_xml" ]]
   </ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ds:KeyName>fixture-metadata</ds:KeyName><ds:X509Data><ds:X509Certificate/></ds:X509Data></ds:KeyInfo></ds:Signature>
   <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol" WantAuthnRequestsSigned="true">
     <md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>$assertion_b64</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+    $next_descriptor
     <md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.test:8443/realms/pathwarden-offline/protocol/saml"/>
     <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.test:8443/realms/pathwarden-offline/protocol/saml"/>
     <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.test:8443/realms/pathwarden-offline/protocol/saml"/>

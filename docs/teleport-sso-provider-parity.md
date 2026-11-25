@@ -3,6 +3,7 @@
 **Decision:** Pathwarden has native OIDC, GitHub OAuth and SAML login, not just Okta and not broker-only SAML. Its managed Okta integration now covers much of the operator and workforce lifecycle. It is **not** a drop-in replacement for Teleport Enterprise SSO. The biggest gaps are the identity and authorization data that survive login, vendor-specific group resolution, reusable step-up, and the ability to test and operate *any* connector before cutover. The strongest reason not to claim Okta parity yet is simpler: the recorded end-to-end acceptance is against disposable providers, not an Okta tenant.
 
 The comparison tables below describe the pinned baseline. For the subsequent P05–P08 implementation, tested behavior and remaining qualification limits, see [Operating a staged connector](#operating-a-staged-connector).
+For current SAML bindings, key rotation and signed single logout, use the [SAML operator guide](saml.md#saml-20). The [qualification matrix](../test/cross-provider/qualification-results.json) distinguishes tested fixture behavior from vendor tenant acceptance.
 
 ## Baseline and evidence
 
