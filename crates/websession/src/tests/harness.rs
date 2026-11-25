@@ -152,8 +152,10 @@ impl Harness {
             } else {
                 connector.into()
             },
+            connector_revision: None,
             authentication_methods: vec!["password".into()],
             oidc_subject_binding: None,
+            saml_subject_binding: None,
             saml_logout: None,
             source_binding: format!("resilience:{user}"),
             source_ip: None,

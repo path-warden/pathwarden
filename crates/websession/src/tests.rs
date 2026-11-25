@@ -155,12 +155,14 @@ fn login(user: &str, roles: &[&str], op: &str, expiry: SystemTime) -> CompletedL
     CompletedLogin {
         identity: identity(user, roles),
         connector_id: "fixture".into(),
+        connector_revision: None,
         authentication_methods: vec!["password".into()],
         oidc_subject_binding: None,
+        saml_subject_binding: None,
         saml_logout: None,
-        credential_expires_at: expiry,
         source_binding: format!("fixture:{user}"),
         source_ip: None,
+        credential_expires_at: expiry,
         flow_id: op.into(),
         checks: vec![Condition::Present {
             key: format!("/session_policy/{user}"),
@@ -480,7 +482,14 @@ async fn policy_refresh_attenuates_existing_sessions_and_renews_current_guards()
 #[tokio::test]
 async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> TestResult {
     let m = manager().await?;
-    let pending = m.device_logins.create_for(Some("fixture".into())).await?;
+    let client_key = rcgen::KeyPair::generate()?;
+    let client_csr = rcgen::CertificateParams::default()
+        .serialize_request(&client_key)?
+        .pem()?;
+    let pending = m
+        .device_logins
+        .create_for_with_return_and_csr(Some("fixture".into()), None, None, Some(client_csr))
+        .await?;
     let op = "device-accepted";
     let callback = SystemTime::now();
     let after_window = callback + Duration::from_secs(120);
@@ -522,10 +531,14 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
         .poll_with_clock(&pending.token_id, &pending.poll_secret, || after_window)
         .await?;
     assert_eq!(fulfilled.status, "fulfilled");
+    assert!(fulfilled.key_pem.is_none(), "PoP delivery must not contain a private key");
     let cert = fulfilled
         .cert_pem
         .ok_or_else(|| Error::internal("missing device certificate"))?;
-    let certificate = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&cert)?)?;
+    let cert_der = pw_ca::pem_to_der(&cert)?;
+    let certificate = pw_identity::parse_cert_der(&cert_der)?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(&cert_der)?;
+    assert_eq!(parsed.tbs_certificate.subject_pki.raw, client_key.public_key_der().as_slice());
     assert!(
         certificate.not_after
             > std::time::UNIX_EPOCH + Duration::from_secs(pending.expires_at),
@@ -556,6 +569,83 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
         .poll(&pending.token_id, &pending.poll_secret)
         .await
         .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_origins_are_distinct_and_revocation_is_independent() -> TestResult {
+    let m = manager().await?;
+    let mut issued = Vec::new();
+    for (op, federated) in [("native-origin-a", true), ("native-origin-b", true), ("unbound", false)] {
+        let key = rcgen::KeyPair::generate()?;
+        let csr = rcgen::CertificateParams::default()
+            .serialize_request(&key)?
+            .pem()?;
+        let pending = m
+            .device_logins
+            .create_for_with_return_and_csr(
+                Some("fixture".into()),
+                None,
+                None,
+                Some(csr),
+            )
+            .await?;
+        let mut completed = login(
+            "alice",
+            &["viewer"],
+            op,
+            SystemTime::now() + Duration::from_secs(3600),
+        );
+        if federated {
+            completed.connector_revision = Some(7);
+            completed.oidc_subject_binding = Some("issuer-1|alice-subject".into());
+        }
+        completed.login_token_id = Some(pending.token_id.clone());
+        let context = m.complete_login(op, completed).await?;
+        let (token, session) = m.issue(op, &context).await?;
+        let delivered = m
+            .device_logins
+            .poll(&pending.token_id, &pending.poll_secret)
+            .await?;
+        let cert = delivered
+            .cert_pem
+            .ok_or_else(|| Error::internal("missing native certificate"))?;
+        let der = pw_ca::pem_to_der(&cert)?;
+        let trust = delivered
+            .trust
+            .ok_or_else(|| Error::internal("missing native trust"))?;
+        let view = trust.live_view("test-cluster", SystemTime::now())?;
+        let transport =
+            pw_identity::TransportContext::from_verified_der(&der, view.public_keys(), None)?;
+        let tls_context = transport
+            .auth_context()
+            .ok_or_else(|| Error::internal("missing verified native transport"))?
+            .clone();
+        let resolved = pw_identity::grants::resolve_native_origin(&m.backend, &m.audit, &tls_context).await;
+        if !federated {
+            assert!(matches!(resolved, Err(Error::Unauthenticated(_))));
+            continue;
+        }
+        let origin = resolved?;
+        assert_eq!(origin.session_id, session.id);
+        issued.push((token, session, tls_context, origin));
+    }
+    let [(a_token, a_session, a_tls, a), (_, _, b_tls, b)] = issued.as_slice() else {
+        return Err(Error::internal("missing issued sessions").into());
+    };
+    assert_ne!(a.fingerprint, b.fingerprint);
+    let caller = m.validate(a_token).await?.context;
+    m.revoke(&caller, &a_session.id).await?;
+    assert!(m.backend.watermark(&a.fences).await.is_err());
+    assert!(
+        pw_identity::grants::resolve_native_origin(&m.backend, &m.audit, a_tls)
+            .await
+            .is_err()
+    );
+    let surviving =
+        pw_identity::grants::resolve_native_origin(&m.backend, &m.audit, b_tls).await?;
+    assert_eq!(surviving.fingerprint, b.fingerprint);
+    m.backend.watermark(&surviving.fences).await?;
     Ok(())
 }
 

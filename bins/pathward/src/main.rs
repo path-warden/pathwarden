@@ -12,6 +12,7 @@ use http::Method;
 use pw_authclient::{Client, TrustEnrollment};
 use pw_errs::{Error, Result};
 use pw_join::{JoinCtx, JoinMethod, JoinTarget};
+use ring::signature::KeyPair;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -56,6 +57,13 @@ enum Command {
         /// Registered HTTPS destination for a credential-free success redirect.
         #[arg(long, requires = "browser")]
         cli_return_uri: Option<String>,
+    },
+    /// Remove the local credential profile. This does not revoke already-issued credentials.
+    Logout,
+    /// Manage local credential profiles.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
     },
     /// Print the identity from the stored certificate.
     Whoami,
@@ -102,6 +110,12 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum ProfileAction {
+    /// Remove certificates, keys, trust, and pending local operation state.
+    Cleanup,
+}
+
+#[derive(Subcommand)]
 enum PathwayAction {
     /// Create a Pathway and wait until it is Ready.
     Create {
@@ -127,9 +141,12 @@ enum PathwayAction {
     },
     /// List your Pathways.
     List,
-    /// Show one Pathway.
-    Get { id: String },
-    /// Delete a Pathway.
+    Get {
+        id: String,
+        /// Require one-time native approval before reading this Pathway.
+        #[arg(long)]
+        headless: bool,
+    },
     Delete { id: String },
     /// Print how to SSH into a Pathway.
     Ssh { id: String },
@@ -214,6 +231,22 @@ async fn run() -> Result<String> {
                 keys_dir.display()
             ))
         }
+        Command::Logout => {
+            cleanup_profile(&keys_dir)?;
+            Ok(format!(
+                "local profile removed from {}; issued credentials were not centrally revoked",
+                keys_dir.display()
+            ))
+        }
+        Command::Profile { action } => match action {
+            ProfileAction::Cleanup => {
+                cleanup_profile(&keys_dir)?;
+                Ok(format!(
+                    "local profile removed from {}; issued credentials were not centrally revoked",
+                    keys_dir.display()
+                ))
+            }
+        },
         Command::Whoami => {
             let pem = read_cert(&keys_dir)?;
             let der = pw_ca::pem_to_der(&pem)?;
@@ -386,7 +419,15 @@ async fn run() -> Result<String> {
         }
         Command::Pathway { action } => {
             let client = user_client(&cli.proxy_addr, &keys_dir).await?;
-            pathway_command(&client, action, &keys_dir, cli.operation_id).await
+            pathway_command(
+                &client,
+                action,
+                &keys_dir,
+                &cli.proxy_addr,
+                &cli.cluster,
+                cli.operation_id,
+            )
+            .await
         }
     }
 }
@@ -395,6 +436,8 @@ async fn pathway_command(
     client: &Client,
     action: PathwayAction,
     keys_dir: &std::path::Path,
+    proxy_addr: &str,
+    cluster: &str,
     requested_operation_id: Option<String>,
 ) -> Result<String> {
     match action {
@@ -455,9 +498,27 @@ async fn pathway_command(
             }
             Ok(out.trim_end().to_string())
         }
-        PathwayAction::Get { id } => {
-            let pw = authed_json(client, Method::GET, &format!("/auth/v1/pathways/{id}"), None).await?;
-            Ok(serde_json::to_string_pretty(&pw).unwrap_or_else(|_| pw.to_string()))
+        PathwayAction::Get { id, headless } => {
+            if headless && requested_operation_id.is_some() {
+                return Err(Error::bad_parameter(
+                    "--operation-id is not supported for headless pathway reads",
+                ));
+            }
+            if headless {
+                headless_pathway_get(
+                    client,
+                    keys_dir,
+                    proxy_addr,
+                    cluster,
+                    &id,
+                    requested_operation_id,
+                )
+                .await
+            } else {
+                let path = safe_pathway_path(&id)?;
+                let pw = authed_json(client, Method::GET, &path, None).await?;
+                Ok(serde_json::to_string_pretty(&pw).unwrap_or_else(|_| pw.to_string()))
+            }
         }
         PathwayAction::Delete { id } => {
             let request = serde_json::json!({ "pathway_id": id });
@@ -481,12 +542,161 @@ async fn pathway_command(
     }
 }
 
+fn validate_native_id(id: &str) -> Result<()> {
+    let (prefix, hex_part) = id
+        .split_once('.')
+        .ok_or_else(|| Error::access_denied("invalid native action ID"))?;
+    if prefix != "a1"
+        || hex_part.len() != 64
+        || !hex_part.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::access_denied("invalid native action ID"));
+    }
+    Ok(())
+}
+fn verify_native_identity_payload(
+    payload: &[u8],
+    start: &pw_authclient::NativeActionStart,
+    principal: &str,
+) -> Result<()> {
+    let tuple: serde_json::Value = serde_json::from_slice(payload)
+        .map_err(|_| Error::access_denied("invalid native signing payload"))?;
+    let request = tuple
+        .get(3)
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| Error::access_denied("native request payload missing"))?;
+    for (key, expected) in [
+        ("principal", serde_json::Value::String(principal.to_owned())),
+        ("subject_binding", serde_json::Value::String(start.subject_binding.clone())),
+        ("session_id", serde_json::Value::String(start.session_id.clone())),
+        ("algorithm", serde_json::Value::String("ed25519".into())),
+    ] {
+        if request.get(key) != Some(&expected) {
+            return Err(Error::access_denied(format!(
+                "native origin payload mismatch: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+
+fn safe_pathway_path(id: &str) -> Result<String> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::bad_parameter("invalid pathway ID"));
+    }
+    Ok(format!("/auth/v1/pathways/{id}"))
+}
+
+async fn headless_pathway_get(
+    client: &Client,
+    keys_dir: &std::path::Path,
+    proxy_addr: &str,
+    cluster: &str,
+    id: &str,
+    operation_id: Option<String>,
+) -> Result<String> {
+    let credentials = UserCredentials::load(keys_dir)?;
+    if credentials.identity.cluster != cluster
+        || credentials.identity.identity.username.is_empty()
+    {
+        return Err(Error::access_denied("profile identity does not match requested cluster"));
+    }
+    let (target_digest, action_digest) =
+        pw_authclient::pathway_read_digests(cluster, id)?;
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| Error::internal("requester key generation failed"))?;
+    let signer = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| Error::internal("requester key initialization failed"))?;
+    let requester_key = hex::encode(signer.public_key().as_ref());
+    let request = pw_authclient::NativeActionRequest {
+        target_digest,
+        action_digest,
+        context: "pathway.read".into(),
+        kind: "cli".into(),
+        requester_key: requester_key.clone(),
+        operation_id,
+        ttl_secs: 120,
+    };
+    let start = client.native_action_start(&request).await?;
+    if start.subject_binding.is_empty() || start.session_id.is_empty() {
+        return Err(Error::access_denied("native approval origin echo missing"));
+    }
+    let payload = Client::verify_native_signing_payload(&start, &request)?;
+    verify_native_identity_payload(
+        &payload,
+        &start,
+        &credentials.identity.identity.username,
+    )?;
+    validate_native_id(&start.id)?;
+    let path = safe_pathway_path(id)?;
+    eprintln!(
+        "approval required: https://{proxy_addr}/web/review/action?id={} (target {}, action {})",
+        start.id,
+        request.target_digest,
+        request.action_digest,
+    );
+    loop {
+        let status = tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let _ = client.native_action_cancel(&start.id).await;
+                return Err(Error::unavailable("native approval cancelled"));
+            }
+            result = client.native_action_status(&start.id) => result?,
+        };
+        match status.status.as_str() {
+            "approved" => break,
+            "pending" => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = client.native_action_cancel(&start.id).await;
+                        return Err(Error::unavailable("native approval cancelled"));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+            "denied" | "cancelled" => return Err(Error::access_denied("native approval denied")),
+            _ => return Err(Error::unavailable("unknown native approval status")),
+        }
+    }
+    let signature = signer.sign(&payload);
+    let signature_hex = hex::encode(signature.as_ref());
+    let response = client
+        .do_with_headers(
+            Method::GET,
+            &path,
+            &[],
+            &[
+                ("pathwarden-action-id", &start.id),
+                ("pathwarden-action-signature", &signature_hex),
+            ],
+        )
+        .await?
+        .into_result()?;
+    let value: serde_json::Value = serde_json::from_slice(&response)
+        .map_err(|error| Error::unavailable(format!("pathway response: {error}")))?;
+    serde_json::to_string_pretty(&value)
+        .map_err(|error| Error::internal(format!("pathway response encode: {error}")))
+}
+
 /// Build a verified client for token-based login.
 fn boot_client(proxy_addr: &str, ca_pem: &[u8]) -> Result<Client> {
     Client::new(proxy_addr, None, ca_pem)
 }
 
 fn keys_dir(cluster: &str) -> Result<PathBuf> {
+    if !matches!(std::path::Path::new(cluster).components().next(), Some(std::path::Component::Normal(_)))
+        || !cluster.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::bad_parameter("cluster must be a single profile name"));
+    }
     let home = std::env::var("HOME").map_err(|_| Error::internal("HOME not set"))?;
     Ok(PathBuf::from(home)
         .join(".pathward")
@@ -803,11 +1013,13 @@ async fn browser_login(
     identifier: Option<&str>,
     cli_return_uri: Option<&str>,
 ) -> Result<String> {
+    let (key, csr_pem) = client_key_csr()?;
     browser_login_with(
         proxy_addr,
         keys_dir,
         connector,
         150,
+        key,
         || {
             authed_json(
                 client,
@@ -817,6 +1029,7 @@ async fn browser_login(
                     "connector": connector,
                     "identifier": identifier,
                     "cli_return_uri": cli_return_uri,
+                    "client_csr_pem": csr_pem,
                 })),
             )
         },
@@ -843,12 +1056,13 @@ async fn browser_login_with<Create, CreateFuture, Poll, PollFuture, Wait, WaitFu
     keys_dir: &std::path::Path,
     connector: Option<&str>,
     max_polls: usize,
-    mut create: Create,
+    client_key: rcgen::KeyPair,
+    create: Create,
     mut poll: Poll,
     mut wait: Wait,
 ) -> Result<String>
 where
-    Create: FnMut() -> CreateFuture,
+    Create: FnOnce() -> CreateFuture,
     CreateFuture: std::future::Future<Output = Result<serde_json::Value>>,
     Poll: FnMut(std::sync::Arc<str>, std::sync::Arc<str>) -> PollFuture,
     PollFuture: std::future::Future<Output = Result<serde_json::Value>>,
@@ -878,10 +1092,14 @@ where
         match poll(path.clone(), authorization.clone()).await {
             Ok(token) => {
                 if token.get("status").and_then(|s| s.as_str()) == Some("fulfilled") {
-                    std::fs::create_dir_all(keys_dir)
-                        .map_err(|e| Error::internal(format!("create keys dir: {e}")))?;
                     let cert = field(&token, "cert_pem")?;
-                    let key = field(&token, "key_pem")?;
+                    if token.get("key_pem").is_some_and(|v| !v.is_null()) {
+                        return Err(Error::access_denied(
+                            "server returned legacy private key; upgrade the server before login",
+                        ));
+                    }
+                    let cert_der = pw_ca::pem_to_der(&cert)?;
+                    verify_client_key_matches_certificate(&cert_der, &client_key)?;
                     let trust: TrustEnrollment = serde_json::from_value(
                         token
                             .get("trust")
@@ -889,8 +1107,8 @@ where
                             .ok_or_else(|| Error::internal("missing field: trust"))?,
                     )
                     .map_err(|e| Error::bad_parameter(format!("invalid trust enrollment: {e}")))?;
-                    let cluster = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&cert)?)?.cluster;
-                    install_bundle(keys_dir, &cluster, &cert, &key, &trust)?;
+                    let cluster = pw_identity::parse_cert_der(&cert_der)?.cluster;
+                    install_bundle(keys_dir, &cluster, &cert, &client_key.serialize_pem(), &trust)?;
                     return Ok(format!(
                         "logged in; credentials written to {}",
                         keys_dir.display()
@@ -904,6 +1122,27 @@ where
     Err(Error::unavailable("browser login timed out"))
 }
 
+fn client_key_csr() -> Result<(rcgen::KeyPair, String)> {
+    let key = rcgen::KeyPair::generate()
+        .map_err(|e| Error::internal(format!("generate client key: {e}")))?;
+    let csr = rcgen::CertificateParams::default()
+        .serialize_request(&key)
+        .map_err(|e| Error::internal(format!("create client CSR: {e}")))?;
+    let csr_pem = csr
+        .pem()
+        .map_err(|e| Error::internal(format!("serialize client CSR: {e}")))?;
+    Ok((key, csr_pem))
+}
+fn verify_client_key_matches_certificate(cert_der: &[u8], key: &rcgen::KeyPair) -> Result<()> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(cert_der)
+        .map_err(|e| Error::bad_parameter(format!("invalid client certificate: {e:?}")))?;
+    if certificate.tbs_certificate.subject_pki.raw != key.public_key_der().as_slice() {
+        return Err(Error::access_denied(
+            "released certificate does not match the generated client key",
+        ));
+    }
+    Ok(())
+}
 fn field(v: &serde_json::Value, key: &str) -> Result<String> {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -915,6 +1154,46 @@ fn read_cert(keys_dir: &std::path::Path) -> Result<String> {
     let path = keys_dir.join("tls-cert.pem");
     std::fs::read_to_string(&path)
         .map_err(|e| Error::not_found(format!("read {} (run `login` first): {e}", path.display())))
+}
+
+/// Remove all locally-held profile material. This is deliberately local-only: the cluster may
+/// continue accepting an already-issued certificate until its normal expiry or revocation.
+fn cleanup_profile(keys_dir: &std::path::Path) -> Result<()> {
+    let _credential_lock = credential_lock(keys_dir)?;
+    let operation_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(keys_dir.join(".operations.lock"))
+        .map_err(|error| Error::unavailable(format!("open operation lock: {error}")))?;
+    operation_lock
+        .try_lock()
+        .map_err(|error| Error::unavailable(format!("operation state busy: {error}")))?;
+    for entry in std::fs::read_dir(keys_dir)
+        .map_err(|e| Error::unavailable(format!("list profile files: {e}")))?
+    {
+        let entry = entry.map_err(|e| Error::unavailable(format!("read profile entry: {e}")))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !matches!(name, "tls-cert.pem" | "tls-key.pem" | "trust.json" | ".operations.json" | "ssh-cert" | "ssh-key" | "kubeconfig")
+            && !(name.starts_with("cluster-") && (name.ends_with("-cert.pem") || name.ends_with("-key.pem")))
+        {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::unavailable(format!(
+                    "remove local profile file {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_file(path: &std::path::Path, content: &str, mode: u32) -> Result<()> {
@@ -1434,6 +1713,7 @@ mod tests {
             &dir,
             None,
             1,
+            rcgen::KeyPair::generate()?,
             || {
                 std::future::ready(Ok(
                     serde_json::json!({"token_id": "expired", "poll_secret":"private"}),
@@ -1455,6 +1735,7 @@ mod tests {
             &dir,
             None,
             1,
+            rcgen::KeyPair::generate()?,
             || {
                 std::future::ready(Ok(
                     serde_json::json!({"token_id": "token-2", "poll_secret":"private"}),
@@ -1479,6 +1760,7 @@ mod tests {
             &dir,
             Some("okta"),
             2,
+            rcgen::KeyPair::generate()?,
             || {
                 std::future::ready(Ok(
                     serde_json::json!({"token_id": "pending", "poll_secret":"private"}),

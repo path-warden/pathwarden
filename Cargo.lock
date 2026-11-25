@@ -2747,6 +2747,7 @@ name = "pathward"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "hex",
  "http",
  "pw-audit",
  "pw-authclient",
@@ -2758,13 +2759,17 @@ dependencies = [
  "pw-mux",
  "pw-test-support",
  "pw-tls",
+ "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3328,6 +3333,7 @@ name = "pw-authclient"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "hex",
  "http",
  "pw-audit",
  "pw-backend",
@@ -4363,6 +4369,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "x509-parser",
 ]
 
 [[package]]

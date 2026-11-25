@@ -161,6 +161,18 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/hosts/lease", post(handlers::renew_host_lease))
         .route("/auth/v1/join/status", post(handlers::join_status))
         .route(
+            "/auth/v1/actions/native/start",
+            post(handlers::native_action_start),
+        )
+        .route(
+            "/auth/v1/actions/native/:id",
+            get(handlers::native_action_status),
+        )
+        .route(
+            "/auth/v1/actions/native/cancel",
+            post(handlers::native_action_cancel),
+        )
+        .route(
             "/auth/v1/operations/status",
             post(handlers::operation_status),
         )
@@ -373,6 +385,7 @@ mod tests {
 
     mod accounts;
     mod egress;
+    mod headless;
     mod hosts;
     mod join;
     mod mfa;
@@ -663,6 +676,7 @@ mod tests {
         audit: Arc<dyn pw_audit::Log>,
         roles: Arc<pw_rbac::BackendRoleStore>,
         locks: Arc<dyn pw_locks::LockStore>,
+        providers: Arc<pw_sso::registry::ProviderRegistry>,
     ) -> TestResult<Arc<pw_websession::Manager>> {
         let policy = Arc::new(ControlPlaneSessionPolicy {
             cluster: "test".into(),
@@ -673,7 +687,7 @@ mod tests {
                 4,
                 audit.clone(),
             )?),
-            providers: Arc::new(pw_sso::registry::ProviderRegistry::new()),
+            providers,
             connectors: pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?,
             scim: pw_scim::ScimStore::new(backend.clone(), audit.clone())?,
             static_connectors: Arc::new(Vec::new()),
@@ -695,6 +709,10 @@ mod tests {
     /// Build an auth state with the Pathways orchestrator wired in (mock backend, immediate
     /// readiness). Shares the same backend/locks/CA as the rest of the auth state.
     async fn build_with_pathways() -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
+        build_with_pathway_read_policy(false).await
+    }
+
+    async fn build_with_pathway_read_policy(protect: bool) -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
         use pw_pathways::{BackendRegistry as VmRegistry, MockBackend};
         use pw_pathways_svc::{
             ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy, PathwayStore,
@@ -735,7 +753,11 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
-            delegated_step_up: Vec::new(),
+            delegated_step_up: if protect { vec![pw_rbac::Rule {
+                resources: vec![pw_rbac::ResourceKind::Pathway],
+                actions: vec![pw_rbac::Action::Read],
+                labels: Default::default(),
+            }] } else { vec![] },
             require_mfa: false,
         };
         let mut role_limits = std::collections::BTreeMap::new();
@@ -761,12 +783,14 @@ mod tests {
         let roles =
             pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), vec![role]).await?;
         let trust = Arc::new(pw_federation::TrustStore::new(backend.clone()));
+        let providers = Arc::new(pw_sso::registry::ProviderRegistry::new());
         let web_sessions = make_sessions(
             backend.clone(),
             ca.clone(),
             audit.clone(),
             roles.clone(),
             locks.clone(),
+            providers.clone(),
         )
         .await?;
         let credentials = Arc::new(CredentialAuthority::new(CredentialAuthorityDeps {
@@ -811,7 +835,7 @@ mod tests {
             k8s_join: None,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
-            providers: Arc::new(pw_sso::registry::ProviderRegistry::new()),
+            providers,
             workforce_readers: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             locks,
@@ -1358,6 +1382,7 @@ mod tests {
             audit.clone(),
             store.clone(),
             locks.clone(),
+            Arc::new(pw_sso::registry::ProviderRegistry::new()),
         )
         .await?;
         let trust = Arc::new(pw_federation::TrustStore::new(backend.clone()));
@@ -4018,8 +4043,10 @@ mod tests {
         let login = pw_websession::CompletedLogin {
             identity: auth.identity().clone(),
             connector_id: "local".into(),
+            connector_revision: None,
             authentication_methods: vec!["password".into()],
             oidc_subject_binding: None,
+            saml_subject_binding: None,
             saml_logout: None,
             source_binding: transport.source_binding().into(),
             source_ip: transport.source_ip(),

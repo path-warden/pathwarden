@@ -305,8 +305,10 @@ struct AuthContextInner {
     certificate_fingerprint: Option<String>,
     certificate_der: Option<Arc<[u8]>>,
     connector_id: String,
+    connector_revision: Option<u64>,
     authentication_methods: Vec<String>,
     oidc_subject_binding: Option<String>,
+    saml_subject_binding: Option<String>,
     saml_logout: Option<SamlLogoutContext>,
     source_binding: String,
     source_ip: Option<IpAddr>,
@@ -333,8 +335,10 @@ impl AuthContext {
                 certificate_fingerprint: None,
                 certificate_der: None,
                 connector_id: facts.connector_id,
+                connector_revision: facts.connector_revision,
                 authentication_methods: facts.authentication_methods,
                 oidc_subject_binding: facts.oidc_subject_binding,
+                saml_subject_binding: facts.saml_subject_binding,
                 saml_logout: facts.saml_logout,
                 source_binding: facts.source_binding,
                 source_ip: facts.source_ip,
@@ -364,8 +368,10 @@ impl AuthContext {
                 )),
                 certificate_der: Some(Arc::from(certificate_der)),
                 connector_id: "tls".to_string(),
+                connector_revision: None,
                 authentication_methods: vec!["tls-client-certificate".to_string()],
                 oidc_subject_binding: None,
+                saml_subject_binding: None,
                 saml_logout: None,
                 source_binding,
                 source_ip,
@@ -505,11 +511,25 @@ impl AuthContext {
     pub fn connector_id(&self) -> &str {
         &self.inner.connector_id
     }
+    pub fn connector_revision(&self) -> Option<u64> {
+        self.inner.connector_revision
+    }
     pub fn authentication_methods(&self) -> &[String] {
         &self.inner.authentication_methods
     }
     pub fn oidc_subject_binding(&self) -> Option<&str> {
         self.inner.oidc_subject_binding.as_deref()
+    }
+    /// Return the verified upstream subject binding for delegated admission.
+    /// Missing bindings are never reconstructed from a username or email.
+    pub fn federated_subject_binding(&self) -> Option<&str> {
+        self.inner
+            .oidc_subject_binding
+            .as_deref()
+            .or(self.inner.saml_subject_binding.as_deref())
+    }
+    pub fn saml_subject_binding(&self) -> Option<&str> {
+        self.inner.saml_subject_binding.as_deref()
     }
     pub fn saml_logout(&self) -> Option<&SamlLogoutContext> {
         self.inner.saml_logout.as_ref()
@@ -576,8 +596,10 @@ impl AuthContext {
                 certificate_fingerprint: None,
                 certificate_der: None,
                 connector_id: self.inner.connector_id.clone(),
+                connector_revision: self.inner.connector_revision,
                 authentication_methods: self.inner.authentication_methods.clone(),
                 oidc_subject_binding: self.inner.oidc_subject_binding.clone(),
+                saml_subject_binding: self.inner.saml_subject_binding.clone(),
                 saml_logout: self.inner.saml_logout.clone(),
                 source_binding: self.inner.source_binding.clone(),
                 source_ip: self.inner.source_ip,

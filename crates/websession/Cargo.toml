@@ -25,3 +25,4 @@ pw-test-support = { path = "../test-support" }
 pw-backend-sqlite = { path = "../backend-sqlite" }
 tokio = { workspace = true }
 rcgen = { workspace = true }
+x509-parser = { workspace = true }

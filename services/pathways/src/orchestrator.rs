@@ -19,6 +19,7 @@ use pw_pathways::{
 use pw_rbac::{Action, Checker, ResourceKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use sha2::{Digest, Sha256};
@@ -932,6 +933,30 @@ impl Orchestrator {
             .await
             .map_err(|_| Error::access_denied("pathway not found"))?;
         Ok(p)
+    }
+
+    /// Release this exact snapshot only after the caller spends its single-read approval
+    /// with all the same owner, account, lock, and role predicates as an ordinary read.
+    pub async fn get_approved<F>(
+        &self, caller: &CertIdentity, id: &str,
+        spend: impl FnOnce(AdmissionChecks, [u8; 32]) -> F,
+    ) -> Result<Pathway>
+    where
+        F: Future<Output = Result<()>>,
+    {
+        let (pathway, revision) = self.store.get_with_revision(id).await
+            .map_err(|_| Error::access_denied("pathway not found"))?;
+        let policy = self.rbac.check_action(
+            &rbac_identity(&caller.identity), ResourceKind::Pathway, Action::Read, &pathway.rbac_labels(),
+        ).await.map_err(|_| Error::access_denied("pathway not found"))?;
+        let pw_rbac::ActionAdmission::Delegated { mut checks, policy_digest } = policy else {
+            return Err(Error::access_denied("read does not require delegated approval"));
+        };
+        checks.extend(self.locks.check_guarded(&caller.identity.username).await?);
+        checks.add_conditions(caller.account_authority()?.to_vec());
+        checks.add_conditions(vec![pw_backend::Condition::Revision { key: pathway.key(), revision }]);
+        spend(checks, policy_digest).await?;
+        Ok(pathway)
     }
 
     /// Read the accepted policy, not a claim that its host cutover has completed.

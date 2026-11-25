@@ -63,9 +63,10 @@ fi
 "${compose[@]}" exec -T -e DEVICE_URL="$url" -e EXPECTED_SUBJECT="$subject" -e PARITY_DEPARTMENT="${PARITY_DEPARTMENT:-}" \
   management node --input-type=module - <"$root/device-browser.mjs"
 wait "$cli_pid"
-got=$(docker run --rm --network none --entrypoint /usr/local/bin/pathward-device -v "$binary" \
+profile_cli=(docker run --rm --pull never --network none --entrypoint /usr/local/bin/pathward-device -v "$binary" \
   -e HOME=/run/device-home -v "$home_volume:/run/device-home" "$PATHWARD_IMAGE" \
-  --proxy-addr pw.test:443 --cluster okta-offline whoami)
+  --proxy-addr pw.test:443 --cluster okta-offline)
+got=$("${profile_cli[@]}" whoami)
 grep -Fxq "user: $subject" <<<"$got" || { echo 'device whoami did not report mapped subject' >&2; exit 1; }
 ! grep -q 'fixture-admin' <<<"$got" || { echo 'device identity unexpectedly used local administrator' >&2; exit 1; }
 echo "Device: $expected granted only the initiating CLI a credential for $subject"
@@ -113,3 +114,16 @@ if [[ -n ${PARITY_DEPARTMENT:-} ]]; then
     echo 'native certificate: engineering/parity forbidden (HTTP 403)'
   fi
 fi
+# Logout must work offline; local removal is not upstream signout or revocation.
+"${profile_cli[@]}" logout
+if "${profile_cli[@]}" whoami >"$out" 2>&1 || ! grep -Fq 'run `login` first' "$out"; then
+  echo 'device logout did not leave the selected profile logged out' >&2; exit 1
+fi
+docker run --rm --pull never --network none -v "$home_volume:/home:ro" \
+  "$(grep '^python:' "$root/images.lock")" python -Ic '
+from pathlib import Path
+root = Path("/home/.pathward/keys/okta-offline")
+if any((root / name).exists() for name in ("tls-key.pem", "tls-cert.pem", "trust.json", ".operations.json")):
+    raise SystemExit("device logout retained credential or operation state")
+'
+echo 'Device: local profile removed offline'

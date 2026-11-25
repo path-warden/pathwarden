@@ -187,6 +187,13 @@ pub trait Checker: Send + Sync {
     ) -> Result<AdmissionChecks>;
     fn cache_state(&self) -> CacheState;
 
+    /// A checker without a delegated-policy authority may never admit a delegated spend.
+    async fn check_action(
+        &self, id: &Identity, kind: ResourceKind, action: Action, labels: &Labels,
+    ) -> Result<ActionAdmission> {
+        self.check_access(id, kind, action, labels).await.map(ActionAdmission::Ordinary)
+    }
+
     async fn check_login(
         &self,
         id: &Identity,
@@ -689,6 +696,12 @@ impl Checker for DynamicChecker {
             .authority(&id.roles)
             .await?
             .check_access(id, kind, action, labels)
+    }
+
+    async fn check_action(
+        &self, id: &Identity, kind: ResourceKind, action: Action, labels: &Labels,
+    ) -> Result<ActionAdmission> {
+        self.store.authority(&id.roles).await?.check_action(id, kind, action, labels)
     }
 
     fn cache_state(&self) -> CacheState {

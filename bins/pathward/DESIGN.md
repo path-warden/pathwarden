@@ -27,6 +27,7 @@ Subcommands (`Command`):
     `/auth/v1/join` over verified TLS.
   - Success writes `tls-cert.pem` (0644), `tls-key.pem` (0600) and `tls-ca-cert.pem` (0644).
   - `--browser` selects browser approval through a pollable login token.
+- `logout` and `profile cleanup` — remove the selected local key directory. Neither command revokes a server session or an issued certificate.
 - `whoami` — parses the stored certificate and prints user, roles and cluster.
 - `app --name <name>` — mTLS `POST /auth/v1/issue/jwt/app`; prints the operation ID and JWT.
 - `ssh <USER@NODE>` — mTLS `POST /auth/v1/issue/ssh` for the requested login; writes
@@ -45,6 +46,9 @@ Subcommands (`Command`):
     lease; prints the returned ID, status and backend. CLI help defines the resource options.
   - `pathway list` — lists owned Pathways.
   - `pathway get <ID>` — prints one Pathway's JSON.
+  - `pathway get <ID> --headless` — for a role requiring delegated `Pathway:Read`, approve the
+    displayed target and action digests in the originating browser session. The ephemeral
+    requester key signs one read. The result is the Pathway JSON, not a reusable credential.
   - `pathway delete <ID>` — uses the durable delete operation and prints the acknowledged result.
   - `pathway ssh <ID>` — prints tunnel connection instructions; this action does not itself
     establish an SSH connection.
@@ -60,8 +64,9 @@ appropriate verified bootstrap or user-authenticated client for each command:
   `ca_cert_pem` from the JSON, creates the key dir, and writes the three TLS
   files with the permissions above.
 - **login (browser):** `browser_login` creates `/auth/v1/login_tokens` and prints the chooser URL
-  or the named `--auth` connector URL. Only the public request ID is printed. The CLI polls
-  with its private bearer proof and installs the certificate, key and trust bundle after approval.
+  or the named `--auth` connector URL. The CLI sends a signed PKCS#10 request, holds the private
+  key in memory, and polls with a separate secret. Before installing the certificate and trust
+  bundle it verifies that the public key matches. The private key does not travel through the browser.
 - **whoami:** reads and parses the stored cert; prints the decoded identity.
 - **app / ssh / kube / cluster issuance:** verified mTLS requests use a persisted
   operation ID and `Idempotency-Key`; successful responses are printed or written
