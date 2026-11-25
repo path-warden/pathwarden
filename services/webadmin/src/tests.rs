@@ -181,6 +181,7 @@ async fn state_inner_with(
             }],
             deny: vec![],
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         }],
     )
@@ -771,6 +772,7 @@ async fn authorize_recording_grant_and_deny() -> TestResult {
                 }],
                 deny: Vec::new(),
                 session_ttl: None,
+                delegated_step_up: Vec::new(),
                 require_mfa: false,
             },
             st.audit.clone(),

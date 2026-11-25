@@ -355,6 +355,7 @@ fn pathway_user_role() -> Role {
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     }
 }
@@ -952,6 +953,7 @@ fn editor_role() -> Role {
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     }
 }

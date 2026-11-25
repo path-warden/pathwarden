@@ -103,6 +103,9 @@ pub struct Role {
     pub allow: Vec<Rule>,
     #[serde(default)]
     pub deny: Vec<Rule>,
+    /// Matching rules require single-use approval in addition to ordinary authorization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_step_up: Vec<Rule>,
     /// Maximum session lifetime (seconds) this role imposes on issued credentials. `None` means the
     /// role adds no cap beyond the global `TtlCaps` (specs/per-session-mfa-and-ttl; REQ-123/124). The
     /// effective cap for a caller is the minimum over all their roles' `session_ttl`.
@@ -229,46 +232,47 @@ fn decide_access(
     action: Action,
     labels: &Labels,
 ) -> Result<()> {
-    // Per-session MFA precondition (REQ-142): if the caller holds any resolvable role that requires
-    // MFA and the certificate does not prove a fresh step-up, deny with a distinct MfaRequired error
-    // (auditable apart from an ordinary authorization denial, REQ-147) before evaluating rules.
+    let held = id.roles.iter().filter_map(|name| roles.get(name));
+    if evaluate_action(held, id, kind, action, labels)? {
+        return Err(Error::mfa_required("operation requires delegated approval"));
+    }
+    Ok(())
+}
+
+/// `true` means ordinary RBAC passed but this exact action still needs approval.
+fn evaluate_action<'a>(
+    roles: impl Iterator<Item = &'a Role> + Clone,
+    id: &Identity,
+    kind: ResourceKind,
+    action: Action,
+    labels: &Labels,
+) -> Result<bool> {
     if !id.mfa_verified {
-        for role_name in &id.roles {
-            if let Some(role) = roles.get(role_name) {
-                if role.require_mfa {
-                    return Err(Error::mfa_required(format!(
-                        "role {role_name} requires per-session MFA"
-                    )));
-                }
-            }
+        if let Some(role) = roles.clone().find(|role| role.require_mfa) {
+            return Err(Error::mfa_required(format!(
+                "role {} requires per-session MFA",
+                role.name
+            )));
         }
     }
-    let mut allow = Vec::new();
-    let mut deny = Vec::new();
-    for role_name in &id.roles {
-        if let Some(role) = roles.get(role_name) {
-            allow.extend(role.allow.iter());
-            deny.extend(role.deny.iter());
+    let matches = |r: &Rule| rule_matches(r, kind, action, labels, &id.traits);
+    let mut allowed = false;
+    let mut delegated = false;
+    for role in roles {
+        if role.deny.iter().any(matches) {
+            return Err(Error::access_denied(format!(
+                "denied by deny rule: {action:?} on {kind:?}"
+            )));
         }
+        allowed = allowed || role.allow.iter().any(matches);
+        delegated = delegated || role.delegated_step_up.iter().any(matches);
     }
-    // Deny precedence: any matching deny rule wins.
-    if deny
-        .iter()
-        .any(|r| rule_matches(r, kind, action, labels, &id.traits))
-    {
+    if !allowed {
         return Err(Error::access_denied(format!(
-            "denied by deny rule: {action:?} on {kind:?}"
+            "no allow rule grants {action:?} on {kind:?}"
         )));
     }
-    if allow
-        .iter()
-        .any(|r| rule_matches(r, kind, action, labels, &id.traits))
-    {
-        return Ok(());
-    }
-    Err(Error::access_denied(format!(
-        "no allow rule grants {action:?} on {kind:?}"
-    )))
+    Ok(delegated)
 }
 
 /// Pure policy prefilter. It produces no
@@ -418,6 +422,7 @@ pub fn builtin_roles() -> Vec<Role> {
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     };
     let bot = Role {
@@ -429,6 +434,7 @@ pub fn builtin_roles() -> Vec<Role> {
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     };
     let empty = |name: &str| Role {
@@ -436,6 +442,7 @@ pub fn builtin_roles() -> Vec<Role> {
         allow: Vec::new(),
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     };
     vec![admin, bot, empty("app"), empty("proxy"), empty("node")]
@@ -481,6 +488,16 @@ pub struct RoleAuthority {
     pub checks: AdmissionChecks,
 }
 
+/// The role predicates must fence admission; delegated operations must also consume
+/// the approval bound to this policy digest in that same admission.
+pub enum ActionAdmission {
+    Ordinary(AdmissionChecks),
+    Delegated {
+        checks: AdmissionChecks,
+        policy_digest: [u8; 32],
+    },
+}
+
 impl RoleAuthority {
     /// Identify the effective role definitions and their source revisions across
     /// requests. This is correlation evidence, not a substitute for a fresh check.
@@ -498,13 +515,34 @@ impl RoleAuthority {
         action: Action,
         labels: &Labels,
     ) -> Result<AdmissionChecks> {
-        let roles = self
+        match self.check_action(id, kind, action, labels)? {
+            ActionAdmission::Ordinary(checks) => Ok(checks),
+            ActionAdmission::Delegated { .. } => {
+                Err(Error::mfa_required("operation requires delegated approval"))
+            }
+        }
+    }
+
+    pub fn check_action(
+        self,
+        id: &Identity,
+        kind: ResourceKind,
+        action: Action,
+        labels: &Labels,
+    ) -> Result<ActionAdmission> {
+        let held = id
             .roles
-            .into_iter()
-            .map(|(name, stored)| (name, stored.role))
-            .collect();
-        decide_access(&roles, id, kind, action, labels)?;
-        Ok(self.checks)
+            .iter()
+            .filter_map(|name| self.roles.get(name).map(|s| &s.role));
+        if evaluate_action(held, id, kind, action, labels)? {
+            let policy_digest = self.policy_digest()?;
+            Ok(ActionAdmission::Delegated {
+                checks: self.checks,
+                policy_digest,
+            })
+        } else {
+            Ok(ActionAdmission::Ordinary(self.checks))
+        }
     }
 }
 
@@ -1126,6 +1164,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         }
     }
@@ -1154,6 +1193,54 @@ mod tests {
                 AuditIntent::new(AuditEvent::new("role.test_delete"), Vec::new(), None),
             )
             .await
+    }
+    #[tokio::test]
+    async fn delegated_gate_neither_grants_access_nor_replaces_certificate_mfa() -> TestResult {
+        let mut role = viewer();
+        let mut protected = role.allow[0].clone();
+        let prod = labels(&[("env", "prod")]);
+        protected.labels = LabelSelector(prod.clone());
+        role.delegated_step_up.push(protected);
+        role.require_mfa = true;
+        let store = test_store(pw_backend::MemoryBackend::new(), vec![role]).await?;
+        let mut id = ident(&["viewer"]);
+        let app = ResourceKind::App;
+        let read = Action::Read;
+        id.mfa_verified = false;
+        assert!(matches!(
+            store
+                .authority(&id.roles)
+                .await?
+                .check_action(&id, app, read, &prod),
+            Err(Error::MfaRequired(_))
+        ));
+        id.mfa_verified = true;
+        assert!(matches!(
+            store
+                .authority(&id.roles)
+                .await?
+                .check_action(&id, app, read, &prod)?,
+            ActionAdmission::Delegated { .. }
+        ));
+        assert!(matches!(
+            store.checker().check_access(&id, app, read, &prod).await,
+            Err(Error::MfaRequired(_))
+        ));
+        assert!(matches!(
+            store
+                .authority(&id.roles)
+                .await?
+                .check_action(&id, app, read, &Labels::new())?,
+            ActionAdmission::Ordinary(_)
+        ));
+        assert!(matches!(
+            store
+                .authority(&id.roles)
+                .await?
+                .check_action(&id, app, Action::Write, &prod),
+            Err(Error::AccessDenied(_))
+        ));
+        Ok(())
     }
     #[tokio::test]
     async fn audited_role_commit_changes_admission() -> TestResult {
@@ -1269,6 +1356,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
@@ -1306,6 +1394,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
@@ -1358,6 +1447,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
@@ -1432,6 +1522,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let c = RoleChecker::new(vec![ssh_role]);
@@ -1462,6 +1553,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let c = RoleChecker::new(vec![auditor]);
@@ -1493,6 +1585,7 @@ mod tests {
                 labels: LabelSelector(labels(&[("environment", "production")])),
             }],
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let checker = RoleChecker::new(vec![operator.clone()]);
@@ -1537,6 +1630,7 @@ mod tests {
             }],
             deny: vec![],
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: true,
         }]);
         let mut identity = ident(&["database-mfa"]);
@@ -1577,6 +1671,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let c = RoleChecker::new(vec![role]);
@@ -1674,6 +1769,7 @@ mod tests {
                     labels: LabelSelector::default(),
                 }],
                 session_ttl: None,
+                delegated_step_up: Vec::new(),
                 require_mfa: false,
             },
         )
@@ -1709,6 +1805,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         }
     }
@@ -1793,6 +1890,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let store = test_store(pw_backend::MemoryBackend::new(), vec![operator_admin]).await?;
@@ -1980,6 +2078,7 @@ mod tests {
             allow: Vec::new(),
             deny: Vec::new(),
             session_ttl,
+            delegated_step_up: Vec::new(),
             require_mfa,
         }
     }
@@ -2148,6 +2247,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: true,
         };
         let checker = RoleChecker::new(vec![mfa_role]);
@@ -2181,6 +2281,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         }]);
         let mut id = ident(&["viewer"]);

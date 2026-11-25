@@ -71,6 +71,7 @@ mod tests {
             allow: vec![],
             deny: vec![],
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         roles::create(

@@ -377,6 +377,7 @@ async fn build_kube_authorizer(kube: &KubeSettings) -> Result<Arc<pw_kube::KubeA
         }],
         deny: Vec::new(),
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     };
     // Immutable relay configuration is a secondary allowlist. The proxy performs mandatory

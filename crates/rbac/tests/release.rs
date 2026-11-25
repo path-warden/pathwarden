@@ -21,6 +21,7 @@ fn role(name: &str, deny: bool) -> Role {
         allow: vec![rule.clone()],
         deny: if deny { vec![rule] } else { Vec::new() },
         session_ttl: None,
+        delegated_step_up: Vec::new(),
         require_mfa: false,
     }
 }

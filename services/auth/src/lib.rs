@@ -387,6 +387,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         }
     }
@@ -457,6 +458,7 @@ mod tests {
             },
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         })
         .collect()
@@ -733,6 +735,7 @@ mod tests {
             }],
             deny: Vec::new(),
             session_ttl: None,
+            delegated_step_up: Vec::new(),
             require_mfa: false,
         };
         let mut role_limits = std::collections::BTreeMap::new();
@@ -1468,6 +1471,7 @@ mod tests {
                 }],
                 deny: Vec::new(),
                 session_ttl: None,
+                delegated_step_up: Vec::new(),
                 require_mfa: false,
             },
             "test:appuser-grant",
@@ -2076,6 +2080,7 @@ mod tests {
                 allow: Vec::new(),
                 deny: Vec::new(),
                 session_ttl: Some(300),
+                delegated_step_up: Vec::new(),
                 require_mfa: false,
             },
             "test:shortsess",
@@ -2678,6 +2683,7 @@ mod tests {
                 allow: Vec::new(),
                 deny: Vec::new(),
                 session_ttl: None,
+                delegated_step_up: Vec::new(),
                 require_mfa: false,
             },
             "remove-app-access",
@@ -3982,6 +3988,7 @@ mod tests {
                 allow: vec![],
                 deny: vec![],
                 session_ttl: None,
+                delegated_step_up: Vec::new(),
                 require_mfa: false,
             },
             "session-fixture-role-viewer",
