@@ -60,6 +60,9 @@ The compatibility window is explicit:
 
 During the window, a CSR-bound response is the authoritative custody mode. The client verifies that
 the returned certificate public key matches its generated private key before replacing its profile.
+To check a staged build without a tenant, run `bash scripts/run-okta-integration.sh device IMAGE PATHWARD`.
+The fixture compares the public key in the pending CSR (before browser approval) with the delivered
+certificate, then loads the certificate with the private key inside the isolated CLI home.
 
 ## Downgrades
 
