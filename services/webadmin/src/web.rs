@@ -98,6 +98,12 @@ pub fn web_app(web: Arc<WebState>, console: Option<Router>) -> Router {
     let transactions = web.login_transactions.clone();
     let portal = Router::new()
         .route("/web/api/session", get(crate::handlers::session))
+        .route("/web/api/actions", post(action_start))
+        .route("/web/api/actions/:id", get(action_status))
+        .route("/web/api/actions/:id/authenticate", post(action_flow::begin))
+        .route("/web/api/actions/provider-return", post(action_flow::finish))
+        .route("/web/api/actions/:id/deny", post(action_deny))
+        .route("/web/api/actions/:id/cancel", post(action_cancel))
         .route("/web/api/okta/:tenant/:id/governance/:action", post(governance))
         .layer(axum::middleware::from_fn_with_state(web.clone(), crate::auth::require_portal));
     let app = Router::new()
@@ -149,6 +155,91 @@ async fn governance(
     );
     Ok(Json(okta::governance::command(&ctx,&action,input.command).await?))
 }
+
+#[path = "action_flow.rs"]
+mod action_flow;
+#[derive(Deserialize)]
+struct ActionStartInput {
+    target_digest: String,
+    action_digest: String,
+    algorithm: String,
+    context: String,
+    requester_key: String,
+    kind: pw_adminops::actions::Kind,
+    ttl_secs: u64,
+}
+
+
+async fn action_start(State(web): State<Arc<WebState>>, Extension(caller): Extension<crate::Caller>, Json(input): Json<ActionStartInput>) -> Response {
+    let connector = caller.context.connector_id();
+    let Some(revision) = web.providers.snapshot().revision(connector) else {
+        return err(StatusCode::FORBIDDEN, "approval provider is not active");
+    };
+    let policy_revision = match web.roles.authority(&caller.identity.roles).await.and_then(|authority| authority.policy_digest()) {
+        Ok(digest) => hex::encode(digest),
+        Err(_) => return err(StatusCode::FORBIDDEN, "current role policy unavailable"),
+    };
+    let request = pw_adminops::actions::Request {
+        principal: caller.identity.username.clone(),
+        subject_binding: match action_flow::subject(&caller) {
+            Ok(subject) => subject.to_owned(),
+            Err(_) => return err(StatusCode::FORBIDDEN, "verified federated subject required"),
+        },
+        session_id: caller.session_id,
+        operation_id: None,
+        target_digest: input.target_digest,
+        action_digest: input.action_digest,
+        policy_revision,
+        algorithm: input.algorithm,
+        context: input.context,
+        requester_key: input.requester_key,
+        connector: connector.to_owned(),
+        connector_revision: revision.to_string(),
+        kind: input.kind,
+        ttl_secs: input.ttl_secs,
+    };
+    match pw_adminops::actions::start(&web.backend, request).await {
+        Ok(challenge) => Json(challenge).into_response(),
+        Err(error) => err(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
+async fn action_status(State(web): State<Arc<WebState>>, Extension(caller): Extension<crate::Caller>, Path(id): Path<String>) -> Response {
+    match pw_adminops::actions::pending(&web.backend, &id).await {
+        Ok(p) if caller.identity.username == p.principal
+            && caller.session_id == p.session_id
+            && caller.context.connector_id() == p.connector
+            && caller.context.federated_subject_binding() == Some(p.subject_binding.as_str()) =>
+        {
+            ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({
+                "status": p.status, "kind": p.kind, "target_digest": p.target_digest,
+                "action_digest": p.action_digest, "expires_at_unix": p.expires_at_unix,
+            }))).into_response()
+        }
+        _ => err(StatusCode::NOT_FOUND, "unknown action"),
+    }
+}
+
+
+async fn action_deny(State(web): State<Arc<WebState>>, Extension(caller): Extension<crate::Caller>, Path(id): Path<String>) -> Response {
+    action_reject(web, id, pw_adminops::actions::Status::Denied, caller).await
+}
+
+async fn action_cancel(State(web): State<Arc<WebState>>, Extension(caller): Extension<crate::Caller>, Path(id): Path<String>) -> Response {
+    action_reject(web, id, pw_adminops::actions::Status::Cancelled, caller).await
+}
+
+async fn action_reject(web: Arc<WebState>, id: String, status: pw_adminops::actions::Status, caller: crate::Caller) -> Response {
+    let subject = match caller.context.federated_subject_binding() {
+        Some(subject) => subject,
+        None => return err(StatusCode::FORBIDDEN, "verified federated subject required"),
+    };
+    match pw_adminops::actions::reject(&web.backend, &id, status, &caller.identity.username, subject, &caller.session_id).await {
+        Ok(()) => Json(serde_json::json!({"status": status})).into_response(),
+        Err(error) => err(StatusCode::FORBIDDEN, &error.to_string()),
+    }
+}
+
 
 #[derive(Deserialize)]
 pub struct LoginForm {
@@ -266,8 +357,10 @@ async fn login_submit(
             mfa_verified: false,
         },
         connector_id: "local".to_string(),
+        connector_revision: None,
         authentication_methods: vec!["password".to_string()],
         oidc_subject_binding: None,
+        saml_subject_binding: None,
         saml_logout: None,
         source_binding,
         source_ip: transport.source_ip(),
@@ -831,6 +924,19 @@ async fn release_federated_login(
     flow: VerifiedFlow,
 ) -> Response {
     let mut auth = flow.authentication;
+    let saml_subject_binding = if auth.auth_context.methods.iter().any(|method| method == "saml") {
+        match (auth.auth_context.issuer.as_deref(), auth.auth_context.stable_subject.as_deref()) {
+            (Some(issuer), Some(subject)) => match pw_webuser::federated_principal(
+                &auth.connector, issuer, Some(subject), &auth.username,
+            ) {
+                Ok(binding) => Some(binding),
+                Err(_) => return (StatusCode::FORBIDDEN, "invalid verified SAML subject").into_response(),
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut workforce_bound = false;
     if let Some(owner) = flow.managed_owner.as_deref() {
         let (cluster, tenant, integration_id) =
@@ -995,8 +1101,10 @@ async fn release_federated_login(
                     mfa_verified: false,
                 },
                 connector_id: auth.connector.clone(),
+                connector_revision: Some(flow.connector_revision),
                 authentication_methods: auth.auth_context.methods.clone(),
                 oidc_subject_binding: auth.auth_context.oidc_subject_binding.clone(),
+                saml_subject_binding,
                 saml_logout: auth.auth_context.saml_logout.map(|subject| pw_identity::SamlLogoutContext {
                     subject, connector: auth.connector.clone(), revision: flow.connector_revision,
                 }),
@@ -1136,6 +1244,16 @@ async fn sso_callback_inner(
     name: String,
     params: CallbackParams,
 ) -> Response {
+    if action_flow::valid_state(&params.state) {
+        use pw_sso::resource::SsoConnectorKind;
+        let kind = web.providers.snapshot().summaries().into_iter()
+            .find(|s| s.name == name).map(|s| s.kind);
+        if !matches!((kind, method), (Some(SsoConnectorKind::Oidc | SsoConnectorKind::OktaOidc), http::Method::GET)
+            | (Some(SsoConnectorKind::Saml), http::Method::POST)) {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        return operator_callback_document(params, &name, "action");
+    }
     if let Some(ticket) = params.state.strip_prefix("p1.") {
         if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return StatusCode::FORBIDDEN.into_response();

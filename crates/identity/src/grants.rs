@@ -24,6 +24,8 @@ pub struct AcceptedContextFacts {
     #[serde(flatten)]
     pub identity: Identity,
     pub connector_id: String,
+    #[serde(default)]
+    pub connector_revision: Option<u64>,
     pub authentication_methods: Vec<String>,
     pub source_binding: String,
     pub source_ip: Option<IpAddr>,
@@ -33,6 +35,9 @@ pub struct AcceptedContextFacts {
     /// Collision-resistant binding to the verified upstream OIDC subject.
     #[serde(default)]
     pub oidc_subject_binding: Option<String>,
+    /// Collision-resistant binding to the verified upstream SAML subject.
+    #[serde(default)]
+    pub saml_subject_binding: Option<String>,
     /// Absolute expiry of the source credential, never the grant redemption deadline.
     pub expires_at: SystemTime,
     pub flow_id: String,
@@ -78,6 +83,81 @@ struct OperationGrant {
 pub struct AcceptedSessionContext {
     pub context: AuthContext,
     pub item: Item,
+}
+
+/// Accepted native-client origin bound to one issued leaf certificate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeOriginRecord {
+    pub fingerprint: String,
+    pub identity: Identity,
+    pub session_id: String,
+    pub operation_id: String,
+    pub connector_id: String,
+    pub connector_revision: Option<u64>,
+    pub provider_subject: String,
+    pub release_ref: ReleaseRef,
+    pub expires_at: SystemTime,
+    #[serde(skip)]
+    pub fences: Vec<Condition>,
+}
+pub fn native_origin_key(fingerprint: &str) -> String {
+    format!("/identity/native-origins/{fingerprint}")
+}
+
+/// Resolve a native origin only from a verified transport certificate.
+pub async fn resolve_native_origin(
+    backend: &Arc<dyn Backend>,
+    audit: &Arc<dyn Log>,
+    transport: &AuthContext,
+) -> Result<NativeOriginRecord> {
+    let fingerprint = transport
+        .certificate_fingerprint()
+        .ok_or_else(|| Error::unauthenticated("native certificate origin required"))?;
+    let item = backend
+        .get(&native_origin_key(fingerprint))
+        .await
+        .map_err(|error| match error {
+            Error::NotFound(_) => Error::unauthenticated("native certificate origin unavailable"),
+            other => other,
+        })?;
+    let mut origin: NativeOriginRecord = serde_json::from_slice(&item.value)
+        .map_err(|_| Error::unauthenticated("invalid native certificate origin"))?;
+    let accepted = read_session_context(backend, audit, &origin.session_id).await?;
+    let session_revision = accepted.item.revision.clone();
+    let session_context = accepted.context;
+    let now = SystemTime::now();
+    if origin.fingerprint != fingerprint
+        || item.revision != session_revision
+        || origin.connector_revision.is_none()
+        || origin.identity != *session_context.identity()
+        || origin.connector_id != session_context.connector_id()
+        || origin.connector_revision != session_context.connector_revision()
+        || origin.provider_subject
+            != session_context
+                .federated_subject_binding()
+                .ok_or_else(|| Error::unauthenticated("native provider subject unavailable"))?
+        || origin.operation_id != session_context.flow_id()
+        || origin.release_ref.phase != "session.outcome"
+        || origin.release_ref.operation_id != session_context.flow_id()
+        || origin.expires_at > session_context.expires_at()
+        || item.expires != Some(origin.expires_at)
+        || now >= origin.expires_at
+        || now >= session_context.expires_at()
+        || transport.identity() != session_context.identity()
+    {
+        return Err(Error::unauthenticated("native certificate origin mismatch"));
+    }
+    origin.fences = vec![
+        Condition::Revision {
+            key: item.key,
+            revision: item.revision,
+        },
+        Condition::Revision {
+            key: format!("{SESSION_PREFIX}{}", origin.session_id),
+            revision: session_revision,
+        },
+    ];
+    Ok(origin)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +224,7 @@ fn validate_scope(
         || checks.is_empty()
         || facts.expires_at <= SystemTime::now()
         || facts.oidc_subject_binding.as_deref() == Some("")
+        || facts.saml_subject_binding.as_deref() == Some("")
         || rejects_legacy_oidc_mfa(facts)
     {
         return Err(Error::bad_parameter("grant scope is incomplete"));
@@ -415,8 +496,10 @@ pub async fn read_session_context(
         || c.identity.username != s.identity.username
         || (!s.identity.mfa_verified && c.identity.mfa_verified)
         || c.connector_id != s.connector_id
+        || c.connector_revision != s.connector_revision
         || c.source_binding != s.source_binding
         || c.oidc_subject_binding != s.oidc_subject_binding
+        || c.saml_subject_binding != s.saml_subject_binding
         || c.source_ip != s.source_ip
         || c.flow_id != s.flow_id
         || c.expires_at > s.expires_at
@@ -467,9 +550,11 @@ mod tests {
                 ..Identity::default()
             },
             connector_id: "local".into(),
+            connector_revision: None,
             authentication_methods: vec!["password".into()],
             saml_logout: None,
             oidc_subject_binding: None,
+            saml_subject_binding: None,
             source_binding: "tls:test".into(),
             source_ip: None,
             expires_at: expiry,

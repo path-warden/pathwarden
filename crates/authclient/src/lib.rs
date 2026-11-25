@@ -58,6 +58,27 @@ pub fn operation_key(domain: &str, parts: &[&[u8]]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Canonical digests for one protected Pathway read.
+pub fn pathway_read_digests(cluster: &str, id: &str) -> Result<(String, String)> {
+    if cluster.is_empty()
+        || id.is_empty()
+        || id == "."
+        || id == ".."
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::bad_parameter("invalid Pathway target"));
+    }
+    let target = serde_json::to_vec(&("pathwarden:pathway:v1", cluster, id))
+        .map_err(|error| Error::internal(format!("Pathway target encode: {error}")))?;
+    Ok((
+        hex::encode(Sha256::digest(target)),
+        hex::encode(Sha256::digest(b"pathway.read")),
+    ))
+}
+
+
 /// Deterministic identity for a typed join request.
 pub fn join_operation_id(
     token: &str,
@@ -265,6 +286,38 @@ fn identity_material(cert_pem: &str, key_pem: &str) -> Result<ClientAuth> {
         .ok_or_else(|| Error::bad_parameter("client key pem: no private key"))?;
     Ok((chain, key))
 }
+/// Native delegated-action request bound to the authenticated profile.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeActionRequest {
+    pub target_digest: String,
+    pub action_digest: String,
+    pub context: String,
+    pub kind: String,
+    pub requester_key: String,
+    pub operation_id: Option<String>,
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeActionStart {
+    pub id: String,
+    pub challenge: String,
+    pub expires_at_unix: u64,
+    pub signing_payload: Option<String>,
+    pub subject_binding: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeActionStatus {
+    pub id: String,
+    pub status: String,
+    pub expires_at_unix: u64,
+}
+
 
 /// The shared auth API client.
 pub struct Client {
@@ -525,6 +578,116 @@ impl Client {
     /// Perform a request, returning the parsed response.
     pub async fn do_req(&self, method: http::Method, path: &str, body: &[u8]) -> Result<Response> {
         self.do_with_headers(method, path, body, &[]).await
+    }
+
+    /// Start one native delegated approval using the authenticated profile.
+    pub async fn native_action_start(
+        &self,
+        request: &NativeActionRequest,
+    ) -> Result<NativeActionStart> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| Error::bad_parameter(format!("native action encode: {e}")))?;
+        let response = self
+            .do_with_headers(
+                http::Method::POST,
+                "/auth/v1/actions/native/start",
+                &body,
+                &[("content-type", "application/json")],
+            )
+            .await?
+            .into_result()?;
+        serde_json::from_slice(&response)
+            .map_err(|e| Error::unavailable(format!("native action start response: {e}")))
+    }
+
+    /// Poll exactly one native action; the ID is never taken from a response body.
+    pub async fn native_action_status(&self, id: &str) -> Result<NativeActionStatus> {
+        if id.trim().is_empty() || id.contains('/') {
+            return Err(Error::bad_parameter("invalid native action id"));
+        }
+        let response = self
+            .do_req(
+                http::Method::GET,
+                &format!("/auth/v1/actions/native/{id}"),
+                &[],
+            )
+            .await?
+            .into_result()?;
+        let status: NativeActionStatus = serde_json::from_slice(&response)
+            .map_err(|e| Error::unavailable(format!("native action status response: {e}")))?;
+        if status.id != id {
+            return Err(Error::access_denied("native action response ID mismatch"));
+        }
+        Ok(status)
+    }
+
+    /// Cancel one exact native action. Callers should invoke this on interruption.
+    pub async fn native_action_cancel(&self, id: &str) -> Result<()> {
+        if id.trim().is_empty() || id.contains('/') {
+            return Err(Error::bad_parameter("invalid native action id"));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({ "id": id }))
+            .map_err(|e| Error::bad_parameter(format!("native action cancel encode: {e}")))?;
+        self.do_with_headers(
+            http::Method::POST,
+            "/auth/v1/actions/native/cancel",
+            &body,
+            &[("content-type", "application/json")],
+        )
+        .await?
+        .into_result()
+        .map(|_| ())
+    }
+
+    /// Verify that a start response signs the exact request sent by this client.
+    pub fn verify_native_signing_payload(
+        start: &NativeActionStart,
+        request: &NativeActionRequest,
+    ) -> Result<Vec<u8>> {
+        let encoded = start
+            .signing_payload
+            .as_deref()
+            .ok_or_else(|| Error::access_denied("native action omitted signing payload"))?;
+        let bytes = hex::decode(encoded)
+            .map_err(|_| Error::access_denied("native action signing payload is not hex"))?;
+        let tuple: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::access_denied("native action signing payload is invalid"))?;
+        let values = tuple
+            .as_array()
+            .ok_or_else(|| Error::access_denied("native action signing payload shape mismatch"))?;
+        if values.len() != 4
+            || values[0] != "pathwarden:delegated-action:v1"
+            || values[1] != start.id
+            || values[2] != start.challenge
+        {
+            return Err(Error::access_denied(
+                "native action signing payload domain or challenge mismatch",
+            ));
+        }
+        let sent = serde_json::to_value(request)
+            .map_err(|_| Error::internal("native action request encode"))?;
+        let signed = values[3]
+            .as_object()
+            .ok_or_else(|| Error::access_denied("native action request shape mismatch"))?;
+        let sent = sent
+            .as_object()
+            .ok_or_else(|| Error::internal("native action request shape mismatch"))?;
+        for key in [
+            "target_digest",
+            "action_digest",
+            "context",
+            "kind",
+            "requester_key",
+            "operation_id",
+            "ttl_secs",
+        ] {
+            if signed.get(key) != sent.get(key) {
+                return Err(Error::access_denied(format!(
+                    "native action signing payload drift in {key}"
+                )));
+            }
+        }
+        Ok(bytes)
     }
 
     /// Perform a request with extra headers (e.g. `Authorization`).
@@ -1146,6 +1309,45 @@ mod tests {
             ))
         );
         assert!(matches!(response.into_result(), Err(Error::Indeterminate(id)) if id == "op-1"));
+    }
+
+    #[test]
+    fn native_signing_payload_rejects_operation_drift() -> TestResult {
+        let request = NativeActionRequest {
+            target_digest: "target-a".into(),
+            action_digest: "action-a".into(),
+            context: "exec".into(),
+            kind: "ssh".into(),
+            requester_key: "11".repeat(32),
+            operation_id: Some("op-a".into()),
+            ttl_secs: 30,
+        };
+        let signed = serde_json::json!([
+            "pathwarden:delegated-action:v1",
+            "a1.id",
+            "challenge",
+            request,
+        ]);
+        let start = NativeActionStart {
+            id: "a1.id".into(),
+            challenge: "challenge".into(),
+            expires_at_unix: 1,
+            signing_payload: Some(hex::encode(serde_json::to_vec(&signed)?)),
+            subject_binding: "subject".into(),
+            session_id: "session".into(),
+        };
+        let drifted = NativeActionRequest {
+            target_digest: "target-a".into(),
+            action_digest: "action-a".into(),
+            context: "exec".into(),
+            kind: "ssh".into(),
+            requester_key: "11".repeat(32),
+            operation_id: Some("op-b".into()),
+            ttl_secs: 30,
+        };
+        assert!(Client::verify_native_signing_payload(&start, &request).is_ok());
+        assert!(Client::verify_native_signing_payload(&start, &drifted).is_err());
+        Ok(())
     }
 
     #[test]

@@ -103,8 +103,10 @@ fn cert_context(cert: &Certificate, parent: Option<&AuthContext>) -> Option<Auth
                 certificate_fingerprint: None,
                 certificate_der: None,
                 connector_id: "ssh".to_owned(),
+                connector_revision: None,
                 authentication_methods: vec!["ssh-client-cert".to_owned()],
                 oidc_subject_binding: None,
+                saml_subject_binding: None,
                 saml_logout: None,
                 source_binding: binding,
                 source_ip: None,
@@ -129,7 +131,9 @@ fn cert_context(cert: &Certificate, parent: Option<&AuthContext>) -> Option<Auth
                         methods.push("ssh-client-cert".to_owned());
                         methods
                     },
+                    connector_revision: parent.inner.connector_revision,
                     oidc_subject_binding: parent.inner.oidc_subject_binding.clone(),
+                    saml_subject_binding: parent.inner.saml_subject_binding.clone(),
                     saml_logout: parent.inner.saml_logout.clone(),
                     source_binding: parent.inner.source_binding.clone(),
                     source_ip: parent.inner.source_ip,

@@ -40,6 +40,27 @@ Skew **across a MAJOR** is not supported: a `2.x` cluster and a `1.x` agent are 
 interoperate, which is exactly why crossing a MAJOR is gated to a manual migration rather than an
 automatic in-band swap.
 
+## Client-key custody migration schedule
+
+The browser/CLI device-login protocol is versioned independently from certificate lifetimes.
+Starting with **1.6**, clients send a PKCS#10 CSR for a key generated locally and servers return
+only the signed certificate and trust enrollment. A client must reject a fulfilled response that
+contains `key_pem`; it must not silently adopt a server-generated key.
+
+The compatibility window is explicit:
+
+1. **1.6 (introduce):** servers accept legacy requests without a CSR for existing automation, but
+   new CLI releases always send a CSR and reject legacy responses.
+2. **1.7 (migration):** operators upgrade all CLI/device clients and monitor server audit records for
+   legacy device-login requests. Any remaining legacy caller is a migration blocker; do not rotate
+   or copy its profile as a substitute for upgrading it.
+3. **2.0 (retire):** servers reject device-login creation without a CSR and remove private-key
+   delivery from the API. Existing certificates remain valid only until their normal expiry or
+   explicit revocation; logout remains local cleanup and is not central revocation.
+
+During the window, a CSR-bound response is the authoritative custody mode. The client verifies that
+the returned certificate public key matches its generated private key before replacing its profile.
+
 ## Downgrades
 
 **Downgrades are not supported by the auto-upgrade path.** The decision logic never moves an agent to

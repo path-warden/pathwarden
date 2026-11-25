@@ -17,6 +17,8 @@ pw-authclient = { path = "../../crates/authclient" }
 pw-join = { path = "../../crates/join" }
 pw-tls = { path = "../../crates/tls" }
 pw-mux = { path = "../../crates/mux" }
+rcgen = { workspace = true }
+x509-parser = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
@@ -25,6 +27,9 @@ clap = { version = "4", features = ["derive", "env"] }
 uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]

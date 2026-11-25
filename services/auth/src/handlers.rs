@@ -19,6 +19,7 @@ use pw_identity::{
     cap_ttl, AuthContext, CertIdentity, RouteToApp, RouteToDatabase, TransportContext,
 };
 use pw_inventory::Resource;
+use sha2::Digest;
 use pw_join::{
     JoinCtx, JoinMethod, JoinOperation, JoinOperationState, JoinOperationStore, JoinPublicOutcome,
     JoinTarget,
@@ -75,6 +76,18 @@ async fn emit(state: &AuthState, ev: AuditEvent) {
     }
 }
 
+
+fn app_action_target_digest(
+    name: &str,
+    target_port: u16,
+    session_id: &str,
+    cluster: &str,
+    ttl_secs: u64,
+) -> Result<String, Error> {
+    let bytes = serde_json::to_vec(&(name, target_port, session_id, cluster, ttl_secs))
+        .map_err(|_| Error::internal("application target encoding"))?;
+    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
 /// Scope retries to the authenticated actor and operation kind. The client key is hashed rather
 /// than persisted: even a mistakenly supplied credential cannot become audit metadata.
 fn audit_operation_id(headers: &HeaderMap, actor: &str, action: &str) -> Result<String, Error> {
@@ -217,6 +230,64 @@ async fn authed_identity<'a>(
     Ok(certificate)
 }
 
+async fn delegated_parent(
+    state: &AuthState,
+    context: &AuthContext,
+    username: &str,
+) -> Result<(String, String, Vec<Condition>, String, Option<u64>), Error> {
+    if context.identity().username != username || context.expires_at() <= SystemTime::now()
+        || context.source_expires_at() <= SystemTime::now()
+    {
+        return Err(Error::access_denied(
+            "delegated approval requires a live parent credential",
+        ));
+    }
+    if let Some(fingerprint) = context.certificate_fingerprint() {
+        let native = pw_identity::grants::resolve_native_origin(
+            &state.backend,
+            &state.audit,
+            context,
+        )
+        .await
+        .map_err(|_| Error::access_denied("native certificate origin unavailable"))?;
+        if state.providers.snapshot().revision(&native.connector_id)
+            != native.connector_revision
+        {
+            return Err(Error::access_denied("native approval provider revision is stale"));
+        }
+        let origin = pw_ca::credential_origin(
+            state.backend.as_ref(),
+            state.audit.as_ref(),
+            fingerprint,
+        )
+        .await?;
+        if origin.expires <= SystemTime::now() {
+            return Err(Error::access_denied("parent credential expired"));
+        }
+        let mut native_checks = native.fences;
+        native_checks.extend(origin.authority_conditions());
+        Ok((
+            native.provider_subject,
+            native.session_id,
+            native_checks,
+            native.connector_id,
+            native.connector_revision,
+        ))
+    } else {
+        let subject = context
+            .federated_subject_binding()
+            .ok_or_else(|| Error::access_denied("delegated approval requires a verified SSO subject"))?
+            .to_owned();
+        let origin = state.web_sessions.credential_origin(context).await?;
+        Ok((
+            subject,
+            origin.session_id.clone(),
+            origin.checks.conditions().to_vec(),
+            context.connector_id().to_owned(),
+            context.connector_revision(),
+        ))
+    }
+}
 async fn certificate_checks(
     state: &AuthState,
     certificate: &CertIdentity,
@@ -952,6 +1023,130 @@ pub async fn join_status(
         cert_pem: outcome.map(|outcome| outcome.cert_pem.clone()),
         expires: operation.expires(),
     }))
+}
+
+pub async fn native_action_start(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<NativeActionStartReq>,
+) -> ApiResult<NativeActionStartResp> {
+    let id = authed_identity(&state, &headers).await?;
+    if req.requester_key.is_empty() {
+        return Err(ApiError(Error::bad_parameter("native requester key is required")));
+    }
+    let context = headers.context()?;
+    let origin =
+        pw_identity::grants::resolve_native_origin(&state.backend, &state.audit, context).await?;
+    let subject = origin.provider_subject;
+    let session_id = origin.session_id;
+    let connector = origin.connector_id;
+    let revision = origin
+        .connector_revision
+        .ok_or_else(|| Error::access_denied("native provider revision unavailable"))?;
+    if state.providers.snapshot().revision(&connector) != Some(revision) {
+        return Err(ApiError(Error::access_denied(
+            "native approval provider revision is stale",
+        )));
+    }
+    let policy_revision = hex::encode(
+        state.roles.authority(&id.identity.roles).await?.policy_digest()?,
+    );
+    let (target_digest, action_digest, operation_id) =
+        if req.kind == pw_adminops::actions::Kind::App {
+            if req.app_name.is_empty() || req.target_port == 0 {
+                return Err(ApiError(Error::bad_parameter(
+                    "native app approval requires app_name and target_port",
+                )));
+            }
+            let target = app_action_target_digest(
+                &req.app_name,
+                req.target_port,
+                &session_id,
+                &state.cluster,
+                req_ttl(req.ttl_secs, state.credentials.caps().app_cert).as_secs(),
+            )?;
+            let action = hex::encode(sha2::Sha256::digest(b"app.connect"));
+            let operation = Some(issuance_operation_id(&headers, &id.identity.username, "issue_app")?);
+            (target, action, operation)
+        } else {
+            (req.target_digest, req.action_digest, req.operation_id)
+        };
+    let challenge = pw_adminops::actions::start(
+        &state.backend,
+        pw_adminops::actions::Request {
+            principal: id.identity.username.clone(),
+            subject_binding: subject.clone(),
+            session_id: session_id.clone(),
+            operation_id,
+            target_digest,
+            action_digest,
+            policy_revision,
+            connector,
+            connector_revision: revision.to_string(),
+            algorithm: "ed25519".into(),
+            context: req.context,
+            requester_key: req.requester_key,
+            kind: req.kind,
+            ttl_secs: req.ttl_secs,
+        },
+    )
+    .await?;
+    Ok(Json(NativeActionStartResp {
+        id: challenge.id,
+        challenge: challenge.challenge,
+        expires_at_unix: challenge.expires_at_unix,
+        signing_payload: challenge.signing_payload,
+        subject_binding: subject,
+        session_id,
+    }))
+}
+
+pub async fn native_action_status(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Path(id): Path<String>,
+) -> ApiResult<NativeActionStatusResp> {
+    let identity = authed_identity(&state, &headers).await?;
+    let pending = pw_adminops::actions::pending(&state.backend, &id).await?;
+    let context = headers.context()?;
+    let origin =
+        pw_identity::grants::resolve_native_origin(&state.backend, &state.audit, context).await?;
+    if pending.principal != identity.identity.username
+        || pending.subject_binding != origin.provider_subject
+        || pending.session_id != origin.session_id
+        || pending.connector != origin.connector_id
+        || pending.connector_revision.parse::<u64>().ok() != origin.connector_revision
+    {
+        return Err(ApiError(Error::not_found("action challenge")));
+    }
+    Ok(Json(NativeActionStatusResp {
+        id: pending.id,
+        status: pending.status,
+        expires_at_unix: pending.expires_at_unix,
+    }))
+}
+
+pub async fn native_action_cancel(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<NativeActionCancelReq>,
+) -> ApiResult<()> {
+    let identity = authed_identity(&state, &headers).await?;
+    let context = headers.context()?;
+    let origin =
+        pw_identity::grants::resolve_native_origin(&state.backend, &state.audit, context).await?;
+    let subject = origin.provider_subject;
+    let session_id = origin.session_id;
+    pw_adminops::actions::reject(
+        &state.backend,
+        &req.id,
+        pw_adminops::actions::Status::Cancelled,
+        &identity.identity.username,
+        &subject,
+        &session_id,
+    )
+    .await?;
+    Ok(Json(()))
 }
 
 pub async fn operation_status(
@@ -2185,7 +2380,51 @@ pub async fn get_pathway(
 ) -> ApiResult<pw_pathways_svc::Pathway> {
     let caller = authed_identity(&state, &headers).await?;
     let orch = orchestrator(&state)?;
-    Ok(Json(orch.get(caller, &id).await?))
+    let (challenge, signature) = match (
+        headers.get("pathwarden-action-id"), headers.get("pathwarden-action-signature"),
+    ) {
+        (None, None) => return Ok(Json(orch.get(caller, &id).await?)),
+        (Some(id), Some(proof)) => (id.to_str().ok(), proof.to_str().ok()),
+        _ => return Err(Error::bad_parameter("incomplete single-read proof").into()),
+    };
+    let challenge = challenge.filter(|id| id.strip_prefix("a1.").is_some_and(|value|
+        value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    )).ok_or_else(|| Error::bad_parameter("invalid action ID"))?;
+    let mut signature_bytes = [0u8; 64];
+    hex::decode_to_slice(signature.unwrap_or_default(), &mut signature_bytes)
+        .map_err(|_| Error::bad_parameter("invalid requester signature"))?;
+    let context = headers.context()?;
+    let (target, action) = pw_authclient::pathway_read_digests(&state.cluster, &id)?;
+    let username = &caller.identity.username;
+    let state = state.as_ref();
+    let pathway = orch.get_approved(caller, &id, |mut checks, policy_digest| async move {
+        let (subject, session, source, connector, revision) = delegated_parent(state, context, username).await?;
+        let revision = revision.ok_or_else(|| Error::access_denied("missing provider revision"))?;
+        checks.add_conditions(source);
+        checks.extend(state.providers.provider_authority(&connector, revision).await?.checks);
+        let policy = hex::encode(policy_digest);
+        let expected = pw_adminops::actions::Operation {
+            operation_id: None, principal: username, subject_binding: &subject, session_id: &session,
+            target_digest: &target, action_digest: &action, policy_revision: &policy,
+            context: "pathway.read", connector: &connector, connector_revision: revision,
+            kind: pw_adminops::actions::Kind::Cli,
+        };
+        let spend = pw_adminops::actions::admit(&state.backend, challenge, &expected, &signature_bytes).await?;
+        checks.add_conditions(vec![spend.fence().clone()]);
+        checks.commit(|conditions| async move {
+            // Distinct attempts must never share an idempotent audit receipt. Only the
+            // conditional delete winner may release the snapshot, even on concurrent GETs.
+            let event = AuditEvent::new("pathway.read.approved")
+                .with("challenge", challenge).with("user", username).with("target_digest", target);
+            let batch = Batch {
+                operation_id: event.operation_id.clone(), checks: vec![],
+                writes: vec![spend.into_mutation()],
+            };
+            state.audit.commit(AuditIntent::new(event, conditions, Some(context.expires_at())), batch).await?;
+            Ok(())
+        }).await
+    }).await?;
+    Ok(Json(pathway))
 }
 
 /// Read the accepted policy; readiness requires the update operation's joined host ACK.
@@ -2317,6 +2556,9 @@ pub struct DeviceSelection {
     /// Exact HTTPS CLI return destination registered on the selected connector.
     #[serde(default, alias = "return_uri")]
     cli_return_uri: Option<String>,
+    /// PKCS#10 CSR for the client-held key. The corresponding private key never leaves the CLI.
+    #[serde(default)]
+    client_csr_pem: Option<String>,
 }
 
 pub async fn create_login_token(
@@ -2325,10 +2567,13 @@ pub async fn create_login_token(
 ) -> ApiResult<pw_websession::device_login::PendingLogin> {
     let identifier = selection.identifier;
     let requested_return = selection.cli_return_uri;
+    let client_csr_pem = selection.client_csr_pem;
     let route = identifier.as_deref().and_then(|value| state.sso_routing.route(value));
     if selection.connector.as_deref() == Some("local") {
         if requested_return.is_some() { return Err(ApiError(Error::bad_parameter("local login has no registered CLI return"))); }
-        return Ok(Json(device_logins(&state)?.create_for(Some("local".to_owned())).await?));
+        return Ok(Json(device_logins(&state)?.create_for_with_return_and_csr(
+            Some("local".to_owned()), None, None, client_csr_pem,
+        ).await?));
     }
     let selected = match (selection.connector, route) {
         (Some(name), _) => {
@@ -2383,7 +2628,7 @@ pub async fn create_login_token(
     };
     Ok(Json(
         device_logins(&state)?
-            .create_for_with_return(connector, connector_revision, cli_return_uri)
+            .create_for_with_return_and_csr(connector, connector_revision, cli_return_uri, client_csr_pem)
             .await?,
     ))
 }

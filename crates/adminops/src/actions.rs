@@ -44,6 +44,9 @@ pub struct Request {
     pub principal: String,
     pub subject_binding: String,
     pub session_id: String,
+    /// Optional protected issuance transaction binding.
+    #[serde(default)]
+    pub operation_id: Option<String>,
     pub target_digest: String,
     pub action_digest: String,
     pub policy_revision: String,
@@ -93,6 +96,9 @@ pub struct Pending {
 }
 /// The protected service derives this from live authority and the actual requested operation.
 pub struct Operation<'a> {
+    /// Optional issuance transaction. When supplied by a protected issuance endpoint, the
+    /// challenge can only be spent by that exact transaction.
+    pub operation_id: Option<&'a str>,
     pub principal: &'a str,
     pub subject_binding: &'a str,
     pub session_id: &'a str,
@@ -103,6 +109,30 @@ pub struct Operation<'a> {
     pub connector: &'a str,
     pub connector_revision: u64,
     pub kind: Kind,
+}
+
+/// A single-use delegated spend authorization.
+///
+/// Construction is restricted to [`admit`]. The fence and consume mutation remain together so
+/// callers cannot accidentally authorize a spend without consuming the exact challenge.
+#[derive(Debug)]
+pub struct AdmittedSpend {
+    fence: Condition,
+    consume: Mutation,
+    operation_id: Option<String>,
+    principal: String,
+    kind: Kind,
+}
+
+impl AdmittedSpend {
+    pub fn fence(&self) -> &Condition {
+        &self.fence
+    }
+
+    /// Consume this challenge in the protected operation's conditional batch.
+    pub fn into_mutation(self) -> Mutation {
+        self.consume
+    }
 }
 
 fn now() -> Result<u64> {
@@ -294,15 +324,13 @@ pub async fn reject(
         .map_err(|_| Error::access_denied("challenge changed; retry"))?;
     Ok(())
 }
-
-/// Return the challenge fence and its removal; **both** must be included in the
-/// same conditional batch as admission. Reading an approval does not spend it.
+/// Admit a challenge for one exact operation and return a restricted spend capability.
 pub async fn admit(
     backend: &Arc<dyn Backend>,
     id: &str,
     expected: &Operation<'_>,
     requester_signature: &[u8],
-) -> Result<(Condition, Mutation)> {
+) -> Result<AdmittedSpend> {
     let item = backend.get(&key(id)).await?;
     let stored: Stored = serde_json::from_slice(&item.value)
         .map_err(|_| Error::access_denied("invalid action challenge"))?;
@@ -314,6 +342,7 @@ pub async fn admit(
         || r.principal != expected.principal
         || r.subject_binding != expected.subject_binding
         || r.session_id != expected.session_id
+        || r.operation_id.as_deref() != expected.operation_id
         || r.target_digest != expected.target_digest
         || r.action_digest != expected.action_digest
         || r.policy_revision != expected.policy_revision
@@ -334,16 +363,19 @@ pub async fn admit(
             .verify(&message, requester_signature)
             .map_err(|_| Error::access_denied("invalid requester proof"))?;
     }
-    Ok((
-        Condition::Revision {
+    Ok(AdmittedSpend {
+        fence: Condition::Revision {
             key: item.key.clone(),
             revision: item.revision.clone(),
         },
-        Mutation::Delete {
+        consume: Mutation::Delete {
             key: item.key,
             expected_revision: Some(item.revision),
         },
-    ))
+        operation_id: expected.operation_id.map(str::to_owned),
+        principal: expected.principal.to_owned(),
+        kind: expected.kind,
+    })
 }
 
 /// Return the authoritative non-secret operation binding for correlation and UI display.
@@ -392,6 +424,7 @@ mod tests {
             principal: "alice".into(),
             subject_binding: "issuer:alice".into(),
             session_id: "parent".into(),
+            operation_id: None,
             target_digest: "target".into(),
             action_digest: "command".into(),
             policy_revision: "roles".into(),
@@ -412,6 +445,7 @@ mod tests {
         .map_err(|_| Error::internal("bad transcript"))?;
         let signature = signer.sign(&bytes);
         let mut op = Operation {
+            operation_id: None,
             principal: "alice",
             subject_binding: "issuer:alice",
             session_id: "parent",
@@ -465,7 +499,9 @@ mod tests {
             .await
             .is_err());
         op.action_digest = "command";
-        let (fence, spend) = admit(&backend, &c.id, &op, signature.as_ref()).await?;
+        let admitted = admit(&backend, &c.id, &op, signature.as_ref()).await?;
+        let fence = admitted.fence().clone();
+        let spend = admitted.into_mutation();
         let commit = |id: &str| Batch {
             operation_id: id.to_owned(),
             checks: vec![fence.clone()],

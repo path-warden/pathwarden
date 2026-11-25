@@ -23,6 +23,7 @@ sha2 = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 pw-backend = { path = "../backend" }

@@ -118,8 +118,10 @@ pub struct ValidateResult {
 pub struct CompletedLogin {
     pub identity: Identity,
     pub connector_id: String,
+    pub connector_revision: Option<u64>,
     pub authentication_methods: Vec<String>,
     pub oidc_subject_binding: Option<String>,
+    pub saml_subject_binding: Option<String>,
     pub saml_logout: Option<pw_identity::SamlLogoutContext>,
     pub source_binding: String,
     pub source_ip: Option<IpAddr>,
@@ -1064,7 +1066,7 @@ impl Manager {
                         .await?;
                     let (device_checks, device_writes) = self
                         .device_logins
-                        .prepare_fulfillment(&token_id, &session.release_ref, &credentials)
+                        .prepare_fulfillment(&token_id, &session, &credentials)
                         .await?;
                     checks.extend(device_checks);
                     writes.extend(device_writes);
@@ -1261,9 +1263,11 @@ impl SessionManager for Manager {
             AcceptedContextFacts {
                 identity: login.identity,
                 connector_id: login.connector_id,
+                connector_revision: login.connector_revision,
                 authentication_methods: login.authentication_methods,
                 saml_logout: login.saml_logout,
                 oidc_subject_binding: login.oidc_subject_binding,
+                saml_subject_binding: login.saml_subject_binding,
                 source_binding: login.source_binding,
                 source_ip: login.source_ip,
                 expires_at: login.credential_expires_at,

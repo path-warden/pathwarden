@@ -194,6 +194,50 @@ pub struct IssueDatabaseReq {
     pub ttl_secs: u64,
 }
 
+/// Start a native requester approval bound to the authenticated parent credential.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeActionStartReq {
+    #[serde(default)]
+    pub target_digest: String,
+    #[serde(default)]
+    pub action_digest: String,
+    pub context: String,
+    pub kind: pw_adminops::actions::Kind,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub target_port: u16,
+    pub requester_key: String,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NativeActionStartResp {
+    pub id: String,
+    pub challenge: String,
+    pub expires_at_unix: u64,
+    pub signing_payload: Option<String>,
+    pub subject_binding: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeActionCancelReq {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NativeActionStatusResp {
+    pub id: String,
+    pub status: pw_adminops::actions::Status,
+    pub expires_at_unix: u64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebSessionReq {

@@ -3,11 +3,29 @@
 (async () => {
     const status = document.querySelector('[role=status]');
     let publish = false;
+    let action = false;
     try {
         const node = document.getElementById('callback');
         publish = node.dataset.purpose === 'publish';
+        action = node.dataset.purpose === 'action';
         const {state, code, error, connector} = JSON.parse(node.textContent);
         node.remove();
+        if (action) {
+            history.replaceState(null, '', '/web');
+            const link = document.querySelector('a');
+            link.href = '/web';
+            link.textContent = 'Return to portal';
+            const csrf = document.cookie.split(';').map(v => v.trim()).find(v => v.startsWith('csrf='))?.slice(5);
+            if (!csrf || error || !code) throw new Error();
+            const response = await fetch('/web/api/actions/provider-return', {
+                method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+                headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
+                body: JSON.stringify({state, code, error: null, connector}),
+            });
+            if (!response.ok) throw new Error();
+            status.textContent = 'Approved. Return to the application that requested this action.';
+            return;
+        }
         const generic = !publish && sessionStorage.getItem(`sso-test:${state}`) !== null;
         const home = generic ? '/web/admin/connectors' : '/web/admin/okta';
         history.replaceState(null, '', home);
@@ -52,6 +70,10 @@
         }
         status.textContent = `Candidate revision ${candidate_revision} passed. Effective roles: ${effective_roles.join(', ')}. No login credential issued; the active connector is unchanged.${mapping}`;
     } catch {
+        if (action) {
+            status.textContent = 'Action was not approved. Return to the requesting application.';
+            return;
+        }
         status.textContent = publish
             ? 'Publication was not confirmed. Return to enrollment and refresh status before trying again.'
             : 'Candidate test failed or expired. Return to enrollment to start a new test.';

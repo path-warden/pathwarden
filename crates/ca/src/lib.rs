@@ -660,6 +660,12 @@ pub struct AppJwtClaims {
 #[async_trait]
 pub trait Issuer: Send + Sync {
     async fn issue_tls(&self, req: TlsCertReq) -> Result<CertPair>;
+    /// Sign a caller-held key represented by a PKCS#10 CSR. Implementations must never return
+    /// private key material for this entry point.
+    async fn issue_tls_csr(&self, req: TlsCertReq, csr_pem: &str) -> Result<CertPair> {
+        let _ = (req, csr_pem);
+        Err(Error::bad_parameter("CSR issuance is not supported by this issuer"))
+    }
     async fn issue_ssh_user(&self, req: SshUserReq) -> Result<CertPair>;
     async fn issue_ssh_host(&self, req: SshHostReq) -> Result<CertPair>;
     async fn issue_jwt_app(&self, req: JwtAppReq) -> Result<(String, SystemTime)>;
@@ -2039,16 +2045,40 @@ async fn load_or_create_recovery(state: &AuthorityStore, enc: &Encryptor) -> Res
         Err(error) => Err(error),
     }
 }
-#[async_trait]
-impl Issuer for CertAuthority {
-    async fn issue_tls(&self, mut req: TlsCertReq) -> Result<CertPair> {
+impl CertAuthority {
+    async fn issue_tls_with_csr(
+        &self,
+        mut req: TlsCertReq,
+        csr_pem: Option<&str>,
+        spend: Vec<Mutation>,
+    ) -> Result<CertPair> {
+        use rcgen::{CertificateSigningRequestParams, CertificateParams};
         req.checks.extend(
             pw_locks::revocation::subject_conditions(&self.state.backend, &req.username).await?,
         );
         let deadline = issuance_deadline(req.ttl, req.expires)?;
+        let csr_public_key = match csr_pem {
+            Some(pem) => {
+                let csr = CertificateSigningRequestParams::from_pem(pem)
+                    .map_err(|e| Error::bad_parameter(format!("invalid TLS signing CSR: {e}")))?;
+                Some(csr.public_key)
+            }
+            None => None,
+        };
         let snapshot = self.state.pin(CA_TLS_KEY, &self.tls).await?;
         self.state.check_signing(&snapshot).await?;
         let serial = credential_serial_bytes(&req.operation_id);
+        // Preserve the existing journal fingerprint for non-CSR retries across upgrades.
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Arguments<'a> {
+            Generated(&'a TlsCertReq),
+            Requested(&'a TlsCertReq, String),
+        }
+        let arguments = match csr_pem {
+            Some(pem) => Arguments::Requested(&req, digest(pem.as_bytes())),
+            None => Arguments::Generated(&req),
+        };
         let mut checks = req.checks.clone();
         checks.extend(snapshot.checks(CA_TLS_KEY));
         let started = self
@@ -2060,7 +2090,7 @@ impl Issuer for CertAuthority {
                 action: "cert.issued",
                 actor: &req.actor,
                 resource: &req.username,
-                arguments: &req,
+                arguments: &arguments,
                 checks,
                 expires: Some(deadline),
             })
@@ -2068,9 +2098,7 @@ impl Issuer for CertAuthority {
         let ca = snapshot.newest()?;
         let ca_key_pem = String::from_utf8(self.enc.open(&ca.key_sealed)?)
             .map_err(|e| Error::internal(format!("ca key utf8: {e}")))?;
-        use rcgen::{
-            CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair, SanType,
-        };
+        use rcgen::{CustomExtension, DistinguishedName, DnType, KeyPair, SanType};
         let ca_key = KeyPair::from_pem(&ca_key_pem)
             .map_err(|e| Error::internal(format!("load ca key: {e}")))?;
         let ca_params = CertificateParams::from_ca_cert_pem(&ca.cert_pem)
@@ -2079,8 +2107,6 @@ impl Issuer for CertAuthority {
             .self_signed(&ca_key)
             .map_err(|e| Error::internal(format!("reconstruct ca: {e}")))?;
 
-        let leaf_key =
-            KeyPair::generate().map_err(|e| Error::internal(format!("leaf keygen: {e}")))?;
         let mut params = CertificateParams::new(Vec::new())
             .map_err(|e| Error::internal(format!("leaf params: {e}")))?;
 
@@ -2231,14 +2257,24 @@ impl Issuer for CertAuthority {
                     .map_err(|_| Error::internal("account authority extension encode"))?,
             ));
         params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
-        let leaf = params
-            .signed_by(&leaf_key, &ca_cert, &ca_key)
-            .map_err(|e| Error::internal(format!("sign leaf: {e}")))?;
-        let cert_pem = leaf.pem();
+        let (cert_pem, leaf_key) = match csr_public_key {
+            Some(public_key) => {
+                let certificate = params.signed_by(&public_key, &ca_cert, &ca_key)
+                    .map_err(|e| Error::internal(format!("sign CSR leaf: {e}")))?;
+                (certificate.pem(), None)
+            }
+            None => {
+                let key = KeyPair::generate()
+                    .map_err(|e| Error::internal(format!("leaf keygen: {e}")))?;
+                let certificate = params.signed_by(&key, &ca_cert, &ca_key)
+                    .map_err(|e| Error::internal(format!("sign leaf: {e}")))?;
+                (certificate.pem(), Some(key))
+            }
+        };
         self.state
             .finish(
                 &started,
-                Vec::new(),
+                spend,
                 &digest(cert_pem.as_bytes()),
                 Some(cert_pem.clone()),
             )
@@ -2247,9 +2283,19 @@ impl Issuer for CertAuthority {
         self.state.check_signing(&snapshot).await?;
         Ok(CertPair {
             cert_pem,
-            key_pem: leaf_key.serialize_pem(),
+            key_pem: leaf_key.map(|key| key.serialize_pem()).unwrap_or_default(),
             release_ref: outcome,
         })
+    }
+}
+#[async_trait]
+impl Issuer for CertAuthority {
+    async fn issue_tls(&self, req: TlsCertReq) -> Result<CertPair> {
+        self.issue_tls_with_csr(req, None, Vec::new()).await
+    }
+
+    async fn issue_tls_csr(&self, req: TlsCertReq, csr_pem: &str) -> Result<CertPair> {
+        self.issue_tls_with_csr(req, Some(csr_pem), Vec::new()).await
     }
 
     async fn issue_ssh_user(&self, mut req: SshUserReq) -> Result<CertPair> {
@@ -2900,6 +2946,31 @@ mod tests {
         assert_eq!(data.claims.sub, "carol");
         assert_eq!(data.claims.app_name, "grafana");
         assert_eq!(data.claims.iss, "test-cluster");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csr_issuance_rejects_invalid_request_and_returns_no_key() -> TestResult {
+        let ca = ca().await?;
+        let error = ca.issue_tls_csr(tls_req("csr-invalid"), "not-a-csr").await;
+        assert!(matches!(error, Err(Error::BadParameter(_))));
+
+        let key = rcgen::KeyPair::generate()?;
+        let csr_params = rcgen::CertificateParams::new(vec!["attacker.example".into()])?;
+        let csr = csr_params.serialize_request(&key)?.pem()?;
+        let pair = ca.issue_tls_csr(tls_req("csr-valid"), &csr).await?;
+        assert!(pair.key_pem.is_empty());
+        let cert_der = pem_to_der(&pair.cert_pem)?;
+        let (_, certificate) = x509_parser::parse_x509_certificate(&cert_der)?;
+        let names = certificate
+            .tbs_certificate
+            .subject_alternative_name()?
+            .map(|extension| extension.value.general_names.clone())
+            .unwrap_or_default();
+        assert!(!names.iter().any(|name| {
+            matches!(name, x509_parser::extensions::GeneralName::DNSName(value) if *value == "attacker.example")
+        }));
+        assert_eq!(certificate.tbs_certificate.subject_pki.raw, key.public_key_der().as_slice());
         Ok(())
     }
 
