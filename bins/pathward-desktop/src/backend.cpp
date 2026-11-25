@@ -6,6 +6,7 @@
 
 Backend::Backend(QObject *parent) : QObject(parent) {
     connect(&m_process, &QProcess::readyReadStandardOutput, this, &Backend::processReadyRead);
+    connect(&m_process, &QProcess::readyReadStandardError, this, &Backend::processReadyRead);
     connect(&m_process, &QProcess::started, this, &Backend::processStarted);
     connect(&m_process, &QProcess::errorOccurred, this, &Backend::processError);
     connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -39,6 +40,16 @@ void Backend::setStatus(const QString &value) {
     m_status = value;
     emit statusChanged();
 }
+void Backend::setBrowserStatus(const QString &value) {
+    if (m_browserStatus == value) return;
+    m_browserStatus = value;
+    emit browserStatusChanged();
+}
+void Backend::setBrowserUrl(const QString &value) {
+    if (m_browserUrl == value) return;
+    m_browserUrl = value;
+    emit browserUrlChanged();
+}
 
 QString Backend::proxyAddress() const {
     const QUrl url(m_baseUrl);
@@ -59,6 +70,9 @@ bool Backend::startCommand(const QStringList &arguments, const QString &action) 
     }
     m_action = action;
     m_stdoutBuffer.clear();
+    m_errorBuffer.clear();
+    setBrowserStatus(QString());
+    setBrowserUrl(QString());
     m_process.start(QStringLiteral("pathward"), arguments);
     return true;
 }
@@ -118,9 +132,16 @@ void Backend::reviewAction(const QString &requestId) {
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("id"), requestId);
     url.setQuery(query);
-    setStatus(QDesktopServices::openUrl(url)
-                  ? tr("Review the action in the browser used for sign-in.")
-                  : tr("Could not open the approval page."));
+    if (!trustedBrowserUrl(url) || !url.userInfo().isEmpty() ||
+        !url.fragment().isEmpty() || QUrlQuery(url).queryItems().size() != 1) {
+        setStatus(tr("The review link did not match the configured server."));
+        return;
+    }
+    if (!QDesktopServices::openUrl(url)) {
+        setStatus(tr("Could not open the approval page. Check that a browser is installed."));
+        return;
+    }
+    setStatus(tr("Review page opened in the browser."));
 }
 
 bool Backend::trustedBrowserUrl(const QUrl &url) const {
@@ -132,6 +153,10 @@ bool Backend::trustedBrowserUrl(const QUrl &url) const {
 
 void Backend::processReadyRead() {
     m_stdoutBuffer += QString::fromUtf8(m_process.readAllStandardOutput());
+    m_errorBuffer += QString::fromUtf8(m_process.readAllStandardError());
+    constexpr qsizetype maxErrorBytes = 8192;
+    if (m_errorBuffer.size() > maxErrorBytes)
+        m_errorBuffer.remove(0, m_errorBuffer.size() - maxErrorBytes);
     int newline = -1;
     while ((newline = m_stdoutBuffer.indexOf('\n')) >= 0) {
         const QString line = m_stdoutBuffer.left(newline).trimmed();
@@ -141,21 +166,31 @@ void Backend::processReadyRead() {
 }
 
 void Backend::inspectOutputLine(const QString &line) {
+    if (m_action != QStringLiteral("Login") || !m_browserUrl.isEmpty()) return;
     const QUrl url(line);
     if (!url.isValid() || !trustedBrowserUrl(url) || !url.userInfo().isEmpty() ||
-        !(url.path() == QStringLiteral("/web/login") ||
-          (url.path().startsWith(QStringLiteral("/web/sso/")) &&
-           url.path().endsWith(QStringLiteral("/login"))))) return;
+        !url.fragment().isEmpty()) return;
+    const bool loginPath = url.path() == QStringLiteral("/web/login") ||
+                           QRegularExpression(QStringLiteral("\\A/web/sso/[A-Za-z0-9._-]+/login\\z"))
+                               .match(url.path()).hasMatch();
+    if (!loginPath) return;
     const QUrlQuery query(url);
     const bool local = url.path() == QStringLiteral("/web/login") &&
-                       query.queryItems().size() == 1 &&
-                       query.hasQueryItem(QStringLiteral("login_token"));
+                       query.queryItems().size() == 1;
     const bool named = url.path() != QStringLiteral("/web/login") &&
-                       query.queryItems().size() == 1 &&
-                       query.hasQueryItem(QStringLiteral("login_token_id"));
-    if (!local && !named) return;
-    QDesktopServices::openUrl(url);
-    setStatus(QStringLiteral("Browser sign-in opened."));
+                       query.queryItems().size() == 1;
+    const QString token = query.queryItemValue(local ? QStringLiteral("login_token")
+                                                       : QStringLiteral("login_token_id"));
+    static const QRegularExpression tokenPattern(QStringLiteral("\\A[a-f0-9]{64}\\z"));
+    if ((!local && !named) || !tokenPattern.match(token).hasMatch()) return;
+    const QString browserUrl = url.toString(QUrl::FullyEncoded);
+    // Accept only the first valid handoff from this login subprocess.
+    setBrowserUrl(browserUrl);
+    if (!QDesktopServices::openUrl(url)) {
+        setBrowserStatus(tr("Sign-in browser handoff failed. Copy the URL below to open it manually."));
+        return;
+    }
+    setBrowserStatus(tr("Sign-in browser handoff opened."));
 }
 
 void Backend::processStarted() {
@@ -170,16 +205,24 @@ void Backend::processError(QProcess::ProcessError error) {
 }
 
 void Backend::processFinished(int exitCode, QProcess::ExitStatus exitStatus) {
+    processReadyRead();
     const QString action = m_action;
     m_action.clear();
     if (action.isEmpty()) return;
     if (exitStatus != QProcess::NormalExit || exitCode != 0) {
-        setStatus(action + QStringLiteral(" failed (exit code %1).").arg(exitCode));
+        const QString output = (m_stdoutBuffer + m_errorBuffer).toLower();
+        if (output.contains(QStringLiteral("cancelled"))) {
+            setStatus(action + QStringLiteral(" cancelled."));
+        } else {
+            setStatus(action + QStringLiteral(" failed (exit code %1).").arg(exitCode));
+        }
         return;
     }
     if (action == QStringLiteral("Login")) {
         m_loggedIn = true;
         emit loggedInChanged();
+        setStatus(tr("Login completed; credentials were issued."));
+        return;
     } else if (action == QStringLiteral("Logout") || action == QStringLiteral("Profile cleanup")) {
         m_loggedIn = false;
         emit loggedInChanged();
