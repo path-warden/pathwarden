@@ -273,6 +273,8 @@ Metadata must verify against a pinned certificate. The SAML adapter uses solicit
 checks issuer, audience, destination, recipient, `InResponseTo`, time windows, and XML signatures.
 The ACS accepts HTTP-POST responses. Set `request_binding` to `http_redirect` (default) or
 `http_post` to select the outbound authentication request binding.
+For an IdP dashboard tile, bookmark `/web/sso/<name>/login`. This starts a fresh
+SP request. Do not configure the tile to post an unsolicited assertion to the ACS.
 For the login name, choose **one** source: `username_attribute` requires exactly one nonempty
 value of that attribute; `use_email_name_id: true` requires a subject NameID with the SAML
 `emailAddress` format instead. Neither falls back to the other. NameID supplies a login name,
@@ -299,7 +301,9 @@ Pathwarden requires a **signed, encrypted assertion** on this connector. A signe
 assertion or an encrypted but unsigned assertion is not sufficient.
 
 Set `required_authn_context` to the class URIs this connector accepts. Pathwarden requests
-fresh authentication (`ForceAuthn`, exact comparison). At least one verified authentication
+fresh authentication (`ForceAuthn`); `authn_context_comparison` defaults to `exact` and also
+supports `minimum`, `maximum`, and `better` for providers that implement them. This controls
+the request to the IdP, not the local allowlist: at least one verified authentication
 statement must contain both an allowed class and an `AuthnInstant` within the last five minutes,
 no earlier than the login transaction and not in the future. An empty list imposes no class
 requirement. These are login checks, not reusable authorization for a protected action:
@@ -310,7 +314,9 @@ publication step-up requires its separate OIDC transaction.
 `local_only` revokes the Pathwarden session immediately; upstream account disablement can remain
 effective until that local session is revoked or reaches its configured TTL. `oidc_rp_initiated`
 also redirects to the discovered provider logout endpoint after local revocation. Back-channel
-logout and token introspection are not implied.
+logout and token introspection are not implied. A return redirect alone does not prove
+that the provider ended its session. If the provider requires a stored ID-token hint,
+use `local_only` rather than treating upstream logout as confirmed.
 
 ## Client restart and readiness
 
