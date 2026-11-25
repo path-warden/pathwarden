@@ -2,6 +2,8 @@
 
 **Decision:** Pathwarden has native OIDC, GitHub OAuth and SAML login, not just Okta and not broker-only SAML. Its managed Okta integration now covers much of the operator and workforce lifecycle. It is **not** a drop-in replacement for Teleport Enterprise SSO. The biggest gaps are the identity and authorization data that survive login, vendor-specific group resolution, reusable step-up, and the ability to test and operate *any* connector before cutover. The strongest reason not to claim Okta parity yet is simpler: the recorded end-to-end acceptance is against disposable providers, not an Okta tenant.
 
+The comparison tables below describe the pinned baseline. For the subsequent P05–P08 implementation, tested behavior and remaining qualification limits, see [Operating a staged connector](#operating-a-staged-connector).
+
 ## Baseline and evidence
 
 - Pathwarden `941b29bb1c6c2f0242e9556f1a483e69df50dbaa` (`resources-console`); Teleport [`1283425b60ec5f60d509ba4c791183d452923ff7`](https://github.com/gravitational/teleport/tree/1283425b60ec5f60d509ba4c791183d452923ff7) (`master`, [19.0.0-prealpha.2](../../teleport/api/version.go)). Teleport links below assume the adjacent checkout at that revision. These are snapshot findings, not claims about every released edition.
@@ -108,3 +110,46 @@ Three operational differences are easy to miss:
 | 5. Close policy and product gaps selectively | General OIDC/SAML action-bound MFA and transformation rules if required by target roles; signed SAML SLO if required by session policy. Decide independently on unsolicited SAML, SCIM-to-Access-List, broader upstream write ownership, downstream SAML IdP, and Identity Security. | For each supported action, prove freshness, subject/action binding and non-reuse. For lifecycle, verify upstream state independently of local audit. Treat downstream issuance and tenant-wide data collection as separate acceptance and trust boundaries. |
 
 For an actual Teleport migration, first export **connector, role templates, Login Rules, cluster auth preference and lifecycle dependencies**, not just roles. [Pathwarden's importer](migrating-from-teleport.md#6-not-translated-recreate-manually) skips connector manifests. Register new callback URLs, map claims and account identifiers explicitly, and compare **effective access to a resource** side by side. Preserve Pathwarden's narrower trust and consent rules unless changing them is an explicit product decision.
+
+### Operating a staged connector
+
+Deploy candidate-aware readers on **every** login replica before enabling a writer. Keep an independent local operator credential. A generic draft cannot overwrite a file-owned name or modify a managed Okta enrollment. Both workflows use the same cluster default; clear a managed default through its own enrollment before selecting a generic replacement.
+
+Declare the registration on each replica in `PATHWARD_CANDIDATE_SECRET_POLICY`: a JSON array of `{"cluster": "…", "name": "…", "registration": {…}}`. The registration is the connector’s typed protocol spec, including its exact endpoint, callback, client ID and `env:` references, **not secret values**. An empty or invalid policy delegates nothing. See [the three fixture registrations](../test/cross-provider/candidates.json) and [their deployment grant](../test/okta/setup.sh).
+
+```sh
+pathwardctl sso draft corp --expected-revision 0 --file corp.json
+pathwardctl sso test corp --expected-revision 1 --candidate-revision 1 --web-url https://console.example
+# Open the handoff as the same operator. Check roles and release names before publishing.
+pathwardctl sso publish corp --expected-revision 1 --candidate-revision 1
+pathwardctl sso status corp
+```
+
+The console exposes the same operations under **SSO connectors**. Preflight is partial; only the real callback can produce a publication proof. Tests do not log in as the test subject. To change the default, use `--make-default` and supply the pointer revision from status if one already exists. An intervening edit must conflict; read status instead of retrying a stale revision. Rollback names a previously activated candidate, requires unchanged verifier and role material, and creates a **new** active revision.
+
+Optional `login_rules` evaluate verified input before releasing traits. Rule values accept a literal, `*` or one bounded `{capture}`; role templates substitute `$1` only into concrete `approved_roles` that already exist. Transforms can add, normalize or drop a trait. Include each intended release in the protocol trait allowlist. Rules without a role match deny access; the result reports rule indices and released names, not assertion values. Omitting the policy preserves legacy mapping.
+
+**Rotation:** inspect authenticated `GET /auth/v1/sso/health` on each replica. A missing expiry is unknown, not infinite. Prestage a current and next valid metadata pin before rollover, add the new signing key on the provider, then test and publish the measured registration. Retire the old pin/key and re-test. Monitor expiry warnings and material drift; a changed measured verifier must not continue authenticating under its previous proof. For emergency withdrawal, use `pathwardctl sso disable NAME --expected-revision N` from the independent operator, or remove the file-owned connector on every replica. Do not switch to another IdP implicitly.
+
+**Offline acceptance:** run `bash scripts/run-okta-integration.sh candidates IMAGE PATHWARD PATHWARDCTL` with locally built binaries and the pinned fixture images. Both PostgreSQL-backed replicas cold-started with an unreachable issuer. Independent local login on each replica reported that issuer unavailable and the healthy issuer available. Chromium completed actual OIDC and cross-site SAML callbacks against Keycloak and a GHES OAuth callback against a wire fixture. The operator session was unchanged, the device issuance audit did not advance and the independent provider observed no management traffic beyond its deliberate anonymous probe. The CLI rejected untested and conflicting revisions; a role catalog edit invalidated the OIDC proof until retest. Saving a new draft in a second console tab while the IdP login was in flight rejected the older callback without advancing the active revision. Publish, default selection, rollback and disable each succeeded for all three protocols.
+
+This demonstrates the implemented subset of Login Rules, not general equivalence to the Teleport enterprise evaluator. Compare actual allow **and deny** decisions on each policy before migrating. Neither the offline callback lane nor an available health row qualifies a live provider.
+
+### GitHub pagination and GHES qualification
+
+The GitHub connector uses the registered HTTPS server for OAuth and its
+`/api/v3` path for GHES API calls. Organization and team membership are read
+to completion before mapping: continuations must remain on the registered
+origin and API path, traversal is bounded by 32 pages, 3,200 members and
+30 seconds, and any restricted SSO or rate-limit response fails closed.
+Partial results never grant a role. Credentials are sent only to the
+registered token/API endpoints; continuation URLs cannot redirect them to a
+foreign origin.
+
+Qualification is offline and fixture-based. It must cover a matching team on
+page two followed by an empty final page, a late denial/restriction, malformed
+or foreign continuations, both membership lists sharing the traversal budget,
+absence of credentials on foreign requests, and two GHES servers whose equal
+numeric user IDs remain distinct identities. No live GitHub SaaS tenant,
+provider propagation, rate-limit quota or production SLA is claimed by these
+fixtures; those require a separately authorized non-production run.

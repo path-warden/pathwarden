@@ -1,0 +1,180 @@
+use clap::{Args, Subcommand};
+use http::Method;
+use pw_adminops::sso_command::Command;
+use pw_authclient::Client;
+use pw_errs::{Error, Result};
+use serde_json::json;
+use std::{fs::File, io::BufReader, path::PathBuf};
+use uuid::Uuid;
+
+#[derive(Args)]
+pub(super) struct Target {
+    name: String,
+    #[arg(long)]
+    expected_revision: u64,
+}
+#[derive(Args)]
+pub(super) struct Activation {
+    #[command(flatten)]
+    target: Target,
+    #[arg(long)]
+    candidate_revision: u64,
+    /// Set the cluster default in the same transaction as activation.
+    #[arg(long)]
+    make_default: bool,
+    /// Required to replace an existing default. Obtain it from status.
+    #[arg(long, requires = "make_default")]
+    expected_pointer_revision: Option<String>,
+}
+#[derive(Subcommand)]
+pub(super) enum Action {
+    Status {
+        name: String,
+    },
+    /// Stage resource JSON as an inactive candidate. For a file-owned source, use a new name in the copy.
+    Draft {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Print a one-use browser handoff; sign in as the same operator to complete the real callback.
+    Test {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        candidate_revision: u64,
+        #[arg(long)]
+        web_url: String,
+    },
+    Publish(Activation),
+    Rollback(Activation),
+    Disable(Target),
+}
+
+impl Action {
+    pub(super) async fn execute(self, client: &Client) -> Result<String> {
+        let rollback = matches!(self, Self::Rollback(_));
+        let manage = |name, cmd| -> Result<_> {
+            Ok((
+                name,
+                "manage",
+                serde_json::to_value(cmd).map_err(|_| Error::internal("encode SSO command"))?,
+                None,
+            ))
+        };
+        let (name, suffix, body, origin) = match self {
+            Self::Test {
+                target,
+                candidate_revision,
+                web_url,
+            } => {
+                let url: http::Uri = web_url
+                    .parse()
+                    .map_err(|_| Error::bad_parameter("invalid HTTPS console origin"))?;
+                if url.scheme_str() != Some("https")
+                    || url.authority().is_none_or(|a| a.as_str().contains('@'))
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || web_url.contains('#')
+                {
+                    return Err(Error::bad_parameter(
+                        "use the HTTPS console origin without credentials, path, query or fragment",
+                    ));
+                }
+                (
+                    target.name,
+                    "candidate/handoff",
+                    json!({"expected_revision":target.expected_revision,"candidate_revision":candidate_revision}),
+                    Some(web_url),
+                )
+            }
+            Self::Status { name } => manage(name, Command::Status)?,
+            Self::Draft { target, file } => {
+                let reader = BufReader::new(
+                    File::open(file).map_err(|_| Error::not_found("cannot open candidate file"))?,
+                );
+                let resource = serde_json::from_reader(reader)
+                    .map_err(|_| Error::bad_parameter("invalid connector resource JSON"))?;
+                manage(
+                    target.name,
+                    Command::Save {
+                        expected_revision: target.expected_revision,
+                        resource,
+                    },
+                )?
+            }
+            Self::Disable(target) => manage(
+                target.name,
+                Command::Disable {
+                    expected_revision: target.expected_revision,
+                },
+            )?,
+            Self::Publish(input) | Self::Rollback(input) => {
+                let Activation {
+                    target,
+                    candidate_revision,
+                    make_default,
+                    expected_pointer_revision,
+                } = input;
+                let expected_revision = target.expected_revision;
+                manage(
+                    target.name,
+                    if rollback {
+                        Command::Rollback {
+                            expected_revision,
+                            candidate_revision,
+                            make_default,
+                            expected_pointer_revision,
+                        }
+                    } else {
+                        Command::Publish {
+                            expected_revision,
+                            candidate_revision,
+                            make_default,
+                            expected_pointer_revision,
+                        }
+                    },
+                )?
+            }
+        };
+        if name.is_empty()
+            || matches!(name.as_str(), "." | "..")
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(Error::bad_parameter("invalid connector name"));
+        }
+        let op = Uuid::new_v4().to_string();
+        let result = client
+            .do_with_headers(
+                Method::POST,
+                &format!("/auth/v1/connectors/{name}/{suffix}"),
+                &serde_json::to_vec(&body).map_err(|_| Error::internal("encode SSO command"))?,
+                &[
+                    ("content-type", "application/json"),
+                    ("idempotency-key", &op),
+                ],
+            )
+            .await?;
+        if !(200..300).contains(&result.status) {
+            return Err(Error::bad_parameter(format!(
+                "connector {name}: HTTP {}; refresh status before retrying",
+                result.status
+            )));
+        }
+        let result: serde_json::Value = serde_json::from_slice(&result.body)
+            .map_err(|_| Error::internal("invalid SSO response"))?;
+        if let Some(origin) = origin {
+            let ticket = result["ticket"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| Error::internal("invalid browser handoff"))?;
+            return Ok(json!({"url":format!("{}/web/admin/connectors#handoff={ticket}",origin.trim_end_matches('/'))}).to_string());
+        }
+        serde_json::to_string_pretty(&result)
+            .map_err(|_| Error::internal("encode connector status"))
+    }
+}

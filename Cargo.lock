@@ -4164,6 +4164,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "form_urlencoded",
+ "futures",
  "hex",
  "jsonwebtoken",
  "opensaml",
@@ -4319,6 +4320,7 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

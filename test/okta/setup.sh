@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${FIXTURE_DIR:?runner must set FIXTURE_DIR outside the repository}"
+root=$(cd "$(dirname "$0")" && pwd)
 command -v openssl >/dev/null || { echo 'setup requires openssl' >&2; exit 2; }
 for value in "${OKTA_ORG_URL:-}" "${OKTA_ISSUER:-}" "${OKTA_BASE_URL:-}" \
   "${SAML_METADATA_URL:-}" "${SAML_ISSUER:-}"; do
@@ -184,6 +185,22 @@ grants=$(jq -cn '["workforce","cli-workforce","assured-workforce"] | map(. as $n
   metadata_pins:["env:SAML_PREVIOUS_PIN","env:SAML_SIGNING_CERT","env:SAML_NEXT_PIN"],
   signing_key:"env:SAML_SP_SIGNING_KEY", signing_certificate:"env:SAML_SP_SIGNING_CERT"})')
 printf "PATHWARD_OKTA_CANDIDATE_SECRET_POLICY='%s'\n" "$grants" >>"$FIXTURE_DIR/saml.env"
+if [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
+  # Both replicas must start and serve the healthy issuer and local recovery while this issuer is down.
+  cat >>"$FIXTURE_DIR/server.yaml" <<'YAML'
+    - schema_version: 1
+      name: offline-issuer
+      revision: 0
+      kind: oidc
+      issuer: https://provider.test:9444/unavailable
+      client_id: fixture-no-client
+      client_secret: "env:GENERIC_OIDC_SECRET"
+      redirect_uri: https://pw.test/web/sso/offline-issuer/callback
+      mappings: [{claim: groups, value: offline, roles: [admin]}]
+YAML
+  registrations=$(jq -c 'map({cluster:"okta-offline",name,registration:del(.schema_version,.name,.revision,.login_rules)})' "$root/../cross-provider/candidates.json")
+  printf "PATHWARD_CANDIDATE_SECRET_POLICY='%s'\nGENERIC_OIDC_SECRET='synthetic-web-client-only'\nGENERIC_GHES_SECRET='synthetic-ghes-only'\n" "$registrations" >>"$FIXTURE_DIR/saml.env"
+fi
 mkdir -p "$FIXTURE_DIR/keys" "$FIXTURE_DIR/client-keys"
 for role in reader writer; do
   if [[ ! -s "$FIXTURE_DIR/keys/$role.pem" ]]; then

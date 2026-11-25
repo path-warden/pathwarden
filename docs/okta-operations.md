@@ -278,3 +278,16 @@ pathwardctl okta lifecycle --tenant T --integration I reenroll \
 Re-enrollment creates an unpublished generation. Re-prove and test a new candidate,
 explicitly configure workforce access, and publish/default it as above. Old previews,
 decisions, and writer consents do not authorize the new generation.
+
+## Connector key and pin rotation
+
+The registry is the only live-provider writer. Rotate a signing key or metadata pin with
+overlap: publish the new material, keep the old verification material valid until every replica
+reports a successful verification, then remove the old material in a second revision. Use the
+authenticated `GET /auth/v1/sso/health` response to confirm each connector's `available` state,
+`last_success_unix`, `failed_stage`, and `material_drift`; stage counters and latencies contain
+no user identifiers. A failed refresh never restores a stale provider.
+
+Before expiry, alert on the reported `pin_expires_at_unix` or `key_expires_at_unix`. If a
+rotation fails, disable the connector through its normal revision-fenced lifecycle operation,
+preserve the audit receipt, and re-test the replacement candidate before re-enabling it.

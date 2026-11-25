@@ -41,7 +41,7 @@
       }
     }],
     "attributes": {"pkce.code.challenge.method": "S256"},
-    "redirectUris": ["https://pw.test/web/sso/okta/callback"],
+    "redirectUris": ["https://pw.test/web/sso/okta/callback", "https://pw.test/web/sso/test-oidc/callback"],
     "webOrigins": ["https://pw.test"]
   }, {
     "clientId": "publish-oidc",
@@ -81,7 +81,7 @@
       "saml.encrypt": "false",
       "saml.authnstatement": "true"
     },
-    "redirectUris": ["https://pw.test/web/sso/saml/callback", "https://pw.test/web/sso/workforce/callback", "https://pw.test/web/sso/cli-workforce/callback", "https://pw.test/web/sso/assured-workforce/callback"],
+    "redirectUris": ["https://pw.test/web/sso/saml/callback", "https://pw.test/web/sso/workforce/callback", "https://pw.test/web/sso/cli-workforce/callback", "https://pw.test/web/sso/assured-workforce/callback", "https://pw.test/web/sso/test-saml/callback"],
     "protocolMappers": [{
       "name": "pathwarden-username",
       "protocol": "saml",

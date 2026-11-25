@@ -81,7 +81,17 @@ struct DiscoveryDocument {
 
 impl ProviderClient {
     pub fn new(test_mode: bool) -> Result<Self> {
+        Self::build(test_mode, true)
+    }
+    /// OAuth secrets and membership bearer credentials must not follow redirects.
+    pub fn github(test_mode: bool) -> Result<Self> {
+        Self::build(test_mode, false)
+    }
+    fn build(test_mode: bool, follow: bool) -> Result<Self> {
         let redirect = Policy::custom(move |attempt: Attempt<'_>| {
+            if !follow {
+                return attempt.stop();
+            }
             if attempt.previous().len() >= 3 {
                 return attempt.stop();
             }
@@ -196,8 +206,36 @@ impl ProviderClient {
             .ok_or_else(|| Error::access_denied("OIDC token response omitted ID token"))
     }
 
-    pub async fn github_exchange(
+    pub fn github_endpoints(server: &str) -> Result<(String, String, String)> {
+        let base = reqwest::Url::parse(&format!("https://{}", server.trim_end_matches('/')))
+            .map_err(|_| Error::bad_parameter("invalid GitHub server URL"))?;
+        if base.scheme() != "https"
+            || base.host_str().is_none()
+            || base.username() != ""
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            return Err(Error::bad_parameter(
+                "GitHub server must be an HTTPS origin",
+            ));
+        }
+        let path = base.path().trim_end_matches('/');
+        let web = format!("{}{}", base.origin().ascii_serialization(), path);
+        let auth = format!("{web}/login/oauth/authorize");
+        let token = format!("{web}/login/oauth/access_token");
+        let api = if base.origin().ascii_serialization() == "https://github.com" && path.is_empty()
+        {
+            "https://api.github.com".to_string()
+        } else {
+            format!("{web}/api/v3")
+        };
+        Ok((auth, token, api))
+    }
+
+    pub async fn github_exchange_at(
         &self,
+        endpoint: &str,
         client_id: &str,
         client_secret: &str,
         code: &str,
@@ -205,7 +243,7 @@ impl ProviderClient {
     ) -> Result<String> {
         let response = self
             .client
-            .post("https://github.com/login/oauth/access_token")
+            .post(endpoint)
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&[
                 ("client_id", client_id),
@@ -224,17 +262,119 @@ impl ProviderClient {
             .ok_or_else(|| Error::access_denied("GitHub token response omitted access token"))
     }
 
-    pub async fn github_get<T: DeserializeOwned>(&self, uri: &str, token: &str) -> Result<T> {
+    pub async fn github_get_page<T: DeserializeOwned>(
+        &self,
+        uri: &str,
+        token: &str,
+        expected_origin: &str,
+    ) -> Result<(T, Option<String>)> {
+        let url = reqwest::Url::parse(uri)
+            .map_err(|_| Error::bad_parameter("GitHub continuation URL is malformed"))?;
+        let origin = reqwest::Url::parse(expected_origin)
+            .map_err(|_| Error::bad_parameter("GitHub API origin is malformed"))?;
+        let expected_path = origin.path().trim_end_matches('/');
+        if url.origin() != origin.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || !(url.path() == expected_path
+                || url
+                    .path()
+                    .strip_prefix(expected_path)
+                    .is_some_and(|suffix| suffix.starts_with('/')))
+        {
+            return Err(Error::access_denied(
+                "GitHub pagination left the registered API origin",
+            ));
+        }
         let response = self
             .client
-            .get(uri)
+            .get(url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
             .await
             .map_err(|_| Error::unavailable("GitHub API unavailable"))?;
-        self.decode_response(response, "GitHub API").await
+        if response.headers().contains_key("X-GitHub-SSO") {
+            return Err(Error::unavailable(
+                "GitHub membership read is restricted; approve the organization SSO authorization",
+            ));
+        }
+        if response.status().as_u16() == 429
+            || (response.status().as_u16() == 403
+                && (response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0")
+                    || response.headers().contains_key("retry-after")))
+        {
+            return Err(Error::unavailable(
+                "GitHub membership rate limit reached; retry after quota reset",
+            ));
+        }
+        if response.status().as_u16() == 403 {
+            return Err(Error::access_denied(
+                "GitHub membership restricted; verify read:org scope and organization visibility",
+            ));
+        }
+        let mut next = None;
+        for header in response.headers().get_all(reqwest::header::LINK) {
+            let value = header
+                .to_str()
+                .map_err(|_| Error::bad_parameter("invalid GitHub Link header"))?;
+            if let Some(uri) = Self::parse_github_next_link(value)? {
+                if next.replace(uri).is_some() {
+                    return Err(Error::bad_parameter("ambiguous GitHub continuation"));
+                }
+            }
+        }
+        let value = self.decode_response(response, "GitHub API").await?;
+        Ok((value, next))
+    }
+
+    fn parse_github_next_link(value: &str) -> Result<Option<String>> {
+        let invalid = || Error::bad_parameter("malformed GitHub pagination Link header");
+        let mut next = None;
+        for part in value.split(',') {
+            let mut fields = part.split(';');
+            let target = fields
+                .next()
+                .and_then(|s| s.trim().strip_prefix('<'))
+                .and_then(|s| s.strip_suffix('>'))
+                .ok_or_else(invalid)?;
+            let mut relation = None;
+            for field in fields {
+                let (key, val) = field.trim().split_once('=').ok_or_else(invalid)?;
+                if key.trim().eq_ignore_ascii_case("rel") {
+                    let val = val.trim();
+                    let val = if val.starts_with('"') {
+                        val.strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .ok_or_else(invalid)?
+                    } else {
+                        val
+                    };
+                    if val.contains('"') || relation.replace(val).is_some() {
+                        return Err(invalid());
+                    }
+                }
+            }
+            let rel = relation.filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+            if !rel
+                .split_ascii_whitespace()
+                .all(|r| matches!(r, "next" | "prev" | "last" | "first"))
+            {
+                return Err(invalid());
+            }
+            reqwest::Url::parse(target).map_err(|_| invalid())?;
+            if rel.split_ascii_whitespace().any(|r| r == "next") {
+                if next.replace(target.to_string()).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(next)
     }
 
     pub async fn fetch_text(&self, uri: &str, operation: &str) -> Result<String> {
@@ -856,6 +996,162 @@ mod tests {
         let issuer = format!("http://{address}");
         assert!(ProviderClient::new(true)?.discover(&issuer).await.is_err());
         server.await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod github_fixture_tests {
+    use super::*;
+    use pw_test_support::TestResult;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn server(
+        routes: Vec<(
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+        )>,
+    ) -> TestResult<(String, tokio::task::JoinHandle<std::io::Result<()>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let base = format!("http://{address}");
+        let server_base = base.clone();
+        let handle = tokio::spawn(async move {
+            for (path, status, body, next) in routes {
+                let (mut socket, _) = listener.accept().await?;
+                let mut buffer = [0; 4096];
+                let size = socket.read(&mut buffer).await?;
+                let request = String::from_utf8_lossy(&buffer[..size]).to_string();
+                assert!(request.starts_with(&format!("GET {path} ")));
+                assert!(request.contains("authorization: Bearer fixture"));
+
+                let link = next
+                    .map(|next| format!("Link: <{server_base}{next}>; rel=\"next\"\r\n"))
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await?;
+            }
+            Ok(())
+        });
+        Ok((base, handle))
+    }
+
+    #[tokio::test]
+    async fn page_two_match_and_empty_final_are_traversed() -> TestResult {
+        let (base, server) = server(vec![
+            ("/page1", "200 OK", r#"[{"login":"other"}]"#, Some("/page2")),
+            (
+                "/page2",
+                "200 OK",
+                r#"[{"login":"matching"}]"#,
+                Some("/page3"),
+            ),
+            ("/page3", "200 OK", "[]", None),
+        ])
+        .await?;
+        let client = ProviderClient::new(true)?;
+        let mut next = Some(format!("{base}/page1"));
+        let mut all = Vec::new();
+        while let Some(uri) = next {
+            let (mut page, continuation) = client
+                .github_get_page::<Vec<serde_json::Value>>(&uri, "fixture", &base)
+                .await?;
+            all.append(&mut page);
+            next = continuation;
+        }
+        assert_eq!(all[1]["login"], "matching");
+        assert_eq!(all.len(), 2);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_denial_and_foreign_continuation_fail_closed() -> TestResult {
+        let (base, server) = server(vec![
+            (
+                "/page1",
+                "200 OK",
+                r#"[{"login":"prefix"}]"#,
+                Some("/page2"),
+            ),
+            (
+                "/page2",
+                "403 Forbidden",
+                r#"{"message":"restricted"}"#,
+                None,
+            ),
+        ])
+        .await?;
+        let client = ProviderClient::new(true)?;
+        let first = client
+            .github_get_page::<Vec<serde_json::Value>>(&format!("{base}/page1"), "fixture", &base)
+            .await?;
+        assert_eq!(first.0[0]["login"], "prefix");
+        let second = client
+            .github_get_page::<Vec<serde_json::Value>>(&format!("{base}/page2"), "fixture", &base)
+            .await;
+        assert!(second.is_err());
+        server.await??;
+        assert!(client
+            .github_get_page::<Vec<serde_json::Value>>(
+                "https://foreign.example/page2",
+                "fixture",
+                &base,
+            )
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_rejects_malformed_or_ambiguous_relations() -> TestResult {
+        for header in [
+            "<https://gh.test/2>; rel=\"next",
+            "<https://gh.test/2>; rel=sideways",
+            "<https://gh.test/2>",
+            "<https://gh.test/2>; rel=next, <https://gh.test/3>; rel=next",
+        ] {
+            assert!(ProviderClient::parse_github_next_link(header).is_err());
+        }
+        assert_eq!(
+            ProviderClient::parse_github_next_link(
+                "<https://gh.test/2>; rel=next, <https://gh.test/3>; rel=last"
+            )?
+            .as_deref(),
+            Some("https://gh.test/2")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn github_redirect_does_not_deliver_bearer_to_another_listener() -> TestResult {
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let dest = target.local_addr()?;
+        let source = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", source.local_addr()?);
+        let redirect = tokio::spawn(async move {
+            let (mut s, _) = source.accept().await?;
+            let mut b = [0; 4096];
+            s.readable().await?;
+            let _n = s.read(&mut b).await?;
+            s.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{dest}/outside\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await
+        });
+        let result = ProviderClient::github(true)?
+            .github_get_page::<Vec<String>>(&format!("{origin}/user"), "fixture", &origin)
+            .await;
+        redirect.await??;
+        assert!(result.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), target.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

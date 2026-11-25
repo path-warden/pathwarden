@@ -338,6 +338,7 @@ impl SsoConnectorConfig {
             credential_ttl_secs: self.credential_ttl_secs,
             cap_by_evidence_expiry: self.cap_by_evidence_expiry,
             logout_policy: pw_sso::resource::LogoutPolicy::LocalOnly,
+            login_rules: None,
             spec: SsoConnectorSpec::Oidc(OidcSpec {
                 issuer: self.issuer.clone(),
                 client_id: self.client_id.clone(),

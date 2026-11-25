@@ -102,6 +102,11 @@ pub fn router(state: Arc<AdminState>) -> Router {
             get(handlers::cleanup_status).post(handlers::retry_cleanup),
         )
         .route("/admin/v1/connectors", get(handlers::connectors))
+        .route("/admin/v1/connectors/health", get(handlers::candidate::health))
+        .route("/admin/v1/connectors/:name/manage", post(handlers::candidate::manage))
+        .route("/admin/v1/connectors/:name/candidate/test", post(handlers::candidate::begin))
+        .route("/admin/v1/connectors/:name/candidate/result", post(handlers::candidate::finish))
+        .route("/admin/v1/connectors/candidate/claim", post(handlers::candidate::claim))
         .route(
             "/admin/v1/connectors/:name/diagnose",
             post(handlers::diagnose_connector),

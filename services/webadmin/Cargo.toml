@@ -43,6 +43,7 @@ jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 uuid = { workspace = true }
 opensaml = { workspace = true }
+x509-parser = { workspace = true }
 time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]

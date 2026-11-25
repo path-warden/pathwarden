@@ -155,9 +155,8 @@ pub fn workforce_scim_router(state: Arc<AuthState>) -> axum::Router {
 pub fn router(state: Arc<AuthState>) -> axum::Router {
     use axum::routing::{delete, get, post, put};
     axum::Router::new()
+        .route("/auth/v1/sso/health", get(handlers::sso_health))
         .route("/auth/v1/join", post(handlers::join))
-        .route("/auth/v1/hosts/enroll", post(handlers::enroll_host))
-        .route("/auth/v1/hosts/renew", post(handlers::renew_host))
         .route("/auth/v1/hosts/lease", post(handlers::renew_host_lease))
         .route("/auth/v1/join/status", post(handlers::join_status))
         .route(
@@ -208,6 +207,8 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         )
         .route("/auth/v1/login_tokens", post(handlers::create_login_token))
         .route("/auth/v1/login_tokens/:id", get(handlers::get_login_token))
+        .route("/auth/v1/connectors/:name/manage", post(handlers::candidate::manage))
+        .route("/auth/v1/connectors/:name/candidate/handoff", post(handlers::candidate::handoff))
         .route(
             "/auth/v1/okta/:tenant/:id",
             get(handlers::okta_status).post(handlers::okta_enroll),

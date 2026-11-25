@@ -1,5 +1,6 @@
 //! Auth API handlers (Requirements 2, 3, 5, 6, 8, 10, 13).
 
+pub(super) mod candidate;
 use crate::dto::*;
 use crate::{token_hash, AuthState};
 use axum::extract::{FromRequestParts, Path, State};
@@ -3982,4 +3983,19 @@ pub async fn delete_resource(
         .commit(|checks| async move { state.registry.deregister(&kind, &name, checks).await })
         .await?;
     Ok(StatusCode::OK)
+}
+/// Authenticated, redacted SSO connector health for operators and automation.
+pub async fn sso_health(
+    State(state): State<Arc<AuthState>>,
+    request: AuthRequest,
+) -> ApiResult<pw_sso::registry::RegistryHealth> {
+    let auth = require_admin_for(
+        &state,
+        &request,
+        pw_rbac::ResourceKind::Cluster,
+        pw_rbac::Action::Read,
+    )
+    .await?;
+    auth.checks.check()?;
+    Ok(Json(state.providers.health()))
 }
