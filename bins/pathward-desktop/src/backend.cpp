@@ -43,7 +43,7 @@ void Backend::setStatus(const QString &value) {
 QString Backend::proxyAddress() const {
     const QUrl url(m_baseUrl);
     const QString host = url.host().contains(':') ? QStringLiteral("[%1]").arg(url.host()) : url.host();
-    return host + (url.port() > 0 ? QStringLiteral(":%1").arg(url.port()) : QString());
+    return host + QStringLiteral(":%1").arg(url.port(443));
 }
 
 bool Backend::startCommand(const QStringList &arguments, const QString &action) {
