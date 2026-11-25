@@ -341,6 +341,7 @@ async fn state_inner_with(
                     connector_id: "local".into(),
                     authentication_methods: vec!["password".into()],
                     oidc_subject_binding: None,
+                    saml_logout: None,
                     source_binding,
                     source_ip: Some("192.0.2.7".parse()?),
                     credential_expires_at: SystemTime::now() + Duration::from_secs(3600),
@@ -575,6 +576,7 @@ async fn issue_test_session(st: &Arc<AdminState>, user: &str) -> TestResult<Stri
                 connector_id: "local".into(),
                 authentication_methods: vec!["password".into()],
                 oidc_subject_binding: None,
+                saml_logout: None,
                 source_binding: transport.browser_binding(FIXTURE_BROWSER_NONCE)?,
                 source_ip: Some("192.0.2.7".parse()?),
                 credential_expires_at: SystemTime::now() + Duration::from_secs(3600),
@@ -1978,6 +1980,7 @@ impl pw_sso::registry::SsoProvider for TrustedSsoProvider {
             })?,
             state_cookie: None,
             saml_request: None,
+            saml_post: None,
         })
     }
 
@@ -2001,6 +2004,7 @@ impl pw_sso::registry::SsoProvider for TrustedSsoProvider {
             auth_context: pw_sso::registry::AuthContext {
                 methods: vec!["oidc".into(), "mfa".into()],
                 provider_context: Some("fixture-mfa".into()),
+                saml_logout: None,
                 oidc_subject_binding: Some("ab".repeat(32)),
                 issuer: Some("https://trusted.example".into()),
                 stable_subject: Some("fixture-subject-1".into()),
@@ -2688,17 +2692,26 @@ async fn logout_revokes_local_session_before_unavailable_upstream_redirect() -> 
         None,
     )
     .await?;
-    assert_eq!(logout.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        logout
-            .headers()
-            .get(http::header::LOCATION)
-            .and_then(|value| value.to_str().ok()),
-        Some(logout_url.as_str())
-    );
-    assert!(
-        required(set_cookie(&logout)?, "logout clearing cookie")?.contains("Max-Age=0")
-    );
+    assert_eq!(logout.status(), StatusCode::OK);
+    // A browser discards expired session and binding cookies before following the return.
+    let set_cookies = cookie_header(&logout)?;
+    let return_cookie = required(set_cookies.split("; ").find(|cookie| {
+        cookie.starts_with("pathwarden_logout_state=")
+    }), "logout browser cookie")?;
+    assert!(logout.headers().get_all(http::header::SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|s|
+        s.starts_with("pathward_session=") && s.contains("Max-Age=0"))));
+    let body = axum::body::to_bytes(logout.into_body(), 8192).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let destination = reqwest::Url::parse(required(json["redirect"].as_str(), "provider logout URL")?)?;
+    assert_eq!(destination.origin(), logout_url.origin());
+    assert_eq!(destination.path(), logout_url.path());
+    let state = required(destination.query_pairs().find(|(k,_)| k == "state"), "logout state")?.1;
+    let callback = format!("/web/auth/logout/return?state={state}");
+    assert_eq!(send(&app,"GET",&callback,None,None).await?.status(), StatusCode::FORBIDDEN);
+    let mixup = format!("/web/sso/default/logout?RelayState={state}");
+    assert_eq!(send(&app,"GET",&mixup,Some(&return_cookie),None).await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&app,"GET",&callback,Some(&return_cookie),None).await?.status(), StatusCode::SEE_OTHER);
+    assert_eq!(send(&app,"GET",&callback,Some(&return_cookie),None).await?.status(), StatusCode::FORBIDDEN);
     let connection = tokio::time::timeout(
         Duration::from_millis(250),
         tokio::net::TcpStream::connect(("127.0.0.1", port)),
@@ -3333,6 +3346,7 @@ async fn static_sso_connector_issues_a_usable_browser_session() -> TestResult {
                 connector_id: "default".into(),
                 authentication_methods: vec!["oidc".into()],
                 oidc_subject_binding: None,
+                saml_logout: None,
                 source_binding: transport.browser_binding(FIXTURE_BROWSER_NONCE)?,
                 source_ip: Some("192.0.2.7".parse()?),
                 credential_expires_at: SystemTime::now() + Duration::from_secs(3600),

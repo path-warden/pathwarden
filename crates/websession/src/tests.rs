@@ -157,9 +157,10 @@ fn login(user: &str, roles: &[&str], op: &str, expiry: SystemTime) -> CompletedL
         connector_id: "fixture".into(),
         authentication_methods: vec!["password".into()],
         oidc_subject_binding: None,
+        saml_logout: None,
+        credential_expires_at: expiry,
         source_binding: format!("fixture:{user}"),
         source_ip: None,
-        credential_expires_at: expiry,
         flow_id: op.into(),
         checks: vec![Condition::Present {
             key: format!("/session_policy/{user}"),

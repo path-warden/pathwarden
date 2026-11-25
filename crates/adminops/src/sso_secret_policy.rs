@@ -53,10 +53,17 @@ impl Grant {
                     && a.issuer == b.issuer
                     && a.audience == b.audience
                     && a.assertion_consumer_url == b.assertion_consumer_url
+                    && a.request_binding == b.request_binding
+                    && a.binding == b.binding
+                    && a.allow_metadata_other_canonicalization
+                        == b.allow_metadata_other_canonicalization
                     && a.directory == b.directory
                     && a.signing_certificates == b.signing_certificates
                     && a.signing_key == b.signing_key
                     && a.signing_certificate == b.signing_certificate
+                    && a.signing_key_next == b.signing_key_next
+                    && a.signing_certificate_next == b.signing_certificate_next
+                    && a.signing_key_slot == b.signing_key_slot
                     && a.decryption_key == b.decryption_key
                     && a.sign_requests == b.sign_requests
                     && a.require_signed_assertions == b.require_signed_assertions
@@ -77,6 +84,8 @@ pub(crate) fn authorize(cluster: &str, resource: &SsoConnectorResource) -> Resul
                 .iter()
                 .chain(&s.signing_key)
                 .chain(&s.signing_certificate)
+                .chain(&s.signing_key_next)
+                .chain(&s.signing_certificate_next)
                 .chain(&s.decryption_key)
             {
                 r.validate_env()?;

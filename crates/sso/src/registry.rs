@@ -158,11 +158,21 @@ pub struct BeginLogin {
     pub return_to: Option<String>,
 }
 
+/// A browser form used for SAML HTTP-POST request binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamlPostForm {
+    pub action: String,
+    pub fields: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginStart {
+    /// Redirect target for HTTP-Redirect providers (and the form action for
+    /// legacy callers that do not inspect `saml_post`).
     pub redirect: Url,
     pub state_cookie: Option<String>,
     pub saml_request: Option<SamlRequest>,
+    pub saml_post: Option<SamlPostForm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +193,8 @@ pub struct CallbackInput {
 pub struct AuthContext {
     pub methods: Vec<String>,
     pub provider_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saml_logout: Option<pw_identity::SamlLogoutSubject>,
     /// Collision-resistant binding to the verified upstream subject.
     #[serde(default)]
     pub oidc_subject_binding: Option<String>,
@@ -245,6 +257,33 @@ pub struct TrustExpiry {
     pub not_before_unix: Option<u64>,
     pub not_after_unix: Option<u64>,
     pub signing_key_expires_at_unix: Option<u64>,
+}
+/// Authenticated upstream logout material bound to the local session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoutRequest {
+    /// Fixed, pre-registered browser destination; never accept an arbitrary return URL.
+    pub post_logout_redirect_uri: Option<String>,
+    /// OIDC client identifier, when the provider requires it without a token hint.
+    pub client_id: Option<String>,
+    /// Obtained from the signed login assertion, never the caller.
+    pub saml: Option<pw_identity::SamlLogoutSubject>,
+    /// Single-use browser correlation value.
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoutStart {
+    pub redirect: reqwest::Url,
+    pub saml: Option<PendingLogout>,
+}
+
+/// Persist only correlation fields, not assertions, NameIDs or provider credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLogout {
+    pub request_id: String,
+    pub peer: String,
+    pub issued_at: Option<String>,
+    pub expires_at: Option<String>,
 }
 
 #[async_trait]
@@ -323,7 +362,32 @@ pub trait SsoProvider: Send + Sync {
     fn logout_redirect(&self) -> Option<Url> {
         None
     }
+    /// Registered browser destination for the provider's logout response.
+    fn logout_return_uri(&self) -> Option<String> {
+        None
+    }
+
+    fn finish_saml_logout(&self, _pending: PendingLogout, _state: String, _query: String) -> Result<()> {
+        Err(Error::access_denied("connector does not verify SAML logout"))
+    }
+
+    /// Begin an authenticated, correlated upstream logout after local revocation.
+    fn begin_logout(&self, request: LogoutRequest) -> std::result::Result<Option<LogoutStart>, ProviderError> {
+        let Some(mut redirect) = self.logout_redirect() else { return Ok(None) };
+        {
+            let mut query = redirect.query_pairs_mut();
+            if let Some(uri) = request.post_logout_redirect_uri.as_deref() {
+                query.append_pair("post_logout_redirect_uri", uri);
+            }
+            query.append_pair("state", &request.state);
+            if let Some(client_id) = request.client_id.as_deref() {
+                query.append_pair("client_id", client_id);
+            }
+        }
+        Ok(Some(LogoutStart { redirect, saml: None }))
+    }
 }
+
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedSecret(String);
@@ -447,6 +511,12 @@ impl ResolvedConnectorSecrets {
                 }
                 if let Some(reference) = &spec.signing_certificate {
                     refs.push(("signing_certificate_sp", reference));
+                }
+                if let Some(reference) = &spec.signing_key_next {
+                    refs.push(("signing_key_next", reference));
+                }
+                if let Some(reference) = &spec.signing_certificate_next {
+                    refs.push(("signing_certificate_sp_next", reference));
                 }
                 if let Some(reference) = &spec.decryption_key {
                     refs.push(("decryption_key", reference));

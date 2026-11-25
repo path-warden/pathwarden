@@ -80,6 +80,7 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
         let idp = Saml::idp(
             IdpConfig::builder(EntityId::try_new("https://idp.test")?)
                 .sso_endpoint(SsoEndpoint::redirect("https://idp.test/login")?)
+                .slo_endpoint(opensaml::SloEndpoint::redirect("https://idp.test/logout")?)
                 .credentials(credentials)
                 .xml(if matches!(case, Response::Plaintext) {
                     XmlPolicy::default()
@@ -89,6 +90,8 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
                 .build()?,
         )?;
         let credentials = Credentials {
+            signing_key: Some(PrivateKeyPem::new(&sp_key)),
+            signing_certificate: Some(CertificatePem::new(&sp_cert)),
             decryption_key: Some(PrivateKeyPem::new(&sp_key)),
             encryption_certificate: Some(CertificatePem::new(&sp_cert)),
             ..Default::default()
@@ -97,6 +100,7 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
         policy.assertions = AssertionSignaturePolicy::RequireSigned;
         let config = SpConfig::builder(entity()?)
             .acs_endpoint(acs()?)
+            .slo_endpoint(opensaml::SloEndpoint::redirect("https://sp.test/saml/logout")?)
             .name_id_format(NameIdFormat::EmailAddress)
             .credentials(credentials)
             .validation(policy)
@@ -129,6 +133,9 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
             name: "saml".into(),
             directory: None,
             issuer: "https://idp.test".into(),
+            request_binding: opensaml::SsoRequestBinding::Redirect,
+            single_logout: true,
+            authn_context_comparison: opensaml::AuthnContextComparison::Exact,
             stable_subject_attribute: None,
             trusted_username_attribute: None,
             verified_email_attribute: None,
@@ -246,6 +253,30 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
                 );
                 assert_eq!(auth.roles, ["reader"]);
                 assert_eq!(auth.auth_context.methods, ["saml"]);
+                let subject = auth.auth_context.saml_logout.ok_or("missing signed logout subject")?;
+                let index = subject.session_index.clone();
+                let logout = connector.begin_logout(pw_sso::registry::LogoutRequest {
+                    state: "logout-state".into(),
+                    post_logout_redirect_uri: None,
+                    client_id: None,
+                    saml: Some(subject),
+                }).map_err(|e| e.message)?.ok_or("logout disabled")?;
+                let received = idp.receive_slo(
+                    &peer,
+                    BrowserInput::<opensaml::LogoutRequest>::redirect(
+                        logout.redirect.query().ok_or("missing logout request")?
+                    ),
+                    SamlValidationContext::new(SystemTime::now(), ReplayPolicy::DisabledForCompatibility),
+                )?;
+                assert_eq!(received.message().session_indexes().first().map(|i| i.as_str()), Some(index.as_str()));
+                let response = idp.respond_slo(&peer, &received, opensaml::RespondSlo::redirect())?;
+                let url = reqwest::Url::parse(response.redirect_url()?)?;
+                let query = url.query().ok_or("missing logout response")?;
+                let pending = logout.saml.ok_or("missing logout correlation")?;
+                let unsigned = query.split('&').filter(|p| !p.starts_with("Signature=")).collect::<Vec<_>>().join("&");
+                assert!(connector.finish_saml_logout(pending.clone(), "logout-state".into(), unsigned).is_err());
+                assert!(connector.finish_saml_logout(pending.clone(), "different-state".into(), query.into()).is_err());
+                connector.finish_saml_logout(pending, "logout-state".into(), query.into())?;
             }
             _ => {
                 let error = result.err().ok_or_else(|| format!("accepted {case:?}"))?;

@@ -260,6 +260,8 @@ audience: https://pathwarden.example.com/saml
 assertion_consumer_url: https://pathwarden.example.com/web/sso/saml-workforce/callback
 signing_certificates: [secret/sso/idp-signing-current, secret/sso/idp-signing-next]
 binding: http_post
+request_binding: http_redirect
+signing_key_slot: current
 username_attribute: email
 mappings:
   - claim: groups
@@ -269,15 +271,29 @@ mappings:
 
 Metadata must verify against a pinned certificate. The SAML adapter uses solicited requests and
 checks issuer, audience, destination, recipient, `InResponseTo`, time windows, and XML signatures.
-The current adapter accepts HTTP-POST responses after an HTTP-Redirect authentication request.
+The ACS accepts HTTP-POST responses. Set `request_binding` to `http_redirect` (default) or
+`http_post` to select the outbound authentication request binding.
 For the login name, choose **one** source: `username_attribute` requires exactly one nonempty
 value of that attribute; `use_email_name_id: true` requires a subject NameID with the SAML
 `emailAddress` format instead. Neither falls back to the other. NameID supplies a login name,
 not proof that this is the same person as an existing local or provisioned account. Role
 mappings still match assertion attributes in either mode.
 Certificate rotation is performed by publishing both current and next certificate references, then
-removing the old reference after the IdP cutover. `saml_single_logout` is rejected unless a signed
-single-logout implementation is available.
+selecting `signing_key_slot: next` only after the IdP trusts the new pair. The selected private key
+and certificate must be a matching, currently valid pair; activation fails closed for an expired,
+foreign, or incomplete pair. Remove the old pair only after cutover.
+`logout_policy: local_only` revokes the Pathwarden session without contacting the IdP.
+For `saml_single_logout`, register `/web/sso/<name>/logout` at the IdP for HTTP-Redirect.
+The signed IdP descriptor must advertise a Redirect SingleLogoutService. Configure signed
+requests and require signed assertions. Pathwarden revokes locally first, then sends the
+signed request for the NameID and session index from the verified login. Only a signed
+success response for that request in the initiating browser confirms upstream logout.
+A missing session index, provider outage or rejected response cannot restore the local session.
+Metadata signatures require pinned certificates and reject weak algorithms. By default metadata and
+assertion signatures require RSA-SHA2 with exclusive canonicalization. Set
+`allow_metadata_other_canonicalization: true` only for an approved authenticated legacy IdP; this
+still requires a pinned signature and rejects unsigned metadata and weak algorithms. This exception
+does not weaken assertion validation.
 When `decryption_key` is set, configure the IdP with the matching SP encryption certificate.
 Pathwarden requires a **signed, encrypted assertion** on this connector. A signed plaintext
 assertion or an encrypted but unsigned assertion is not sufficient.

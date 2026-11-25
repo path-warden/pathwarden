@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "logout_flow.rs"]
+mod logout_flow;
+
 /// Shared state for the browser web layer (login/SSO).
 pub struct WebState {
     pub backend: Arc<dyn pw_backend::Backend>,
@@ -99,9 +102,11 @@ pub fn web_app(web: Arc<WebState>, console: Option<Router>) -> Router {
         .layer(axum::middleware::from_fn_with_state(web.clone(), crate::auth::require_portal));
     let app = Router::new()
         .route("/web/auth/login", post(login_submit))
+        .route("/web/auth/connectors", get(connectors))
         // POST so the session-revoking logout can't be triggered by link prefetching.
         .route("/web/auth/logout", post(logout))
-        .route("/web/auth/connectors", get(connectors))
+        .route("/web/auth/logout/return", get(logout_flow::oidc))
+        .route("/web/sso/:name/logout", get(logout_flow::saml))
         .route("/web/auth/route", post(route_connector_post))
         .route("/web/auth/default/login", get(default_login))
         .route("/web/auth/candidate-result.js", get(|| async {
@@ -263,6 +268,7 @@ async fn login_submit(
         connector_id: "local".to_string(),
         authentication_methods: vec!["password".to_string()],
         oidc_subject_binding: None,
+        saml_logout: None,
         source_binding,
         source_ip: transport.source_ip(),
         credential_expires_at: std::time::SystemTime::now()
@@ -631,11 +637,43 @@ async fn start_sso(
                 (None, None) => {}
                 _ => return (StatusCode::SERVICE_UNAVAILABLE, "sso unavailable").into_response(),
             }
-            let mut response = (
-                StatusCode::FOUND,
-                [(header::LOCATION, start.redirect.to_string())],
-            )
-                .into_response();
+            let mut response = if let Some(form) = start.saml_post {
+                let escape = |value: &str| {
+                    value
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                };
+                let fields = form
+                    .fields
+                    .iter()
+                    .map(|(name, value)| {
+                        format!(
+                            "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                            escape(name),
+                            escape(value)
+                        )
+                    })
+                    .collect::<String>();
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    format!(
+                        "<!doctype html><form method=\"post\" action=\"{}\">{}{}</form><script>document.forms[0].submit()</script>",
+                        escape(&form.action),
+                        fields,
+                        "<noscript><button type=\"submit\">Continue</button></noscript>"
+                    ),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, start.redirect.to_string())],
+                )
+                    .into_response()
+            };
             if let Ok(value) = HeaderValue::from_str(&flow_cookie(
                 &cookie_name,
                 &browser_nonce,
@@ -956,9 +994,12 @@ async fn release_federated_login(
                     // action-bound step-up. Do not transfer them into credential authority.
                     mfa_verified: false,
                 },
-                connector_id: auth.connector,
-                authentication_methods: auth.auth_context.methods,
-                oidc_subject_binding: auth.auth_context.oidc_subject_binding,
+                connector_id: auth.connector.clone(),
+                authentication_methods: auth.auth_context.methods.clone(),
+                oidc_subject_binding: auth.auth_context.oidc_subject_binding.clone(),
+                saml_logout: auth.auth_context.saml_logout.map(|subject| pw_identity::SamlLogoutContext {
+                    subject, connector: auth.connector.clone(), revision: flow.connector_revision,
+                }),
                 source_ip: transport.source_ip(),
                 source_binding: flow.source_binding,
                 credential_expires_at: flow.authority_until,
@@ -1299,7 +1340,7 @@ fn cookie<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
     })
 }
 
-/// Revoke the local session only when the browser binding matches.
+/// Revoke the local session first, then optionally begin a correlated front-channel provider logout.
 async fn logout(
     State(web): State<Arc<WebState>>,
     Extension(transport): Extension<TransportContext>,
@@ -1308,42 +1349,63 @@ async fn logout(
     let browser_binding = cookie(&headers, BROWSER_BINDING_COOKIE)
         .and_then(|nonce| transport.browser_binding(nonce).ok());
     let mut upstream = None;
-    if let (Some(token), Some(binding)) =
-        (cookie(&headers, SESSION_COOKIE), browser_binding.as_deref())
-    {
-        match web.sessions.validate(token).await {
-            Ok(validated) if validated.context.source_binding() == binding => {
-                if web
-                    .sessions
-                    .revoke(&validated.context, &validated.session.id)
-                    .await
-                    .is_err()
-                {
+    if let (Some(token), Some(binding)) = (
+        cookie(&headers, SESSION_COOKIE),
+        browser_binding.as_deref(),
+    ) {
+        if let Ok(validated) = web.sessions.validate(token).await {
+            if validated.context.source_binding() == binding {
+                if web.sessions.revoke(&validated.context, &validated.session.id).await.is_err() {
                     return (StatusCode::SERVICE_UNAVAILABLE, "logout unavailable").into_response();
                 }
                 let snapshot = web.providers.snapshot();
                 if let Some(summary) = snapshot
                     .summaries()
                     .into_iter()
-                    .find(|item| item.name == validated.context.connector_id())
+                    .find(|item| item.name == validated.context.connector_id() &&
+                        validated.context.saml_logout().is_none_or(|s| s.connector == item.name && s.revision == item.revision))
                 {
-                    upstream = web
-                        .providers
-                        .provider_authority(&summary.name, summary.revision)
-                        .await
-                        .ok()
-                        .and_then(|authority| authority.provider.logout_redirect());
+                    if let Ok(authority) = web.providers.provider_authority(&summary.name, summary.revision).await {
+                        let return_uri = authority.provider.logout_return_uri();
+                        if let Ok(state) = fresh_browser_nonce() {
+                            let saml = validated.context.saml_logout();
+                            let request = pw_sso::registry::LogoutRequest {
+                                post_logout_redirect_uri: return_uri,
+                                client_id: None,
+                                saml: saml.map(|value| value.subject.clone()),
+                                state: state.clone(),
+                            };
+                            if let Ok(Some(start)) = authority.provider.begin_logout(request) {
+                                if let Ok(browser) = authority.checks.commit(|checks| {
+                                    logout_flow::remember(&web, &state, &summary.name, summary.revision, start.saml, checks)
+                                }).await {
+                                    upstream = Some((start.redirect, browser));
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Ok(_) => {}
-            Err(_) => {}
         }
     }
     let cleared = format!("{SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
-    let cleared_binding =
-        format!("{BROWSER_BINDING_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
+    let cleared_binding = format!(
+        "{BROWSER_BINDING_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+    );
     let mut response = match upstream {
-        Some(url) => (StatusCode::SEE_OTHER, [(header::LOCATION, url.to_string())]).into_response(),
+        Some((url, state)) => {
+            let mut response = (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "redirect": url.to_string() })),
+            )
+                .into_response();
+            if let Ok(value) = HeaderValue::from_str(&format!(
+                "pathwarden_logout_state={state}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=300"
+            )) {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            response
+        }
         None => StatusCode::NO_CONTENT.into_response(),
     };
     for value in [cleared, cleared_binding] {
@@ -1353,6 +1415,7 @@ async fn logout(
     }
     response
 }
+
 
 #[cfg(test)]
 mod lifetime_tests {

@@ -31,13 +31,15 @@ export async function login(username: string, password: string, loginTokenId?: s
 	return { ok: false, status: resp.status, error };
 }
 
-/** POST /web/logout — revoke session + clear cookie (204). Best-effort. */
-export async function logout(): Promise<void> {
-	try {
-		await fetch('/web/auth/logout', { method: 'POST', credentials: 'same-origin' });
-	} catch {
-		/* ignore network errors on logout */
-	}
+/** Revoke first, then perform exactly one top-level navigation. */
+export async function logout(localLogin: string): Promise<void> {
+	const resp = await fetch('/web/auth/logout', {
+		method: 'POST', credentials: 'same-origin', redirect: 'error'
+	});
+	if (!resp.ok) throw new Error('Session revocation was not confirmed');
+	const destination = resp.status === 204 ? localLogin : (await resp.json()).redirect;
+	if (typeof destination !== 'string' || !destination) throw new Error('Missing logout destination');
+	window.location.assign(destination);
 }
 
 /** GET /web/auth/connectors — public, secret-free list for SSO sign-in buttons. */

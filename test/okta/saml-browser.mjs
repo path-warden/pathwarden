@@ -4,10 +4,12 @@ import {inflateRawSync} from 'node:zlib';
 const wd = process.env.WEBDRIVER_URL ?? 'http://browser:4444';
 const connector = process.env.SAML_CONNECTOR_NAME ?? 'saml';
 const expectedContext = process.env.SAML_EXPECTED_AUTHN_CONTEXT;
+const post = connector === 'saml-post';
 const assured = connector === 'saml-assurance';
-const loginUser = process.env.SAML_USERNAME ?? (assured ? 'assured.saml' : 'plain.saml');
-const expectedPrincipal = assured
-  ? 'sso:1ef89a74d0b3cb383e002347639a36d1f61d56c53b7258ff288c6f5306d4fe32'
+const loginUser = process.env.SAML_USERNAME ?? (post || assured ? 'assured.saml' : 'plain.saml');
+const expectedPrincipal = post
+  ? 'sso:78c8977b9d934fc8dce7031430d35bd5500de9771cdd718b14676641e4fcb155'
+  : assured ? 'sso:1ef89a74d0b3cb383e002347639a36d1f61d56c53b7258ff288c6f5306d4fe32'
   : 'sso:e881893b43925569ebb1eb7d406c7f5d6937fc3e90382c599a5e84494e2cdd30';
 const beginUrl = `https://pw.test/web/sso/${encodeURIComponent(connector)}/login`;
 
@@ -52,8 +54,12 @@ async function browserRequest(path, init = {}, expectedUsername) {
           const identity = await response.json();
           identityMatches = identity.username === arguments[2];
         }
+        let redirect = null;
+        if (arguments[0] === '/web/auth/logout' && response.status === 200) {
+          redirect = (await response.json()).redirect;
+        }
         done({status: response.status, replica: response.headers.get('X-Fixture-Replica'),
-          identityMatches});
+          identityMatches, redirect});
       }).catch(error => done({error: error.name || 'fetch failed'}));`,
     args: [path, init, expectedUsername],
   });
@@ -99,6 +105,12 @@ async function begin() {
   }, 'Keycloak SAML login redirect');
 
   const current = new URL(await call('GET', `${sessionPath}/url`));
+  if (process.env.SAML_EXPECTED_REQUEST_BINDING === 'post') {
+    if (current.origin !== 'https://idp.test:8443' || current.searchParams.has('SAMLRequest')) {
+      throw new Error('SAML begin endpoint did not use HTTP-POST AuthnRequest binding');
+    }
+    return current.href;
+  }
   if (current.origin !== 'https://idp.test:8443' ||
       !current.searchParams.has('SAMLRequest')) {
     throw new Error('SAML begin endpoint did not issue an AuthnRequest');
@@ -141,10 +153,17 @@ async function holdIdpNavigation(endpoint, tab) {
     await command('browsingContext.navigate', {context:tab, url:beginUrl, wait:'none'});
     while (!request) await next();
     const url = new URL(request.url);
-    if (url.origin !== 'https://idp.test:8443' || !['SAMLRequest','Signature','SigAlg','RelayState'].every(k => url.searchParams.has(k)))
-      throw new Error('Second tab did not initiate a signed SAML request');
-    verifyRequest(url);
-    return {socket, state:url.searchParams.get('RelayState'), async release() {
+    const postBinding = process.env.SAML_EXPECTED_REQUEST_BINDING === 'post';
+    if (url.origin !== 'https://idp.test:8443' ||
+        (postBinding
+          ? request.method !== 'POST'
+          : !['SAMLRequest','Signature','SigAlg','RelayState'].every(k => url.searchParams.has(k)))) {
+      throw new Error(postBinding
+        ? `SAML POST binding sent ${request.method} to an unexpected IdP endpoint`
+        : 'Second tab did not initiate a signed SAML request');
+    }
+    if (!postBinding) verifyRequest(url);
+    return {socket, state:url.searchParams.get('RelayState'), method:request.method, async release() {
       await command('network.continueRequest', {request:request.request});
       await command('network.removeIntercept', {intercept});
     }};
@@ -195,11 +214,44 @@ async function expectMappedSession() {
 async function logout() {
   const result = await browserRequest('/web/auth/logout', {method: 'POST'});
   const after = await browserFetch('/admin/v1/session');
-  if (result.status !== 204 || after.status !== 401) {
+  if (result.status !== (post ? 200 : 204) || after.status !== 401) {
     throw new Error(`SAML logout failed: logout=${result.status}, session=${after.status}`);
+  }
+  if (post) {
+    const upstream = new URL(result.redirect);
+    if (upstream.origin !== 'https://idp.test:8443' ||
+        !['SAMLRequest','Signature','SigAlg','RelayState'].every(k => upstream.searchParams.has(k))) {
+      throw new Error('SAML logout was not a signed request to the registered provider');
+    }
+    await call('POST', `${sessionPath}/url`, {url: upstream.href});
+    await waitFor(async () => (await call('GET', `${sessionPath}/url`)) === 'https://pw.test/web/login',
+      'verified provider logout return');
   }
 }
 try {
+  if (process.env.SAML_EXPECTED_REQUEST_BINDING === 'post') {
+    const bidi = await newBrowser(true);
+    const tab = await call('GET', `${sessionPath}/window`);
+    const held = await holdIdpNavigation(bidi, tab);
+    try {
+      if (held.method !== 'POST') throw new Error(`expected HTTP-POST AuthnRequest, got ${held.method}`);
+      await held.release();
+      await waitFor(async () => {
+        const current = new URL(await call('GET', `${sessionPath}/url`));
+        return current.origin === 'https://idp.test:8443' &&
+          (await call('POST', `${sessionPath}/elements`, {using:'css selector', value:'#password'})).length > 0;
+      }, 'Keycloak login form after POST AuthnRequest');
+      await signIn(loginUser, secret);
+      await expectMappedSession();
+      await logout();
+      console.log('SAML: HTTP-POST AuthnRequest and signed ACS callback authorized and revoked');
+    } finally {
+      held.socket.close();
+    }
+    await call('DELETE', `/session/${session}`);
+    session = undefined;
+    process.exit(0);
+  }
   // The request URL is not browser proof. Send it through the real IdP in
   // a clean profile; the signed POST succeeds but the same-site landing must not.
   await newBrowser();

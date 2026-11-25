@@ -86,6 +86,10 @@ elif [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
   bash "$root/operator.sh"
 elif [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == assurance ]]; then
   "${compose[@]}" exec -T management node --input-type=module - <"$root/publish-assurance-browser.mjs" || browser_failed=1
+elif [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-interop ]]; then
+  "${compose[@]}" exec -T -e SAML_CONNECTOR_NAME=saml-post -e SAML_EXPECTED_REQUEST_BINDING=post \
+    management node --input-type=module - <"$root/saml-browser.mjs" || browser_failed=1
+  "${compose[@]}" exec -T management node --input-type=module - <"$root/saml-browser.mjs" || browser_failed=1
 elif [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == saml-assurance ]]; then
   "${compose[@]}" exec -T -e SAML_CONNECTOR_NAME=saml-assurance \
     -e SAML_EXPECTED_AUTHN_CONTEXT=urn:oasis:names:tc:SAML:2.0:ac:classes:unspecified \

@@ -1,14 +1,12 @@
 <script lang="ts">
 	import { base } from '$app/paths';
-	import { goto } from '$app/navigation';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { logout } from '$lib/api/auth';
 	import ThemeToggle from '$lib/components/theme-toggle.svelte';
 
 	async function doLogout() {
-		await logout();
-		await goto(`${base}/login`);
+		await logout(`${base}/login`);
 	}
 </script>
 

@@ -273,6 +273,25 @@ impl CertIdentity {
     }
 }
 
+/// Verified upstream SAML logout identifiers bound to one browser session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SamlLogoutContext {
+    pub subject: SamlLogoutSubject,
+    pub connector: String,
+    pub revision: u64,
+}
+
+/// Session-specific identity from a verified signed SAML assertion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SamlLogoutSubject {
+    pub name_id: String,
+    pub format: Option<String>,
+    pub name_qualifier: Option<String>,
+    pub sp_name_qualifier: Option<String>,
+    pub sp_provided_id: Option<String>,
+    pub session_index: String,
+}
+
 /// Immutable, possession-derived authentication facts accepted by an Auth flow.
 #[derive(Debug, Clone)]
 pub struct AuthContext {
@@ -288,6 +307,7 @@ struct AuthContextInner {
     connector_id: String,
     authentication_methods: Vec<String>,
     oidc_subject_binding: Option<String>,
+    saml_logout: Option<SamlLogoutContext>,
     source_binding: String,
     source_ip: Option<IpAddr>,
     expires_at: SystemTime,
@@ -315,11 +335,12 @@ impl AuthContext {
                 connector_id: facts.connector_id,
                 authentication_methods: facts.authentication_methods,
                 oidc_subject_binding: facts.oidc_subject_binding,
+                saml_logout: facts.saml_logout,
                 source_binding: facts.source_binding,
                 source_ip: facts.source_ip,
-                expires_at: facts.expires_at,
                 flow_id: facts.flow_id,
                 grant_id: facts.grant_id,
+                expires_at: facts.expires_at,
                 source_identity,
                 source_expires_at,
             }),
@@ -345,11 +366,12 @@ impl AuthContext {
                 connector_id: "tls".to_string(),
                 authentication_methods: vec!["tls-client-certificate".to_string()],
                 oidc_subject_binding: None,
+                saml_logout: None,
                 source_binding,
                 source_ip,
-                expires_at,
                 flow_id: "tls".to_string(),
                 grant_id: None,
+                expires_at,
                 source_identity: None,
                 source_expires_at: expires_at,
             }),
@@ -489,6 +511,9 @@ impl AuthContext {
     pub fn oidc_subject_binding(&self) -> Option<&str> {
         self.inner.oidc_subject_binding.as_deref()
     }
+    pub fn saml_logout(&self) -> Option<&SamlLogoutContext> {
+        self.inner.saml_logout.as_ref()
+    }
     pub fn source_binding(&self) -> &str {
         &self.inner.source_binding
     }
@@ -553,6 +578,7 @@ impl AuthContext {
                 connector_id: self.inner.connector_id.clone(),
                 authentication_methods: self.inner.authentication_methods.clone(),
                 oidc_subject_binding: self.inner.oidc_subject_binding.clone(),
+                saml_logout: self.inner.saml_logout.clone(),
                 source_binding: self.inner.source_binding.clone(),
                 source_ip: self.inner.source_ip,
                 expires_at,
