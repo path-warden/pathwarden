@@ -244,6 +244,15 @@ try {
       await signIn(loginUser, secret);
       await expectMappedSession();
       await logout();
+      // This client requests neither ForceAuthn nor a fresh AuthnContext.
+      // A surviving realm session would silently return to the protected page.
+      await call('POST', `${sessionPath}/url`, {url: beginUrl});
+      await waitFor(async () => {
+        const current = new URL(await call('GET', `${sessionPath}/url`));
+        return current.origin === 'https://idp.test:8443' &&
+          (await call('POST', `${sessionPath}/elements`, {using:'css selector', value:'#password'})).length > 0;
+      }, 'new credentials required after signed provider logout');
+      console.log('SAML: subsequent non-forced login required upstream credentials');
       console.log('SAML: HTTP-POST AuthnRequest and signed ACS callback authorized and revoked');
     } finally {
       held.socket.close();
