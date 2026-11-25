@@ -7,6 +7,8 @@ use opensaml::{
     SpValidationPolicy, SsoEndpoint, Subject, XmlEncryptionPolicy, XmlPolicy,
 };
 use pw_sso::registry::{BeginLogin, CallbackInput, ProviderErrorCategory, SsoProvider};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 
@@ -293,5 +295,141 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
             }
         }
     }
+    Ok(())
+}
+
+async fn production_saml_login(
+    resource: pw_sso::resource::SsoConnectorResource,
+    secrets: [(&str, String); 5],
+) -> pw_test_support::TestResult<pw_sso::registry::LoginStart> {
+    use pw_audit::BackendLog;
+    use pw_backend::MemoryBackend;
+
+    let backend = MemoryBackend::new();
+    let audit = Arc::new(BackendLog::new(backend.clone()));
+    let resolver = pw_sso::registry::SecretMapResolver::new(
+        secrets.into_iter().map(|(name, value)| (name.to_owned(), value)),
+    )?;
+    let registry = pw_sso::registry::ProviderRegistry::new();
+    registry
+        .start_backend(
+            backend,
+            audit,
+            vec![resource.clone()],
+            BTreeSet::from(["member".into()]),
+            Arc::new(resolver),
+            Arc::new(crate::OidcProviderFactory),
+        )
+        .await?;
+    registry.wait_ready().await?;
+    let authority = registry.provider_authority(&resource.name, resource.revision).await?;
+    Ok(authority
+        .provider
+        .begin(BeginLogin {
+            state: "rollover-state".into(),
+            nonce: String::new(),
+            pkce_verifier: String::new(),
+            return_to: None,
+        })
+        .await
+        .map_err(|error| error.message)?)
+}
+
+fn signed_idp_metadata(
+    idp: &Saml<opensaml::Idp>,
+    key: &str,
+    cert: &str,
+) -> pw_test_support::TestResult<String> {
+    let metadata = idp
+        .metadata_xml()
+        .replacen("<EntityDescriptor ", "<EntityDescriptor ID=\"_idp\" ", 1);
+    Ok(opensaml::crypto::construct_saml_signature(
+        &metadata,
+        true,
+        &opensaml::crypto::keys::load_private_key(key, None)?,
+        cert,
+        opensaml::constants::signature_algorithm::RSA_SHA256,
+        &[],
+        Some(&opensaml::entity::SignatureConfig {
+            prefix: "ds".into(),
+            reference: Some("/*[local-name(.)='EntityDescriptor']".into()),
+            action: opensaml::entity::SignatureAction::Prepend,
+        }),
+    )?)
+}
+
+#[tokio::test]
+async fn production_saml_request_rollover_uses_only_the_active_signing_slot(
+) -> pw_test_support::TestResult {
+    let dir = tempdir()?;
+    let (idp_key, idp_cert) = keypair(dir.path(), "idp")?;
+    let (current_key, current_cert) = keypair(dir.path(), "sp-current")?;
+    let (next_key, next_cert) = keypair(dir.path(), "sp-next")?;
+    let (_wrong_key, wrong_cert) = keypair(dir.path(), "sp-wrong")?;
+    let idp = Saml::idp(
+        IdpConfig::builder(EntityId::try_new("https://idp.test")?)
+            .sso_endpoint(SsoEndpoint::redirect("https://idp.test/login")?)
+            .credentials(Credentials {
+                signing_key: Some(PrivateKeyPem::new(&idp_key)),
+                signing_certificate: Some(CertificatePem::new(&idp_cert)),
+                ..Default::default()
+            })
+            .build()?,
+    )?;
+    let metadata = signed_idp_metadata(&idp, &idp_key, &idp_cert)?;
+    let mut current = serde_json::json!({
+        "schema_version": 1, "name": "saml-rollover", "revision": 0, "enabled": true,
+        "kind": "saml", "metadata_xml": metadata, "issuer": "https://idp.test",
+        "audience": "https://sp.test/saml", "assertion_consumer_url": "https://sp.test/acs",
+        "binding": "http_post", "request_binding": "http_redirect",
+        "mappings": [{"claim":"username","value":"operator","roles":["member"]}],
+        "signing_certificates": ["idp-pin"], "sign_requests": true, "use_email_name_id": true,
+        "signing_key": "current-key", "signing_certificate": "current-cert",
+        "signing_key_next": "next-key", "signing_certificate_next": "next-cert",
+        "signing_key_slot": "current"
+    });
+    let resource_current = serde_json::from_value(current.clone())?;
+    current["signing_key_slot"] = "next".into();
+    let resource_next = serde_json::from_value(current)?;
+    let secrets = [
+        ("idp-pin", idp_cert),
+        ("current-key", current_key),
+        ("current-cert", current_cert.clone()),
+        ("next-key", next_key),
+        ("next-cert", next_cert.clone()),
+    ];
+    let before = production_saml_login(resource_current, secrets.clone()).await?;
+    let after = production_saml_login(resource_next, secrets).await?;
+    let descriptor = |certificate: &str| -> pw_test_support::TestResult<SpDescriptor> {
+        let sp = Saml::sp(
+            SpConfig::builder(EntityId::try_new("https://sp.test/saml")?)
+                .acs_endpoint(AcsEndpoint::post("https://sp.test/acs")?)
+                .credentials(Credentials {
+                    signing_certificate: Some(CertificatePem::new(certificate)),
+                    ..Default::default()
+                })
+                .build()?,
+        )?;
+        Ok(SpDescriptor::from_metadata_xml_for(
+            EntityId::try_new("https://sp.test/saml")?,
+            sp.metadata_xml(),
+            MetadataTrustPolicy::UnsignedForCompatibility,
+        )?)
+    };
+    let verify = |start: &pw_sso::registry::LoginStart, certificate: &str| -> pw_test_support::TestResult {
+        let peer = descriptor(certificate)?;
+        idp.receive_sso(
+            &peer,
+            BrowserInput::<AuthnRequest>::redirect(start.redirect.query().ok_or("missing query")?),
+            SamlValidationContext::new(SystemTime::now(), ReplayPolicy::DisabledForCompatibility),
+        )?;
+        Ok(())
+    };
+    verify(&before, &current_cert)?;
+    assert!(verify(&before, &next_cert).is_err());
+    verify(&after, &next_cert)?;
+    assert!(verify(&after, &current_cert).is_err());
+    assert!(verify(&before, &wrong_cert).is_err());
+    assert!(verify(&after, &wrong_cert).is_err());
     Ok(())
 }
