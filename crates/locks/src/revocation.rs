@@ -30,6 +30,13 @@ pub fn subject_key(username: &str) -> String {
     format!("/web_session_subjects/{digest:x}")
 }
 
+/// Shared reservation namespace for mutually exclusive local, SCIM and ordinary SSO labels.
+pub const FEDERATED_ALIAS_PREFIX: &str = "/federated_aliases/";
+
+pub fn federated_alias_key(label: &str) -> String {
+    format!("{FEDERATED_ALIAS_PREFIX}{label}")
+}
+
 /// Durable account tombstone in the subject namespace.
 pub fn account_key(subject: &str) -> String {
     format!("{}/account", subject_key(subject))

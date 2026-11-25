@@ -471,17 +471,24 @@ pub fn verify_id_token(
 
 /// Preserve only verified claims explicitly needed by connector mappings.
 pub fn claims_to_traits(claims: &serde_json::Value, approved_claims: &BTreeSet<String>) -> Traits {
+    const MAX_VALUES: usize = 32;
+    const MAX_VALUE_BYTES: usize = 256;
     let mut traits = Traits::new();
     if let Some(map) = claims.as_object() {
         for (key, value) in map.iter().filter(|(key, _)| approved_claims.contains(*key)) {
             match value {
-                serde_json::Value::String(value) => {
+                serde_json::Value::String(value)
+                    if !value.is_empty() && value.len() <= MAX_VALUE_BYTES =>
+                {
                     traits.insert(key.clone(), vec![value.clone()]);
                 }
                 serde_json::Value::Array(values) => {
                     let strings = values
                         .iter()
-                        .filter_map(|value| value.as_str().map(String::from))
+                        .filter_map(|value| value.as_str())
+                        .filter(|value| !value.is_empty() && value.len() <= MAX_VALUE_BYTES)
+                        .take(MAX_VALUES)
+                        .map(String::from)
                         .collect::<Vec<_>>();
                     if !strings.is_empty() {
                         traits.insert(key.clone(), strings);
@@ -493,6 +500,16 @@ pub fn claims_to_traits(claims: &serde_json::Value, approved_claims: &BTreeSet<S
     }
     traits
 }
+
+    #[test]
+    fn claims_projection_bounds_values_and_arrays() {
+        let approved = ["department".to_string()].into_iter().collect();
+        let claims = serde_json::json!({
+            "department": ["engineering", "x".repeat(257), "finance"]
+        });
+        let traits = claims_to_traits(&claims, &approved);
+        assert_eq!(traits["department"], ["engineering", "finance"]);
+    }
 
 #[cfg(test)]
 mod tests {

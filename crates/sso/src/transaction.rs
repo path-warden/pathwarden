@@ -811,8 +811,9 @@ mod tests {
     #[tokio::test]
     async fn expiry_and_binding_mismatches_are_denied() -> TestResult {
         let backend_dyn: Arc<dyn Backend> = MemoryBackend::new();
-        let store = LoginTransactionStore::new(backend_dyn, Duration::from_secs(10));
-        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let store = LoginTransactionStore::new(backend_dyn, Duration::from_secs(600));
+        // Keep backend TTL live; advance only the protocol clock to test consume-by itself.
+        let now = SystemTime::now();
         let created = store.create_at(input(), now).await?;
         assert!(store
             .consume_at(&created.state, "other", 7, "binding-a", now)
@@ -832,10 +833,14 @@ mod tests {
                 "okta",
                 7,
                 "binding-a",
-                now + Duration::from_secs(11)
+                now + Duration::from_secs(660)
             )
             .await
             .is_err());
+        let late = store.create_at(input(), now).await?;
+        let callback = now + Duration::from_secs(540);
+        store.consume_at(&late.state, "okta", 7, "binding-a", callback).await?;
+        assert!(store.consume_at(&late.state, "okta", 7, "binding-a", callback).await.is_err());
         Ok(())
     }
 

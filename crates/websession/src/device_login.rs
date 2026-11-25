@@ -189,14 +189,14 @@ impl DeviceLoginStore {
         &self,
         token_id: &str,
         proof: &str,
-        clock: impl FnOnce() -> SystemTime,
+        clock: impl Fn() -> SystemTime,
     ) -> Result<LoginToken> {
         validate_id(token_id)?;
         if validate_id(proof).is_err() || digest(proof.as_bytes()) != token_id {
             return Err(Error::unauthenticated("device polling proof required"));
         }
         let item = self.backend.get(&token_key(token_id)).await?;
-        let token = decode(token_id, &item)?;
+        let token = decode_at(token_id, &item, clock())?;
         let (release, material) = match token.state {
             TokenState::Pending => {
                 return Ok(LoginToken {
@@ -300,6 +300,8 @@ impl DeviceLoginStore {
         {
             return Err(Error::bad_parameter("invalid device TLS request"));
         }
+        // This deadline bounds *storage* of private key material, not the signed certificate.
+        // The CA receives the unmodified, policy-bounded request below.
         let pending = self.backend.get(&token_key(token_id)).await?;
         let token = decode(token_id, &pending)?;
         let expires_at = expires.min(deadline(token.expires_at)?);
@@ -625,6 +627,10 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 fn decode(id: &str, item: &Item) -> Result<StoredToken> {
+    decode_at(id, item, SystemTime::now())
+}
+
+fn decode_at(id: &str, item: &Item, now: SystemTime) -> Result<StoredToken> {
     validate_id(id)?;
     if item.key != token_key(id) {
         return Err(Error::access_denied("device login token binding invalid"));
@@ -635,9 +641,11 @@ fn decode(id: &str, item: &Item) -> Result<StoredToken> {
         || token.created_at == 0
         || token.created_at.checked_add(TOKEN_TTL.as_secs()) != Some(token.expires_at)
         || item.expires != Some(deadline(token.expires_at)?)
-        || deadline(token.expires_at)? <= SystemTime::now()
     {
         return Err(Error::access_denied("device login token identity invalid"));
+    }
+    if deadline(token.expires_at)? <= now {
+        return Err(Error::unauthenticated("device login expired"));
     }
     Ok(token)
 }

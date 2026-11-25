@@ -4,8 +4,11 @@ import {inflateRawSync} from 'node:zlib';
 const wd = process.env.WEBDRIVER_URL ?? 'http://browser:4444';
 const connector = process.env.SAML_CONNECTOR_NAME ?? 'saml';
 const expectedContext = process.env.SAML_EXPECTED_AUTHN_CONTEXT;
-const loginUser = process.env.SAML_USERNAME ?? 'synthetic.saml.operator';
-const expectedNameId = 'saml.operator@offline.invalid';
+const assured = connector === 'saml-assurance';
+const loginUser = process.env.SAML_USERNAME ?? (assured ? 'assured.saml' : 'plain.saml');
+const expectedPrincipal = assured
+  ? 'sso:1ef89a74d0b3cb383e002347639a36d1f61d56c53b7258ff288c6f5306d4fe32'
+  : 'sso:e881893b43925569ebb1eb7d406c7f5d6937fc3e90382c599a5e84494e2cdd30';
 const beginUrl = `https://pw.test/web/sso/${encodeURIComponent(connector)}/login`;
 
 async function call(method, path, data) {
@@ -183,7 +186,7 @@ const flowPath = `/web/sso/${encodeURIComponent(connector)}`;
 async function expectMappedSession() {
   await waitFor(async () => (await call('GET', `${sessionPath}/url`)).startsWith('https://pw.test/web/admin'),
     'SAML callback and protected landing');
-  const who = await browserFetch('/admin/v1/session', expectedNameId);
+  const who = await browserFetch('/admin/v1/session', expectedPrincipal);
   if (who.status !== 200 || who.replica !== 'pw-b.test' || !who.identityMatches ||
       (await browserFetch('/admin/v1/overview')).status !== 200) {
     throw new Error('SAML callback did not authorize the mapped NameID on replica B');

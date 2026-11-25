@@ -88,6 +88,11 @@ fn lock_key(target: &str) -> String {
     format!("{LOCK_PREFIX}{target}")
 }
 
+/// Migration fence: a label with a legacy lock must be reviewed, not admitted under a new ID.
+pub fn unclaimed_alias(label: &str) -> Condition {
+    Condition::Absent { key: lock_key(label) }
+}
+
 /// The half-open `[start, end)` range covering every lock key.
 fn lock_range() -> (String, String) {
     let mut end = LOCK_PREFIX.as_bytes().to_vec();

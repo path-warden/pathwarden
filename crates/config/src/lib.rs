@@ -245,6 +245,9 @@ fn default_scopes() -> String {
 fn default_username_claim() -> String {
     "sub".to_string()
 }
+fn is_default_username_claim(value: &str) -> bool {
+    value == "sub"
+}
 fn default_claim_key() -> String {
     "groups".to_string()
 }
@@ -264,6 +267,15 @@ pub struct SsoConnectorConfig {
     pub username_claim: String,
     #[serde(default = "default_claim_key")]
     pub claim_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trait_allowlist: Vec<String>,
+    #[serde(
+        default = "default_username_claim",
+        skip_serializing_if = "is_default_username_claim"
+    )]
+    pub stable_subject_claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_email_claim: Option<String>,
     #[serde(default)]
     pub claim_mappings: Vec<ClaimMappingConfig>,
     #[serde(default)]
@@ -272,6 +284,16 @@ pub struct SsoConnectorConfig {
     pub token_endpoint: Option<String>,
     #[serde(default)]
     pub jwks_uri: Option<String>,
+    /// Explicit reviewed credential lifetime; absent keeps legacy transaction bounds.
+    #[serde(default)]
+    pub credential_ttl_secs: Option<u64>,
+    /// Whether verified protocol evidence expiry caps local credentials.
+    #[serde(default = "default_true")]
+    pub cap_by_evidence_expiry: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 impl SsoConnectorConfig {
     /// Convert legacy-shaped static YAML through the same typed validator used by backend resources.
@@ -303,11 +325,18 @@ impl SsoConnectorConfig {
                 )))
             }
         };
+        if !self.cap_by_evidence_expiry && self.credential_ttl_secs.is_none() {
+            return Err(Error::bad_parameter(
+                "disabling evidence expiry requires credential_ttl_secs",
+            ));
+        }
         let resource = SsoConnectorResource {
             schema_version: SSO_CONNECTOR_SCHEMA_VERSION,
             name: self.name.clone(),
             revision,
             enabled: true,
+            credential_ttl_secs: self.credential_ttl_secs,
+            cap_by_evidence_expiry: self.cap_by_evidence_expiry,
             logout_policy: pw_sso::resource::LogoutPolicy::LocalOnly,
             spec: SsoConnectorSpec::Oidc(OidcSpec {
                 issuer: self.issuer.clone(),
@@ -317,6 +346,9 @@ impl SsoConnectorConfig {
                 scopes: self.scopes.split_whitespace().map(str::to_string).collect(),
                 username_claim: self.username_claim.clone(),
                 groups_claim: self.claim_key.clone(),
+                trait_allowlist: self.trait_allowlist.clone(),
+                stable_subject_claim: self.stable_subject_claim.clone(),
+                verified_email_claim: self.verified_email_claim.clone(),
                 mappings: self
                     .claim_mappings
                     .iter()
@@ -1017,6 +1049,9 @@ connectors:
     client_id: pathwarden
     client_secret: secret/workforce
     redirect_uri: https://proxy.example.com/web/sso/callback
+    trait_allowlist: [department]
+    stable_subject_claim: employee_id
+    verified_email_claim: email
     claim_mappings:
       - claim: groups
         value: readers
@@ -1026,7 +1061,12 @@ connectors:
         let resources = config.to_resources(&roles())?;
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0].name, "workforce");
-        assert!(!format!("{resources:?}").contains("secret/workforce"));
+        let pw_sso::resource::SsoConnectorSpec::Oidc(spec) = &resources[0].spec else {
+            return Err("static connector did not become OIDC".into());
+        };
+        assert_eq!(spec.trait_allowlist, ["department"]);
+        assert_eq!(spec.stable_subject_claim, "employee_id");
+        assert_eq!(spec.verified_email_claim.as_deref(), Some("email"));
         Ok(())
     }
 

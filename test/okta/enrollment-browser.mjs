@@ -219,10 +219,11 @@ try {
   await awaitLogin(async () => (await page()).includes('No authorized role mapping'));
   if ((await lifecyclePost('publish',5,5)).status !== 403 || (await status()).active_revision !== 4)
     throw new Error('An unmatched mapping replaced the working connector');
-  await verifyLiveDefault('saml.operator@offline.invalid');
+  const emailPrincipal = 'sso:539561136290d42ad92df88cf002d248d6b2511424677452bf9d5372a39e5c4c';
+  await verifyLiveDefault(emailPrincipal);
   await localLogin(operator, password);
   await reopen();
-  // A second valid version maps the same signed principal using username instead of email.
+  // In an alias-only profile a different login attribute cannot take over the previous principal.
   await saveSaml('synthetic.saml.operator', false, 6);
   await click('#okta-test-candidate');
   await awaitLogin(async () => (await page()).includes('Candidate revision 6 passed. Effective roles: admin.'));
@@ -230,12 +231,12 @@ try {
   await click('#okta-publish-candidate');
   await until(async () => (await status()).active_revision === 7, 'second publication');
   await until(async () => (await page()).includes('Candidate published'), 'second publish control');
-  await verifyLiveDefault('synthetic.saml.operator');
+  await verifyLiveDefault('sso:5a0ad208ad460e75c6fd8c2f81b7e6b6749d8df2eb4c2befc867a3d1b366c609');
   await localLogin(operator, password);
   await reopen();
   await fill(field('Rollback revision'), '3'); await click('#okta-rollback-candidate');
   await until(async () => {const s=await status(); return s.active_revision === 8 && s.default;}, 'rollback to earlier configuration');
-  await verifyLiveDefault('saml.operator@offline.invalid');
+  await verifyLiveDefault(emailPrincipal);
   const connectors = await call('/execute/sync', {script:
     `return fetch('/web/auth/connectors').then(r => r.json());`, args:[]});
   if (!connectors.some(c => c.name === 'okta')) throw new Error('Static connector disappeared after managed cutover');

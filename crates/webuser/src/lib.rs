@@ -9,6 +9,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod federated;
+pub use federated::{federated_principal, FederatedAlias, FederatedRebind};
+
 use pw_audit::{AuditEvent, AuditIntent, Log, ReleaseRef};
 use pw_backend::{Backend, Batch, Condition, Item, Mutation};
 use pw_errs::{Error, Result};
@@ -361,6 +364,7 @@ impl WebUserStore {
             key: account_key(username),
         });
         checks.push(Condition::Absent { key: key(username) });
+        checks.push(Condition::Absent { key: federated::alias_key(username) });
         self.commit_user(
             &user,
             checks,
@@ -568,7 +572,7 @@ mod tests {
     // Low bcrypt cost keeps tests fast; production uses 12.
     const TEST_COST: u32 = 4;
 
-    async fn store() -> TestResult<WebUserStore> {
+    pub(super) async fn store() -> TestResult<WebUserStore> {
         let backend = MemoryBackend::new();
         let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         Ok(WebUserStore::new(backend, TEST_COST, audit)?)

@@ -135,6 +135,55 @@ These have no automatic mapping and appear in the `skipped` report or are simply
   (OIDC via `sso.connectors`; join via a static/dynamic token or the Kubernetes ServiceAccount join).
 - The `*` wildcard resource and multi-valued label selectors — see §5.
 
+### Ordinary SSO identity cutover
+
+New ordinary SSO logins use a principal of the form `sso:<sha256>`, **not the IdP login name**.
+The digest binds the connector, verified issuer, identifier kind and identifier. OIDC defaults to
+the signed `sub`; GitHub uses the numeric account ID. Configure `stable_subject_attribute` for
+SAML when an immutable attribute is available. An explicitly selected SAML username/NameID
+without an immutable ID is an **alias-only** profile: changing that input does not prove
+continuity. A different connector name is a different namespace. Managed Okta workforce
+bindings and password accounts retain their existing principal conventions.
+
+Before bringing up the new issuer, inventory local/SCIM users, locks, username-based rules,
+explicit SSH logins and existing resource ownership. Disable ordinary SSO admission across all
+old replicas during cutover; do not run mixed identity writers. Exercise a separate local
+administrator first. Existing credentials are not renamed; revoke them explicitly if required.
+Recreate reviewed permissions for the new principal: do **not** copy privileges merely because
+an email or display name matches. If an old account or lock needs to remain denied, do not
+enable the connector until the upstream subject and its new denial have been identified.
+
+`GET /admin/v1/federated-aliases` lists accepted reservations (requires an admin session and
+User/List). Match `principal`, `connector`, `issuer` and `alias_only`; several old/new aliases
+can belong to one principal. It does not invent history for pre-upgrade logins or list rejected
+attempts. A reserved alias cannot be reassigned automatically, even if the IdP recycles it.
+Local-account collisions fail closed in either creation order.
+
+To transfer a reserved label, first authenticate the replacement immutable subject under a
+distinct label. Verify both reservations and their issuers in the inventory. An admin with
+User/Write can `POST /admin/v1/federated-aliases/rebind` with the usual CSRF protection:
+
+| Field | Value from the reviewed inventory |
+|---|---|
+| `alias`, `expected_principal`, `expected_revision` | The label to move and its current principal and opaque revision |
+| `proof_alias`, `expected_new_principal` | The independently authenticated replacement label and its principal |
+
+A stale review or alias-only replacement cannot authorize the transfer. The `sso.alias.rebound`
+event records the actor and both principals. Rebinding moves the label, not privileges, issued
+credentials or locks. Revoke the old principal and establish any required denial on the new
+principal **before** enabling the connector. Never edit reservations directly.
+
+For OIDC, `trait_allowlist: [department]` releases the signed department claim; referring to
+it in a role mapping alone does not release it. The protected `username` trait is the local
+principal. Review both an allowed and a denied resource operation before rollout.
+`credential_ttl_secs` is an explicit per-connector opt-in. Omit it to retain the original
+transaction-bound expiry. `cap_by_evidence_expiry` defaults to `true`; set it to `false` only
+with a reviewed `credential_ttl_secs` when OIDC ID-token or SAML assertion evidence expiry
+should not cap local credentials. `GET /web/auth/connectors` previews both configured values;
+it does not predict an individual user's expiry. A SAML authn-session `SessionNotOnOrAfter`,
+local session policy and role limits still cap the credential. A larger value neither reopens
+an old transaction nor extends a previously issued credential.
+
 ## 7. Deployment (Helm) migration
 
 This guide covers RBAC resources. For moving the **deployment** (Helm charts, `values.yaml`, topology)

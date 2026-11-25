@@ -125,6 +125,8 @@ for shape in org custom; do
     [[ $(timeout 30 docker wait "$client") == 0 ]] || { echo "Named $shape CLI did not receive credentials" >&2; exit 1; }
     who=$(docker run --rm --pull never --network none --volumes-from "$client:ro" -e HOME=/home/device \
         --entrypoint /bin/pathward "$PATHWARD_IMAGE" --proxy-addr pw.test:443 --cluster okta-offline whoami)
-    grep -Fxq "user: synthetic.$shape" <<<"$who" || { echo "Named $shape CLI installed the wrong identity" >&2; exit 1; }
-    echo "OIDC CLI: --auth $shape installed synthetic.$shape"
+    if [[ $shape == custom ]]; then subject=sso:19b8ad5637600ee19a140084c60b1f35f51f1a238507b3714a57b665ca58f517
+    else subject=sso:45f622992a19a393e361ead70381cc5febd2ad7f4f9ce14364b5583b3cedc021; fi
+    grep -Fxq "user: $subject" <<<"$who" || { echo "Named $shape CLI installed the wrong identity" >&2; exit 1; }
+    echo "OIDC CLI: --auth $shape installed the verified issuer-scoped principal"
 done

@@ -14,11 +14,16 @@ sso:
       client_secret: synthetic-web-client-only
       redirect_uri: https://pw.test/web/sso/okta/callback
       username_claim: preferred_username
+      trait_allowlist: [department]
+      credential_ttl_secs: 3600
       scopes: openid profile email
       claim_mappings:
         - claim: preferred_username
           value: synthetic.operator
-          roles: [admin]
+          roles: [admin, parity-status]
+        - claim: preferred_username
+          value: synthetic.finance
+          roles: [admin, parity-status]
   resources:
     - schema_version: 1
       name: saml
@@ -38,5 +43,5 @@ sso:
       binding: http_post
       mappings:
         - claim: username
-          value: synthetic.saml.operator
+          value: plain.saml
           roles: [admin]

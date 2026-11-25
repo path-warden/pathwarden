@@ -79,7 +79,9 @@ for cert in offline-ca cluster-ca; do
   ' sh "$cert" <"$pem"
 done
 browser_failed=0
-if [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == assurance ]]; then
+if [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == cross-provider ]]; then
+  bash "$root/../cross-provider/check.sh"
+elif [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == assurance ]]; then
   "${compose[@]}" exec -T management node --input-type=module - <"$root/publish-assurance-browser.mjs" || browser_failed=1
 elif [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == saml-assurance ]]; then
   "${compose[@]}" exec -T -e SAML_CONNECTOR_NAME=saml-assurance \
@@ -223,7 +225,7 @@ try {
   await call('POST', `${sessionPath}/element/${await element('#kc-login')}/click`, {});
   await waitFor(async () => (await call('GET',sessionPath+'/url')) === 'https://pw.test/web/admin',
     'upstream login and Pathwarden callback');
-  const who = await browserFetch('/admin/v1/session', 'synthetic.operator');
+  const who = await browserFetch('/admin/v1/session', 'sso:9f849671396a72675fb3da517f5aa2400358c836a2b66a700b63d1d7b6328450');
   if (who.error || who.replica !== 'pw-b.test') throw new Error(`callback landed on unexpected replica: ${who.replica ?? 'error'}`);
   if (who.status !== 200 || !who.identityMatches)
     throw new Error('callback did not establish the mapped upstream identity');

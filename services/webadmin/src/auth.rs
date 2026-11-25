@@ -162,5 +162,12 @@ async fn authenticate(
     }
 
     req.extensions_mut().insert(caller);
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if let Some(token) = validated.renewed_token {
+        let Ok(cookie) = http::HeaderValue::from_str(&crate::web::session_cookie(&token)) else {
+            return deny(StatusCode::INTERNAL_SERVER_ERROR, "invalid session cookie");
+        };
+        response.headers_mut().append(http::header::SET_COOKIE, cookie);
+    }
+    response
 }

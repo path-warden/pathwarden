@@ -48,7 +48,8 @@ async function loginPublisher() {
   await publisherFactors();
   await until(async () => new URL(await current()).origin === base, 'publisher login callback');
   const actor = await call('/execute/sync', {script: `return fetch('/admin/v1/session').then(r=>r.json()).then(s=>s.username);`, args: []});
-  if (actor !== 'synthetic.publisher') throw new Error('Initial OIDC session is not the publisher');
+  if (actor !== 'sso:54fc6e375d66505180f94432fb9cf666fb4c1877f6c058bc17812eb97bab3045')
+    throw new Error('Initial OIDC session is not the publisher');
 }
 let previousCounter = -1;
 async function oidcCode() {

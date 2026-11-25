@@ -176,8 +176,14 @@ pub struct AuthContext {
     /// Collision-resistant binding to the verified upstream subject.
     #[serde(default)]
     pub oidc_subject_binding: Option<String>,
-    /// Immutable upstream workforce identifier, populated only by a fixed,
-    /// protocol-specific signed claim/attribute mapping.
+    /// Issuer namespace for the stable subject, retained separately from username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Immutable provider subject; absent for legacy or label-only SAML profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_until_unix: Option<u64>,
     #[serde(default)]
     pub workforce_upstream_id: Option<String>,
 }
@@ -419,6 +425,13 @@ async fn build_measured(
     field(provider.candidate_trust_digest().await?.as_ref());
     if let Some(logout) = provider.logout_redirect() {
         field(logout.as_str().as_bytes());
+    }
+    // Preserve the v3 measurement for unmodified connectors. An opt-in lifetime
+    // or evidence-policy change must invalidate a previously tested candidate.
+    if let Some(seconds) = resource.credential_ttl_secs {
+        field(b"credential-authority/v1");
+        field(&seconds.to_be_bytes());
+        field(&[u8::from(resource.cap_by_evidence_expiry)]);
     }
     Ok((provider, hash.finish()))
 }

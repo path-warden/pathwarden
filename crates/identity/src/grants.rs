@@ -36,8 +36,20 @@ pub struct AcceptedContextFacts {
     pub grant_id: Option<String>,
 }
 
+/// A missing discriminator is the pre-parity layout: its persisted source deadline
+/// remains authoritative. Never recalculate either layout against current connector policy.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DeadlineVersion {
+    #[default]
+    Legacy,
+    AbsoluteSourceV1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrantRecord {
+    #[serde(default)]
+    deadline_version: DeadlineVersion,
     pub context: AcceptedContextFacts,
     /// Absolute deadline by which this grant may be redeemed.
     pub expires_at: SystemTime,
@@ -236,6 +248,7 @@ pub async fn create_grant(
         .with("subject", &persisted_facts.identity.username);
     let release_ref = event.release_ref();
     let record = GrantRecord {
+        deadline_version: DeadlineVersion::AbsoluteSourceV1,
         context: persisted_facts.clone(),
         expires_at: deadline,
         source_checks: checks.clone(),
@@ -645,7 +658,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redemption_deadline_is_shorter_than_source_authority() -> Result<()> {
+    async fn redemption_deadline_is_shorter_than_source_authority() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (backend, audit, mut facts, check) = fixture().await?;
         let before = SystemTime::now();
         facts.expires_at = before + Duration::from_secs(3600);
@@ -662,6 +675,14 @@ mod tests {
         assert_eq!(grant.context.expires_at(), facts.expires_at);
         assert!(grant.record.expires_at <= after + MAX_LIFETIME);
         assert!(grant.record.expires_at < grant.context.expires_at());
+        let mut stored = serde_json::to_value(&grant.record)?;
+        let object = stored.as_object_mut().ok_or("expected grant object")?;
+        object.remove("deadline_version");
+        let legacy: GrantRecord = serde_json::from_value(stored.clone())?;
+        assert_eq!(legacy.context.expires_at, facts.expires_at);
+        assert_eq!(legacy.expires_at, grant.record.expires_at);
+        stored["deadline_version"] = "unknown".into();
+        assert!(serde_json::from_value::<GrantRecord>(stored).is_err());
         Ok(())
     }
 

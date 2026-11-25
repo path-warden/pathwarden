@@ -1549,6 +1549,41 @@ async fn webuser_delete_does_not_revoke_sessions_when_deletion_fails_before_stag
 }
 
 #[tokio::test]
+async fn alias_rebind_requires_current_review_and_preserves_the_proven_subject() -> TestResult {
+    let (st, _) = state().await?;
+    let (old, _) = st.web_users.bind_federated("first", "issuer-a", Some("42"), "original", &[]).await?;
+    let (new, _) = st.web_users.bind_federated("second", "issuer-b", Some("23"), "reviewed", &[]).await?;
+    let inventory = "/admin/v1/federated-aliases";
+    let endpoint = "/admin/v1/federated-aliases/rebind";
+    let (status, list) = call(st.clone(), "GET", inventory, Some("admin-tok"), false, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let rows = required(list.as_array(), "alias inventory")?;
+    let target = required(rows.iter().find(|row| row["alias"] == "original"), "original reservation")?;
+    let request = serde_json::json!({
+        "alias": "original", "expected_principal": old, "expected_revision": target["revision"],
+        "proof_alias": "reviewed", "expected_new_principal": new
+    });
+    for (actor, csrf) in [("user-tok", true), ("admin-tok", false)] {
+        let (status, _) = call(st.clone(), "POST", endpoint, Some(actor), csrf, Some(request.clone())).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, receipt) = call(st.clone(), "POST", endpoint, Some("admin-tok"), true, Some(request.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["principal"], new);
+    let (stale, _) = call(st.clone(), "POST", endpoint, Some("admin-tok"), true, Some(request)).await?;
+    assert_eq!(stale, StatusCode::FORBIDDEN);
+    let (status, list) = call(st, "GET", inventory, Some("admin-tok"), false, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let rows = required(list.as_array(), "rebound inventory")?;
+    for alias in ["original", "reviewed"] {
+        let reservation = required(rows.iter().find(|row| row["alias"] == alias), "accepted reservation")?;
+        assert_eq!(reservation["principal"], new);
+        assert_eq!(reservation["issuer"], "issuer-b");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn webuser_routes_reject_non_admin_and_unauth() -> TestResult {
     let (st, _) = state().await?;
     let (s401, _) = call(st.clone(), "GET", "/admin/v1/webusers", None, false, None).await?;
@@ -1957,14 +1992,17 @@ impl pw_sso::registry::SsoProvider for TrustedSsoProvider {
             });
         }
         Ok(pw_sso::registry::Authentication {
-            username: "root".into(),
+            username: "federated-operator".into(),
             roles: vec!["admin".into()],
             traits: Traits::new(),
             auth_context: pw_sso::registry::AuthContext {
                 methods: vec!["oidc".into(), "mfa".into()],
                 provider_context: Some("fixture-mfa".into()),
                 oidc_subject_binding: Some("ab".repeat(32)),
+                issuer: Some("https://trusted.example".into()),
+                stable_subject: Some("fixture-subject-1".into()),
                 workforce_upstream_id: None,
+                authority_until_unix: None,
             },
             connector: "default".into(),
         })
@@ -2328,6 +2366,9 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
             redirect_uri: "https://proxy/web/sso/okta/callback".into(),
             scopes: "openid email".into(),
             username_claim: "email".into(),
+            trait_allowlist: Vec::new(),
+            stable_subject_claim: "sub".into(),
+            verified_email_claim: None,
             claim_key: "groups".into(),
             claim_mappings: vec![pw_config::ClaimMappingConfig {
                 claim: "groups".into(),
@@ -2337,6 +2378,8 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
             authorization_endpoint: Some("https://okta.example.com/authorize".into()),
             token_endpoint: Some("https://okta.example.com/token".into()),
             jwks_uri: Some("https://okta.example.com/jwks".into()),
+            credential_ttl_secs: None,
+            cap_by_evidence_expiry: true,
         }],
         resources: Vec::new(),
     };

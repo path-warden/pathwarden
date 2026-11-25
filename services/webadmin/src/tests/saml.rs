@@ -184,6 +184,14 @@ async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
     assert_eq!(who.status(), StatusCode::OK);
     let identity: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(who.into_body(), 8192).await?)?;
-    assert_eq!(identity["username"], "operator@example.test");
+    let inventory = send(&b, "GET", "/admin/v1/federated-aliases", Some(&cookies), None).await?;
+    assert_eq!(inventory.status(), StatusCode::OK);
+    let aliases: Vec<pw_webuser::FederatedAlias> =
+        serde_json::from_slice(&axum::body::to_bytes(inventory.into_body(), 8192).await?)?;
+    let binding = aliases.first().ok_or("missing accepted alias")?;
+    assert_eq!(binding.alias, "operator@example.test");
+    assert!(binding.alias_only);
+    assert_eq!(identity["username"], binding.principal);
+    assert_ne!(identity["username"], binding.alias);
     Ok(())
 }

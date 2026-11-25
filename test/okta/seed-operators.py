@@ -36,6 +36,11 @@ role = 'okta-cli-enroll' if cli else 'okta-enrollment-scoped'
 integration = 'cli-workforce' if cli else 'workforce'
 request('POST', '/web/auth/login', {'username': 'fixture-admin', 'password': 'synthetic-password-offline'})
 request('GET', '/admin/v1/session')
+if 'PARITY_LOCK_SUBJECT' in os.environ:
+    request('POST', '/admin/v1/locks', {'target': os.environ['PARITY_LOCK_SUBJECT'],
+                                         'reason': 'offline parity revocation'})
+    print('local recovery: authenticated independently; locked scoped subject')
+    raise SystemExit(0)
 bootstrap = os.environ.get('ROLE_BOOTSTRAP') == '1'
 if bootstrap:
     request('POST', '/admin/v1/roles', {
@@ -44,6 +49,26 @@ if bootstrap:
                    'actions': ['okta_test', 'okta_publish'],
                    'labels': {'tenant': 'offline', 'integration': 'assured-workforce'}}],
     })
+    request('POST', '/admin/v1/roles', {
+        'name': 'parity-status',
+        'session_ttl': 40,
+        'allow': [{'resources': ['okta_integration'], 'actions': ['okta_test'],
+                   'labels': {'tenant': '{{external.department}}', 'integration': 'parity'}}],
+    })
+    if os.environ.get('PATHWARD_OKTA_SCENARIO') == 'cross-provider':
+        labels = {'tenant': 'engineering', 'integration': 'parity'}
+        request('POST', '/admin/v1/roles', {
+            'name': 'parity-enroll', 'allow': [{'resources': ['okta_integration'],
+                'actions': ['okta_publish'], 'labels': labels}]})
+        local = {'username': 'fixture.parity.owner', 'password': 'synthetic-enroll-only'}
+        request('POST', '/admin/v1/webusers', {**local, 'roles': ['admin', 'parity-enroll']})
+        request('POST', '/web/auth/logout')
+        cookies.clear()
+        request('POST', '/web/auth/login', local)
+        request('GET', '/admin/v1/session')
+        request('POST', '/admin/v1/okta/engineering/parity', {
+            'org_id': 'offline-org', 'org_origin': 'https://provider.test:9443',
+            'workforce_app_id': '0oa-workforce'})
     raise SystemExit(0)
 allow = [{'resources': ['okta_integration'], 'actions': ['okta_test', 'okta_publish'],
           'labels': {'tenant': 'offline', 'integration': integration}}]

@@ -99,6 +99,13 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
         let challenge = !matches!(case, Response::WrongClass | Response::MissingStatement);
         let mut connector = SamlConnector {
             name: "saml".into(),
+            issuer: "https://idp.test".into(),
+            stable_subject_attribute: None,
+            trusted_username_attribute: None,
+            verified_email_attribute: None,
+            allow_verified_email: false,
+            cap_by_evidence_expiry: true,
+            trait_allowlist: Default::default(),
             sp,
             idp: IdpDescriptor::from_metadata_xml_for(
                 EntityId::try_new("https://idp.test")?,
