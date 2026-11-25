@@ -1,0 +1,88 @@
+# Provider profiles and qualification
+
+`test/cross-provider/provider-profiles.json` is the versioned catalog. A profile is a protocol recipe, not a vendor dialect implementation. Each row pins its version, required fields, bindings/authentication modes, negative cases, and evidence status.
+
+## Preset facts
+
+The generic Keycloak presets follow the provider's documented realm-scoped
+endpoints and settings:
+
+- OIDC discovery is realm-scoped; use the discovered issuer, endpoints, and
+  JWKS rather than a host-wide assumption. Configure a confidential client with
+  exact HTTPS redirect URI and PKCE S256
+  ([Keycloak OIDC layers](https://www.keycloak.org/securing-apps/oidc-layers);
+  [client credentials](https://www.keycloak.org/docs/26.8.2/server_admin/#_client-credentials)).
+- SAML metadata is fetched from the realm descriptor. Keep request binding,
+  response binding, assertion signing, document signing, and metadata signing
+  as separate fields; a successful POST callback does not prove a signed
+  descriptor ([Keycloak SAML client configuration](https://www.keycloak.org/docs/26.8.2/server_admin/#_client-saml-configuration)).
+- `acr_values`, `ForceAuthn`, and a fresh timestamp do not independently prove
+  MFA. Qualification must inspect the verified `auth_time`/ACR or
+  `AuthnContextClassRef` and the configured realm flow
+  ([Keycloak step-up flow](https://www.keycloak.org/docs/26.8.2/server_admin/#_step-up-flow);
+  [SAML step-up](https://www.keycloak.org/docs/26.8.2/server_admin/#_step-up-authentication-saml)).
+
+## Run the catalog and offline lane
+
+Validate every recipe and produce a secret-free result record:
+
+```sh
+bash test/cross-provider/qualify.sh
+```
+
+Select one profile with its exact ID:
+
+```sh
+bash test/cross-provider/qualify.sh keycloak-saml-v1
+```
+
+The fixture lane is shared by the installed generic Keycloak profiles and runs
+the disposable local browser/CLI scenarios. It is not an Okta tenant run:
+
+```sh
+PATHWARD_RUN_FIXTURE=1 \
+PATHWARD_IMAGE=pathwarden-server:qualification \
+PATHWARD_PATHWARD="$PWD/target/debug/pathward" \
+PATHWARD_PATHWARDCTL="$PWD/target/debug/pathwardctl" \
+bash test/cross-provider/qualify.sh keycloak-oidc-v1
+```
+
+Use `keycloak-saml-v1` for the signed SAML interoperability lane. The command captures the
+runner's actual output and writes `observed-offline` only for scenarios whose
+profile-specific candidate or SAML marker is present. Failed runs are `failed`;
+uninvoked rows are `not-run`. No catalog declaration is treated as observed
+evidence. The OIDC lane intentionally does not use the Okta routing checks.
+
+The installed generic Keycloak fixture exercises candidate callback evidence
+for OIDC/SAML. The SAML interoperability lane additionally exercises ordinary login,
+protected access, and local-first logout; the next non-forced login must prompt for credentials.
+A rejected SAML callback does not prove resource denial. Rollover, MFA and teardown are not credited
+without their own evidence. Metadata or endpoint health is not a substitute for the same-browser login.
+
+## Evidence status
+
+- Catalog `offline-fixture`: an installed disposable provider fixture exists.
+- Catalog `offline-fixture-only`: only a protocol fixture exists; vendor-specific
+  tenant behavior is not represented.
+- Catalog `recipe-only`: setup and negative cases are documented, but no
+  installed local provider or authorized tenant is available.
+- Result `observed-offline`, `failed`, or `not-run`: generated solely from the
+  selected command's actual output; these are not catalog declarations.
+  Observed rows record the Keycloak reference pinned in `test/okta/images.lock`
+  and the local Pathwarden image ID inspected for the run. Local revocation
+  is recorded separately from protocol-specific upstream logout.
+
+No profile in this catalog is live-qualified. There are no remote tenant
+credentials, deployment writes, propagation measurements, production SLA
+observations, or vendor-specific MFA claims. Exact gaps are retained in each
+row's `live_gap` field:
+
+- GitLab: the recipe is unqualified. Prompt and group mapping need a real claims check.
+- Keycloak: the installed generic realm is covered by the fixture lanes; arbitrary realm transforms and signed metadata variants need qualification.
+- OneLogin: descriptor, NameID format, and assertion shape need a tenant run.
+- AD FS and JumpCloud: canonicalization and requested-context comparison need their actual servers.
+- PingOne/PingFederate: OIDC/SAML claims and freshness dialects need actual deployments.
+- NetIQ: actual ACR representation and MFA validation need an issuer run.
+- Okta: both rows are offline-only; an authorized non-production org is required for issuer policy, key propagation, SLO, and MFA behavior.
+
+Duo is intentionally not a provider row: Duo-backed MFA is an upstream OIDC/SAML policy and must be qualified through that upstream profile, not advertised as a native connector.
