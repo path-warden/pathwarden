@@ -154,6 +154,21 @@ async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
             )])),
     )?;
     let form = reply.post_form()?;
+    // A signed form without a referring login transaction must neither issue a
+    // session nor get a browser continuation, even while a valid login is pending.
+    let mut uncorrelated = reqwest::Url::parse(ACS)?;
+    uncorrelated.query_pairs_mut().extend_pairs(
+        form.fields().iter().filter(|f| f.name() != "RelayState").map(|f| (f.name(), f.value())),
+    );
+    let rejected = send_form(
+        &b, CALLBACK, "", FIXTURE_BROWSER_NONCE,
+        uncorrelated.query().ok_or("missing signed response")?,
+    ).await?;
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert!(!rejected.headers().contains_key(header::SET_COOKIE));
+    assert!(!rejected.headers().contains_key(header::LOCATION));
+    let body = axum::body::to_bytes(rejected.into_body(), 8192).await?;
+    assert!(!std::str::from_utf8(&body)?.contains("/landing?handle="));
     let mut encoded = reqwest::Url::parse(ACS)?;
     encoded
         .query_pairs_mut()
