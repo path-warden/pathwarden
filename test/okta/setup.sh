@@ -49,7 +49,9 @@ metadata_cert="$FIXTURE_DIR/saml-metadata.crt"
 metadata_unsigned="$FIXTURE_DIR/saml-metadata-unsigned.xml"
 metadata_xml="$FIXTURE_DIR/saml-metadata.xml"
 assurance_mode=false
+interop_mode=false
 if [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-assurance ]]; then assurance_mode=true; fi
+if [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-interop ]]; then interop_mode=true; fi
 if [[ ! -s "$sp_signing_key" || ! -s "$sp_signing_cert" ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
     -subj '/CN=Pathwarden offline SAML SP' \
@@ -64,7 +66,10 @@ if $assurance_mode; then
   chmod 600 "$sp_decryption_key"; chmod 644 "$sp_decryption_cert"
 fi
 chmod 600 "$sp_signing_key"; chmod 644 "$sp_signing_cert"
-if [[ ! -s "$assertion_cert" || ! -s "$metadata_cert" || ! -s "$metadata_xml" ]] || ! grep -q 'WantAuthnRequestsSigned="true"' "$metadata_xml"; then
+if [[ ! -s "$assertion_cert" || ! -s "$metadata_cert" || ! -s "$metadata_xml" ]] ||
+   ! grep -q 'WantAuthnRequestsSigned="true"' "$metadata_xml" ||
+   ! grep -q 'SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"' "$metadata_xml" ||
+   ! grep -q 'SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"' "$metadata_xml"; then
   command -v xmlsec1 >/dev/null || { echo 'setup requires xmlsec1 for signed SAML metadata' >&2; exit 2; }
   openssl req -x509 -newkey rsa:3072 -nodes -days 2 -subj '/CN=Pathwarden offline SAML assertion signer' \
     -keyout "$assertion_key" -out "$assertion_cert" >/dev/null 2>&1
@@ -84,7 +89,9 @@ if [[ ! -s "$assertion_cert" || ! -s "$metadata_cert" || ! -s "$metadata_xml" ]]
   </ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ds:KeyName>fixture-metadata</ds:KeyName><ds:X509Data><ds:X509Certificate/></ds:X509Data></ds:KeyInfo></ds:Signature>
   <md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol" WantAuthnRequestsSigned="true">
     <md:KeyDescriptor use="signing"><ds:KeyInfo><ds:X509Data><ds:X509Certificate>$assertion_b64</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>
+    <md:SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.test:8443/realms/pathwarden-offline/protocol/saml"/>
     <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.test:8443/realms/pathwarden-offline/protocol/saml"/>
+    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://idp.test:8443/realms/pathwarden-offline/protocol/saml"/>
   </md:IDPSSODescriptor>
 </md:EntityDescriptor>
 EOF
@@ -98,7 +105,7 @@ if $assurance_mode; then decryptcert_file="$sp_decryption_cert"; fi
 realm="$FIXTURE_DIR/pathwarden-offline-realm.json"
 jq --rawfile key "$assertion_key" --rawfile cert "$assertion_cert" \
   --rawfile spcert "$sp_signing_cert" --rawfile decryptcert "$decryptcert_file" \
-  --argjson assurance "$assurance_mode" '
+  --argjson assurance "$assurance_mode" --argjson interop "$interop_mode" '
   def unpem: split("\n") | map(select(length > 0 and (startswith("-----") | not))) | join("");
   .clients |= map(if .clientId == "https://pw.test/saml" then
     .attributes["saml.client.signature"] = "true" |
@@ -113,6 +120,14 @@ jq --rawfile key "$assertion_key" --rawfile cert "$assertion_cert" \
       .attributes["saml.encryption.digestMethod"] = "http://www.w3.org/2001/04/xmlenc#sha256" |
       .attributes["saml.encryption.maskGenerationFunction"] = "http://www.w3.org/2009/xmlenc11#mgf1sha256"
     ) else . end)
+  else . end) |
+  (if $interop then
+    .clients += [(.clients[] | select(.clientId == "https://pw.test/saml") |
+      .clientId = "https://pw.test/saml-post" |
+      .attributes["saml_single_logout_service_url_redirect"] = "https://pw.test/web/sso/saml-post/logout" |
+      .attributes["saml.server.signature"] = "true" |
+      .attributes["saml.force.post.binding"] = "false" |
+      .redirectUris = ["https://pw.test/web/sso/saml-post/callback"])]
   else . end) |
   .components["org.keycloak.keys.KeyProvider"] = [{
     name: "offline-realm-rsa", providerId: "rsa",
@@ -177,6 +192,32 @@ if $assurance_mode; then
       required_authn_context: ["urn:oasis:names:tc:SAML:2.0:ac:classes:unspecified"]
       use_email_name_id: true
       binding: http_post
+      mappings:
+        - claim: username
+          value: assured.saml
+          roles: [admin]
+YAML
+fi
+if $interop_mode; then
+  cat >>"$FIXTURE_DIR/server.yaml" <<'YAML'
+    - schema_version: 1
+      name: saml-post
+      revision: 0
+      enabled: true
+      logout_policy: saml_single_logout
+      kind: saml
+      metadata_url: https://provider.test:9443/saml/metadata
+      issuer: https://idp.test:8443/realms/pathwarden-offline
+      audience: https://pw.test/saml-post
+      assertion_consumer_url: https://pw.test/web/sso/saml-post/callback
+      signing_certificates: ["env:SAML_PREVIOUS_PIN", "env:SAML_SIGNING_CERT", "env:SAML_NEXT_PIN"]
+      signing_key: "env:SAML_SP_SIGNING_KEY"
+      signing_certificate: "env:SAML_SP_SIGNING_CERT"
+      sign_requests: true
+      require_signed_assertions: true
+      use_email_name_id: true
+      binding: http_post
+      request_binding: http_post
       mappings:
         - claim: username
           value: assured.saml

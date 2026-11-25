@@ -7,10 +7,10 @@ lab=$root/test/okta
 usage() {
     # Offline acceptance (all A01-A07 fixture lanes):
     #   bash scripts/run-okta-integration.sh acceptance IMAGE PATHWARD PATHWARDCTL
-    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance} IMAGE | {device|issuers} IMAGE PATHWARD | {candidates|cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
+    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance|saml-interop} IMAGE | {device|issuers} IMAGE PATHWARD | {candidates|cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
     exit 2
 }
-case "${1-}:$#" in workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|candidates:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|issuers:3|device:3|operator:4|acceptance:4) ;;
+case "${1-}:$#" in workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|candidates:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|saml-interop:2|issuers:3|device:3|operator:4|acceptance:4) ;;
     *) usage ;;
 esac
 [[ ${2-} != -* ]] || usage
@@ -136,7 +136,7 @@ cleanup() {
         " >&2 2>/dev/null || :
     fi
     if [[ -n ${role_seed:-} ]] && ((started)); then "${clean[@]}" docker rm -f "$role_seed" >/dev/null 2>&1 || :; fi
-    if ((started)); then compose down --remove-orphans -v || rc=1; fi
+    if ((started)); then compose --profile '*' down --remove-orphans -v || rc=1; fi
     rm -rf -- "$work"
     exit "$rc"
 }

@@ -4312,6 +4312,7 @@ dependencies = [
  "ring",
  "rust-embed",
  "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tempfile",

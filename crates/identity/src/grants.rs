@@ -27,6 +27,9 @@ pub struct AcceptedContextFacts {
     pub authentication_methods: Vec<String>,
     pub source_binding: String,
     pub source_ip: Option<IpAddr>,
+    /// Verified SAML logout material; never accepted from browser input.
+    #[serde(default)]
+    pub saml_logout: Option<crate::SamlLogoutContext>,
     /// Collision-resistant binding to the verified upstream OIDC subject.
     #[serde(default)]
     pub oidc_subject_binding: Option<String>,
@@ -465,6 +468,7 @@ mod tests {
             },
             connector_id: "local".into(),
             authentication_methods: vec!["password".into()],
+            saml_logout: None,
             oidc_subject_binding: None,
             source_binding: "tls:test".into(),
             source_ip: None,

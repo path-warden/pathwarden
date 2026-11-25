@@ -390,6 +390,8 @@ fn candidate(path: &Path, integration: &str) -> Result<SsoConnectorResource> {
                 .iter()
                 .chain(&spec.signing_key)
                 .chain(&spec.signing_certificate)
+                .chain(&spec.signing_key_next)
+                .chain(&spec.signing_certificate_next)
                 .chain(&spec.decryption_key)
             {
                 reference.validate_env()?;

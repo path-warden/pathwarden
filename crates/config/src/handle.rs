@@ -474,6 +474,8 @@ impl ConfigHandle {
                         redact(connector, &["signing_certificates"]);
                         redact(connector, &["signing_key"]);
                         redact(connector, &["signing_certificate"]);
+                        redact(connector, &["signing_key_next"]);
+                        redact(connector, &["signing_certificate_next"]);
                         redact(connector, &["decryption_key"]);
                     }
                 }

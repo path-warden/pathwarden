@@ -154,6 +154,7 @@ impl Harness {
             },
             authentication_methods: vec!["password".into()],
             oidc_subject_binding: None,
+            saml_logout: None,
             source_binding: format!("resilience:{user}"),
             source_ip: None,
             credential_expires_at: SystemTime::now()

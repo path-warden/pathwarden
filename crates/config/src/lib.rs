@@ -225,6 +225,12 @@ fn validate_static_source(resource: &pw_sso::resource::SsoConnectorResource) -> 
             if let Some(certificate) = &spec.signing_certificate {
                 certificate.validate_env()?;
             }
+            if let Some(key) = &spec.signing_key_next {
+                key.validate_env()?;
+            }
+            if let Some(certificate) = &spec.signing_certificate_next {
+                certificate.validate_env()?;
+            }
             if let Some(key) = &spec.decryption_key {
                 key.validate_env()?;
             }
@@ -458,6 +464,7 @@ impl SsoConnectorConfig {
                 required_acr: Vec::new(),
                 callback_uris: Vec::new(),
                 cli_return_uris: Vec::new(),
+                post_logout_redirect_uris: Vec::new(),
                 prompt: None,
                 max_age_secs: None,
                 request_object: None,

@@ -79,8 +79,7 @@
 	});
 
 	async function doLogout() {
-		await logout();
-		await goto(`${base}/login`);
+		await logout(`${base}/login`);
 	}
 </script>
 

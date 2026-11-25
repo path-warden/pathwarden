@@ -4020,6 +4020,7 @@ mod tests {
             connector_id: "local".into(),
             authentication_methods: vec!["password".into()],
             oidc_subject_binding: None,
+            saml_logout: None,
             source_binding: transport.source_binding().into(),
             source_ip: transport.source_ip(),
             credential_expires_at: auth.expires_at(),

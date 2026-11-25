@@ -22,6 +22,7 @@ struct OidcConnector {
     pub redirect_uri: String,
     pub callback_uris: BTreeSet<String>,
     pub cli_return_uris: BTreeSet<String>,
+    pub post_logout_redirect_uris: BTreeSet<String>,
     pub scopes: String,
     pub endpoints: OidcEndpoints,
     pub username_claim: String,
@@ -270,6 +271,7 @@ impl OidcConnector {
                 vec!["oidc".into()]
             },
             provider_context: acr,
+            saml_logout: None,
             oidc_subject_binding: Some(subject_binding),
             issuer: Some(self.issuer.clone()),
             stable_subject: Some(subject.to_owned()),
@@ -668,6 +670,7 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             redirect,
             state_cookie: None,
             saml_request: None,
+            saml_post: None,
         })
     }
 
@@ -756,6 +759,7 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             redirect,
             state_cookie: None,
             saml_request: None,
+            saml_post: None,
         })
     }
 
@@ -848,6 +852,25 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
         }
     }
 
+    fn logout_return_uri(&self) -> Option<String> {
+        self.post_logout_redirect_uris.iter().next().cloned()
+    }
+
+    fn begin_logout(
+        &self,
+        request: pw_sso::registry::LogoutRequest,
+    ) -> std::result::Result<Option<pw_sso::registry::LogoutStart>, pw_sso::registry::ProviderError> {
+        let Some(mut redirect) = self.logout_redirect() else { return Ok(None) };
+        let mut query = redirect.query_pairs_mut();
+        if let Some(uri) = request.post_logout_redirect_uri.as_deref() {
+            query.append_pair("post_logout_redirect_uri", uri);
+        }
+        query.append_pair("state", &request.state);
+        query.append_pair("client_id", &self.client_id);
+        drop(query);
+        Ok(Some(pw_sso::registry::LogoutStart { redirect, saml: None }))
+    }
+
     fn logout_redirect(&self) -> Option<reqwest::Url> {
         self.logout_redirect.clone()
     }
@@ -859,6 +882,9 @@ struct SamlConnector {
     issuer: String,
     sp: opensaml::Saml<opensaml::Sp>,
     idp: opensaml::IdpDescriptor,
+    request_binding: opensaml::SsoRequestBinding,
+    single_logout: bool,
+    authn_context_comparison: opensaml::AuthnContextComparison,
     required_authn_context: Vec<String>,
     username_attribute: Option<String>,
     stable_subject_attribute: Option<String>,
@@ -916,8 +942,9 @@ fn saml_single_attribute<'a>(
     let attribute = matches.next()?;
     matches.next().is_none().then_some(attribute)
 }
-fn requested_saml_authn_context(
+fn requested_saml_authn_context_with_comparison(
     required: &[String],
+    comparison: opensaml::AuthnContextComparison,
 ) -> std::result::Result<Option<opensaml::RequestedAuthnContext>, opensaml::SamlError> {
     if required.is_empty() {
         return Ok(None);
@@ -926,7 +953,7 @@ fn requested_saml_authn_context(
         .iter()
         .map(|uri| opensaml::AuthnContextReference::class(uri.clone()))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    opensaml::RequestedAuthnContext::new(opensaml::AuthnContextComparison::Exact, refs).map(Some)
+    opensaml::RequestedAuthnContext::new(comparison, refs).map(Some)
 }
 
 fn verify_saml_authn_context(
@@ -1017,13 +1044,13 @@ fn saml_authn_context_error() -> pw_sso::registry::ProviderError {
 
 #[cfg(test)]
 mod saml_tests {
-    use super::{requested_saml_authn_context, saml_authn_instant_fresh};
+    use super::{requested_saml_authn_context_with_comparison, saml_authn_instant_fresh};
     use std::time::{Duration, SystemTime};
 
     #[test]
     fn requested_context_is_exact_and_preserves_preference_order() {
         let required = vec!["urn:test:strong".into(), "urn:test:backup".into()];
-        let result = requested_saml_authn_context(&required);
+        let result = requested_saml_authn_context_with_comparison(&required, opensaml::AuthnContextComparison::Exact);
         assert!(result.as_ref().is_ok_and(Option::is_some));
         let Some(context) = result.ok().flatten() else {
             return;
@@ -1088,15 +1115,53 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
         ))
     }
 
+    async fn step_up_policy_digest(&self) -> Result<[u8; 32]> {
+        if !self.require_signed_assertions || self.stable_subject_attribute.is_none()
+            || self.required_authn_context.is_empty() {
+            return Err(Error::bad_parameter("SAML approval requires signed assertions, an immutable subject attribute and an accepted authentication context"));
+        }
+        let trust = self.candidate_trust_digest().await?;
+        let digest = trust_digest(&("saml-action-v1", &self.name, &self.issuer,
+            &self.stable_subject_attribute, &self.required_authn_context, trust.as_ref()))?;
+        digest.as_ref().try_into().map_err(|_| Error::internal("unexpected policy digest length"))
+    }
+
+    async fn begin_step_up(&self, request: pw_sso::registry::BeginLogin)
+        -> std::result::Result<pw_sso::registry::LoginStart, pw_sso::registry::ProviderError> {
+        self.step_up_policy_digest().await.map_err(|_| saml_authn_context_error())?;
+        self.begin(request).await
+    }
+
+    async fn complete_step_up(&self, mut input: pw_sso::registry::CallbackInput, started: u64)
+        -> std::result::Result<pw_sso::registry::FreshAuthentication, pw_sso::registry::ProviderError> {
+        self.step_up_policy_digest().await.map_err(|_| saml_authn_context_error())?;
+        if input.error.is_some() {
+            return Err(saml_authn_context_error());
+        }
+        input.saml_request.as_mut().ok_or_else(saml_authn_context_error)?.created_at_unix = Some(started);
+        let fresh = self.complete(input).await?;
+        let subject = fresh.auth_context.stable_subject.as_deref().ok_or_else(saml_authn_context_error)?;
+        let principal = pw_webuser::federated_principal(&self.name, &self.issuer, Some(subject), &fresh.username)
+            .map_err(|_| saml_authn_context_error())?;
+        Ok(pw_sso::registry::FreshAuthentication { username: principal.clone(), subject_binding: principal })
+    }
+
     async fn begin(
         &self,
         request: pw_sso::registry::BeginLogin,
     ) -> std::result::Result<pw_sso::registry::LoginStart, pw_sso::registry::ProviderError> {
         let relay_state = opensaml::RelayStateParam::try_from_option(Some(request.state.clone()))
             .map_err(saml_protocol_error)?;
-        let requested_context =
-            requested_saml_authn_context(&self.required_authn_context).map_err(saml_protocol_error)?;
-        let mut options = opensaml::StartSso::redirect().relay_state(relay_state);
+        let requested_context = requested_saml_authn_context_with_comparison(
+            &self.required_authn_context,
+            self.authn_context_comparison,
+        )
+        .map_err(saml_protocol_error)?;
+        let mut options = match self.request_binding {
+            opensaml::SsoRequestBinding::Post => opensaml::StartSso::post(),
+            _ => opensaml::StartSso::redirect(),
+        }
+        .relay_state(relay_state);
         if !self.required_authn_context.is_empty() {
             options = options.force_authn(opensaml::ForceAuthn::Required);
         }
@@ -1107,12 +1172,29 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
             .sp
             .start_sso(&self.idp, options)
             .map_err(saml_protocol_error)?;
-        let redirect = reqwest::Url::parse(
+        let saml_post = if self.request_binding == opensaml::SsoRequestBinding::Post {
+            let form = started.outbound.post_form().map_err(saml_protocol_error)?;
+            Some(pw_sso::registry::SamlPostForm {
+                action: form.action().as_str().to_string(),
+                fields: form
+                    .fields()
+                    .iter()
+                    .map(|field| (field.name().to_string(), field.value().to_string()))
+                    .collect(),
+            })
+        } else {
+            None
+        };
+        let redirect_target = if let Some(form) = &saml_post {
+            form.action.clone()
+        } else {
             started
                 .outbound
                 .redirect_url()
-                .map_err(saml_protocol_error)?,
-        )
+                .map_err(saml_protocol_error)?
+                .to_string()
+        };
+        let redirect = reqwest::Url::parse(&redirect_target)
         .map_err(|_| pw_sso::registry::ProviderError {
             category: pw_sso::registry::ProviderErrorCategory::Protocol,
             message: "SAML identity provider returned an invalid redirect URL".into(),
@@ -1132,6 +1214,7 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
                 acs_is_default: snapshot.acs_is_default,
                 created_at_unix: None,
             }),
+            saml_post,
         })
     }
 
@@ -1326,6 +1409,16 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
             auth_context: pw_sso::registry::AuthContext {
                 methods: vec!["saml".into()],
                 provider_context: None,
+                saml_logout: session.logout_subject().filter(|_| self.single_logout).and_then(|subject| {
+                    let name = subject.name_id();
+                    Some(pw_identity::SamlLogoutSubject {
+                        name_id: name.value().to_owned(), format: name.format().map(|f| f.as_uri().to_owned()),
+                        name_qualifier: name.name_qualifier().map(str::to_owned),
+                        sp_name_qualifier: name.sp_name_qualifier().map(str::to_owned),
+                        sp_provided_id: name.sp_provided_id().map(str::to_owned),
+                        session_index: subject.session_index()?.as_str().to_owned(),
+                    })
+                }),
                 oidc_subject_binding: None,
                 issuer: Some(self.issuer.clone()),
                 stable_subject,
@@ -1349,6 +1442,63 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
     }
     async fn trust_expiry(&self) -> Option<pw_sso::registry::TrustExpiry> {
         Some(self.trust_expiry)
+    }
+    fn begin_logout(
+        &self,
+        request: pw_sso::registry::LogoutRequest,
+    ) -> std::result::Result<Option<pw_sso::registry::LogoutStart>, pw_sso::registry::ProviderError> {
+        if !self.single_logout { return Ok(None); }
+        let Some(saved) = request.saml else {
+            return Err(pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::State,
+                message: "SAML logout subject is unavailable".into(),
+            });
+        };
+        let name_id = opensaml::NameId::with_qualifiers(saved.name_id, saved.format.map(opensaml::NameIdFormat::Custom),
+            saved.name_qualifier, saved.sp_name_qualifier, saved.sp_provided_id);
+        let subject = opensaml::LogoutSubject::with_session_index(name_id,
+            opensaml::SessionIndex::try_new(saved.session_index).map_err(saml_protocol_error)?);
+        let relay = opensaml::RelayStateParam::try_from_option(Some(request.state))
+            .map_err(saml_protocol_error)?;
+        let started = self
+            .sp
+            .start_slo(
+                &self.idp,
+                subject,
+                opensaml::StartSlo::redirect()
+                    .relay_state(relay)
+                    .apply_single_logout_generation_rules(),
+            )
+            .map_err(saml_protocol_error)?;
+        let redirect = started.outbound.redirect_url().map_err(saml_protocol_error)?;
+        let snap = started.pending.snapshot();
+        Ok(Some(pw_sso::registry::LogoutStart {
+            saml: Some(pw_sso::registry::PendingLogout {
+                request_id: snap.id, peer: snap.peer_entity_id,
+                issued_at: snap.issued_at.map(|t| t.as_str().to_owned()),
+                expires_at: snap.expires_at.map(|t| t.as_str().to_owned()),
+            }),
+            redirect: reqwest::Url::parse(redirect).map_err(|_| pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Protocol,
+                message: "SAML logout endpoint is invalid".into(),
+            })?,
+        }))
+    }
+    fn finish_saml_logout(&self, saved: pw_sso::registry::PendingLogout, state: String, query: String) -> Result<()> {
+        let deny = |_| Error::access_denied("invalid signed logout response");
+        let relay = opensaml::RelayStateParam::try_from_option(Some(state)).map_err(deny)?;
+        let mut snapshot = opensaml::PendingSnapshot::logout_request(saved.request_id, relay, saved.peer, opensaml::LogoutBinding::Redirect);
+        snapshot.issued_at = saved.issued_at.map(opensaml::SamlInstant::try_new).transpose().map_err(deny)?;
+        snapshot.expires_at = saved.expires_at.map(opensaml::SamlInstant::try_new).transpose().map_err(deny)?;
+        let pending = opensaml::PendingLogoutRequest::from_snapshot(snapshot).map_err(deny)?;
+        let verified = self.sp.finish_slo(&self.idp, &pending,
+            opensaml::BrowserInput::<opensaml::LogoutResponse>::redirect(query),
+            opensaml::SamlValidationContext::new(std::time::SystemTime::now(), opensaml::ReplayPolicy::DisabledForCompatibility)
+        ).map_err(deny)?;
+        if !verified.response().is_some_and(|r| r.status() == &opensaml::Status::success()) {
+            return Err(Error::access_denied("upstream logout not confirmed"));
+        }
+        Ok(())
     }
 }
 
@@ -1500,6 +1650,7 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
             redirect: url,
             state_cookie: None,
             saml_request: None,
+            saml_post: None,
         })
     }
 
@@ -1624,6 +1775,7 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
             auth_context: pw_sso::registry::AuthContext {
                 methods: vec!["github".into()],
                 provider_context: None,
+                saml_logout: None,
                 oidc_subject_binding: None,
                 issuer: Some(self.server.clone()),
                 stable_subject: Some(stable_subject),
@@ -1711,6 +1863,26 @@ fn valid_saml_pins_at(
         },
     ))
 }
+fn validate_saml_signing_identity(certificate: &str, key: &str) -> Result<()> {
+    let mut cert_reader = std::io::BufReader::new(certificate.as_bytes());
+    let chain = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::bad_parameter("invalid SAML signing certificate PEM"))?;
+    if chain.is_empty() {
+        return Err(Error::bad_parameter("SAML signing certificate PEM is empty"));
+    }
+    let mut key_reader = std::io::BufReader::new(key.as_bytes());
+    let private_key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|_| Error::bad_parameter("invalid SAML signing key PEM"))?
+        .ok_or_else(|| Error::bad_parameter("SAML signing key PEM is empty"))?;
+    rustls::sign::CertifiedKey::from_der(
+        chain,
+        private_key,
+        &rustls::crypto::ring::default_provider(),
+    )
+    .map(|_| ())
+    .map_err(|_| Error::access_denied("SAML signing key does not match its certificate"))
+}
 
 #[derive(Default)]
 pub struct OidcProviderFactory;
@@ -1723,18 +1895,29 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
         mut secrets: pw_sso::registry::ResolvedConnectorSecrets,
     ) -> Result<Arc<dyn pw_sso::registry::SsoProvider>> {
         if let pw_sso::resource::SsoConnectorSpec::Saml(spec) = &resource.spec {
-            let client = oidc::ProviderClient::new(spec.test_mode)?;
-            let metadata = client
-                .fetch_text(&spec.metadata_url, "SAML metadata endpoint")
-                .await?;
+            let metadata = if let Some(inline) = &spec.metadata_xml {
+                inline.clone()
+            } else {
+                let client = oidc::ProviderClient::new(spec.test_mode)?;
+                client
+                    .fetch_text(&spec.metadata_url, "SAML metadata endpoint")
+                    .await?
+            };
             let (certificates, mut trust_expiry) =
                 valid_saml_pins(secrets.take_saml_metadata_pins())?;
+            let metadata_policy = if spec.allow_metadata_other_canonicalization {
+                opensaml::MetadataTrustPolicy::RequireSignatureAllowingOtherCanonicalization {
+                    trusted_certificates: &certificates,
+                }
+            } else {
+                opensaml::MetadataTrustPolicy::RequireSignature {
+                    trusted_certificates: &certificates,
+                }
+            };
             let idp = opensaml::IdpDescriptor::from_metadata_xml_for(
                 opensaml::EntityId::try_new(&spec.issuer).map_err(saml_configuration_error)?,
                 &metadata,
-                opensaml::MetadataTrustPolicy::RequireSignature {
-                    trusted_certificates: &certificates,
-                },
+                metadata_policy,
             )
             .map_err(saml_configuration_error)?;
             let signing_certificates = idp
@@ -1751,14 +1934,34 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 ));
             }
             trust_expiry.signing_key_expires_at_unix = validity.not_after_unix;
+            let (key_name, cert_name) = match spec.signing_key_slot {
+                pw_sso::resource::SamlSigningKeySlot::Current => {
+                    ("signing_key", "signing_certificate_sp")
+                }
+                pw_sso::resource::SamlSigningKeySlot::Next => {
+                    ("signing_key_next", "signing_certificate_sp_next")
+                }
+            };
             let mut credentials = opensaml::Credentials::default();
-            if let (Some(key), Some(certificate)) = (
-                secrets.get("signing_key"),
-                secrets.get("signing_certificate_sp"),
-            ) {
-                credentials.signing_key = Some(opensaml::PrivateKeyPem::new(key.expose()));
-                credentials.signing_certificate =
-                    Some(opensaml::CertificatePem::new(certificate.expose()));
+            match (secrets.get(key_name), secrets.get(cert_name)) {
+                (Some(key), Some(certificate)) => {
+                    validate_saml_signing_identity(certificate.expose(), key.expose())?;
+                    let (_, sp_validity) =
+                        valid_saml_pins(std::iter::once(certificate.expose().to_string()))?;
+                    trust_expiry.not_after_unix = match (trust_expiry.not_after_unix, sp_validity.not_after_unix) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (None, other) | (other, None) => other,
+                    };
+                    credentials.signing_key = Some(opensaml::PrivateKeyPem::new(key.expose()));
+                    credentials.signing_certificate =
+                        Some(opensaml::CertificatePem::new(certificate.expose()));
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(Error::bad_parameter(
+                        "SAML signing key and certificate must be configured as a pair",
+                    ));
+                }
             }
             if let Some(key) = secrets.get("decryption_key") {
                 credentials.decryption_key = Some(opensaml::PrivateKeyPem::new(key.expose()));
@@ -1766,6 +1969,8 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             let encryption_requested = credentials.decryption_key.is_some();
             let mut validation = opensaml::SpValidationPolicy::compatibility();
             validation.audience = opensaml::AudienceValidationPolicy::Validate;
+            validation.logout = opensaml::LogoutPolicy::recommended();
+            validation.xml_signatures = opensaml::XmlSignatureProfile::ExcludeWeakAlgorithms;
             if spec.require_signed_assertions || encryption_requested {
                 validation.assertions = opensaml::AssertionSignaturePolicy::RequireSigned;
             }
@@ -1774,7 +1979,7 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 // responses, decrypts with bounded XML parsing, then verifies
                 // the decrypted assertion's signature.
                 validation.responses = opensaml::ResponseSignaturePolicy::RequireForEncryptedCbc;
-                validation.xml_signatures = opensaml::XmlSignatureProfile::ExcludeWeakAlgorithms;
+                validation.xml_signatures = opensaml::XmlSignatureProfile::StrictRsaSha2;
                 opensaml::XmlPolicy {
                     encryption: opensaml::XmlEncryptionPolicy::encrypt_assertions(),
                     ..Default::default()
@@ -1795,6 +2000,15 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             .credentials(credentials)
             .validation(validation)
             .xml(xml_policy);
+            let single_logout = resource.logout_policy == pw_sso::resource::LogoutPolicy::SamlSingleLogout;
+            let sp_config = if single_logout {
+                let base = spec.assertion_consumer_url.strip_suffix("/callback")
+                    .ok_or_else(|| Error::bad_parameter("SAML logout requires a registered ACS callback"))?;
+                if idp.metadata().get_single_logout_service(opensaml::constants::Binding::Redirect).is_none() {
+                    return Err(Error::bad_parameter("IdP metadata lacks a Redirect SingleLogoutService"));
+                }
+                sp_config.slo_endpoint(opensaml::SloEndpoint::redirect(format!("{base}/logout")).map_err(saml_configuration_error)?)
+            } else { sp_config };
             let sp_config = if spec.use_email_name_id {
                 sp_config.name_id_format(opensaml::NameIdFormat::EmailAddress)
             } else {
@@ -1802,10 +2016,22 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             }
             .build()
             .map_err(saml_configuration_error)?;
+            let request_binding = match spec.request_binding {
+                pw_sso::resource::SamlBinding::HttpPost => opensaml::SsoRequestBinding::Post,
+                pw_sso::resource::SamlBinding::HttpRedirect => opensaml::SsoRequestBinding::Redirect,
+            };
             let sp = opensaml::Saml::sp(sp_config).map_err(saml_configuration_error)?;
             return Ok(Arc::new(SamlConnector {
                 directory: pw_sso::directory::DirectoryResolver::build(spec.directory.as_ref(), &secrets)?,
                 required_authn_context: spec.required_authn_context.clone(),
+                authn_context_comparison: match spec.authn_context_comparison {
+                    pw_sso::resource::SamlAuthnContextComparison::Exact => opensaml::AuthnContextComparison::Exact,
+                    pw_sso::resource::SamlAuthnContextComparison::Minimum => opensaml::AuthnContextComparison::Minimum,
+                    pw_sso::resource::SamlAuthnContextComparison::Maximum => opensaml::AuthnContextComparison::Maximum,
+                    pw_sso::resource::SamlAuthnContextComparison::Better => opensaml::AuthnContextComparison::Better,
+                },
+                request_binding,
+                single_logout,
                 require_signed_assertions: spec.require_signed_assertions,
                 name: resource.name.clone(),
                 issuer: spec.issuer.clone(),
@@ -1988,6 +2214,7 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             redirect_uri: spec.redirect_uri.clone(),
             callback_uris: spec.callback_uris.iter().cloned().collect(),
             cli_return_uris: spec.cli_return_uris.iter().cloned().collect(),
+            post_logout_redirect_uris: spec.post_logout_redirect_uris.iter().cloned().collect(),
             scopes: spec.scopes.join(" "),
             endpoints,
             username_claim: spec.username_claim.clone(),

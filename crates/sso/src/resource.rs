@@ -190,6 +190,9 @@ pub struct OidcSpec {
     pub callback_uris: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_return_uris: Vec<String>,
+    /// Exact registered browser destinations for RP-initiated logout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_logout_redirect_uris: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,10 +244,52 @@ pub enum SamlBinding {
     HttpRedirect,
 }
 
+impl Default for SamlBinding {
+    fn default() -> Self {
+        Self::HttpRedirect
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamlAuthnContextComparison {
+    Exact,
+    Minimum,
+    Maximum,
+    Better,
+}
+
+impl Default for SamlAuthnContextComparison {
+    fn default() -> Self {
+        Self::Exact
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamlSigningKeySlot {
+    Current,
+    Next,
+}
+
+impl Default for SamlSigningKeySlot {
+    fn default() -> Self {
+        Self::Current
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamlSpec {
+    #[serde(default)]
     pub metadata_url: String,
+    /// Inline descriptor authenticated by an explicit metadata certificate pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_xml: Option<String>,
+    /// Permit inclusive metadata canonicalization for vetted legacy IdPs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_metadata_other_canonicalization: bool,
     pub issuer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<crate::directory::DirectorySpec>,
@@ -257,7 +302,13 @@ pub struct SamlSpec {
     /// Certificate corresponding to `signing_key`, advertised in SP metadata.
     #[serde(default)]
     pub signing_certificate: Option<SecretRef>,
-    /// Optional private key used to decrypt IdP EncryptedAssertions.
+    /// Next signing pair staged for rollover.
+    #[serde(default)]
+    pub signing_key_next: Option<SecretRef>,
+    #[serde(default)]
+    pub signing_certificate_next: Option<SecretRef>,
+    #[serde(default)]
+    pub signing_key_slot: SamlSigningKeySlot,
     #[serde(default)]
     pub decryption_key: Option<SecretRef>,
     /// Request signatures from the SP when enabled.
@@ -266,7 +317,11 @@ pub struct SamlSpec {
     /// Require the signature on the assertion consumed by the mapper.
     #[serde(default)]
     pub require_signed_assertions: bool,
+    /// Assertion consumer response binding.
     pub binding: SamlBinding,
+    /// Outbound AuthnRequest binding; defaults to HTTP-Redirect.
+    #[serde(default)]
+    pub request_binding: SamlBinding,
     /// Exactly one source: a named assertion attribute or the subject's email-format NameID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username_attribute: Option<String>,
@@ -288,6 +343,8 @@ pub struct SamlSpec {
     pub mappings: Vec<ClaimMapping>,
     #[serde(default)]
     pub required_authn_context: Vec<String>,
+    #[serde(default)]
+    pub authn_context_comparison: SamlAuthnContextComparison,
     #[serde(default)]
     pub test_mode: bool,
 }
@@ -394,15 +451,12 @@ impl SsoConnectorResource {
         }
         validate_name(&self.name)?;
         match (self.logout_policy, &self.spec) {
-            (
-                LogoutPolicy::OidcRpInitiated,
-                SsoConnectorSpec::Oidc(_) | SsoConnectorSpec::OktaOidc(_),
-            )
+            (LogoutPolicy::OidcRpInitiated, SsoConnectorSpec::Oidc(_) | SsoConnectorSpec::OktaOidc(_))
             | (LogoutPolicy::LocalOnly, _) => {}
-            (LogoutPolicy::SamlSingleLogout, SsoConnectorSpec::Saml(_)) => {
-                return Err(Error::bad_parameter(
-                    "SAML single logout is unavailable without signed logout transactions",
-                ));
+            (LogoutPolicy::SamlSingleLogout, SsoConnectorSpec::Saml(s)) => {
+                if !s.sign_requests || !s.require_signed_assertions || !s.assertion_consumer_url.ends_with("/callback") {
+                    return Err(Error::bad_parameter("SAML single logout requires signed requests, signed assertions and a registered callback"));
+                }
             }
             _ => {
                 return Err(Error::bad_parameter(
@@ -473,7 +527,8 @@ impl SsoConnectorResource {
                     if s.test_mode || !s.require_signed_assertions
                         || !matches!(s.stable_subject_attribute.as_deref(), Some("oid" | "http://schemas.microsoft.com/identity/claims/objectidentifier"))
                         || s.signing_certificates.iter().chain(&s.signing_key)
-                            .chain(&s.signing_certificate).chain(&s.decryption_key)
+                            .chain(&s.signing_certificate).chain(&s.signing_key_next)
+                            .chain(&s.signing_certificate_next).chain(&s.decryption_key)
                             .any(|reference| reference == directory.credential()) {
                         return Err(Error::bad_parameter("SAML directory requires signed assertions, an immutable object ID and a separate credential"));
                     }
@@ -662,7 +717,7 @@ fn validate_oidc(
             return Err(Error::bad_parameter("unsupported OIDC prompt"));
         }
     }
-    for callback in spec.callback_uris.iter().chain(spec.cli_return_uris.iter()) {
+    for callback in spec.callback_uris.iter().chain(spec.cli_return_uris.iter()).chain(spec.post_logout_redirect_uris.iter()) {
         validate_redirect(callback, spec.test_mode)?;
     }
     if let Some(request_object) = &spec.request_object {
@@ -780,12 +835,16 @@ fn validate_saml(
     existing_roles: &BTreeSet<String>,
     explicit_rules: bool,
 ) -> Result<()> {
-    validate_endpoint(
-        "SAML metadata URL",
-        &spec.metadata_url,
-        spec.test_mode,
-        false,
-    )?;
+    if spec.metadata_xml.is_none() {
+        validate_endpoint(
+            "SAML metadata URL",
+            &spec.metadata_url,
+            spec.test_mode,
+            false,
+        )?;
+    } else if spec.metadata_xml.as_deref().is_some_and(str::is_empty) {
+        return Err(Error::bad_parameter("SAML inline metadata must not be empty"));
+    }
     require_nonempty("SAML issuer", &spec.issuer)?;
     require_nonempty("SAML audience", &spec.audience)?;
     if spec.username_attribute.is_some() == spec.use_email_name_id {
@@ -812,11 +871,18 @@ fn validate_saml(
             "SAML connector requires at least one signing certificate reference",
         ));
     }
-    if spec.sign_requests
-        && (spec.signing_key.is_none() || spec.signing_certificate.is_none())
+    if spec.signing_key.is_some() != spec.signing_certificate.is_some()
+        || spec.signing_key_next.is_some() != spec.signing_certificate_next.is_some()
     {
         return Err(Error::bad_parameter(
-            "SAML signed requests require signing key and certificate references",
+            "SAML signing key and certificate references must be configured as pairs",
+        ));
+    }
+    if spec.sign_requests
+        && (spec.signing_key.is_none() && spec.signing_key_next.is_none())
+    {
+        return Err(Error::bad_parameter(
+            "SAML signed requests require a signing key and certificate pair",
         ));
     }
     if explicit_rules && spec.mappings.is_empty() {
