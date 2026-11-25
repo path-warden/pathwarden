@@ -935,7 +935,13 @@ async fn sso_callback_inner(
     match web.login_transactions.candidate_callback_protocol(&params.state, &name).await {
         Ok(Some(protocol)) => {
             use pw_sso::transaction::LoginProtocol;
-            if !matches!((protocol, method), (LoginProtocol::Oidc, http::Method::GET) | (LoginProtocol::Saml, http::Method::POST)) {
+            if !matches!(
+                (protocol, method),
+                (
+                    LoginProtocol::Oidc | LoginProtocol::Github,
+                    http::Method::GET
+                ) | (LoginProtocol::Saml, http::Method::POST)
+            ) {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();
             }
             return operator_callback_document(params, &name, "test");

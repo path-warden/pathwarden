@@ -69,9 +69,9 @@ export interface ForceHidePathwayResponse {
 
 export interface Connector {
 	name: string;
-	issuer: string;
-	scopes: string;
-	login_path: string;
+	issuer: string | null;
+	kind: string;
+	revision: number;
 }
 
 export interface Rule {

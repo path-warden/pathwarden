@@ -7,14 +7,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from .control import serve_both
 from .fixture import FixtureError, ManagementFixture
+from . import github_fixture
 
 
 class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        if urlsplit(self.path).path.startswith(("/api/", "/oauth2/")):
-            # Include rejected and unsupported verbs; never retain credentials or bodies.
+        path = urlsplit(self.path).path
+        membership = self.command == 'GET' and path in ('/api/v3/user', '/api/v3/user/orgs', '/api/v3/user/teams')
+        if path.startswith(("/api/", "/oauth2/")) and not membership:
+            # Count rejected and unsupported management verbs; GHES membership is read-only login traffic.
             self.server.fixture.management_requests += 1
         return True
 
@@ -50,6 +53,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") != urlsplit(f.origin).netloc:
             raise FixtureError(403, "origin_denied", "unexpected authority")
         url = urlsplit(self.path)
+        if url.path.startswith(("/login/oauth/", "/api/v3/")):
+            return github_fixture.dispatch(self, url)
         if self.command == "GET" and url.path == "/saml/metadata" and self.server.saml_metadata is not None:
             body = self.server.saml_metadata.read_bytes()
             self.send_response(200)

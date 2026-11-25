@@ -21,6 +21,7 @@ pub async fn put_connector(
     operation_id: &str,
     mut checks: Vec<Condition>,
 ) -> Result<SsoConnectorResource> {
+    checks.push(Condition::Absent { key: candidate::head_key(&resource.name) });
     resource.validate(existing_roles)?;
     let key = connector_key(&resource.name);
     let (check, next_revision) = match ConnectorStore::new(backend.clone(), audit.clone())?
@@ -106,6 +107,7 @@ pub async fn delete_connector(
     operation_id: &str,
     mut checks: Vec<Condition>,
 ) -> Result<()> {
+    checks.push(Condition::Absent { key: candidate::head_key(name) });
     let key = connector_key(name);
     let current = ConnectorStore::new(backend.clone(), audit.clone())?
         .get(name, existing_roles)
@@ -167,6 +169,11 @@ pub async fn list_connectors(
         .map(|a| a.resource.summary())
         .collect())
 }
+
+/// Candidate lifecycle controller shared by web and command-line adapters.
+/// The controller never accepts an operator identity from a request; `actor` is
+/// captured by the authenticated adapter and is bound into every transaction.
+pub mod candidate;
 
 #[cfg(test)]
 mod tests {

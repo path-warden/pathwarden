@@ -2005,6 +2005,7 @@ impl pw_sso::registry::SsoProvider for TrustedSsoProvider {
                 authority_until_unix: None,
             },
             connector: "default".into(),
+            mapping_explanation: None,
         })
     }
 

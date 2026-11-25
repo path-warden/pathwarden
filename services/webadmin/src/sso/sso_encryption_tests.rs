@@ -15,6 +15,34 @@ use crate::tests::saml::keypair;
 const CLASS: &str = "urn:test:workforce";
 const OTHER: &str = "urn:test:other";
 
+#[test]
+fn metadata_pins_require_current_validity_and_support_overlapping_rotation(
+) -> pw_test_support::TestResult {
+    let dir = tempdir()?;
+    let (_, current) = keypair(dir.path(), "current")?;
+    let (_, next) = keypair(dir.path(), "next")?;
+    let (_, pem) =
+        x509_parser::pem::parse_x509_pem(next.as_bytes()).map_err(|_| "invalid fixture PEM")?;
+    let cert = pem.parse_x509()?;
+    let start = cert.validity().not_before.timestamp();
+    let end = cert.validity().not_after.timestamp();
+    assert!(super::valid_saml_pins_at([next.clone()].into_iter(), start - 1).is_err());
+    assert!(super::valid_saml_pins_at([next.clone()].into_iter(), end).is_err());
+    assert_eq!(
+        super::valid_saml_pins_at([current, next.clone()].into_iter(), start)?
+            .0
+            .len(),
+        2
+    );
+    assert_eq!(
+        super::valid_saml_pins_at([next].into_iter(), start)?
+            .1
+            .not_after_unix,
+        u64::try_from(end).ok()
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Response {
     Approved,
@@ -119,7 +147,13 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
             },
             username_attribute: None,
             require_signed_assertions: true,
-            mappings: vec![pw_sso::resource::ClaimMapping {
+            login_rules: None,
+            trust_expiry: pw_sso::registry::TrustExpiry {
+                not_before_unix: None,
+                not_after_unix: None,
+                signing_key_expires_at_unix: None,
+            },
+            mappings: vec![pw_sso::ClaimMapping {
                 claim: "group".into(),
                 value: "operators".into(),
                 roles: vec!["reader".into()],

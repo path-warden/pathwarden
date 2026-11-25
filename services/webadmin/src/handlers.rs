@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
 
+pub(super) mod candidate;
+
 // --- helpers ---------------------------------------------------------------------------------
 
 fn unix(t: SystemTime) -> u64 {

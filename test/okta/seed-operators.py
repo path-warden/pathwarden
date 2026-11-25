@@ -10,9 +10,13 @@ ctx = ssl.create_default_context(cafile='/cluster-ca.pem')
 ctx.set_alpn_protocols(['http/1.1'])
 cookies = http.cookies.SimpleCookie()
 
+host = os.environ.get('CHECK_REPLICA', 'pw-a.test')
+if host not in ('pw-a.test','pw-b.test'):
+    raise SystemExit('not a fixture replica')
+
 def request(method, path, data=None):
-    conn = http.client.HTTPSConnection('pw-a.test', context=ctx, timeout=15)
-    headers = {'Content-Type': 'application/json', 'Origin': 'https://pw-a.test',
+    conn = http.client.HTTPSConnection(host, context=ctx, timeout=15)
+    headers = {'Content-Type': 'application/json', 'Origin': 'https://' + host,
                'Idempotency-Key': str(uuid.uuid4()),
                'Cookie': '; '.join(m.key + '=' + m.value for m in cookies.values())}
     if 'csrf' in cookies:
@@ -25,7 +29,7 @@ def request(method, path, data=None):
         for key, value in res.getheaders():
             if key.lower() == 'set-cookie':
                 cookies.load(value)
-        res.read()
+        return res.read()
     finally:
         conn.close()
 
@@ -36,6 +40,16 @@ role = 'okta-cli-enroll' if cli else 'okta-enrollment-scoped'
 integration = 'cli-workforce' if cli else 'workforce'
 request('POST', '/web/auth/login', {'username': 'fixture-admin', 'password': 'synthetic-password-offline'})
 request('GET', '/admin/v1/session')
+if 'CHECK_REPLICA' in os.environ:
+    rows = {r['connector']: r for r in json.loads(request('GET','/admin/v1/connectors/health'))['connectors']}
+    if rows['offline-issuer']['available'] or rows['offline-issuer']['failed_stage'] != 'provider_build' or not rows['okta']['available']:
+        raise SystemExit('issuer outage not contained')
+    print(host + ': independent local login and healthy issuer available; offline issuer withdrawn')
+    raise SystemExit(0)
+if 'CANDIDATE_ROLE_CHANGE' in os.environ:
+    request('POST', '/admin/v1/roles', {'name':'candidate-policy-change', 'allow':[{'resources':['cluster'], 'actions':['read']}]})
+    print('local recovery operator: changed the role catalog independently of SSO')
+    raise SystemExit(0)
 if 'PARITY_LOCK_SUBJECT' in os.environ:
     request('POST', '/admin/v1/locks', {'target': os.environ['PARITY_LOCK_SUBJECT'],
                                          'reason': 'offline parity revocation'})

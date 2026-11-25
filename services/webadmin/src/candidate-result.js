@@ -8,19 +8,25 @@
         publish = node.dataset.purpose === 'publish';
         const {state, code, error, connector} = JSON.parse(node.textContent);
         node.remove();
-        history.replaceState(null, '', '/web/admin/okta');
-        const key = `${publish ? 'okta-publish' : 'okta-test'}:${state}`;
+        const generic = !publish && sessionStorage.getItem(`sso-test:${state}`) !== null;
+        const home = generic ? '/web/admin/connectors' : '/web/admin/okta';
+        history.replaceState(null, '', home);
+        document.querySelector('a').href = home;
+        const key = `${generic ? 'sso-test' : publish ? 'okta-publish' : 'okta-test'}:${state}`;
         const target = JSON.parse(sessionStorage.getItem(key));
         sessionStorage.removeItem(key);
-        const segment = /^[A-Za-z0-9_-]{1,128}$/;
-        if (!target || !segment.test(target.tenant) || !segment.test(target.id)) throw new Error();
+        const segment = /^[A-Za-z0-9_.-]{1,128}$/;
+        const valid = value => typeof value === 'string' && segment.test(value) && value !== '.' && value !== '..';
+        if (!target || !valid(target.id) || (!generic && !valid(target.tenant)) || (!publish && target.id !== connector)) throw new Error();
         const {tenant, id, expected_revision, candidate_revision} = target;
         const csrf = document.cookie.split(';').map(v => v.trim()).find(v => v.startsWith('csrf='))?.slice(5);
         if (!csrf) throw new Error();
         if (publish && (error || !code || !segment.test(connector))) throw new Error();
         const route = publish ? 'publish/finish' : 'candidate/result';
         const proof = publish ? {code, connector} : {code: code || null, error};
-        const response = await fetch(`/admin/v1/okta/${tenant}/${id}/${route}`, {
+        const base = generic ? `/admin/v1/connectors/${encodeURIComponent(id)}` :
+            `/admin/v1/okta/${encodeURIComponent(tenant)}/${encodeURIComponent(id)}`;
+        const response = await fetch(`${base}/${route}`, {
             method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
             headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'Idempotency-Key': crypto.randomUUID()},
             body: JSON.stringify({expected_revision, candidate_revision, state, ...proof})
@@ -30,18 +36,21 @@
             status.textContent = `Candidate revision ${candidate_revision} published.`;
             return;
         }
-        const {passed, category, effective_roles} = await response.json();
+        const {passed, category, effective_roles, explanation} = await response.json();
+        const mapping = explanation ? ` Mapping: ${explanation.outcome}; rules: ${explanation.matched_rule_ids.join(', ') || 'none'}; released traits: ${explanation.released_traits.join(', ') || 'none'}.` : '';
         if (!passed) {
             const reasons = {
                 Configuration: 'Invalid connector configuration', State: 'Invalid login state',
                 UpstreamDenied: 'Identity provider denied login', UpstreamUnavailable: 'Identity provider unavailable',
                 Protocol: 'Invalid provider response', Token: 'Token verification failed',
                 Mapping: 'No authorized role mapping',
+                RestrictedVisibility: 'Approve organization SSO access and verify read:org scope',
+                RateLimited: 'GitHub quota exhausted; retry after the quota resets',
             };
-            status.textContent = `Candidate revision ${candidate_revision} failed: ${reasons[category] ?? 'Verification failed'}.`;
+            status.textContent = `Candidate revision ${candidate_revision} failed: ${reasons[category] ?? 'Verification failed'}.${mapping}`;
             return;
         }
-        status.textContent = `Candidate revision ${candidate_revision} passed. Effective roles: ${effective_roles.join(', ')}. No login credential issued; the active connector is unchanged.`;
+        status.textContent = `Candidate revision ${candidate_revision} passed. Effective roles: ${effective_roles.join(', ')}. No login credential issued; the active connector is unchanged.${mapping}`;
     } catch {
         status.textContent = publish
             ? 'Publication was not confirmed. Return to enrollment and refresh status before trying again.'

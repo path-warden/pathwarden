@@ -23,6 +23,7 @@ use std::process::ExitCode;
 
 mod okta;
 mod release;
+mod sso;
 mod teleport_import;
 
 #[derive(Parser)]
@@ -46,6 +47,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Manage versioned SSO candidates without changing file-owned connectors.
+    Sso {
+        #[command(subcommand)]
+        action: sso::Action,
+    },
     /// Enroll a disabled Okta integration or manage its inactive candidate.
     Okta {
         #[command(subcommand)]
@@ -472,6 +478,7 @@ async fn run() -> Result<String> {
 
     match cli.command {
         Command::Okta { action } => action.execute(&client).await,
+        Command::Sso { action } => action.execute(&client).await,
         Command::Lock { action } => match action {
             LockAction::Create { user, reason } => {
                 call(

@@ -59,6 +59,9 @@ pub struct SsoConnectorResource {
     pub cap_by_evidence_expiry: bool,
     #[serde(default)]
     pub logout_policy: LogoutPolicy,
+    /// Optional ordered login-rule policy. `None` preserves legacy mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_rules: Option<crate::MappingPolicy>,
     #[serde(flatten)]
     pub spec: SsoConnectorSpec,
 }
@@ -343,16 +346,42 @@ impl SsoConnectorResource {
                 ));
             }
         }
-        match &self.spec {
-            SsoConnectorSpec::Oidc(spec) => validate_oidc(spec, existing_roles),
+        let result = match &self.spec {
+            SsoConnectorSpec::Oidc(spec) => {
+                validate_oidc(spec, existing_roles, self.login_rules.is_some())
+            }
             SsoConnectorSpec::OktaOidc(spec) => {
-                validate_oidc(&spec.oidc, existing_roles)?;
+                validate_oidc(&spec.oidc, existing_roles, self.login_rules.is_some())?;
                 validate_okta_issuer(&spec.oidc.issuer)?;
                 require_nonempty("Okta group claim", &spec.group_claim)
             }
-            SsoConnectorSpec::Github(spec) => validate_github(spec, existing_roles),
-            SsoConnectorSpec::Saml(spec) => validate_saml(spec, existing_roles),
+            SsoConnectorSpec::Github(spec) => {
+                validate_github(spec, existing_roles, self.login_rules.is_some())
+            }
+            SsoConnectorSpec::Saml(spec) => {
+                validate_saml(spec, existing_roles, self.login_rules.is_some())
+            }
+        };
+        result?;
+        if let Some(policy) = &self.login_rules {
+            validate_login_rules(policy, existing_roles)?;
+            let allowlist = match &self.spec {
+                SsoConnectorSpec::Oidc(s) => &s.trait_allowlist,
+                SsoConnectorSpec::OktaOidc(s) => &s.oidc.trait_allowlist,
+                SsoConnectorSpec::Github(s) => &s.trait_allowlist,
+                SsoConnectorSpec::Saml(s) => &s.trait_allowlist,
+            };
+            if policy
+                .transforms
+                .iter()
+                .any(|t| !t.drop && !allowlist.contains(&t.claim))
+            {
+                return Err(Error::bad_parameter(
+                    "released login-rule traits require an explicit connector allowlist entry",
+                ));
+            }
         }
+        Ok(())
     }
 
     pub fn encode_for_storage(&self, existing_roles: &BTreeSet<String>) -> Result<Vec<u8>> {
@@ -460,7 +489,11 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_oidc(spec: &OidcSpec, existing_roles: &BTreeSet<String>) -> Result<()> {
+fn validate_oidc(
+    spec: &OidcSpec,
+    existing_roles: &BTreeSet<String>,
+    explicit_rules: bool,
+) -> Result<()> {
     require_nonempty("OIDC client ID", &spec.client_id)?;
     require_nonempty("OIDC username claim", &spec.username_claim)?;
     require_nonempty("OIDC groups claim", &spec.groups_claim)?;
@@ -501,7 +534,11 @@ fn validate_oidc(spec: &OidcSpec, existing_roles: &BTreeSet<String>) -> Result<(
         )?;
         validate_endpoint("OIDC JWKS endpoint", &endpoints.jwks, spec.test_mode, false)?;
     }
-    validate_mappings(&spec.mappings, existing_roles)
+    if explicit_rules && spec.mappings.is_empty() {
+        Ok(())
+    } else {
+        validate_mappings(&spec.mappings, existing_roles)
+    }
 }
 
 fn validate_okta_issuer(issuer: &str) -> Result<()> {
@@ -528,16 +565,22 @@ fn validate_okta_issuer(issuer: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_github(spec: &GithubSpec, existing_roles: &BTreeSet<String>) -> Result<()> {
+fn validate_github(
+    spec: &GithubSpec,
+    existing_roles: &BTreeSet<String>,
+    explicit_rules: bool,
+) -> Result<()> {
     require_nonempty("GitHub client ID", &spec.client_id)?;
     validate_redirect(&spec.redirect_uri, spec.test_mode)?;
     require_nonempty("GitHub server", &spec.server)?;
-    if spec.server != "github.com" {
-        return Err(Error::bad_parameter(
-            "GitHub server must be github.com until GHES support is enabled",
-        ));
+    let (auth, token, api) = crate::oidc::ProviderClient::github_endpoints(&spec.server)?;
+    for (name, endpoint) in [
+        ("GitHub authorization endpoint", auth),
+        ("GitHub token endpoint", token),
+        ("GitHub API endpoint", api),
+    ] {
+        validate_endpoint(name, &endpoint, spec.test_mode, false)?;
     }
-    validate_trait_allowlist(&spec.trait_allowlist)?;
     if let Some(key) = spec
         .trait_allowlist
         .iter()
@@ -548,7 +591,7 @@ fn validate_github(spec: &GithubSpec, existing_roles: &BTreeSet<String>) -> Resu
             key
         )));
     }
-    if spec.organization_roles.is_empty() && spec.team_roles.is_empty() {
+    if !explicit_rules && spec.organization_roles.is_empty() && spec.team_roles.is_empty() {
         return Err(Error::bad_parameter(
             "GitHub connector must define an organization or team mapping",
         ));
@@ -560,7 +603,11 @@ fn validate_github(spec: &GithubSpec, existing_roles: &BTreeSet<String>) -> Resu
     Ok(())
 }
 
-fn validate_saml(spec: &SamlSpec, existing_roles: &BTreeSet<String>) -> Result<()> {
+fn validate_saml(
+    spec: &SamlSpec,
+    existing_roles: &BTreeSet<String>,
+    explicit_rules: bool,
+) -> Result<()> {
     validate_endpoint(
         "SAML metadata URL",
         &spec.metadata_url,
@@ -600,7 +647,99 @@ fn validate_saml(spec: &SamlSpec, existing_roles: &BTreeSet<String>) -> Result<(
             "SAML signed requests require signing key and certificate references",
         ));
     }
-    validate_mappings(&spec.mappings, existing_roles)
+    if explicit_rules && spec.mappings.is_empty() {
+        Ok(())
+    } else {
+        validate_mappings(&spec.mappings, existing_roles)
+    }
+}
+
+fn validate_login_rules(
+    policy: &crate::MappingPolicy,
+    existing_roles: &BTreeSet<String>,
+) -> Result<()> {
+    if policy.rules.is_empty() || policy.rules.len() > 128 {
+        return Err(Error::bad_parameter("login rules must contain 1-128 rules"));
+    }
+    if policy.approved_roles.is_empty() || policy.approved_roles.len() > 256 {
+        return Err(Error::bad_parameter(
+            "login rules require 1-256 approved roles",
+        ));
+    }
+    let mut approved = BTreeSet::new();
+    for role in &policy.approved_roles {
+        if role.is_empty()
+            || role.len() > 128
+            || role.contains('$')
+            || !existing_roles.contains(role)
+            || !approved.insert(role)
+        {
+            return Err(Error::bad_parameter(
+                "login rule approved role is missing, templated, or duplicated",
+            ));
+        }
+    }
+    for rule in &policy.rules {
+        require_nonempty("login rule claim", &rule.claim)?;
+        require_nonempty("login rule value", &rule.value)?;
+        let capture = rule.value.split_once("{capture}");
+        if rule.claim.len() > 128
+            || rule.value.len() > 256
+            || is_protected_trait_key(&rule.claim)
+            || rule.roles.is_empty()
+            || rule.roles.len() > 128
+            || capture.is_some_and(|(pre, post)| {
+                (pre.is_empty() && post.is_empty())
+                    || pre.contains(['{', '}'])
+                    || post.contains(['{', '}'])
+            })
+            || (capture.is_none() && rule.value.contains(['{', '}']))
+        {
+            return Err(Error::bad_parameter("invalid login rule input or capture"));
+        }
+        for role in &rule.roles {
+            if role.is_empty() || role.len() > 256 {
+                return Err(Error::bad_parameter("login rule target exceeds bounds"));
+            }
+            if role.contains("$1") {
+                let Some((prefix, suffix)) = role.split_once("$1") else {
+                    return Err(Error::bad_parameter("invalid login substitution"));
+                };
+                if capture.is_none()
+                    || prefix.contains('$')
+                    || suffix.contains('$')
+                    || !approved
+                        .iter()
+                        .any(|target| target.starts_with(prefix) && target.ends_with(suffix))
+                {
+                    return Err(Error::bad_parameter(
+                        "login substitution has no approved target",
+                    ));
+                }
+            } else if !approved.contains(role) {
+                return Err(Error::bad_parameter("login rule target is not approved"));
+            }
+        }
+    }
+    if policy.transforms.len() > 64 {
+        return Err(Error::bad_parameter("login rule transforms exceed 64"));
+    }
+    let mut transform_claims = BTreeSet::new();
+    for transform in &policy.transforms {
+        require_nonempty("login transform claim", &transform.claim)?;
+        if is_protected_trait_key(&transform.claim)
+            || transform.claim.len() > 128
+            || transform.add.len() > 32
+            || (transform.drop && (!transform.add.is_empty() || transform.normalize))
+            || !transform_claims.insert(&transform.claim)
+            || transform.add.iter().any(|v| v.is_empty() || v.len() > 256)
+        {
+            return Err(Error::bad_parameter(
+                "login transform is invalid or protected",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_mappings(mappings: &[ClaimMapping], existing_roles: &BTreeSet<String>) -> Result<()> {

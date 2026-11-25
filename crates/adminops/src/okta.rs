@@ -709,15 +709,15 @@ pub async fn put(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredDefault {
-    cluster: String,
-    tenant: String,
-    integration_id: String,
-    connector_revision: u64,
-    release: ReleaseRef,
+pub(crate) struct StoredDefault {
+    pub(crate) cluster: String,
+    pub(crate) tenant: String,
+    pub(crate) integration_id: String,
+    pub(crate) connector_revision: u64,
+    pub(crate) release: ReleaseRef,
 }
 
-fn default_key(cluster: &str) -> String {
+pub(crate) fn default_key(cluster: &str) -> String {
     format!("/okta/default/{}", part(cluster))
 }
 
@@ -781,9 +781,10 @@ pub async fn set_default_verified(
     if integration.integration_id != connector_authority.resource.name
         || !connector_authority.resource.enabled
         || integration.active_revision != Some(connector_authority.resource.revision)
+        || connector_authority.managed_owner.as_deref() != Some(&integration_key)
     {
         return Err(Error::access_denied(
-            "connector is not the accepted active integration revision",
+            "connector is not the accepted active integration revision owned by this enrollment",
         ));
     }
     let pointer = default_key(cluster);
@@ -960,6 +961,31 @@ pub async fn login_default(
         Err(error) => return Err(error),
     };
     let pointer = accepted_default(audit, &item, cluster).await?;
+    // Empty tenant is reserved for a generic pointer. Managed enrollment
+    // coordinates forbid it. Old readers therefore fail closed on a new writer.
+    if pointer.tenant.is_empty() {
+        let key = format!(
+            "{}{}",
+            pw_sso::registry::SSO_CONNECTOR_PREFIX,
+            pointer.integration_id
+        );
+        let active = backend.get(&key).await?;
+        let stored: pw_sso::registry::StoredConnector = serde_json::from_slice(&active.value)
+            .map_err(|_| Error::access_denied("invalid default connector"))?;
+        if active.revision != item.revision
+            || stored.release_ref != pointer.release
+            || stored.resource.name != pointer.integration_id
+            || !stored.resource.enabled
+            || stored.resource.revision != pointer.connector_revision
+            || stored.managed_owner.is_some()
+            || stored.material_digest.is_none()
+        {
+            return Err(Error::access_denied(
+                "default connector no longer matches tested activation",
+            ));
+        }
+        return Ok(Some((pointer.integration_id, pointer.connector_revision)));
+    }
     let integration = get(backend, audit, cluster, &pointer.tenant, &pointer.integration_id)
         .await?
         .ok_or_else(|| Error::access_denied("default integration is unavailable"))?;
@@ -969,21 +995,46 @@ pub async fn login_default(
     Ok(Some((pointer.integration_id, pointer.connector_revision)))
 }
 
-async fn accepted_default(
+pub(crate) async fn accepted_default(
     audit: &Arc<dyn Log>,
     item: &Item,
     cluster: &str,
 ) -> Result<StoredDefault> {
     let stored: StoredDefault = serde_json::from_slice(&item.value)
         .map_err(|_| Error::access_denied("default pointer is not an accepted envelope"))?;
-    if stored.cluster != cluster {
-        return Err(Error::access_denied("default pointer scope mismatch"));
+    if stored.cluster != cluster
+        || (!stored.tenant.is_empty() && stored.tenant.trim().is_empty())
+        || stored.integration_id.trim().is_empty()
+        || stored.connector_revision == 0
+    {
+        return Err(Error::access_denied("default pointer scope is invalid"));
     }
     let receipt = audit.check_release(&stored.release).await?;
     if receipt.committed_revision != item.revision {
         return Err(Error::access_denied("default pointer publication mismatch"));
     }
     Ok(stored)
+}
+/// Read the single cluster default through its accepted, signed release envelope.
+/// This is the shared pointer read used by generic lifecycle operations.
+pub(crate) async fn default_pointer_snapshot(
+    backend: &Arc<dyn Backend>,
+    audit: &Arc<dyn Log>,
+    cluster: &str,
+) -> Result<Option<(StoredDefault, Condition)>> {
+    let pointer = match backend.get(&default_key(cluster)).await {
+        Ok(item) => item,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let selected = accepted_default(audit, &pointer, cluster).await?;
+    Ok(Some((
+        selected,
+        Condition::Revision {
+            key: pointer.key,
+            revision: pointer.revision,
+        },
+    )))
 }
 pub async fn list(
     backend: &Arc<dyn Backend>,

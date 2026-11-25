@@ -11,6 +11,7 @@ pw-identity = { path = "../identity" }
 pw-backend = { path = "../backend" }
 pw-audit = { path = "../audit" }
 arc-swap = { workspace = true }
+futures = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

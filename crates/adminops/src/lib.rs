@@ -21,6 +21,8 @@ pub mod relays;
 pub mod roles;
 pub mod okta;
 pub mod sso;
+pub mod sso_command;
+mod sso_secret_policy;
 pub mod upgrades;
 
 use pw_errs::{Error, Result};

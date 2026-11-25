@@ -29,6 +29,10 @@ done
 python_image=$(grep '^python:' "$root/images.lock")
 docker run --rm -i "${net[@]}" -v "$ca" -e DEVICE_ID="$id" "$python_image" python -I - <"$root/seed-operators.py"
 wait "$pid"
+if [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
+  source "$root/../cross-provider/candidates.sh"
+  exit 0
+fi
 cat >"$temp/draft.json" <<'JSON'
 {"schema_version":1,"name":"cli-workforce","revision":0,"kind":"saml","metadata_url":"https://provider.test:9443/saml/metadata","issuer":"https://idp.test:8443/realms/pathwarden-offline","audience":"https://pw.test/saml","assertion_consumer_url":"https://pw.test/web/sso/cli-workforce/callback","signing_certificates":["env:SAML_PREVIOUS_PIN","env:SAML_SIGNING_CERT","env:SAML_NEXT_PIN"],"signing_key":"env:SAML_SP_SIGNING_KEY","signing_certificate":"env:SAML_SP_SIGNING_CERT","sign_requests":true,"require_signed_assertions":true,"binding":"http_post","use_email_name_id":true,"mappings":[{"claim":"username","value":"synthetic.saml.operator","roles":["admin"]}]}
 JSON

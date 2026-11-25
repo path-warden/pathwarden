@@ -25,10 +25,12 @@ struct OidcConnector {
     pub stable_subject_claim: String,
     pub verified_email_claim: Option<String>,
     pub mapping_claims: BTreeSet<String>,
+    enrolled_endpoints: bool,
     pub release_claims: BTreeSet<String>,
     /// Default-on cap; disabling it requires a reviewed local credential lifetime.
     pub cap_by_evidence_expiry: bool,
     pub claim_mappings: Vec<ClaimMapping>,
+    login_rules: Option<ConnectorPolicy>,
     client: oidc::ProviderClient,
     /// A measured (candidate or managed) verifier must not refresh onto untested keys.
     measured_keys: tokio::sync::OnceCell<jsonwebtoken::jwk::JwkSet>,
@@ -71,24 +73,17 @@ impl OidcConnector {
         code: &str,
         expected_nonce: &str,
         pkce_verifier: Option<&str>,
-    ) -> Result<(String, Vec<String>, pw_sso::registry::AuthContext, pw_identity::Traits)> {
-        let (username, roles, context, claims) = self
+    ) -> Result<(
+        String,
+        Vec<String>,
+        pw_sso::registry::AuthContext,
+        pw_identity::Traits,
+        Option<pw_sso::transaction::MappingExplanation>,
+    )> {
+        let (username, roles, context, _, traits, explanation) = self
             .handle_callback_with_claims(code, expected_nonce, pkce_verifier)
             .await?;
-        let mut traits = project_claims(&claims, &self.release_claims)?;
-        if let Some((_, value)) =
-            verified_email_trait(&claims, self.verified_email_claim.as_deref())
-        {
-            if self.release_claims.contains("email") {
-                traits.insert("email".to_string(), vec![value]);
-            }
-        } else {
-            traits.remove("email");
-            if let Some(email_claim) = &self.verified_email_claim {
-                traits.remove(email_claim);
-            }
-        }
-        Ok((username, roles, context, traits))
+        Ok((username, roles, context, traits, explanation))
     }
 
     async fn handle_callback_with_claims(
@@ -96,7 +91,14 @@ impl OidcConnector {
         code: &str,
         expected_nonce: &str,
         pkce_verifier: Option<&str>,
-    ) -> Result<(String, Vec<String>, pw_sso::registry::AuthContext, serde_json::Value)> {
+    ) -> Result<(
+        String,
+        Vec<String>,
+        pw_sso::registry::AuthContext,
+        serde_json::Value,
+        pw_identity::Traits,
+        Option<pw_sso::transaction::MappingExplanation>,
+    )> {
         let id_token = self
             .client
             .exchange_code(oidc::TokenExchangeRequest {
@@ -177,7 +179,13 @@ impl OidcConnector {
                 mapping_traits.remove(email_claim);
             }
         }
-        let roles = pw_sso::map_roles(&self.claim_mappings, &mapping_traits);
+        let (roles, traits, explanation) = apply_mapping_policy(
+            self.login_rules.as_ref(),
+            &mapping_traits,
+            &self.claim_mappings,
+            &self.release_claims,
+        )
+        .map_err(mapping_error)?;
         let workforce_upstream_id = if self.is_okta {
             claims
                 .get("uid")
@@ -214,7 +222,7 @@ impl OidcConnector {
                 .then(|| claims.get("exp").and_then(|value| value.as_u64()))
                 .flatten(),
         };
-        Ok((username, roles, auth_context, claims))
+        Ok((username, roles, auth_context, claims, traits, explanation))
     }
 }
 fn oidc_subject_binding(issuer: &str, subject: &str) -> String {
@@ -279,6 +287,73 @@ fn project_claims(
         traits.insert(key.clone(), values);
     }
     Ok(traits)
+}
+#[derive(Clone)]
+struct ConnectorPolicy {
+    rules: pw_sso::MappingPolicy,
+    destinations: BTreeSet<String>,
+}
+impl ConnectorPolicy {
+    fn compile(policy: Option<&pw_sso::MappingPolicy>) -> Option<Self> {
+        policy.map(|rules| Self {
+            destinations: rules.approved_roles.iter().cloned().collect(),
+            rules: rules.clone(),
+        })
+    }
+}
+fn apply_mapping_policy(
+    policy: Option<&ConnectorPolicy>,
+    input: &pw_identity::Traits,
+    legacy: &[ClaimMapping],
+    release: &BTreeSet<String>,
+) -> std::result::Result<
+    (
+        Vec<String>,
+        pw_identity::Traits,
+        Option<pw_sso::transaction::MappingExplanation>,
+    ),
+    pw_sso::transaction::MappingOutcome,
+> {
+    let Some(policy) = policy else {
+        return Ok((
+            pw_sso::map_roles(legacy, input),
+            input
+                .iter()
+                .filter(|(key, _)| release.contains(*key))
+                .map(|(key, values)| (key.clone(), values.clone()))
+                .collect::<pw_identity::Traits>(),
+            None,
+        ));
+    };
+    // Concrete destinations were checked at resource admission. Never generate role authority from assertion text.
+    let evaluation = pw_sso::evaluate_mapping(&policy.rules, input, &policy.destinations)?;
+    let traits = evaluation
+        .traits
+        .into_iter()
+        .filter(|(key, _)| release.contains(key))
+        .collect::<pw_identity::Traits>();
+    let mut explanation = evaluation.explanation;
+    explanation.released_traits = traits.keys().cloned().collect();
+    Ok((evaluation.roles, traits, Some(explanation)))
+}
+
+fn mapping_error(outcome: pw_sso::transaction::MappingOutcome) -> Error {
+    let message = match outcome {
+        pw_sso::transaction::MappingOutcome::MissingInput => "mapping missing required input",
+        pw_sso::transaction::MappingOutcome::NoMatch => "mapping produced no role match",
+        pw_sso::transaction::MappingOutcome::ForbiddenTarget => {
+            "mapping targeted a forbidden role or trait"
+        }
+        pw_sso::transaction::MappingOutcome::StaleTarget => {
+            "mapping targeted a stale role or trait"
+        }
+        pw_sso::transaction::MappingOutcome::MissingReleasedTrait => {
+            "mapping required a missing released trait"
+        }
+        pw_sso::transaction::MappingOutcome::Rejected => "mapping policy rejected the assertion",
+        pw_sso::transaction::MappingOutcome::Matched => "mapping policy returned an invalid result",
+    };
+    Error::access_denied(message)
 }
 
 fn valid_required_acr(required_acr: &[String]) -> bool {
@@ -441,6 +516,7 @@ fn trust_digest(value: &impl serde::Serialize) -> Result<ring::digest::Digest> {
 impl pw_sso::registry::SsoProvider for OidcConnector {
     async fn candidate_trust_digest(&self) -> Result<ring::digest::Digest> {
         let endpoints = &self.endpoints;
+        if !self.enrolled_endpoints { validate_okta_endpoints(&self.issuer,endpoints)?; }
         let keys = self.measured_keys.get_or_try_init(|| self.client.fetch_jwks(&endpoints.jwks_uri)).await?;
         trust_digest(&(
             "oidc",
@@ -522,12 +598,22 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
                     category: pw_sso::registry::ProviderErrorCategory::State,
                     message: "OIDC login nonce is unavailable".to_string(),
                 })?;
-        let (username, roles, auth_context, traits) = self
+        let (username, roles, auth_context, traits, mapping_explanation) = self
             .handle_callback(code, nonce, callback.pkce_verifier.as_deref())
             .await
-            .map_err(|_| pw_sso::registry::ProviderError {
-                category: pw_sso::registry::ProviderErrorCategory::Token,
-                message: "OIDC authentication failed".to_string(),
+            .map_err(|error| {
+                let message = error.to_string();
+                if message.contains("mapping ") {
+                    pw_sso::registry::ProviderError {
+                        category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                        message,
+                    }
+                } else {
+                    pw_sso::registry::ProviderError {
+                        category: pw_sso::registry::ProviderErrorCategory::Token,
+                        message: "OIDC authentication failed".into(),
+                    }
+                }
             })?;
         Ok(pw_sso::registry::Authentication {
             username,
@@ -535,6 +621,7 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             traits,
             auth_context,
             connector: self.name.clone(),
+            mapping_explanation,
         })
     }
 
@@ -585,7 +672,7 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             category: pw_sso::registry::ProviderErrorCategory::State,
             message: "OIDC step-up nonce is unavailable".to_string(),
         })?;
-        let (username, roles, auth_context, claims) = self
+        let (username, roles, auth_context, claims, _, _) = self
             .handle_callback_with_claims(code, nonce, callback.pkce_verifier.as_deref())
             .await
             .map_err(|_| pw_sso::registry::ProviderError {
@@ -655,9 +742,11 @@ struct SamlConnector {
     verified_email_attribute: Option<String>,
     allow_verified_email: bool,
     trait_allowlist: BTreeSet<String>,
-    mappings: Vec<pw_sso::resource::ClaimMapping>,
+    mappings: Vec<ClaimMapping>,
+    login_rules: Option<ConnectorPolicy>,
     require_signed_assertions: bool,
     cap_by_evidence_expiry: bool,
+    trust_expiry: pw_sso::registry::TrustExpiry,
 }
 fn saml_login_name<'a>(
     attribute: Option<&str>,
@@ -1030,7 +1119,36 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
                 traits.insert(claim.clone(), values);
             }
         }
-        let roles: Vec<String> = roles.into_iter().collect();
+        let (roles, traits, mapping_explanation) = if self.login_rules.is_some() {
+            let mut mapping_traits = pw_identity::Traits::new();
+            if let Some(policy) = &self.login_rules {
+                for key in policy
+                    .rules
+                    .rules
+                    .iter()
+                    .map(|r| &r.claim)
+                    .chain(policy.rules.transforms.iter().map(|t| &t.claim))
+                {
+                    if !mapping_traits.contains_key(key) {
+                        if let Some(values) = values_for(key)? {
+                            mapping_traits.insert(key.clone(), values);
+                        }
+                    }
+                }
+            }
+            apply_mapping_policy(
+                self.login_rules.as_ref(),
+                &mapping_traits,
+                &self.mappings,
+                &self.trait_allowlist,
+            )
+            .map_err(|outcome| pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                message: format!("SAML mapping rejected: {outcome:?}"),
+            })?
+        } else {
+            (roles.into_iter().collect(), traits, None)
+        };
         if roles.is_empty() {
             return Err(pw_sso::registry::ProviderError {
                 category: pw_sso::registry::ProviderErrorCategory::Mapping,
@@ -1083,6 +1201,7 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
                 )?,
             },
             connector: self.name.clone(),
+            mapping_explanation,
         })
     }
 
@@ -1092,6 +1211,9 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
             passed: true,
             category: None,
         }
+    }
+    async fn trust_expiry(&self) -> Option<pw_sso::registry::TrustExpiry> {
+        Some(self.trust_expiry)
     }
 }
 
@@ -1112,6 +1234,9 @@ fn saml_configuration_error(error: opensaml::SamlError) -> Error {
 struct GithubConnector {
     name: String,
     server: String,
+    api_origin: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
     trait_allowlist: BTreeSet<String>,
     client: oidc::ProviderClient,
     client_id: String,
@@ -1120,6 +1245,7 @@ struct GithubConnector {
     organization_roles: std::collections::BTreeMap<String, Vec<String>>,
     team_roles: std::collections::BTreeMap<String, Vec<String>>,
     required_acr: Vec<String>,
+    login_rules: Option<ConnectorPolicy>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1158,8 +1284,62 @@ fn release_github_trait(
     Ok(())
 }
 
+impl GithubConnector {
+    async fn github_members<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        budget: &mut usize,
+        member_budget: &mut usize,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<T>, pw_sso::registry::ProviderError> {
+        let mut next = Some(format!("{}/{}?per_page=100", self.api_origin, path));
+        let mut all = Vec::new();
+        while let Some(uri) = next {
+            if *budget == 0 {
+                return Err(pw_sso::registry::ProviderError {
+                    category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                    message: "GitHub membership pagination exceeded the safety limit".into(),
+                });
+            }
+            *budget -= 1;
+            let (mut page, continuation) = tokio::time::timeout_at(
+                deadline,
+                self.client
+                    .github_get_page::<Vec<T>>(&uri, token, &self.api_origin),
+            )
+            .await
+            .map_err(|_| {
+                provider_error(
+                    Error::unavailable("membership deadline exceeded"),
+                    pw_sso::registry::ProviderErrorCategory::UpstreamUnavailable,
+                )
+            })?
+            .map_err(|e| provider_error(e, pw_sso::registry::ProviderErrorCategory::Mapping))?;
+            if page.len() > *member_budget {
+                return Err(pw_sso::registry::ProviderError {
+                    category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                    message: "GitHub membership result exceeded the safety limit".into(),
+                });
+            }
+            *member_budget -= page.len();
+            all.append(&mut page);
+            next = continuation;
+        }
+        Ok(all)
+    }
+}
+
 #[async_trait::async_trait]
 impl pw_sso::registry::SsoProvider for GithubConnector {
+    async fn candidate_trust_digest(&self) -> Result<ring::digest::Digest> {
+        // GitHub verifies through the registered TLS API, not through an assertion signing key.
+        // build_measured also binds the complete registration and resolved OAuth secret.
+        Ok(ring::digest::digest(
+            &ring::digest::SHA256,
+            self.api_origin.as_bytes(),
+        ))
+    }
     async fn begin(
         &self,
         request: pw_sso::registry::BeginLogin,
@@ -1170,13 +1350,12 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
                 message: "GitHub did not provide a verifiable authentication context".into(),
             });
         }
-        let mut url =
-            reqwest::Url::parse("https://github.com/login/oauth/authorize").map_err(|_| {
-                pw_sso::registry::ProviderError {
-                    category: pw_sso::registry::ProviderErrorCategory::Configuration,
-                    message: "invalid GitHub authorization endpoint".into(),
-                }
-            })?;
+        let mut url = reqwest::Url::parse(&self.authorization_endpoint).map_err(|_| {
+            pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Configuration,
+                message: "invalid GitHub authorization endpoint".into(),
+            }
+        })?;
         url.query_pairs_mut()
             .append_pair("client_id", &self.client_id)
             .append_pair("redirect_uri", &self.redirect_uri)
@@ -1188,6 +1367,7 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
             saml_request: None,
         })
     }
+
 
     async fn complete(
         &self,
@@ -1206,7 +1386,8 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
         })?;
         let token = self
             .client
-            .github_exchange(
+            .github_exchange_at(
+                &self.token_endpoint,
                 &self.client_id,
                 &self.client_secret,
                 &code,
@@ -1216,34 +1397,50 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
             .map_err(|error| {
                 provider_error(error, pw_sso::registry::ProviderErrorCategory::Token)
             })?;
-        let user: GithubUser = self
+        let (user, _): (GithubUser, _) = self
             .client
-            .github_get("https://api.github.com/user", &token)
+            .github_get_page(
+                &format!("{}/user", self.api_origin),
+                &token,
+                &self.api_origin,
+            )
             .await
             .map_err(|error| {
                 provider_error(error, pw_sso::registry::ProviderErrorCategory::Protocol)
             })?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut membership_budget = 32usize;
+        let mut member_budget = 3200usize;
         let organizations: Vec<GithubOrganization> = self
-            .client
-            .github_get("https://api.github.com/user/orgs?per_page=100", &token)
-            .await
-            .map_err(|error| {
-                provider_error(error, pw_sso::registry::ProviderErrorCategory::Mapping)
-            })?;
+            .github_members(
+                "user/orgs",
+                &token,
+                &mut membership_budget,
+                &mut member_budget,
+                deadline,
+            )
+            .await?;
         let teams: Vec<GithubTeam> = self
-            .client
-            .github_get("https://api.github.com/user/teams?per_page=100", &token)
-            .await
-            .map_err(|error| {
-                provider_error(error, pw_sso::registry::ProviderErrorCategory::Mapping)
-            })?;
+            .github_members(
+                "user/teams",
+                &token,
+                &mut membership_budget,
+                &mut member_budget,
+                deadline,
+            )
+            .await?;
         let mut roles = BTreeSet::new();
         let mut traits = pw_identity::Traits::new();
+        let mut mapping_traits = pw_identity::Traits::new();
+        if self.login_rules.is_some() {
+            mapping_traits.insert("login".into(), vec![user.login.clone()]);
+            mapping_traits.insert("github_id".into(), vec![user.id.to_string()]);
+        }
         for organization in organizations {
             if let Some(mapped) = self.organization_roles.get(&organization.login) {
                 roles.extend(mapped.iter().cloned());
             }
-            if self.trait_allowlist.contains("organizations") {
+            if self.login_rules.is_some(){mapping_traits.entry("organizations".into()).or_default().push(organization.login);} else if self.trait_allowlist.contains("organizations") {
                 release_github_trait(traits.entry("organizations".into()).or_default(), organization.login)?;
             }
         }
@@ -1252,10 +1449,26 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
             if let Some(mapped) = self.team_roles.get(&key) {
                 roles.extend(mapped.iter().cloned());
             }
-            if self.trait_allowlist.contains("teams") {
+            if self.login_rules.is_some() {
+                mapping_traits.entry("teams".into()).or_default().push(key);
+            } else if self.trait_allowlist.contains("teams") {
                 release_github_trait(traits.entry("teams".into()).or_default(), key)?;
             }
         }
+        let (roles, mut traits, mapping_explanation) = if self.login_rules.is_some() {
+            apply_mapping_policy(
+                self.login_rules.as_ref(),
+                &mapping_traits,
+                &[],
+                &self.trait_allowlist,
+            )
+            .map_err(|outcome| pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                message: format!("GitHub mapping rejected: {outcome:?}"),
+            })?
+        } else {
+            (roles.into_iter().collect(), traits, None)
+        };
         if roles.is_empty() {
             return Err(pw_sso::registry::ProviderError {
                 category: pw_sso::registry::ProviderErrorCategory::Mapping,
@@ -1263,10 +1476,10 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
             });
         }
         let stable_subject = user.id.to_string();
-        if self.trait_allowlist.contains("login") {
+        if self.login_rules.is_none() && self.trait_allowlist.contains("login") {
             release_github_trait(traits.entry("login".into()).or_default(), user.login.clone())?;
         }
-        if self.trait_allowlist.contains("github_id") {
+        if self.login_rules.is_none() && self.trait_allowlist.contains("github_id") {
             traits.insert("github_id".into(), vec![stable_subject.clone()]);
         }
         Ok(pw_sso::registry::Authentication {
@@ -1283,6 +1496,7 @@ impl pw_sso::registry::SsoProvider for GithubConnector {
                 authority_until_unix: None,
             },
             connector: self.name.clone(),
+            mapping_explanation,
         })
     }
 
@@ -1300,10 +1514,67 @@ fn provider_error(
     category: pw_sso::registry::ProviderErrorCategory,
 ) -> pw_sso::registry::ProviderError {
     tracing::debug!(%error, "SSO provider operation failed");
+    let detail = error.to_string().to_ascii_lowercase();
+    use pw_sso::registry::ProviderErrorCategory as Category;
+    let (category, message) = if detail.contains("github membership rate limit") {
+        (
+            Category::RateLimited,
+            "GitHub quota exhausted; retry after the quota resets",
+        )
+    } else if detail.contains("github membership") && detail.contains("restricted") {
+        (
+            Category::RestrictedVisibility,
+            "Approve organization SSO access and verify read:org scope",
+        )
+    } else {
+        (category, "upstream provider operation failed")
+    };
     pw_sso::registry::ProviderError {
         category,
-        message: "upstream provider operation failed".into(),
+        message: message.into(),
     }
+}
+fn valid_saml_pins(
+    pins: impl Iterator<Item = String>,
+) -> Result<(Vec<opensaml::CertificatePem>, pw_sso::registry::TrustExpiry)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::internal("system clock before epoch"))?
+        .as_secs() as i64;
+    valid_saml_pins_at(pins, now)
+}
+fn valid_saml_pins_at(
+    pins: impl Iterator<Item = String>,
+    now: i64,
+) -> Result<(Vec<opensaml::CertificatePem>, pw_sso::registry::TrustExpiry)> {
+    let mut trusted = Vec::new();
+    let mut earliest = i64::MAX;
+    let mut start = 0;
+    for pem in pins {
+        let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
+            .map_err(|_| Error::bad_parameter("invalid SAML certificate PEM"))?;
+        let cert = parsed
+            .parse_x509()
+            .map_err(|_| Error::bad_parameter("invalid SAML certificate"))?;
+        let from = cert.validity().not_before.timestamp();
+        let until = cert.validity().not_after.timestamp();
+        if from <= now && now < until {
+            earliest = earliest.min(until);
+            start = start.max(from);
+            trusted.push(opensaml::CertificatePem::new(pem));
+        }
+    }
+    if trusted.is_empty() {
+        return Err(Error::access_denied("no currently valid SAML metadata pin"));
+    }
+    Ok((
+        trusted,
+        pw_sso::registry::TrustExpiry {
+            not_before_unix: u64::try_from(start).ok(),
+            not_after_unix: u64::try_from(earliest).ok(),
+            signing_key_expires_at_unix: None,
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -1321,15 +1592,8 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             let metadata = client
                 .fetch_text(&spec.metadata_url, "SAML metadata endpoint")
                 .await?;
-            let certificates: Vec<_> = secrets
-                .take_saml_metadata_pins()
-                .map(opensaml::CertificatePem::new)
-                .collect();
-            if certificates.is_empty() {
-                return Err(Error::bad_parameter(
-                    "SAML connector requires a pinned signing certificate",
-                ));
-            }
+            let (certificates, mut trust_expiry) =
+                valid_saml_pins(secrets.take_saml_metadata_pins())?;
             let idp = opensaml::IdpDescriptor::from_metadata_xml_for(
                 opensaml::EntityId::try_new(&spec.issuer).map_err(saml_configuration_error)?,
                 &metadata,
@@ -1338,6 +1602,20 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 },
             )
             .map_err(saml_configuration_error)?;
+            let signing_certificates = idp
+                .metadata()
+                .x509_certificates(opensaml::constants::CertUse::Signing);
+            let count = signing_certificates.len();
+            let (keys, validity) = valid_saml_pins(signing_certificates.into_iter().map(|cert| {
+                format!("-----BEGIN CERTIFICATE-----\n{cert}\n-----END CERTIFICATE-----")
+            }))?;
+            // OpenSAML consumes all advertised keys. Do not pass it an expired or premature key.
+            if keys.len() != count {
+                return Err(Error::access_denied(
+                    "SAML metadata contains a signing key outside its validity window",
+                ));
+            }
+            trust_expiry.signing_key_expires_at_unix = validity.not_after_unix;
             let mut credentials = opensaml::Credentials::default();
             if let (Some(key), Some(certificate)) = (
                 secrets.get("signing_key"),
@@ -1392,6 +1670,7 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             let sp = opensaml::Saml::sp(sp_config).map_err(saml_configuration_error)?;
             return Ok(Arc::new(SamlConnector {
                 required_authn_context: spec.required_authn_context.clone(),
+                require_signed_assertions: spec.require_signed_assertions,
                 name: resource.name.clone(),
                 issuer: spec.issuer.clone(),
                 sp,
@@ -1402,23 +1681,38 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 verified_email_attribute: spec.verified_email_attribute.clone(),
                 allow_verified_email: spec.allow_verified_email,
                 trait_allowlist: spec.trait_allowlist.iter().cloned().collect(),
-                mappings: spec.mappings.clone(),
-                require_signed_assertions: spec.require_signed_assertions,
+                mappings: spec
+                    .mappings
+                    .iter()
+                    .map(|mapping| ClaimMapping {
+                        claim: mapping.claim.clone(),
+                        value: mapping.value.clone(),
+                        roles: mapping.roles.clone(),
+                    })
+                    .collect(),
+                login_rules: ConnectorPolicy::compile(resource.login_rules.as_ref()),
                 cap_by_evidence_expiry: resource.cap_by_evidence_expiry,
+                trust_expiry,
             }));
         }
         if let pw_sso::resource::SsoConnectorSpec::Github(spec) = &resource.spec {
             let client_secret = secrets
                 .get("client_secret")
                 .ok_or_else(|| Error::bad_parameter("GitHub client secret was not resolved"))?;
+            let (authorization_endpoint, token_endpoint, api_origin) =
+                oidc::ProviderClient::github_endpoints(&spec.server)?;
             return Ok(Arc::new(GithubConnector {
                 name: resource.name.clone(),
                 server: spec.server.clone(),
+                api_origin,
+                authorization_endpoint,
+                token_endpoint,
                 trait_allowlist: spec.trait_allowlist.iter().cloned().collect(),
-                client: oidc::ProviderClient::new(spec.test_mode)?,
+                client: oidc::ProviderClient::github(spec.test_mode)?,
                 client_id: spec.client_id.clone(),
                 client_secret: client_secret.expose().to_string(),
                 required_acr: spec.required_acr.clone(),
+                login_rules: ConnectorPolicy::compile(resource.login_rules.as_ref()),
                 redirect_uri: spec.redirect_uri.clone(),
                 organization_roles: spec.organization_roles.clone(),
                 team_roles: spec.team_roles.clone(),
@@ -1531,11 +1825,19 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             stable_subject_claim: spec.stable_subject_claim.clone(),
             verified_email_claim: spec.verified_email_claim.clone(),
             cap_by_evidence_expiry: resource.cap_by_evidence_expiry,
+            enrolled_endpoints: spec.endpoints.is_some(),
             mapping_claims: spec
                 .mappings
                 .iter()
                 .map(|mapping| mapping.claim.clone())
                 .chain(spec.verified_email_claim.iter().cloned())
+                .chain(spec.trait_allowlist.iter().cloned())
+                .chain(resource.login_rules.iter().flat_map(|p| {
+                    p.rules
+                        .iter()
+                        .map(|r| r.claim.clone())
+                        .chain(p.transforms.iter().map(|t| t.claim.clone()))
+                }))
                 .collect(),
             release_claims: spec.trait_allowlist.iter().cloned().collect(),
             claim_mappings: spec
@@ -1547,6 +1849,7 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                     roles: mapping.roles.clone(),
                 })
                 .collect(),
+            login_rules: ConnectorPolicy::compile(resource.login_rules.as_ref()),
             client,
             measured_keys: tokio::sync::OnceCell::new(),
             allowed_algorithms,
@@ -1627,3 +1930,74 @@ mod okta_authority_tests {
 
 #[cfg(test)]
 mod sso_encryption_tests;
+
+#[cfg(test)]
+mod github_subject_tests {
+    use super::*;
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use pw_sso::registry::{CallbackInput, SsoProvider};
+    use serde_json::json;
+
+    async fn verify() -> pw_test_support::TestResult<pw_sso::registry::AuthContext> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let server = listener.local_addr()?.to_string();
+        let base = format!("http://{server}");
+        let app = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(json!({"access_token":"fixture"})) }),
+            )
+            .route(
+                "/api/v3/user",
+                get(|| async { Json(json!({"login":"member","id":712})) }),
+            )
+            .route(
+                "/api/v3/user/orgs",
+                get(|| async { Json(json!([{"login":"engineering"}])) }),
+            )
+            .route("/api/v3/user/teams", get(|| async { Json(json!([])) }));
+        let service = tokio::spawn(async move { axum::serve(listener, app).await });
+        let connector = GithubConnector {
+            name: "test".into(),
+            server,
+            api_origin: format!("{base}/api/v3"),
+            authorization_endpoint: format!("{base}/authorize"),
+            token_endpoint: format!("{base}/token"),
+            trait_allowlist: Default::default(),
+            client: oidc::ProviderClient::github(true)?,
+            client_id: "test".into(),
+            client_secret: "fixture".into(),
+            redirect_uri: "https://client.test/callback".into(),
+            organization_roles: [("engineering".into(), vec!["reader".into()])].into(),
+            team_roles: Default::default(),
+            required_acr: vec![],
+            login_rules: None,
+        };
+        let result = connector
+            .complete(CallbackInput {
+                state: "state".into(),
+                code: Some("code".into()),
+                error: None,
+                expected_nonce: None,
+                pkce_verifier: None,
+                saml_request: None,
+            })
+            .await;
+        service.abort();
+        Ok(result.map_err(|e| e.message)?.auth_context)
+    }
+
+    #[tokio::test]
+    async fn identical_numeric_subjects_from_distinct_ghes_instances_do_not_alias(
+    ) -> pw_test_support::TestResult {
+        let (left, right) = tokio::try_join!(verify(), verify())?;
+        assert_eq!(left.stable_subject.as_deref(), Some("712"));
+        assert_eq!(left.stable_subject, right.stable_subject);
+        assert!(left.issuer.is_some() && right.issuer.is_some());
+        assert_ne!(left.issuer, right.issuer);
+        Ok(())
+    }
+}

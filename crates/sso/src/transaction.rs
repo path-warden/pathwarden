@@ -91,6 +91,32 @@ pub struct CandidateTestResult {
     pub category: Option<crate::registry::ProviderErrorCategory>,
 }
 
+/// Sanitized explanation of the mapping decision shown to an operator.
+///
+/// This intentionally contains rule identifiers and bounded outcome labels only:
+/// claims, assertion values, provider messages, and usernames never cross this
+/// boundary. The field is optional for compatibility with older tombstones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappingExplanation {
+    pub outcome: MappingOutcome,
+    #[serde(default)]
+    pub matched_rule_ids: Vec<String>,
+    #[serde(default)]
+    pub released_traits: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingOutcome {
+    Matched,
+    MissingInput,
+    NoMatch,
+    ForbiddenTarget,
+    StaleTarget,
+    MissingReleasedTrait,
+    Rejected,
+}
+
 /// Exact candidate proof consumed by managed activation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateTestProof {
@@ -99,6 +125,8 @@ pub struct CandidateTestProof {
     pub enrollment_revision: u64,
     pub connector: String,
     pub revision: u64,
+    #[serde(default)]
+    pub tester: String,
     pub passed: bool,
     pub role_policy_digest: [u8; 32],
     pub material_digest: [u8; 32],
@@ -115,12 +143,57 @@ pub struct TestProofContext<'a> {
 
 /// One-use operator response. Only the verdict is retained in the transaction;
 /// effective role names come from the mapper and are not a grant.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct CandidateDiagnostic {
     #[serde(flatten)]
     pub result: CandidateTestResult,
     pub effective_roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<MappingExplanation>,
 }
+fn mapping_explanation_for_error(
+    category: ProviderErrorCategory,
+    message: &str,
+) -> Option<MappingExplanation> {
+    if category != ProviderErrorCategory::Mapping {
+        return None;
+    }
+    let outcome =
+        if message.contains("MissingReleasedTrait") || message.contains("missing released trait") {
+            MappingOutcome::MissingReleasedTrait
+        } else if message.contains("missing")
+            || message.contains("identify")
+            || message.contains("MissingInput")
+        {
+            MappingOutcome::MissingInput
+        } else if message.contains("did not map")
+            || message.contains("no role match")
+            || message.contains("no authorized")
+            || message.contains("NoMatch")
+        {
+            MappingOutcome::NoMatch
+        } else if message.contains("forbidden")
+            || message.contains("protected")
+            || message.contains("ForbiddenTarget")
+        {
+            MappingOutcome::ForbiddenTarget
+        } else if message.contains("stale") || message.contains("StaleTarget") {
+            MappingOutcome::StaleTarget
+        } else if message.contains("released")
+            || message.contains("trait")
+            || message.contains("MissingReleasedTrait")
+        {
+            MappingOutcome::MissingReleasedTrait
+        } else {
+            MappingOutcome::Rejected
+        };
+    Some(MappingExplanation {
+        outcome,
+        matched_rule_ids: Vec::new(),
+        released_traits: Vec::new(),
+    })
+}
+
 
 
 impl fmt::Debug for ConsumedLoginTransaction {
@@ -585,13 +658,31 @@ impl LoginTransactionStore {
                 saml_request: stored.saml_request.clone(),
             })
             .await;
-        let (category, effective_roles) = match verified {
+        let (category, effective_roles, explanation) = match verified {
             Ok(identity) if identity.connector == stored.connector
                 && !identity.username.trim().is_empty() && !identity.roles.is_empty() => {
-                (None, identity.roles)
+                let explanation = identity.mapping_explanation.or_else(|| {
+                    Some(MappingExplanation {
+                        outcome: MappingOutcome::Matched,
+                        matched_rule_ids: Vec::new(),
+                        released_traits: Vec::new(),
+                    })
+                });
+                (None, identity.roles, explanation)
             }
-            Ok(_) => (Some(ProviderErrorCategory::Mapping), Vec::new()),
-            Err(error) => (Some(error.category), Vec::new()),
+            Ok(_) => (
+                Some(ProviderErrorCategory::Mapping),
+                Vec::new(),
+                Some(MappingExplanation {
+                    outcome: MappingOutcome::NoMatch,
+                    matched_rule_ids: Vec::new(),
+                    released_traits: Vec::new(),
+                }),
+            ),
+            Err(error) => {
+                let explanation = mapping_explanation_for_error(error.category, &error.message);
+                (Some(error.category), Vec::new(), explanation)
+            }
         };
         let result = CandidateTestResult { passed: category.is_none(), category };
         let tombstone = StoredConsumedLoginTransaction {
@@ -614,7 +705,7 @@ impl LoginTransactionStore {
             .map_err(|_| Error::internal("candidate test encode failed"))?;
         let proof_key = candidate_proof_key(context.cluster, context.tenant, connector, revision);
         let op = format!("okta-test:{}", random_hex(32)?);
-        let event = AuditEvent::new("okta.integration.candidate_tested")
+        let event = AuditEvent::new(if context.tenant.is_empty(){"sso.connector.candidate_tested"}else{"okta.integration.candidate_tested"})
             .with("actor", tester)
             .with("cluster", context.cluster)
             .with("tenant", context.tenant)
@@ -629,6 +720,7 @@ impl LoginTransactionStore {
             release: event.release_ref(),
             connector: connector.to_owned(),
             revision,
+            tester: tester.to_owned(),
             passed: result.passed,
             role_policy_digest: context.role_policy_digest,
             material_digest: verifier.material_digest(),
@@ -659,7 +751,11 @@ impl LoginTransactionStore {
                 Ok(())
             })
             .await?;
-        Ok(CandidateDiagnostic { result, effective_roles })
+        Ok(CandidateDiagnostic {
+            result,
+            effective_roles,
+            explanation,
+        })
     }
 }
 
@@ -697,6 +793,22 @@ pub async fn load_candidate_test_proof(
         return Err(Error::access_denied("candidate test proof does not match"));
     }
     Ok((proof, Condition::Revision { key: item.key, revision: item.revision }))
+}
+pub async fn load_candidate_test_proof_for(
+    backend: &Arc<dyn Backend>,
+    audit: &Arc<dyn Log>,
+    cluster: &str,
+    tenant: &str,
+    connector: &str,
+    revision: u64,
+    tester: &str,
+) -> Result<(CandidateTestProof, Condition)> {
+    let (proof, condition) =
+        load_candidate_test_proof(backend, audit, cluster, tenant, connector, revision).await?;
+    if proof.tester != tester {
+        return Err(Error::access_denied("candidate proof actor mismatch"));
+    }
+    Ok((proof, condition))
 }
 
 fn stage_key(handle: &str) -> String {
@@ -739,6 +851,34 @@ mod tests {
             source_binding: "binding-a".to_string(),
         }
     }
+
+    #[test]
+    fn mapping_explanation_is_sanitized_and_backward_compatible() -> TestResult {
+        let explanation = mapping_explanation_for_error(
+            ProviderErrorCategory::Mapping,
+            "SAML attribute was ambiguous, malformed or exceeded bounds",
+        )
+        .ok_or("mapping explanation missing")?;
+        assert_eq!(explanation.outcome, MappingOutcome::Rejected);
+        let value = serde_json::to_value(CandidateDiagnostic {
+            result: CandidateTestResult {
+                passed: false,
+                category: Some(ProviderErrorCategory::Mapping),
+            },
+            effective_roles: Vec::new(),
+            explanation: Some(explanation),
+        })?;
+        assert!(!value.to_string().contains("SAML attribute"));
+        let old = serde_json::json!({
+            "passed": true,
+            "category": null,
+            "effective_roles": ["viewer"]
+        });
+        let decoded: CandidateDiagnostic = serde_json::from_value(old)?;
+        assert!(decoded.explanation.is_none());
+        Ok(())
+    }
+
 
     #[tokio::test]
     async fn production_consume_rejects_candidate_transaction() -> TestResult {
@@ -887,6 +1027,7 @@ mod tests {
             traits: Default::default(),
             auth_context: Default::default(),
             connector: "okta".into(),
+            mapping_explanation: None,
         };
         assert!(b.stage_saml_result(&state, evidence.clone()).await.is_err());
         b.consume_saml(&state, "okta", 7).await?;

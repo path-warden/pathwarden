@@ -7,10 +7,10 @@ lab=$root/test/okta
 usage() {
     # Offline acceptance (all A01-A07 fixture lanes):
     #   bash scripts/run-okta-integration.sh acceptance IMAGE PATHWARD PATHWARDCTL
-    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance} IMAGE | {device|issuers} IMAGE PATHWARD | {cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
+    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance} IMAGE | {device|issuers} IMAGE PATHWARD | {candidates|cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
     exit 2
 }
-case "${1-}:$#" in workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|issuers:3|device:3|operator:4|acceptance:4) ;;
+case "${1-}:$#" in workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|candidates:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|issuers:3|device:3|operator:4|acceptance:4) ;;
     *) usage ;;
 esac
 [[ ${2-} != -* ]] || usage
@@ -22,7 +22,7 @@ if [[ -n $device_cli && ! -x $device_cli ]]; then
     echo 'OKTA-INTEGRATION: BLOCKED: device mode requires an executable local pathward CLI' >&2
     exit 2
 fi
-if [[ $mode == operator || $mode == acceptance || $mode == cross-provider ]]; then
+if [[ $mode == operator || $mode == acceptance || $mode == cross-provider || $mode == candidates ]]; then
     [[ -x $operator_cli ]] || usage
     operator_cli=$(realpath "$operator_cli")
 fi
@@ -105,6 +105,9 @@ cleanup() {
     trap - EXIT
     if ((started && rc != 0)); then
         compose ps -a >&2 || :
+        if [[ -n ${role_seed:-} ]]; then
+            "${clean[@]}" docker logs "$role_seed" 2>&1 | grep -E 'pathward-server failed:' >&2 || :
+        fi
         # Print only known startup diagnostics, never callback URLs, provider bodies or credentials.
         compose logs --no-color pathward-a pathward-b 2>&1 |
             grep -E 'pathward-server failed:|loaded [0-9]+ SSO connector\(s\)|admin web console enabled on the proxy ingress' >&2 || :

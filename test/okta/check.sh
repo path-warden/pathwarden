@@ -81,6 +81,9 @@ done
 browser_failed=0
 if [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == cross-provider ]]; then
   bash "$root/../cross-provider/check.sh"
+elif [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
+  docker run --rm -i --network "$network" --pull never -v "$FIXTURE_DIR/cluster-ca.pem:/cluster-ca.pem:ro" "$(grep '^python:' "$root/images.lock")" python -I - <"$root/seed-operators.py"
+  bash "$root/operator.sh"
 elif [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == assurance ]]; then
   "${compose[@]}" exec -T management node --input-type=module - <"$root/publish-assurance-browser.mjs" || browser_failed=1
 elif [[ ${PATHWARD_OKTA_SCENARIO:-smoke} == saml-assurance ]]; then
