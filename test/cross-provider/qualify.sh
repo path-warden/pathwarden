@@ -33,10 +33,9 @@ else:
     print(rows[0]["protocol"])
 PY
 )
-
-python3 - "$catalog" "$profile" "$out" <<'PY'
+python3 - "$catalog" "$profile" "$out" "$run_fixture" <<'PY'
 import json, pathlib, sys, datetime
-catalog_path, wanted, out_path = sys.argv[1:]
+catalog_path, wanted, out_path, run_fixture = sys.argv[1:]
 data = json.loads(pathlib.Path(catalog_path).read_text())
 assert data.get("schema_version") == 1, "unsupported catalog schema"
 required = set(data["qualification_policy"]["required_cases"])
@@ -46,8 +45,7 @@ if not profiles:
 selected = profiles if wanted == "all" else [p for p in profiles if p["id"] == wanted]
 if not selected:
     raise SystemExit(f"unknown provider profile: {wanted}")
-results = []
-for p in selected:
+def row_for(p):
     if p.get("version") != "v1":
         raise SystemExit(f"{p['id']}: profile version must be pinned")
     missing = required - set(p.get("cases", {}))
@@ -63,15 +61,24 @@ for p in selected:
     catalog_status = p.get("status")
     if catalog_status not in {"offline-fixture", "offline-fixture-only", "recipe-only"}:
         raise SystemExit(f"{p['id']}: invalid qualification status {catalog_status}")
-    results.append({
+    return {
         "profile": p["id"], "provider": p["provider"], "protocol": p["protocol"],
         "version": p["version"], "status": "not-run", "catalog_status": catalog_status,
         "declared_cases": {k: bool(p["cases"][k]) for k in sorted(required)},
         "observed_cases": {k: False for k in sorted(required)},
-        "negative_cases": p["negative_cases"],
-        "live_qualified": False,
+        "negative_cases": p["negative_cases"], "live_qualified": False,
         "live_gap": p["live_gap"],
-    })
+    }
+fresh = {p["id"]: row_for(p) for p in profiles}
+selected_ids = {p["id"] for p in selected} if run_fixture == "1" else set()
+existing = {}
+try:
+    prior = json.loads(pathlib.Path(out_path).read_text())
+    if prior.get("schema_version") == 1 and prior.get("catalog_version") == data["catalog_version"]:
+        existing = {r["profile"]: r for r in prior.get("results", []) if r.get("profile") not in selected_ids}
+except (FileNotFoundError, json.JSONDecodeError):
+    pass
+results = [existing.get(p["id"], fresh[p["id"]]) for p in profiles]
 pathlib.Path(out_path).write_text(json.dumps({
     "schema_version": 1, "catalog_version": data["catalog_version"],
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -85,9 +92,11 @@ if [[ "$run_fixture" == 1 ]]; then
   fixture_ref=$(grep '^quay.io/keycloak/keycloak:' "$root/test/okta/images.lock")
   tested_build=$(docker image inspect --format '{{.Id}}' "$image")
   modes=()
+  failed=0
   case "$lane" in
-    oidc) modes=(candidates) ;;
-    saml|all) modes=(candidates saml-interop) ;;
+    oidc) modes=(keycloak-oidc) ;;
+    saml) modes=(saml-interop) ;;
+    all) modes=(keycloak-oidc saml-interop) ;;
     *) echo "No installed generic provider fixture for $profile; catalog remains not-run." ;;
   esac
   for mode in "${modes[@]}"; do
@@ -96,58 +105,50 @@ if [[ "$run_fixture" == 1 ]]; then
     else
       run=(bash "$root/scripts/run-okta-integration.sh" "$mode" "$image" "$pathward" "$pathwardctl")
     fi
+    passed=1
     if ! "${run[@]}" >"$lane_log" 2>&1; then
       echo "fixture lane $mode failed; no qualification status was credited" >&2
-      python3 - "$out" "$mode" "$profile" <<'PY'
-import json, pathlib, sys
-path, mode, wanted = sys.argv[1:]
-data = json.loads(pathlib.Path(path).read_text())
-for row in data["results"]:
-    if row["provider"] == "Keycloak" and (mode == "candidates" or row["protocol"] == "saml"):
-        row["status"] = "failed"
-        row["fixture_mode"] = mode
-pathlib.Path(path).write_text(json.dumps(data, indent=2) + "\n")
-PY
-      exit 1
+      # Only emit fixed-format diagnostics; the runner may have logged callback URLs.
+      grep -oE 'OKTA-INTEGRATION: BLOCKED: [A-Za-z -]+|bind: address already in use|port is already allocated|callback audit: [a-z]+|Offline operator fixture failed at line [0-9]+|HTTP [0-9]{3}|timeout: [A-Za-z -]+' "$lane_log" | sort -u >&2 || :
+      passed=0
     fi
-    python3 - "$out" "$lane_log" "$mode" "$fixture_ref" "$tested_build" <<'PY'
+    python3 - "$out" "$lane_log" "$mode" "$profile" "$fixture_ref" "$tested_build" "$passed" <<'PY' || failed=1
 import json, pathlib, sys
-out, log, mode, fixture, build = sys.argv[1:]
+out, log, mode, wanted, fixture, build, passed = sys.argv[1:]
 text = pathlib.Path(log).read_text()
 data = json.loads(pathlib.Path(out).read_text())
-matched = False
-for row in data["results"]:
-    if row["provider"] != "Keycloak":
-        continue
-    if mode == "candidates":
-        marker = f"Candidate test-{row['protocol']}:"
-        if marker in text:
-            row["observed_cases"]["candidate"] = True
-            row["fixture_mode"] = mode
-            row["fixture_image"] = fixture
-            row["tested_build"] = build
-            row["status"] = "observed-offline"
-            matched = True
-    elif mode == "saml-interop" and row["protocol"] == "saml":
-        if ("SAML: two concurrent signed requests" in text and
-                "SAML: HTTP-POST AuthnRequest and signed ACS callback authorized and revoked" in text and
-                "SAML: subsequent non-forced login required upstream credentials" in text):
-            row["fixture_mode"] = mode
-            row["fixture_image"] = fixture
-            row["tested_build"] = build
-            row["observed_cases"]["ordinary"] = True
-            row["observed_cases"]["allowed"] = True
-            row["observed_cases"]["logout"] = True
-            row["local_revocation_observed"] = True
-            row["status"] = "observed-offline"
-            matched = True
-if not matched:
-    raise SystemExit(f"{mode}: expected provider-qualified output marker was absent")
+oidc = mode == "keycloak-oidc"
+protocol = "oidc" if oidc else "saml"
+row, = [r for r in data["results"] if r["provider"] == "Keycloak" and r["protocol"] == protocol
+        and wanted in ("all", r["profile"])]
+if oidc:
+    allowed = "OIDC: ordinary sign-in authorized mapped user" in text
+    denied = "OIDC: mapped user reached the callback but was denied the admin resource by RBAC" in text
+    revoked = "OIDC: rendered Log out triggered top-level Keycloak end-session and revoked local session" in text
+    upstream = "OIDC: subsequent non-forced login required upstream credentials" in text
+    candidate = "Candidate test-oidc:" in text
+else:
+    allowed = "SAML: HTTP-POST AuthnRequest and signed ACS callback authorized and revoked" in text
+    denied = "SAML: mapped user was denied the admin resource by RBAC" in text
+    revoked = allowed
+    upstream = "SAML: subsequent non-forced login required upstream credentials" in text
+    candidate = False
+qualified = passed == "1" and allowed and denied and revoked and upstream and (not oidc or candidate)
+row.update(fixture_mode=mode, fixture_image=fixture, tested_build=build,
+           status="observed-offline" if qualified else "failed")
+if qualified:
+    row["observed_cases"].update(candidate=candidate, ordinary=allowed, allowed=allowed, denied=denied, logout=True)
+    row["local_revocation_observed"] = True
 pathlib.Path(out).write_text(json.dumps(data, indent=2) + "\n")
+if not qualified:
+    raise SystemExit(f"{mode}: fixture failed or required browser evidence was absent")
 PY
   done
+  if (( failed )); then
+    exit 1
+  fi
 else
-  echo "No provider qualification was performed; statuses remain not-run."
+  echo "No provider qualification was performed; existing evidence was retained."
 fi
 
 echo "Qualification results are derived only from fixture command output; no live provider qualification was performed."

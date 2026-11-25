@@ -222,6 +222,9 @@ if $interop_mode; then
         - claim: username
           value: assured.saml
           roles: [admin]
+        - claim: username
+          value: synthetic.saml.operator
+          roles: [parity-status]
 YAML
 fi
 grants=$(jq -cn '["workforce","cli-workforce","assured-workforce"] | map(. as $name | {
@@ -249,7 +252,8 @@ if [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
       - {domain: routing.example, connector: okta, label: Offline workforce}
       - {identifier: withdrawn.example, connector: offline-issuer}
 YAML
-  registrations=$(jq -c 'map({cluster:"okta-offline",name,registration:del(.schema_version,.name,.revision,.login_rules)})' "$root/../cross-provider/candidates.json")
+  # The secret policy accepts the protocol registration, not connector-level login or logout policy.
+  registrations=$(jq -c 'map({cluster:"okta-offline",name,registration:del(.schema_version,.name,.revision,.login_rules,.logout_policy)})' "$root/../cross-provider/candidates.json")
   printf "PATHWARD_CANDIDATE_SECRET_POLICY='%s'\nGENERIC_OIDC_SECRET='synthetic-web-client-only'\nGENERIC_GHES_SECRET='synthetic-ghes-only'\n" "$registrations" >>"$FIXTURE_DIR/saml.env"
   printf "ENTRA_LOGIN=synthetic-entra-login\nENTRA_READER=synthetic-graph-reader\n" >>"$FIXTURE_DIR/saml.env"
 fi

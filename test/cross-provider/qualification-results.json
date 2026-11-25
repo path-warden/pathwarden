@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "catalog_version": "2026-11-25",
-  "generated_at": "2026-11-25T21:50:17.983032+00:00",
+  "generated_at": "2026-11-25T22:59:56.592754+00:00",
   "live_qualified": false,
   "results": [
     {
@@ -100,12 +100,12 @@
         "teardown": true
       },
       "observed_cases": {
-        "allowed": false,
+        "allowed": true,
         "candidate": true,
-        "denied": false,
-        "logout": false,
+        "denied": true,
+        "logout": true,
         "mfa": false,
-        "ordinary": false,
+        "ordinary": true,
         "rollover": false,
         "teardown": false
       },
@@ -120,9 +120,10 @@
       ],
       "live_qualified": false,
       "live_gap": "Only the installed generic Keycloak realm is covered by actual fixture output; arbitrary realm transforms and production propagation are untested.",
-      "fixture_mode": "candidates",
+      "fixture_mode": "keycloak-oidc",
       "fixture_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
-      "tested_build": "sha256:c4415033765c4913fcfd364bf9302afaf27d1244977bef011878cf65299b51b4"
+      "tested_build": "sha256:a65b90ee6e5714e0f7158691a6cd693bf616f590d17763815deabf6e9d74818b",
+      "local_revocation_observed": true
     },
     {
       "profile": "keycloak-saml-v1",
@@ -143,8 +144,8 @@
       },
       "observed_cases": {
         "allowed": true,
-        "candidate": true,
-        "denied": false,
+        "candidate": false,
+        "denied": true,
         "logout": true,
         "mfa": false,
         "ordinary": true,
@@ -164,7 +165,7 @@
       "live_gap": "Only the installed generic Keycloak realm is covered by actual fixture output; vendor-specific realm transforms remain untested.",
       "fixture_mode": "saml-interop",
       "fixture_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
-      "tested_build": "sha256:c4415033765c4913fcfd364bf9302afaf27d1244977bef011878cf65299b51b4",
+      "tested_build": "sha256:a65b90ee6e5714e0f7158691a6cd693bf616f590d17763815deabf6e9d74818b",
       "local_revocation_observed": true
     },
     {
