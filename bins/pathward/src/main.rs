@@ -16,7 +16,8 @@ use ring::signature::KeyPair;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "pathward", about = "pathwarden end-user CLI")]
@@ -621,11 +622,13 @@ async fn headless_pathway_get(
         action_digest,
         context: "pathway.read".into(),
         kind: "cli".into(),
-        requester_key: requester_key.clone(),
+        requester_key,
         operation_id,
-        ttl_secs: 120,
+        ttl_secs: NATIVE_ACTION_MAX_WAIT.as_secs(),
     };
-    let start = client.native_action_start(&request).await?;
+    let local_end = Instant::now() + NATIVE_ACTION_MAX_WAIT;
+    let start = tokio::time::timeout_at(local_end, client.native_action_start(&request))
+        .await.map_err(|_| Error::unavailable("native approval start timed out"))??;
     if start.subject_binding.is_empty() || start.session_id.is_empty() {
         return Err(Error::access_denied("native approval origin echo missing"));
     }
@@ -643,33 +646,38 @@ async fn headless_pathway_get(
         request.target_digest,
         request.action_digest,
     );
-    loop {
-        let status = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                let _ = client.native_action_cancel(&start.id).await;
-                return Err(Error::unavailable("native approval cancelled"));
+    let deadline = native_action_deadline(local_end, start.expires_at_unix, Instant::now(), SystemTime::now())?;
+    let poll = async {
+        loop {
+            let status = match client.native_action_status(&start.id).await {
+                Ok(status) => status,
+                Err(Error::NotFound(_)) => return Err(Error::unavailable("native approval expired")),
+                Err(error) => return Err(error),
+            };
+            match status.status.as_str() {
+                "approved" => return Ok(()),
+                "pending" => tokio::time::sleep(Duration::from_millis(500)).await,
+                "denied" => return Err(Error::access_denied("native approval denied")),
+                "cancelled" => return Err(Error::unavailable("native approval cancelled")),
+                "expired" => return Err(Error::unavailable("native approval expired")),
+                _ => return Err(Error::unavailable("unknown native approval status")),
             }
-            result = client.native_action_status(&start.id) => result?,
-        };
-        match status.status.as_str() {
-            "approved" => break,
-            "pending" => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        let _ = client.native_action_cancel(&start.id).await;
-                        return Err(Error::unavailable("native approval cancelled"));
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                }
-            }
-            "denied" | "cancelled" => return Err(Error::access_denied("native approval denied")),
-            _ => return Err(Error::unavailable("unknown native approval status")),
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.native_action_cancel(&start.id)).await;
+            return Err(Error::unavailable("native approval cancelled"));
+        }
+        result = tokio::time::timeout_at(deadline, poll) => {
+            result.map_err(|_| Error::unavailable("native approval expired"))??;
         }
     }
     let signature = signer.sign(&payload);
     let signature_hex = hex::encode(signature.as_ref());
-    let response = client
-        .do_with_headers(
+    let response = tokio::time::timeout_at(
+        deadline,
+        client.do_with_headers(
             Method::GET,
             &path,
             &[],
@@ -677,14 +685,32 @@ async fn headless_pathway_get(
                 ("pathwarden-action-id", &start.id),
                 ("pathwarden-action-signature", &signature_hex),
             ],
-        )
-        .await?
-        .into_result()?;
+        ),
+    )
+    .await
+    .map_err(|_| Error::unavailable("native read result not confirmed before approval expired"))??
+    .into_result()?;
     let value: serde_json::Value = serde_json::from_slice(&response)
         .map_err(|error| Error::unavailable(format!("pathway response: {error}")))?;
     serde_json::to_string_pretty(&value)
         .map_err(|error| Error::internal(format!("pathway response encode: {error}")))
 }
+
+const NATIVE_ACTION_MAX_WAIT: Duration = Duration::from_secs(120);
+
+fn native_action_deadline(local_end: Instant, expires_at_unix: u64, sample: Instant, wall: SystemTime) -> Result<Instant> {
+    let expiry = UNIX_EPOCH
+        .checked_add(Duration::from_secs(expires_at_unix))
+        .ok_or_else(|| Error::unavailable("native approval expiry unavailable"))?;
+    let remaining = expiry.duration_since(wall)
+        .map_err(|_| Error::unavailable("native approval expired"))?
+        .min(local_end.saturating_duration_since(sample));
+    if remaining.is_zero() {
+        return Err(Error::unavailable("native approval expired"));
+    }
+    Ok(sample + remaining)
+}
+
 
 /// Build a verified client for token-based login.
 fn boot_client(proxy_addr: &str, ca_pem: &[u8]) -> Result<Client> {
@@ -1664,6 +1690,18 @@ mod tests {
         result?;
         sent?;
         received?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_action_deadline_uses_shorter_of_server_expiry_and_original_local_budget() -> Result<()> {
+        let sample = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(1000);
+        let end = sample + Duration::from_secs(50);
+        assert_eq!(native_action_deadline(end, 1010, sample, wall)?, sample + Duration::from_secs(10));
+        assert_eq!(native_action_deadline(end, 1600, sample, wall)?, end);
+        assert!(native_action_deadline(end, 1000, sample, wall).is_err());
+        assert!(native_action_deadline(sample, 1600, sample, wall).is_err());
         Ok(())
     }
 
