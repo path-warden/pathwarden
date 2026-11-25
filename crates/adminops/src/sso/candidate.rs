@@ -362,12 +362,18 @@ impl Controller<'_> {
                     .binding(&self.binding(tx, browser, expected, candidate, &policy)?),
             })
             .await?;
+        let selected_callback = verifier
+            .select_callback_uri(None)
+            .map_err(|error| Error::access_denied(error.message))?;
+        if let Some(callback) = selected_callback.as_ref() {
+            tx.attach_callback_uri(&tx_state.state, callback.clone()).await?;
+        }
         let login = verifier
             .begin(BeginLogin {
                 state: tx_state.state.clone(),
                 nonce: tx_state.nonce,
                 pkce_verifier: tx_state.pkce_verifier,
-                return_to: None,
+                return_to: selected_callback,
             })
             .await?;
         if let Some(request) = login.saml_request {

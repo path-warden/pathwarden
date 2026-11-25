@@ -118,6 +118,9 @@ fn validate_provider_binding(
             }
         }
         SsoConnectorSpec::Saml(spec) => {
+            if spec.directory.is_some() {
+                return Err(Error::bad_parameter("managed Okta SAML cannot select a directory reader"));
+            }
             let metadata = reqwest::Url::parse(&spec.metadata_url)
                 .map_err(|_| Error::bad_parameter("invalid SAML metadata URL"))?;
             if metadata.scheme() != "https"
@@ -182,6 +185,7 @@ impl CandidateSecretGrant {
                 && self.relying_party == spec.oidc.client_id && self.callback == spec.oidc.redirect_uri
                 && self.client_secret.as_deref() == Some(spec.oidc.client_secret.expose_ref()),
             SsoConnectorSpec::Saml(spec) => self.issuer == spec.issuer
+                && spec.directory.is_none()
                 && self.relying_party == spec.audience && self.callback == spec.assertion_consumer_url
                 && spec.signing_certificates.iter().all(|r| self.metadata_pins.iter().any(|p| p == r.expose_ref()))
                 && allowed(&spec.signing_key, &self.signing_key)

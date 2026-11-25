@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod diagnostic;
+pub mod directory;
 pub mod oidc;
 pub mod registry;
 pub mod resource;

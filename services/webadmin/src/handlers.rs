@@ -368,7 +368,7 @@ pub async fn okta_test_finish(
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
     let callback = pw_sso::registry::CallbackInput {
         state: input.state.clone(), code: input.code, error: input.error,
-        pkce_verifier: None, expected_nonce: None, saml_request: None,
+        pkce_verifier: None, expected_nonce: None, redirect_uri: None, saml_request: None,
     };
     let result = okta::candidate::consume_verified_test(
         &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, &store,

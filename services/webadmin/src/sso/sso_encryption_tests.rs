@@ -127,6 +127,7 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
         let challenge = !matches!(case, Response::WrongClass | Response::MissingStatement);
         let mut connector = SamlConnector {
             name: "saml".into(),
+            directory: None,
             issuer: "https://idp.test".into(),
             stable_subject_attribute: None,
             trusted_username_attribute: None,
@@ -231,6 +232,7 @@ async fn saml_encrypted_login_requires_signed_fresh_matching_statement() -> pw_t
                 error: None,
                 expected_nonce: None,
                 pkce_verifier: None,
+                redirect_uri: None,
                 saml_request: Some(pending),
             })
             .await;

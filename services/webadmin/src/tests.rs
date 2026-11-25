@@ -1892,6 +1892,7 @@ fn web_router(admin_state: Arc<AdminState>, sessions: &Arc<pw_websession::Manage
         login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
         login_ttl: Duration::from_secs(3600),
         cluster: "test-cluster".into(),
+        routing: Arc::new(pw_config::SsoRoutingConfig::default()),
     });
     Ok(crate::web_app(web, Some(crate::console_app(admin_state))))
 }
@@ -2202,6 +2203,7 @@ async fn login_throttles_repeated_failures() -> TestResult {
         login_rate: Arc::new(pw_join::RateLimiter::new(2, Duration::from_secs(60))),
         login_ttl: Duration::from_secs(3600),
         cluster: "test-cluster".into(),
+        routing: Arc::new(pw_config::SsoRoutingConfig::default()),
     });
     let app = crate::web_app(web, None);
 
@@ -2383,6 +2385,7 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
             cap_by_evidence_expiry: true,
         }],
         resources: Vec::new(),
+        routing: pw_config::SsoRoutingConfig::default(),
     };
     let web = Arc::new(crate::WebState {
         backend: admin_state.backend.clone(),
@@ -2434,6 +2437,7 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
         login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
         login_ttl: Duration::from_secs(3600),
         cluster: "test-cluster".into(),
+        routing: Arc::new(pw_config::SsoRoutingConfig::default()),
     });
     let app = crate::web_app(web, None);
 
@@ -2744,6 +2748,7 @@ async fn login_works_without_console_mounted() -> TestResult {
         login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
         login_ttl: Duration::from_secs(3600),
         cluster: "test-cluster".into(),
+        routing: Arc::new(pw_config::SsoRoutingConfig::default()),
     });
     let app = crate::web_app(web, None);
     let resp = send(

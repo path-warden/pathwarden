@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use pw_errs::{Error, Result};
 use pw_identity::Traits;
 use reqwest::redirect::{Attempt, Policy};
@@ -33,6 +33,11 @@ pub struct TokenExchangeRequest<'a> {
     pub code: &'a str,
     pub redirect_uri: &'a str,
     pub pkce_verifier: Option<&'a str>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenExchangeResponse {
+    pub id_token: String,
+    pub access_token: Option<String>,
 }
 
 // OAuth Basic uses form-encoded UTF-8 components before HTTP Basic, not
@@ -74,9 +79,26 @@ struct DiscoveryDocument {
     token_endpoint: String,
     jwks_uri: String,
     #[serde(default)]
+    userinfo_endpoint: Option<String>,
+    #[serde(default)]
     end_session_endpoint: Option<String>,
     #[serde(default)]
     token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+pub(crate) fn with_deployment_roots(mut builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+    if let Some(path) = std::env::var_os("PATHWARD_IDP_CA_FILE") {
+        let bytes = std::fs::read(path).map_err(|_| Error::bad_parameter("cannot read SSO CA bundle"))?;
+        let roots = reqwest::Certificate::from_pem_bundle(&bytes)
+            .map_err(|_| Error::bad_parameter("invalid SSO CA bundle"))?;
+        if roots.is_empty() {
+            return Err(Error::bad_parameter("SSO CA bundle contains no certificates"));
+        }
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    Ok(builder)
 }
 
 impl ProviderClient {
@@ -87,6 +109,7 @@ impl ProviderClient {
     pub fn github(test_mode: bool) -> Result<Self> {
         Self::build(test_mode, false)
     }
+    // Both protocol and directory clients use the deployment trust bundle, not peer-supplied roots.
     fn build(test_mode: bool, follow: bool) -> Result<Self> {
         let redirect = Policy::custom(move |attempt: Attempt<'_>| {
             if !follow {
@@ -107,25 +130,12 @@ impl ProviderClient {
             }
             attempt.follow()
         });
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .redirect(redirect)
             .https_only(!test_mode);
-        // This is deployment trust, never a connector-supplied path or a TLS bypass.
-        if let Some(path) = std::env::var_os("PATHWARD_IDP_CA_FILE") {
-            let bytes = std::fs::read(path)
-                .map_err(|_| Error::bad_parameter("cannot read SSO CA bundle"))?;
-            let roots = reqwest::Certificate::from_pem_bundle(&bytes)
-                .map_err(|_| Error::bad_parameter("invalid SSO CA bundle"))?;
-            if roots.is_empty() {
-                return Err(Error::bad_parameter("SSO CA bundle contains no certificates"));
-            }
-            for root in roots {
-                builder = builder.add_root_certificate(root);
-            }
-        }
-        let client = builder
+        let client = with_deployment_roots(builder)?
             .build()
             .map_err(|_| Error::internal("build OIDC HTTP client"))?;
         Ok(Self {
@@ -157,6 +167,7 @@ impl ProviderClient {
                 authorization_endpoint: document.authorization_endpoint,
                 token_endpoint: document.token_endpoint,
                 jwks_uri: document.jwks_uri,
+                userinfo_endpoint: document.userinfo_endpoint,
                 end_session_endpoint: document.end_session_endpoint,
             },
             token_endpoint_auth_methods: document.token_endpoint_auth_methods_supported,
@@ -193,17 +204,46 @@ impl ProviderClient {
     }
 
     pub async fn exchange_code(&self, request: TokenExchangeRequest<'_>) -> Result<String> {
+        self.exchange_code_with_access_token(request)
+            .await
+            .map(|response| response.id_token)
+    }
+
+    pub async fn exchange_code_with_access_token(
+        &self,
+        request: TokenExchangeRequest<'_>,
+    ) -> Result<TokenExchangeResponse> {
         let request_builder = self.token_request(request);
         let response = request_builder
             .send()
             .await
             .map_err(|_| Error::unavailable("OIDC token endpoint unavailable"))?;
         let value: serde_json::Value = self.decode_response(response, "OIDC token").await?;
-        value
+        let id_token = value
             .get("id_token")
             .and_then(|token| token.as_str())
             .map(str::to_string)
-            .ok_or_else(|| Error::access_denied("OIDC token response omitted ID token"))
+            .ok_or_else(|| Error::access_denied("OIDC token response omitted ID token"))?;
+        let access_token = value
+            .get("access_token")
+            .and_then(|token| token.as_str())
+            .map(str::to_string);
+        Ok(TokenExchangeResponse { id_token, access_token })
+    }
+
+    pub async fn fetch_userinfo(
+        &self,
+        endpoint: &str,
+        access_token: &str,
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .client
+            .get(endpoint)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|_| Error::unavailable("OIDC UserInfo endpoint unavailable"))?;
+        self.decode_response(response, "OIDC UserInfo").await
     }
 
     pub fn github_endpoints(server: &str) -> Result<(String, String, String)> {
@@ -503,6 +543,7 @@ pub struct OidcEndpoints {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    pub userinfo_endpoint: Option<String>,
     pub end_session_endpoint: Option<String>,
 }
 
@@ -518,6 +559,31 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// A pinned signer for one connector revision. No key lookup during login.
+pub struct RequestSigner {
+    header: Header,
+    key: EncodingKey,
+}
+
+impl RequestSigner {
+    pub fn new(kid: &str, algorithm: &str, pem: &str) -> Result<Self> {
+        let (algorithm, key) = match algorithm {
+            "RS256" => (Algorithm::RS256, EncodingKey::from_rsa_pem(pem.as_bytes())),
+            "ES256" => (Algorithm::ES256, EncodingKey::from_ec_pem(pem.as_bytes())),
+            _ => return Err(Error::bad_parameter("unsupported request signing algorithm")),
+        };
+        let key = key.map_err(|_| Error::bad_parameter("invalid request signing key"))?;
+        let mut header = Header::new(algorithm);
+        header.typ = Some("oauth-authz-req+jwt".to_owned());
+        header.kid = Some(kid.to_owned());
+        Ok(Self { header, key })
+    }
+
+    pub fn sign(&self, claims: &serde_json::Value) -> Result<String> {
+        encode(&self.header, claims, &self.key).map_err(|_| Error::internal("sign OIDC request object"))
+    }
 }
 
 /// Build the IdP authorization-code redirect URL (`response_type=code`).

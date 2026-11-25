@@ -14,11 +14,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Resolved runtime adapter for OIDC-family connector resources.
 struct OidcConnector {
+    directory: Option<pw_sso::directory::DirectoryResolver>,
     pub name: String,
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
+    pub callback_uris: BTreeSet<String>,
+    pub cli_return_uris: BTreeSet<String>,
     pub scopes: String,
     pub endpoints: OidcEndpoints,
     pub username_claim: String,
@@ -37,60 +40,68 @@ struct OidcConnector {
     allowed_algorithms: Vec<jsonwebtoken::Algorithm>,
     client_authentication: oidc::ClientAuthentication,
     required_acr: Vec<String>,
+    max_age_secs: Option<u64>,
+    prompt: Option<String>,
+    userinfo: Option<pw_sso::resource::OidcUserInfoSpec>,
+    request_signer: Option<oidc::RequestSigner>,
+    mfa_client_id: Option<String>,
+    mfa_client_secret: Option<String>,
+    mfa_client_authentication: oidc::ClientAuthentication,
+    mfa_required_acr: Vec<String>,
     logout_redirect: Option<reqwest::Url>,
     /// Okta workforce identity is accepted only from the fixed signed `uid` claim.
     is_okta: bool,
 }
 
 impl OidcConnector {
-    /// The IdP authorization-redirect URL for the login step.
-    pub fn login_redirect(&self, state: &str, nonce: &str, pkce_verifier: &str) -> String {
-        let base = oidc::authorization_url(
-            &self.endpoints.authorization_endpoint,
-            &self.client_id,
-            &self.redirect_uri,
-            &self.scopes,
-            state,
-            nonce,
-            pkce_verifier,
-        );
-        if self.required_acr.is_empty() {
-            return base;
+    fn authorization_request(
+        &self, input: &pw_sso::registry::BeginLogin, step_up: bool,
+    ) -> Result<reqwest::Url> {
+        let uri = input.return_to.as_deref().unwrap_or(&self.redirect_uri);
+        if !(uri == self.redirect_uri || self.callback_uris.contains(uri)) || input.pkce_verifier.is_empty() {
+            return Err(Error::bad_parameter("unregistered callback or absent PKCE verifier"));
         }
-        match reqwest::Url::parse(&base) {
-            Ok(mut url) => {
-                url.query_pairs_mut()
-                    .append_pair("acr_values", &self.required_acr.join(" "));
-                url.to_string()
+        let (client, acr) = match (step_up, self.mfa_client_id.as_ref()) {
+            (true, Some(id)) => (id, &self.mfa_required_acr),
+            _ => (&self.client_id, &self.required_acr),
+        };
+        let base = oidc::authorization_url(&self.endpoints.authorization_endpoint, client, uri, &self.scopes,
+            &input.state, &input.nonce, &input.pkce_verifier);
+        let mut url = reqwest::Url::parse(&base).map_err(|_| Error::bad_parameter("invalid authorization URL"))?;
+        if !acr.is_empty() {
+            url.query_pairs_mut().append_pair("acr_values", &acr.join(" "));
+        }
+        let prompt = if step_up { Some("login") } else { self.prompt.as_deref() };
+        if let Some(prompt) = prompt {
+            url.query_pairs_mut().append_pair("prompt", prompt);
+        }
+        let max_age = if step_up { Some(0) } else { self.max_age_secs };
+        if let Some(age) = max_age {
+            url.query_pairs_mut().append_pair("max_age", &age.to_string());
+        }
+        if let Some(signer) = &self.request_signer {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::internal("invalid system clock"))?.as_secs();
+            let mut claims = serde_json::json!({"iss":client,"aud":self.issuer,"iat":now,"exp":now+120,"jti":input.state});
+            for (key, value) in url.query_pairs() {
+                claims[key.as_ref()] = serde_json::Value::String(value.into_owned());
             }
-            Err(_) => base,
+            if let Some(age) = max_age { claims["max_age"] = age.into(); }
+            url.query_pairs_mut().append_pair("request", &signer.sign(&claims)?);
         }
+        Ok(url)
     }
 
-    /// Exchange `code`, verify the ID token (and its `nonce`), and resolve `(username, roles)`.
-    pub async fn handle_callback(
-        &self,
-        code: &str,
-        expected_nonce: &str,
-        pkce_verifier: Option<&str>,
-    ) -> Result<(
-        String,
-        Vec<String>,
-        pw_sso::registry::AuthContext,
-        pw_identity::Traits,
-        Option<pw_sso::transaction::MappingExplanation>,
-    )> {
-        let (username, roles, context, _, traits, explanation) = self
-            .handle_callback_with_claims(code, expected_nonce, pkce_verifier)
-            .await?;
-        Ok((username, roles, context, traits, explanation))
-    }
 
     async fn handle_callback_with_claims(
         &self,
         code: &str,
         expected_nonce: &str,
         pkce_verifier: Option<&str>,
+        redirect_uri: &str,
+        client_id: &str,
+        client_secret: &str,
+        client_authentication: oidc::ClientAuthentication,
     ) -> Result<(
         String,
         Vec<String>,
@@ -99,19 +110,23 @@ impl OidcConnector {
         pw_identity::Traits,
         Option<pw_sso::transaction::MappingExplanation>,
     )> {
-        let id_token = self
+        if pkce_verifier.is_none_or(str::is_empty) || !(redirect_uri == self.redirect_uri || self.callback_uris.contains(redirect_uri)) {
+            return Err(Error::access_denied("oidc: missing PKCE or unregistered callback"));
+        }
+        let token_response = self
             .client
-            .exchange_code(oidc::TokenExchangeRequest {
+            .exchange_code_with_access_token(oidc::TokenExchangeRequest {
                 endpoint: &self.endpoints.token_endpoint,
-                authentication: self.client_authentication,
-                client_id: &self.client_id,
-                client_secret: &self.client_secret,
+                authentication: client_authentication,
+                client_id,
+                client_secret,
                 code,
-                redirect_uri: &self.redirect_uri,
+                redirect_uri,
                 pkce_verifier,
             })
             .await
             .inspect_err(|_| tracing::debug!("OIDC callback rejected: token exchange"))?;
+        let id_token = token_response.id_token;
         let refreshed;
         let jwks = if let Some(keys) = self.measured_keys.get() {
             keys
@@ -120,11 +135,11 @@ impl OidcConnector {
                 .await.inspect_err(|_| tracing::debug!("OIDC callback rejected: signing keys"))?;
             &refreshed
         };
-        let claims = oidc::verify_id_token(
+        let mut claims = oidc::verify_id_token(
             &id_token,
             jwks,
             &self.issuer,
-            std::slice::from_ref(&self.client_id),
+            std::slice::from_ref(&client_id.to_string()),
             &self.allowed_algorithms,
         )
         .inspect_err(|_| tracing::debug!("OIDC callback rejected: signature or claims"))?;
@@ -137,6 +152,39 @@ impl OidcConnector {
         if !nonce_ok {
             tracing::debug!("OIDC callback rejected: nonce");
             return Err(Error::access_denied("oidc: nonce mismatch"));
+        }
+        if let Some(max_age) = self.max_age_secs {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::internal("invalid system clock"))?
+                .as_secs();
+            let auth_time = claims.get("auth_time").and_then(serde_json::Value::as_u64);
+            if auth_time.is_none_or(|value| value > now || now.saturating_sub(value) > max_age) {
+                return Err(Error::access_denied("oidc: authenticated session exceeded max_age"));
+            }
+        }
+        if let Some(userinfo) = &self.userinfo {
+            let access_token = token_response
+                .access_token
+                .as_deref()
+                .ok_or_else(|| Error::access_denied("oidc: UserInfo requires an access token"))?;
+            let userinfo_claims = self
+                .client
+                .fetch_userinfo(&userinfo.endpoint, access_token)
+                .await
+                .map_err(|_| Error::access_denied("oidc: UserInfo request failed"))?;
+            let expected_sub = claims.get("sub").and_then(serde_json::Value::as_str);
+            let actual_sub = userinfo_claims.get("sub").and_then(serde_json::Value::as_str);
+            if expected_sub.is_none() || actual_sub != expected_sub {
+                return Err(Error::access_denied("oidc: UserInfo subject mismatch"));
+            }
+            if let (Some(target), Some(source)) = (claims.as_object_mut(), userinfo_claims.as_object()) {
+                for claim in &userinfo.mapped_claims {
+                    if let Some(value) = source.get(claim) {
+                        target.insert(claim.clone(), value.clone());
+                    }
+                }
+            }
         }
         let username = claims
             .get(&self.username_claim)
@@ -160,7 +208,8 @@ impl OidcConnector {
         let acr = acr_claim
             .and_then(|value| value.as_str())
             .map(str::to_string);
-        if !required_acr_satisfied(&self.required_acr, acr_claim) {
+        let required_acr = if self.mfa_client_id.as_deref() == Some(client_id) { &self.mfa_required_acr } else { &self.required_acr };
+        if !required_acr_satisfied(required_acr, acr_claim) {
             return Err(Error::access_denied(
                 "oidc: required authentication context was not satisfied",
             ));
@@ -177,6 +226,14 @@ impl OidcConnector {
             mapping_traits.remove("email");
             if let Some(email_claim) = &self.verified_email_claim {
                 mapping_traits.remove(email_claim);
+            }
+        }
+        if let Some(directory) = &self.directory {
+            let claim = pw_sso::directory::GROUP_CLAIM;
+            let groups = directory.resolve(pw_sso::directory::VerifiedInput::Oidc(&claims)).await?;
+            mapping_traits.remove(claim);
+            if !groups.is_empty() {
+                mapping_traits.insert(claim.to_owned(), groups);
             }
         }
         let (roles, traits, explanation) = apply_mapping_policy(
@@ -514,6 +571,46 @@ fn trust_digest(value: &impl serde::Serialize) -> Result<ring::digest::Digest> {
 
 #[async_trait::async_trait]
 impl pw_sso::registry::SsoProvider for OidcConnector {
+    fn validate_callback_uri(&self, requested: Option<&str>) -> bool {
+        let Some(uri) = requested else {
+            return true;
+        };
+        self.callback_uris.contains(uri)
+            || uri == self.redirect_uri
+    }
+    fn select_callback_uri(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<Option<String>, pw_sso::registry::ProviderError> {
+        let selected = requested
+            .map(str::to_owned)
+            .or_else(|| Some(self.redirect_uri.clone()));
+        if self.validate_callback_uri(selected.as_deref()) {
+            Ok(selected)
+        } else {
+            Err(pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Configuration,
+                message: "OIDC callback is not registered".into(),
+            })
+        }
+    }
+    fn validate_cli_return_uri(&self, requested: Option<&str>) -> bool {
+        requested.is_none_or(|uri| self.cli_return_uris.contains(uri))
+    }
+    fn select_cli_return_uri(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<Option<String>, pw_sso::registry::ProviderError> {
+        let selected = requested.map(str::to_owned);
+        if self.validate_cli_return_uri(selected.as_deref()) {
+            Ok(selected)
+        } else {
+            Err(pw_sso::registry::ProviderError {
+                category: pw_sso::registry::ProviderErrorCategory::Configuration,
+                message: "OIDC CLI return URI is not registered".into(),
+            })
+        }
+    }
     async fn candidate_trust_digest(&self) -> Result<ring::digest::Digest> {
         let endpoints = &self.endpoints;
         if !self.enrolled_endpoints { validate_okta_endpoints(&self.issuer,endpoints)?; }
@@ -542,7 +639,12 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             &self.endpoints.jwks_uri,
             &self.required_acr,
             authentication,
-            &self.allowed_algorithms,
+            &self.mfa_client_id,
+            &self.mfa_required_acr,
+            match self.mfa_client_authentication {
+                oidc::ClientAuthentication::ClientSecretBasic => "mfa_client_secret_basic",
+                oidc::ClientAuthentication::ClientSecretPost => "mfa_client_secret_post",
+            },
             &self.scopes,
             (&self.mapping_claims, &self.release_claims, &self.stable_subject_claim, &self.verified_email_claim),
             &self.claim_mappings,
@@ -558,13 +660,10 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
         &self,
         request: pw_sso::registry::BeginLogin,
     ) -> std::result::Result<pw_sso::registry::LoginStart, pw_sso::registry::ProviderError> {
-        let redirect = self
-            .login_redirect(&request.state, &request.nonce, &request.pkce_verifier)
-            .parse()
-            .map_err(|_| pw_sso::registry::ProviderError {
-                category: pw_sso::registry::ProviderErrorCategory::Configuration,
-                message: "invalid OIDC authorization endpoint".to_string(),
-            })?;
+        let redirect = self.authorization_request(&request, false).map_err(|_| pw_sso::registry::ProviderError {
+            category: pw_sso::registry::ProviderErrorCategory::Configuration,
+            message: "unable to build OIDC authorization request".into(),
+        })?;
         Ok(pw_sso::registry::LoginStart {
             redirect,
             state_cookie: None,
@@ -598,8 +697,17 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
                     category: pw_sso::registry::ProviderErrorCategory::State,
                     message: "OIDC login nonce is unavailable".to_string(),
                 })?;
-        let (username, roles, auth_context, traits, mapping_explanation) = self
-            .handle_callback(code, nonce, callback.pkce_verifier.as_deref())
+        let redirect_uri = callback.redirect_uri.as_deref().unwrap_or(&self.redirect_uri);
+        let (username, roles, auth_context, _, traits, mapping_explanation) = self
+            .handle_callback_with_claims(
+                code,
+                nonce,
+                callback.pkce_verifier.as_deref(),
+                redirect_uri,
+                &self.client_id,
+                &self.client_secret,
+                self.client_authentication,
+            )
             .await
             .map_err(|error| {
                 let message = error.to_string();
@@ -629,23 +737,21 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
         &self,
         request: pw_sso::registry::BeginLogin,
     ) -> std::result::Result<pw_sso::registry::LoginStart, pw_sso::registry::ProviderError> {
-        if !valid_required_acr(&self.required_acr) {
+        let acr = if self.mfa_client_id.is_some() || self.mfa_client_secret.is_some() {
+            &self.mfa_required_acr
+        } else {
+            &self.required_acr
+        };
+        if !valid_required_acr(acr) {
             return Err(pw_sso::registry::ProviderError {
                 category: pw_sso::registry::ProviderErrorCategory::Configuration,
                 message: "step-up requires nonempty whitespace-free ACR".to_string(),
             });
         }
-        let mut redirect = self
-            .login_redirect(&request.state, &request.nonce, &request.pkce_verifier)
-            .parse::<reqwest::Url>()
-            .map_err(|_| pw_sso::registry::ProviderError {
-                category: pw_sso::registry::ProviderErrorCategory::Configuration,
-                message: "invalid OIDC authorization endpoint".to_string(),
-            })?;
-        redirect
-            .query_pairs_mut()
-            .append_pair("prompt", "login")
-            .append_pair("max_age", "0");
+        let redirect = self.authorization_request(&request, true).map_err(|_| pw_sso::registry::ProviderError {
+            category: pw_sso::registry::ProviderErrorCategory::Configuration,
+            message: "unable to build OIDC step-up request".into(),
+        })?;
         Ok(pw_sso::registry::LoginStart {
             redirect,
             state_cookie: None,
@@ -658,7 +764,9 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
         callback: pw_sso::registry::CallbackInput,
         started_at_unix: u64,
     ) -> std::result::Result<pw_sso::registry::FreshAuthentication, pw_sso::registry::ProviderError> {
-        if !valid_required_acr(&self.required_acr) || callback.error.is_some() {
+        let use_mfa = self.mfa_client_id.is_some() || self.mfa_client_secret.is_some();
+        let required_acr = if use_mfa { &self.mfa_required_acr } else { &self.required_acr };
+        if !valid_required_acr(required_acr) || callback.error.is_some() {
             return Err(pw_sso::registry::ProviderError {
                 category: pw_sso::registry::ProviderErrorCategory::Protocol,
                 message: "OIDC step-up was not completed".to_string(),
@@ -672,8 +780,23 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
             category: pw_sso::registry::ProviderErrorCategory::State,
             message: "OIDC step-up nonce is unavailable".to_string(),
         })?;
+        let client_id = self.mfa_client_id.as_deref().unwrap_or(&self.client_id);
+        let client_secret = self.mfa_client_secret.as_deref().unwrap_or(&self.client_secret);
+        let client_authentication = if use_mfa {
+            self.mfa_client_authentication
+        } else {
+            self.client_authentication
+        };
         let (username, roles, auth_context, claims, _, _) = self
-            .handle_callback_with_claims(code, nonce, callback.pkce_verifier.as_deref())
+            .handle_callback_with_claims(
+                code,
+                nonce,
+                callback.pkce_verifier.as_deref(),
+                callback.redirect_uri.as_deref().unwrap_or(&self.redirect_uri),
+                client_id,
+                client_secret,
+                client_authentication,
+            )
             .await
             .map_err(|_| pw_sso::registry::ProviderError {
                 category: pw_sso::registry::ProviderErrorCategory::Token,
@@ -731,6 +854,7 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
 }
 
 struct SamlConnector {
+    directory: Option<pw_sso::directory::DirectoryResolver>,
     name: String,
     issuer: String,
     sp: opensaml::Saml<opensaml::Sp>,
@@ -1078,7 +1202,18 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
             .to_owned();
         let mut traits = pw_identity::Traits::new();
         let mut roles = BTreeSet::new();
+        let directory_groups = match &self.directory {
+            Some(directory) => Some(directory.resolve(pw_sso::directory::VerifiedInput::Saml(attributes))
+                .await.map_err(|e| pw_sso::registry::ProviderError {
+                    category: pw_sso::registry::ProviderErrorCategory::Mapping,
+                    message: e.to_string(),
+                })?),
+            None => None,
+        };
         let values_for = |claim: &str| {
+            if let (pw_sso::directory::GROUP_CLAIM, Some(groups)) = (claim, &directory_groups) {
+                return Ok((!groups.is_empty()).then(|| groups.clone()));
+            }
             let email = claim == "email" || Some(claim) == self.verified_email_attribute.as_deref();
             let source = if email {
                 let Some(name) = self.verified_email_attribute.as_deref().filter(|_| self.allow_verified_email) else {
@@ -1669,6 +1804,7 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             .map_err(saml_configuration_error)?;
             let sp = opensaml::Saml::sp(sp_config).map_err(saml_configuration_error)?;
             return Ok(Arc::new(SamlConnector {
+                directory: pw_sso::directory::DirectoryResolver::build(spec.directory.as_ref(), &secrets)?,
                 required_authn_context: spec.required_authn_context.clone(),
                 require_signed_assertions: spec.require_signed_assertions,
                 name: resource.name.clone(),
@@ -1718,20 +1854,14 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 team_roles: spec.team_roles.clone(),
             }));
         }
-        let (spec, client_authentication) = match &resource.spec {
+        use pw_sso::resource::OidcClientAuthentication as Method;
+        let (spec, enrolled_method) = match &resource.spec {
             pw_sso::resource::SsoConnectorSpec::Oidc(spec) => {
-                (spec, oidc::ClientAuthentication::ClientSecretPost)
+                (spec, spec.token_endpoint_auth_method.as_ref())
             }
             pw_sso::resource::SsoConnectorSpec::OktaOidc(spec) => (
                 &spec.oidc,
-                match spec.client_authentication {
-                    pw_sso::resource::OidcClientAuthentication::ClientSecretBasic => {
-                        oidc::ClientAuthentication::ClientSecretBasic
-                    }
-                    pw_sso::resource::OidcClientAuthentication::ClientSecretPost => {
-                        oidc::ClientAuthentication::ClientSecretPost
-                    }
-                },
+                Some(&spec.client_authentication),
             ),
             _ => {
                 return Err(Error::bad_parameter(
@@ -1740,15 +1870,31 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             }
         };
         let client = oidc::ProviderClient::new(spec.test_mode)?;
-        let endpoints = match &spec.endpoints {
+        let mut client_authentication = match enrolled_method {
+            Some(Method::ClientSecretBasic) => oidc::ClientAuthentication::ClientSecretBasic,
+            _ => oidc::ClientAuthentication::ClientSecretPost,
+        };
+        let mut endpoints = match &spec.endpoints {
             Some(endpoints) => OidcEndpoints {
                 authorization_endpoint: endpoints.authorization.clone(),
                 token_endpoint: endpoints.token.clone(),
                 jwks_uri: endpoints.jwks.clone(),
+                userinfo_endpoint: endpoints.userinfo.clone(),
                 end_session_endpoint: None,
             },
             None => {
                 let discovery = client.discover(&spec.issuer).await?;
+                let advertised = &discovery.token_endpoint_auth_methods;
+                if enrolled_method.is_none() && !advertised.iter().any(|m| m == "client_secret_post")
+                    && advertised.iter().any(|m| m == "client_secret_basic") {
+                    client_authentication = oidc::ClientAuthentication::ClientSecretBasic;
+                }
+                if let Some(mfa) = &spec.mfa {
+                    let expected = match mfa.client_authentication { Method::ClientSecretBasic => "client_secret_basic", Method::ClientSecretPost => "client_secret_post" };
+                    if !advertised.is_empty() && !advertised.iter().any(|m| m == expected) {
+                        return Err(Error::bad_parameter("MFA client authentication is not advertised"));
+                    }
+                }
                 let method = match client_authentication {
                     oidc::ClientAuthentication::ClientSecretBasic => "client_secret_basic",
                     oidc::ClientAuthentication::ClientSecretPost => "client_secret_post",
@@ -1766,6 +1912,26 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 discovery.endpoints
             }
         };
+        // Entra advertises a Graph UserInfo endpoint even when no UserInfo claims are requested.
+        // Do not enroll or contact that additional origin implicitly.
+        if spec.userinfo.is_none() && spec.directory.as_ref().is_some_and(|directory|
+            matches!(directory.provider, pw_sso::directory::DirectoryProvider::Entra(_))) {
+            endpoints.userinfo_endpoint = None;
+        }
+        // Google publishes its OIDC endpoints across several origins. A verified Workspace
+        // enrollment may use those exact endpoints, not arbitrary cross-origin discovery.
+        let google_discovery = spec.endpoints.is_none()
+            && spec.directory.as_ref().is_some_and(|d| matches!(d.provider, pw_sso::directory::DirectoryProvider::Workspace(_)));
+        if google_discovery && !(endpoints.authorization_endpoint == "https://accounts.google.com/o/oauth2/v2/auth"
+            && endpoints.token_endpoint == "https://oauth2.googleapis.com/token"
+            && endpoints.jwks_uri == "https://www.googleapis.com/oauth2/v3/certs"
+            && endpoints.userinfo_endpoint.as_deref().is_none_or(|uri| uri == "https://openidconnect.googleapis.com/v1/userinfo")
+            && endpoints.end_session_endpoint.is_none()) {
+            return Err(Error::bad_parameter("unexpected Workspace discovery endpoint"));
+        }
+        if spec.userinfo.as_ref().is_some_and(|info| Some(&info.endpoint) != endpoints.userinfo_endpoint.as_ref()) {
+            return Err(Error::bad_parameter("UserInfo must match the enrolled provider endpoint"));
+        }
         if matches!(
             &resource.spec,
             pw_sso::resource::SsoConnectorSpec::OktaOidc(_)
@@ -1813,25 +1979,29 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 .collect::<Result<Vec<_>>>()?
         };
         Ok(Arc::new(OidcConnector {
+            directory: pw_sso::directory::DirectoryResolver::build(spec.directory.as_ref(), &secrets)?,
             name: resource.name.clone(),
             issuer: spec.issuer.clone(),
             client_id: spec.client_id.clone(),
             client_secret: client_secret.expose().to_string(),
             client_authentication,
             redirect_uri: spec.redirect_uri.clone(),
+            callback_uris: spec.callback_uris.iter().cloned().collect(),
+            cli_return_uris: spec.cli_return_uris.iter().cloned().collect(),
             scopes: spec.scopes.join(" "),
             endpoints,
             username_claim: spec.username_claim.clone(),
             stable_subject_claim: spec.stable_subject_claim.clone(),
             verified_email_claim: spec.verified_email_claim.clone(),
             cap_by_evidence_expiry: resource.cap_by_evidence_expiry,
-            enrolled_endpoints: spec.endpoints.is_some(),
+            enrolled_endpoints: spec.endpoints.is_some() || google_discovery,
             mapping_claims: spec
                 .mappings
                 .iter()
                 .map(|mapping| mapping.claim.clone())
                 .chain(spec.verified_email_claim.iter().cloned())
                 .chain(spec.trait_allowlist.iter().cloned())
+                .chain(spec.userinfo.iter().flat_map(|u| u.mapped_claims.iter().cloned()))
                 .chain(resource.login_rules.iter().flat_map(|p| {
                     p.rules
                         .iter()
@@ -1854,6 +2024,32 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
             measured_keys: tokio::sync::OnceCell::new(),
             allowed_algorithms,
             required_acr: spec.required_acr.clone(),
+            max_age_secs: spec.max_age_secs,
+            prompt: spec.prompt.clone(),
+            userinfo: spec.userinfo.clone(),
+            request_signer: spec.request_object.as_ref().map(|profile| {
+                let load = |kid: &str, field: &str| {
+                    let secret = secrets.get(field).ok_or_else(|| Error::bad_parameter("missing request signing key"))?;
+                    oidc::RequestSigner::new(kid, &profile.algorithm, secret.expose())
+                };
+                let current = load(&profile.key_id, "request_object_signing_secret")?;
+                match &profile.next_key_id {
+                    Some(kid) => {
+                        let next = load(kid, "request_object_signing_secret_next")?;
+                        Ok::<_, Error>(if profile.use_next { next } else { current })
+                    }
+                    None => Ok(current),
+                }
+            }).transpose()?,
+            mfa_client_id: spec.mfa.as_ref().map(|mfa| mfa.client_id.clone()),
+            mfa_client_secret: secrets
+                .get("mfa_client_secret")
+                .map(|secret| secret.expose().to_string()),
+            mfa_client_authentication: spec.mfa.as_ref().map(|mfa| match mfa.client_authentication {
+                pw_sso::resource::OidcClientAuthentication::ClientSecretBasic => oidc::ClientAuthentication::ClientSecretBasic,
+                pw_sso::resource::OidcClientAuthentication::ClientSecretPost => oidc::ClientAuthentication::ClientSecretPost,
+            }).unwrap_or(client_authentication),
+            mfa_required_acr: spec.mfa.as_ref().map(|mfa| mfa.required_acr.clone()).unwrap_or_default(),
             logout_redirect,
             is_okta: matches!(&resource.spec, pw_sso::resource::SsoConnectorSpec::OktaOidc(_)),
         }))
@@ -1867,6 +2063,7 @@ fn validate_okta_endpoints(issuer: &str, endpoints: &OidcEndpoints) -> Result<()
         Some(endpoints.authorization_endpoint.as_str()),
         Some(endpoints.token_endpoint.as_str()),
         Some(endpoints.jwks_uri.as_str()),
+        endpoints.userinfo_endpoint.as_deref(),
         endpoints.end_session_endpoint.as_deref(),
     ]
     .into_iter()
@@ -1920,6 +2117,7 @@ mod okta_authority_tests {
             authorization_endpoint: origin_endpoint,
             token_endpoint: format!("{issuer}/v1/token"),
             jwks_uri: format!("{issuer}/v1/keys"),
+            userinfo_endpoint: None,
             end_session_endpoint: None,
         };
         assert!(validate_okta_endpoints(issuer, &endpoints).is_ok());
@@ -1983,6 +2181,7 @@ mod github_subject_tests {
                 error: None,
                 expected_nonce: None,
                 pkce_verifier: None,
+                redirect_uri: None,
                 saml_request: None,
             })
             .await;

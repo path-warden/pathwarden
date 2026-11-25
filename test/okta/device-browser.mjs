@@ -16,6 +16,8 @@ const url = unmapped || renew ? 'https://pw.test/web/sso/okta/login' : process.e
 if (!unmapped && !renew && (!url || !/^https:\/\/pw\.test(?::443)?\/web\/sso\/[A-Za-z0-9_-]+\/login\?login_token_id=[0-9a-f]{64}$/.test(url)))
   throw new Error('invalid device login URL');
 const department = process.env.PARITY_DEPARTMENT;
+const entra = Boolean(url && new URL(url).pathname.includes('/test-entra/'));
+const issuer = entra ? 'https://login.microsoftonline.com' : 'https://idp.test:8443';
 const credentials = !unmapped && new URL(url).pathname.includes('/okta/')
   ? (department === 'finance' ? ['synthetic.finance', 'synthetic-finance-password'] : ['synthetic.operator', 'synthetic-password'])
   : ['synthetic.saml.operator', 'synthetic-saml-password'];
@@ -32,10 +34,10 @@ try {
     {using: 'css selector', value: selector}))['element-6066-11e4-a52e-4f735466cecf'];
   while (Date.now() < deadline) {
     const current = await call('GET', path + '/url');
-    if (current.startsWith('https://idp.test:8443/')) break;
+    if (new URL(current).origin === issuer) break;
     await new Promise(resolve => setTimeout(resolve, 200));
   }
-  if (new URL(await call('GET', path + '/url')).origin !== 'https://idp.test:8443') {
+  if (new URL(await call('GET', path + '/url')).origin !== issuer) {
     const reason = await call('POST', path + '/execute/sync', {
       script: `const text = document.body.innerText; return text.match(/(?:net::)?ERR_[A-Z_]+/)?.[0] ??
         ['unknown connector','sso unavailable','sso authentication failed'].find(s => text.includes(s)) ??
@@ -43,11 +45,11 @@ try {
     });
     throw new Error(`device login did not reach the fixture IdP: ${reason}`);
   }
-  for (const [selector, text] of [['#username', credentials[0]], ['#password', credentials[1]]]) {
+  if (!entra) for (const [selector, text] of [['#username', credentials[0]], ['#password', credentials[1]]]) {
     const id = await element(selector);
     await call('POST', `${path}/element/${id}/value`, {text, value: [...text]});
   }
-  await call('POST', `${path}/element/${await element('#kc-login')}/click`, {});
+  await call('POST', `${path}/element/${await element(entra ? '#idp-submit' : '#kc-login')}/click`, {});
   while (Date.now() < deadline + 15000) {
     const current = await call('GET', path + '/url');
     if (current === 'https://pw.test/web/admin') break;
@@ -72,6 +74,10 @@ try {
   });
   if (result.error || result.status !== 200 || result.body.username !== process.env.EXPECTED_SUBJECT)
     throw new Error('device browser did not establish mapped identity');
+  if (entra) {
+    const status = await call('POST', path + '/execute/async', {script: "const done=arguments[0]; fetch('/admin/v1/roles').then(r=>done(r.status));",args:[]});
+    if (status !== 200 || result.body.roles?.join(',') !== 'admin') throw new Error('Entra entitlement did not grant the target');
+  }
   if (department) {
     if (result.body.roles.slice().sort().join(',') !== 'admin,parity-status')
       throw new Error('actors must have the same top-level roles');

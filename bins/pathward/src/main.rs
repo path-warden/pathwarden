@@ -47,9 +47,15 @@ enum Command {
         /// Use the browser SSO login flow (poll a login token) instead of a join token.
         #[arg(long, default_value_t = false)]
         browser: bool,
-        /// Require this named SSO connector. Unknown or disabled names never fall back.
+        /// Require this connector (or `local` recovery). Takes precedence over an identifier hint.
         #[arg(long, requires = "browser")]
         auth: Option<String>,
+        /// Route the browser login using an email/domain identifier hint.
+        #[arg(long, requires = "browser")]
+        identifier: Option<String>,
+        /// Registered HTTPS destination for a credential-free success redirect.
+        #[arg(long, requires = "browser")]
+        cli_return_uri: Option<String>,
     },
     /// Print the identity from the stored certificate.
     Whoami,
@@ -154,12 +160,22 @@ async fn run() -> Result<String> {
             ca,
             browser,
             auth,
+            identifier,
+            cli_return_uri,
         } => {
             let ca_pem = std::fs::read(&ca)
                 .map_err(|e| Error::not_found(format!("read root CA {ca}: {e}")))?;
             let client = boot_client(&cli.proxy_addr, &ca_pem)?;
             if browser {
-                return browser_login(&client, &keys_dir, &cli.proxy_addr, auth.as_deref()).await;
+                return browser_login(
+                    &client,
+                    &keys_dir,
+                    &cli.proxy_addr,
+                    auth.as_deref(),
+                    identifier.as_deref(),
+                    cli_return_uri.as_deref(),
+                )
+                .await;
             }
             let ctx = JoinCtx {
                 token,
@@ -784,6 +800,8 @@ async fn browser_login(
     keys_dir: &std::path::Path,
     proxy_addr: &str,
     connector: Option<&str>,
+    identifier: Option<&str>,
+    cli_return_uri: Option<&str>,
 ) -> Result<String> {
     browser_login_with(
         proxy_addr,
@@ -795,7 +813,11 @@ async fn browser_login(
                 client,
                 Method::POST,
                 "/auth/v1/login_tokens",
-                Some(serde_json::json!({"connector":connector})),
+                Some(serde_json::json!({
+                    "connector": connector,
+                    "identifier": identifier,
+                    "cli_return_uri": cli_return_uri,
+                })),
             )
         },
         |path, authorization| async move {
@@ -843,6 +865,7 @@ where
         return Err(Error::access_denied("device connector selection changed"));
     }
     let url = match connector.or(selected) {
+        Some("local") => format!("https://{proxy_addr}/web/login?login_token={token_id}"),
         Some(name) => {
             format!("https://{proxy_addr}/web/sso/{name}/login?login_token_id={token_id}")
         }

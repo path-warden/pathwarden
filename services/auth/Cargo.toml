@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pw-config = { path = "../../crates/config" }
 pw-errs = { path = "../../crates/errs" }
 pw-backend = { path = "../../crates/backend" }
 pw-ca = { path = "../../crates/ca" }

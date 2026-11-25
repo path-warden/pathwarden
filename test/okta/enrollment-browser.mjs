@@ -82,7 +82,7 @@ async function localLogin(name, secret) {
   await until(() => call('/execute/sync', {script:'return !!document.querySelector("#username");', args:[]}), 'local login form');
   await fill('#username', name);
   await fill('#password', secret);
-  await click('button[type="submit"]');
+  await click('form:has(#username) button[type="submit"]');
   await until(async () => (await webdriver('GET', `/session/${session}/url`)).startsWith(`${base}/web/admin`), 'local login');
   if (await sessionStatus() !== 200) throw new Error('Missing local operator session');
 }

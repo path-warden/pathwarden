@@ -102,6 +102,43 @@ pub struct ExplicitOidcEndpoints {
     pub authorization: String,
     pub token: String,
     pub jwks: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcRequestObjectSpec {
+    pub signing_secret: SecretRef,
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_key_id: Option<String>,
+    #[serde(default)]
+    pub use_next: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret_next: Option<SecretRef>,
+    #[serde(default = "default_request_object_algorithm")]
+    pub algorithm: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcUserInfoSpec {
+    pub endpoint: String,
+    #[serde(default)]
+    pub mapped_claims: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcMfaSpec {
+    pub client_id: String,
+    pub client_secret: SecretRef,
+    #[serde(default)]
+    pub client_authentication: OidcClientAuthentication,
+    #[serde(default)]
+    pub required_acr: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,26 +148,34 @@ pub enum OidcClientAuthentication {
     ClientSecretBasic,
 }
 
+impl Default for OidcClientAuthentication {
+    fn default() -> Self {
+        Self::ClientSecretPost
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcSpec {
     pub issuer: String,
     pub client_id: String,
     pub client_secret: SecretRef,
+    /// None prefers legacy POST, or Basic when it is the only advertised supported method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<OidcClientAuthentication>,
     pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<crate::directory::DirectorySpec>,
     #[serde(default = "default_scopes")]
     pub scopes: Vec<String>,
     #[serde(default = "default_username_claim")]
     pub username_claim: String,
     #[serde(default = "default_groups_claim")]
     pub groups_claim: String,
-    /// Claims released as credential traits; mappings remain role-authority inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_allowlist: Vec<String>,
-    /// Stable signed subject claim. Defaults to OIDC `sub`.
     #[serde(default = "default_subject_claim", skip_serializing_if = "is_default_subject_claim")]
     pub stable_subject_claim: String,
-    /// Optional verified email claim, released only when explicitly configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_email_claim: Option<String>,
     #[serde(default)]
@@ -141,6 +186,20 @@ pub struct OidcSpec {
     pub allowed_signing_algorithms: Vec<String>,
     #[serde(default)]
     pub required_acr: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callback_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_return_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_object: Option<OidcRequestObjectSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<OidcUserInfoSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa: Option<OidcMfaSpec>,
     #[serde(default)]
     pub test_mode: bool,
 }
@@ -187,6 +246,8 @@ pub enum SamlBinding {
 pub struct SamlSpec {
     pub metadata_url: String,
     pub issuer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<crate::directory::DirectorySpec>,
     pub audience: String,
     pub assertion_consumer_url: String,
     pub signing_certificates: Vec<SecretRef>,
@@ -244,6 +305,9 @@ fn default_github_server() -> String {
 
 fn is_default_github_server(value: &str) -> bool {
     value == "github.com"
+}
+fn default_request_object_algorithm() -> String {
+    "RS256".to_string()
 }
 
 fn is_false(value: &bool) -> bool {
@@ -362,6 +426,61 @@ impl SsoConnectorResource {
                 validate_saml(spec, existing_roles, self.login_rules.is_some())
             }
         };
+        match &self.spec {
+            SsoConnectorSpec::Oidc(s) => {
+                if !s.callback_uris.is_empty() {
+                    let path = format!("/web/sso/{}/callback", self.name);
+                    for value in &s.callback_uris {
+                        let url = Url::parse(value).map_err(|_| Error::bad_parameter("invalid additional OIDC callback"))?;
+                        if url.path() != path || url.query().is_some() || url.fragment().is_some() {
+                            return Err(Error::bad_parameter("additional OIDC callback must land on this connector"));
+                        }
+                    }
+                }
+                if s.cli_return_uris.iter().any(|u| u == &s.redirect_uri || s.callback_uris.contains(u)) {
+                    return Err(Error::bad_parameter("CLI return cannot also be a provider callback"));
+                }
+                if let Some(info) = &s.userinfo {
+                    for claim in &info.mapped_claims {
+                        if !s.trait_allowlist.contains(claim) && !s.mappings.iter().any(|m| &m.claim == claim)
+                            && !self.login_rules.as_ref().is_some_and(|p| p.rules.iter().any(|r| &r.claim == claim) || p.transforms.iter().any(|t| &t.claim == claim)) {
+                            return Err(Error::bad_parameter("UserInfo claim is not used by this connector"));
+                        }
+                    }
+                }
+                if let Some(directory) = &s.directory {
+                    use crate::directory::DirectoryProvider;
+                    directory.validate(&s.issuer, false)?;
+                    if s.endpoints.is_some() || s.test_mode {
+                        return Err(Error::bad_parameter("directory OIDC requires discovery from its registered HTTPS issuer"));
+                    }
+                    let valid_subject = match &directory.provider {
+                        DirectoryProvider::Entra(e) => e.client_id != s.client_id
+                            && matches!(s.stable_subject_claim.as_str(), "sub" | "oid"),
+                        DirectoryProvider::Workspace(_) => s.stable_subject_claim == "sub",
+                    };
+                    if !valid_subject || directory.credential() == &s.client_secret {
+                        return Err(Error::bad_parameter("directory OIDC requires an immutable subject and separate login registration"));
+                    }
+                }
+            }
+            SsoConnectorSpec::OktaOidc(s) if s.oidc.directory.is_some() || s.oidc.userinfo.is_some() || s.oidc.mfa.is_some() || s.oidc.request_object.is_some() || s.oidc.token_endpoint_auth_method.is_some() || !s.oidc.callback_uris.is_empty() || !s.oidc.cli_return_uris.is_empty() => {
+                return Err(Error::bad_parameter("generic OIDC registrations are not managed Okta enrollment options"));
+            }
+            SsoConnectorSpec::Saml(s) => {
+                if let Some(directory) = &s.directory {
+                    directory.validate(&s.issuer, true)?;
+                    if s.test_mode || !s.require_signed_assertions
+                        || !matches!(s.stable_subject_attribute.as_deref(), Some("oid" | "http://schemas.microsoft.com/identity/claims/objectidentifier"))
+                        || s.signing_certificates.iter().chain(&s.signing_key)
+                            .chain(&s.signing_certificate).chain(&s.decryption_key)
+                            .any(|reference| reference == directory.credential()) {
+                        return Err(Error::bad_parameter("SAML directory requires signed assertions, an immutable object ID and a separate credential"));
+                    }
+                }
+            }
+            _ => {}
+        }
         result?;
         if let Some(policy) = &self.login_rules {
             validate_login_rules(policy, existing_roles)?;
@@ -477,6 +596,7 @@ pub fn validate_resources(
 
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
+        || matches!(name, "." | ".." | "local")
         || name.len() > 128
         || !name
             .bytes()
@@ -533,6 +653,58 @@ fn validate_oidc(
             false,
         )?;
         validate_endpoint("OIDC JWKS endpoint", &endpoints.jwks, spec.test_mode, false)?;
+        if let Some(userinfo) = &endpoints.userinfo {
+            validate_endpoint("OIDC UserInfo endpoint", userinfo, spec.test_mode, false)?;
+        }
+    }
+    if let Some(prompt) = &spec.prompt {
+        if !matches!(prompt.as_str(), "none" | "login" | "consent" | "select_account") {
+            return Err(Error::bad_parameter("unsupported OIDC prompt"));
+        }
+    }
+    for callback in spec.callback_uris.iter().chain(spec.cli_return_uris.iter()) {
+        validate_redirect(callback, spec.test_mode)?;
+    }
+    if let Some(request_object) = &spec.request_object {
+        if request_object.algorithm != "RS256" && request_object.algorithm != "ES256" {
+            return Err(Error::bad_parameter("unsupported OIDC request object algorithm"));
+        }
+        request_object.signing_secret.validate_env()?;
+        let valid_kid = |kid: &str| !kid.is_empty() && kid.len() <= 128 && kid.bytes().all(|b| b.is_ascii_graphic());
+        if !valid_kid(&request_object.key_id)
+            || request_object.signing_secret_next.is_some() != request_object.next_key_id.is_some()
+            || (request_object.use_next && request_object.next_key_id.is_none())
+            || request_object.next_key_id.as_ref().is_some_and(|kid| !valid_kid(kid) || kid == &request_object.key_id)
+            || request_object.signing_secret_next.as_ref() == Some(&request_object.signing_secret) {
+            return Err(Error::bad_parameter("invalid OIDC request-object signing key rotation"));
+        }
+        if let Some(next) = &request_object.signing_secret_next {
+            next.validate_env()?;
+        }
+    }
+    if let Some(userinfo) = &spec.userinfo {
+        validate_endpoint("OIDC UserInfo endpoint", &userinfo.endpoint, spec.test_mode, false)?;
+        validate_trait_allowlist(&userinfo.mapped_claims)?;
+        if userinfo.mapped_claims.is_empty() || userinfo.mapped_claims.iter().any(|claim| {
+            matches!(claim.as_str(), "sub" | "uid" | "oid" | "tid" | "iss" | "azp" | "aud" | "exp" | "iat" | "nbf" | "acr" | "amr" | "auth_time" | "nonce" | "email" | "email_verified" | "hd" | "directory_groups" | "hasgroups" | "_claim_names" | "_claim_sources")
+            || claim == &spec.username_claim || claim == &spec.stable_subject_claim
+            || spec.verified_email_claim.as_ref() == Some(claim)
+            || (spec.directory.is_some() && claim == "groups")
+        }) {
+            return Err(Error::bad_parameter(
+                "OIDC UserInfo cannot map identity or assurance claims",
+            ));
+        }
+    }
+    if let Some(mfa) = &spec.mfa {
+        require_nonempty("OIDC MFA client ID", &mfa.client_id)?;
+        mfa.client_secret.validate_env()?;
+        if mfa.client_id == spec.client_id || mfa.client_secret == spec.client_secret || mfa.required_acr.is_empty() {
+            return Err(Error::bad_parameter("MFA registration requires distinct credentials and explicit ACR"));
+        }
+        if mfa.required_acr.iter().any(|acr| acr.is_empty() || acr.chars().any(char::is_whitespace)) {
+            return Err(Error::bad_parameter("OIDC MFA ACR values must be nonempty and whitespace-free"));
+        }
     }
     if explicit_rules && spec.mappings.is_empty() {
         Ok(())

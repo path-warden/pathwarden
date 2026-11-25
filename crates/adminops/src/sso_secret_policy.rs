@@ -18,9 +18,16 @@ fn oidc(a: &OidcSpec, b: &OidcSpec) -> bool {
     !a.test_mode
         && a.issuer == b.issuer
         && a.client_id == b.client_id
+        && a.token_endpoint_auth_method == b.token_endpoint_auth_method
         && a.client_secret == b.client_secret
         && a.redirect_uri == b.redirect_uri
         && a.endpoints == b.endpoints
+        && a.directory == b.directory
+        && a.callback_uris == b.callback_uris
+        && a.cli_return_uris == b.cli_return_uris
+        && a.request_object == b.request_object
+        && a.userinfo == b.userinfo
+        && a.mfa == b.mfa
         && a.scopes == b.scopes
 }
 impl Grant {
@@ -46,6 +53,7 @@ impl Grant {
                     && a.issuer == b.issuer
                     && a.audience == b.audience
                     && a.assertion_consumer_url == b.assertion_consumer_url
+                    && a.directory == b.directory
                     && a.signing_certificates == b.signing_certificates
                     && a.signing_key == b.signing_key
                     && a.signing_certificate == b.signing_certificate

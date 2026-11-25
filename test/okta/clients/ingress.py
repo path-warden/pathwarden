@@ -22,12 +22,8 @@ class Ingress(BaseHTTPRequestHandler):
         if self.headers.get('Host') != 'pw.test' or not self.path.startswith('/') or self.path.startswith('//'):
             return self.send_error(400)
         path = urlsplit(self.path).path
-        target = 'pw-a.test' if path in {
-            '/web/sso/okta/login',
-            '/web/sso/saml/login',
-            '/web/sso/saml-assurance/login',
-            '/admin/v1/okta/offline/workforce/candidate/test',
-        } else 'pw-b.test'
+        start = re.fullmatch(r'/web/sso/[A-Za-z0-9_.-]+/login', path) is not None
+        target = 'pw-a.test' if start or path == '/admin/v1/okta/offline/workforce/candidate/test' else 'pw-b.test'
         protocol = self.connection.selected_alpn_protocol()
         auth = device_endpoint(self.path, self.command)
         if (auth and protocol != 'pathward-auth') or (not auth and
@@ -38,6 +34,7 @@ class Ingress(BaseHTTPRequestHandler):
             return self.send_error(413)
         skip = {'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'host'}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in skip}
+        headers['Host'] = 'pw.test'  # Preserve the validated public callback authority across replicas.
         conn = http.client.HTTPSConnection(target, 443, context=auth_upstream if auth else upstream, timeout=15)
         try:
             conn.request(self.command, self.path, self.rfile.read(size) if size else None, headers)

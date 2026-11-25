@@ -17,7 +17,7 @@ try {
   const fill = async (selector, text) => { const id = await element(selector); await call('POST', `${root}/element/${id}/value`, {text,value:[...text]}); };
   await call('POST', root + '/url', {url:'https://pw.test/web/login'});
   await fill('#username', 'fixture.cli.operator'); await fill('#password', 'synthetic-cli-password');
-  await call('POST', `${root}/element/${await element('button[type="submit"]')}/click`, {});
+  await call('POST', `${root}/element/${await element('form:has(#username) button[type="submit"]')}/click`, {});
   const end = Date.now() + 30000;
   while (Date.now() < end && !(await call('GET', root + '/url')).startsWith('https://pw.test/web/admin')) await new Promise(r => setTimeout(r, 200));
   const sessionCookie = async () => (await call('GET', root + '/cookie/pathward_session')).value;
