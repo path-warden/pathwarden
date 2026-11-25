@@ -123,6 +123,13 @@ export interface LoginConnector {
 	name: string;
 	login_path: string;
 	default: boolean;
+	label?: string;
+}
+
+export interface LoginRoute {
+	preference: 'local' | 'chooser' | 'named_default';
+	connector?: string;
+	label?: string;
 }
 
 // --- trusted clusters (federation) -----------------------------------------------------------

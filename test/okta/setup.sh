@@ -18,13 +18,18 @@ if [[ ! -s "$ca_cert" ]]; then
     -subj '/CN=Pathwarden offline test CA' -keyout "$ca_key" -out "$ca_cert" >/dev/null 2>&1
   chmod 600 "$ca_key"; chmod 644 "$ca_cert"
 fi
-for origin in idp provider pw; do
+origins=(idp provider pw)
+if [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then origins+=(entra); fi
+for origin in "${origins[@]}"; do
   key="$FIXTURE_DIR/certs/$origin.key"
   crt="$FIXTURE_DIR/certs/$origin.crt"
   [[ -s "$crt" ]] && continue
   openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$origin.test" \
     -keyout "$key" -out "$FIXTURE_DIR/certs/$origin.csr" >/dev/null 2>&1
   printf 'subjectAltName=DNS:%s.test\n' "$origin" > "$FIXTURE_DIR/certs/$origin.cnf"
+  if [[ $origin == entra ]]; then
+    printf 'subjectAltName=DNS:login.microsoftonline.com,DNS:graph.microsoft.com\n' >"$FIXTURE_DIR/certs/$origin.cnf"
+  fi
   openssl x509 -req -in "$FIXTURE_DIR/certs/$origin.csr" -CA "$ca_cert" -CAkey "$ca_key" \
     -CAcreateserial -days 2 -out "$crt" -extfile "$FIXTURE_DIR/certs/$origin.cnf" >/dev/null 2>&1
   chmod 600 "$key"; chmod 644 "$crt"
@@ -197,9 +202,15 @@ if [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
       client_secret: "env:GENERIC_OIDC_SECRET"
       redirect_uri: https://pw.test/web/sso/offline-issuer/callback
       mappings: [{claim: groups, value: offline, roles: [admin]}]
+  routing:
+    preference: named_default
+    rules:
+      - {domain: routing.example, connector: okta, label: Offline workforce}
+      - {identifier: withdrawn.example, connector: offline-issuer}
 YAML
   registrations=$(jq -c 'map({cluster:"okta-offline",name,registration:del(.schema_version,.name,.revision,.login_rules)})' "$root/../cross-provider/candidates.json")
   printf "PATHWARD_CANDIDATE_SECRET_POLICY='%s'\nGENERIC_OIDC_SECRET='synthetic-web-client-only'\nGENERIC_GHES_SECRET='synthetic-ghes-only'\n" "$registrations" >>"$FIXTURE_DIR/saml.env"
+  printf "ENTRA_LOGIN=synthetic-entra-login\nENTRA_READER=synthetic-graph-reader\n" >>"$FIXTURE_DIR/saml.env"
 fi
 mkdir -p "$FIXTURE_DIR/keys" "$FIXTURE_DIR/client-keys"
 for role in reader writer; do

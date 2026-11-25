@@ -2309,26 +2309,83 @@ fn device_logins(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceSelection {
+    #[serde(default)]
     connector: Option<String>,
+    /// Non-authoritative identifier hint; routing resolves it before connector binding.
+    #[serde(default)]
+    identifier: Option<String>,
+    /// Exact HTTPS CLI return destination registered on the selected connector.
+    #[serde(default, alias = "return_uri")]
+    cli_return_uri: Option<String>,
 }
 
 pub async fn create_login_token(
     State(state): State<Arc<AuthState>>,
     Json(selection): Json<DeviceSelection>,
 ) -> ApiResult<pw_websession::device_login::PendingLogin> {
-    let connector = match selection.connector {
-        Some(name) => Some(name),
-        None => match pw_adminops::okta::login_default(&state.backend, &state.audit, &state.cluster)
-            .await?
-        {
-            Some((name, revision)) => {
-                state.providers.provider_authority(&name, revision).await?;
-                Some(name)
+    let identifier = selection.identifier;
+    let requested_return = selection.cli_return_uri;
+    let route = identifier.as_deref().and_then(|value| state.sso_routing.route(value));
+    if selection.connector.as_deref() == Some("local") {
+        if requested_return.is_some() { return Err(ApiError(Error::bad_parameter("local login has no registered CLI return"))); }
+        return Ok(Json(device_logins(&state)?.create_for(Some("local".to_owned())).await?));
+    }
+    let selected = match (selection.connector, route) {
+        (Some(name), _) => {
+            let revision = state
+                .providers
+                .snapshot()
+                .revision(&name)
+                .ok_or_else(|| Error::access_denied("selected SSO connector unavailable"))?;
+            Some((name, revision))
+        }
+        (None, Some(rule)) => state.providers.snapshot().revision(&rule.connector)
+            .map(|revision| (rule.connector.clone(), revision)),
+        (None, None) => {
+            if !matches!(
+                state.sso_routing.preference,
+                pw_config::SsoPreference::NamedDefault
+            ) {
+                None
+            } else {
+                pw_adminops::okta::login_default(
+                    &state.backend,
+                    &state.audit,
+                    &state.cluster,
+                )
+                .await?
             }
-            None => None,
-        },
+        }
     };
-    Ok(Json(device_logins(&state)?.create_for(connector).await?))
+    let (connector, connector_revision, authority) = match selected {
+        Some((name, revision)) => {
+            let authority = state.providers.provider_authority(&name, revision).await?;
+            (Some(name), Some(revision), Some(authority))
+        }
+        None => (None, None, None),
+    };
+    let cli_return_uri = match (authority.as_ref(), requested_return.as_deref()) {
+        (None, Some(_)) => {
+            return Err(ApiError(Error::access_denied(
+                "CLI return requires SSO connector",
+            )))
+        }
+        (Some(authority), requested) => {
+            if !authority.provider.validate_cli_return_uri(requested) {
+                return Err(ApiError(Error::access_denied("unregistered CLI return URI")));
+            }
+            authority
+                .provider
+                .select_cli_return_uri(requested)
+                .map_err(|error| Error::access_denied(error.message))?
+        }
+        (None, None) => None,
+    };
+    Ok(Json(
+        device_logins(&state)?
+            .create_for_with_return(connector, connector_revision, cli_return_uri)
+            .await?,
+    ))
 }
 
 pub async fn get_login_token(

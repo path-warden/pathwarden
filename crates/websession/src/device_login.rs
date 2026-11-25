@@ -24,9 +24,14 @@ pub struct PendingLogin {
     pub poll_secret: String,
     pub expires_at: u64,
     /// Selected at issue time, including an implicit cluster default. The
-    /// server enforces this name again before fulfilling the device grant.
+    /// server enforces this name and revision again before fulfilling the device grant.
     pub connector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_uri: Option<String>,
 }
+ 
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LoginToken {
@@ -69,6 +74,10 @@ struct StoredToken {
     created_at: u64,
     expires_at: u64,
     connector: Option<String>,
+    #[serde(default)]
+    connector_revision: Option<u64>,
+    #[serde(default)]
+    return_uri: Option<String>,
     state: TokenState,
 }
 
@@ -118,14 +127,27 @@ impl DeviceLoginStore {
     }
 
     pub async fn create(&self) -> Result<PendingLogin> {
-        self.create_for(None).await
+        self.create_for_with_return(None, None, None).await
     }
 
     pub async fn create_for(&self, connector: Option<String>) -> Result<PendingLogin> {
+        self.create_for_with_return(connector, None, None).await
+    }
+
+    pub async fn create_for_with_return(
+        &self,
+        connector: Option<String>,
+        connector_revision: Option<u64>,
+        return_uri: Option<String>,
+    ) -> Result<PendingLogin> {
+        if (connector.is_none() && connector_revision.is_some()) || (return_uri.is_some() && connector_revision.is_none()) {
+            return Err(Error::bad_parameter("device return requires a revision-bound connector"));
+        }
         if connector.as_deref().is_some_and(|name| {
             name.is_empty()
                 || name.len() > 128
-                || matches!(name, "." | ".." | "local")
+                || matches!(name, "." | "..")
+                || (name == "local" && connector_revision.is_some())
                 || !name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
@@ -143,6 +165,8 @@ impl DeviceLoginStore {
             created_at,
             expires_at,
             connector,
+            connector_revision,
+            return_uri,
             state: TokenState::Pending,
         };
         self.backend
@@ -153,24 +177,46 @@ impl DeviceLoginStore {
             poll_secret,
             expires_at,
             connector: token.connector,
+            connector_revision: token.connector_revision,
+            return_uri: token.return_uri,
         })
     }
-
     pub async fn pending_guard(&self, token_id: &str) -> Result<Condition> {
         self.pending_guard_inner(token_id, None).await
     }
 
-    pub(crate) async fn login_guard(&self, id: &str, connector: &str) -> Result<Condition> {
-        self.pending_guard_inner(id, Some(connector)).await
+    pub async fn pending_guard_for(
+        &self,
+        token_id: &str,
+        connector: &str,
+        revision: Option<u64>,
+    ) -> Result<Condition> {
+        self.pending_guard_inner(token_id, Some((connector, revision))).await
     }
 
-    async fn pending_guard_inner(&self, token_id: &str, actual: Option<&str>) -> Result<Condition> {
+    pub(crate) async fn login_guard(&self, id: &str, connector: &str) -> Result<Condition> {
+        self.pending_guard_for(id, connector, None).await
+    }
+    pub async fn return_uri(&self, token_id: &str) -> Result<Option<String>> {
+        validate_id(token_id)?;
+        let item = self.backend.get(&token_key(token_id)).await?;
+        Ok(decode(token_id, &item)?.return_uri)
+    }
+
+    async fn pending_guard_inner(
+        &self,
+        token_id: &str,
+        actual: Option<(&str, Option<u64>)>,
+    ) -> Result<Condition> {
         validate_id(token_id)?;
         let item = self.backend.get(&token_key(token_id)).await?;
         let token = decode(token_id, &item)?;
-        if matches!((actual, token.connector.as_deref()), (Some(actual), Some(bound)) if actual != bound)
-        {
-            return Err(Error::access_denied("device login connector mismatch"));
+        if let Some((actual, revision)) = actual {
+            if token.connector.as_deref().is_some_and(|bound| actual != bound)
+                || revision.zip(token.connector_revision).is_some_and(|(actual, bound)| actual != bound)
+            {
+                return Err(Error::access_denied("device login connector binding mismatch"));
+            }
         }
         if !matches!(token.state, TokenState::Pending) {
             return Err(Error::access_denied("device login already fulfilled"));
@@ -671,6 +717,8 @@ mod tests {
         let token = StoredToken {
             id: id.clone(),
             connector: None,
+            connector_revision: None,
+            return_uri: None,
             created_at,
             expires_at: created_at + 300,
             state: TokenState::Pending,
@@ -696,6 +744,22 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn device_registration_follows_the_bound_revision_across_replicas() -> TestResult {
+        let backend: Arc<dyn Backend> = pw_backend::MemoryBackend::new();
+        let audit: Arc<dyn Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let a = DeviceLoginStore::new(backend.clone(), audit.clone())?;
+        let b = DeviceLoginStore::new(backend, audit)?;
+        let bound = a.create_for_with_return(Some("corp".into()),Some(7),Some("https://cli.example/done".into())).await?;
+        assert!(b.pending_guard_for(&bound.token_id,"local",None).await.is_err());
+        assert!(b.pending_guard_for(&bound.token_id,"other",Some(7)).await.is_err());
+        assert!(b.pending_guard_for(&bound.token_id,"corp",Some(8)).await.is_err());
+        b.pending_guard_for(&bound.token_id,"corp",Some(7)).await?;
+        let chooser = a.create().await?;
+        b.pending_guard_for(&chooser.token_id,"corp",Some(7)).await?;
+        assert!(b.return_uri(&chooser.token_id).await?.is_none());
+        Ok(())
+    }
     #[tokio::test]
     async fn anonymous_handles_are_pending_and_cannot_authorize_issuance() -> TestResult {
         let backend: Arc<dyn Backend> = pw_backend::MemoryBackend::new();

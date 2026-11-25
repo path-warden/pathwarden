@@ -153,6 +153,8 @@ pub struct BeginLogin {
     pub state: String,
     pub nonce: String,
     pub pkce_verifier: String,
+    /// The callback selected for this request, if the provider supports
+    /// multiple registered callbacks.
     pub return_to: Option<String>,
 }
 
@@ -170,6 +172,10 @@ pub struct CallbackInput {
     pub error: Option<String>,
     pub expected_nonce: Option<String>,
     pub pkce_verifier: Option<String>,
+    /// The exact callback URI selected when this transaction was created.
+    /// Providers must use this value for token exchange; it is never taken
+    /// from an untrusted callback request.
+    pub redirect_uri: Option<String>,
     pub saml_request: Option<SamlRequest>,
 }
 
@@ -248,6 +254,17 @@ pub trait SsoProvider: Send + Sync {
         &self,
         callback: CallbackInput,
     ) -> std::result::Result<Authentication, ProviderError>;
+    /// Select an exact, registered callback for a new transaction.
+    fn select_callback_uri(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<Option<String>, ProviderError> {
+        if requested.is_some() {
+            return Err(ProviderError { category: ProviderErrorCategory::Configuration,
+                message: "provider does not support callback selection".into() });
+        }
+        Ok(None)
+    }
     async fn begin_step_up(
         &self,
         _request: BeginLogin,
@@ -280,6 +297,28 @@ pub trait SsoProvider: Send + Sync {
     /// independent of configured secret references and the local role policy.
     async fn candidate_trust_digest(&self) -> Result<ring::digest::Digest> {
         Err(Error::bad_parameter("provider does not support managed candidate tests"))
+    }
+    /// Validate an exact registered callback selected for this transaction.
+    fn validate_callback_uri(&self, requested: Option<&str>) -> bool {
+        requested.is_none()
+    }
+    /// Validate an exact post-login return destination for CLI clients.
+    /// This is distinct from the provider callback and never carries bearer
+    /// credentials.
+    fn validate_cli_return_uri(&self, requested: Option<&str>) -> bool {
+        requested.is_none()
+    }
+    fn select_cli_return_uri(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<Option<String>, ProviderError> {
+        if requested.is_some() {
+            return Err(ProviderError {
+                category: ProviderErrorCategory::Configuration,
+                message: "provider does not support CLI return destinations".to_string(),
+            });
+        }
+        Ok(None)
     }
     fn logout_redirect(&self) -> Option<Url> {
         None
@@ -374,7 +413,19 @@ impl ResolvedConnectorSecrets {
     ) -> Result<Self> {
         let mut saml_metadata_pins = Vec::new();
         let references: Vec<(&str, &SecretRef)> = match &resource.spec {
-            SsoConnectorSpec::Oidc(spec) => vec![("client_secret", &spec.client_secret)],
+            SsoConnectorSpec::Oidc(spec) => {
+                let mut refs = vec![("client_secret", &spec.client_secret)];
+                if let Some(request) = &spec.request_object {
+                    refs.push(("request_object_signing_secret", &request.signing_secret));
+                    if let Some(next) = &request.signing_secret_next {
+                        refs.push(("request_object_signing_secret_next", next));
+                    }
+                }
+                if let Some(mfa) = &spec.mfa {
+                    refs.push(("mfa_client_secret", &mfa.client_secret));
+                }
+                refs
+            }
             SsoConnectorSpec::OktaOidc(spec) => {
                 vec![("client_secret", &spec.oidc.client_secret)]
             }
@@ -404,7 +455,14 @@ impl ResolvedConnectorSecrets {
             }
         };
         let mut values = BTreeMap::new();
-        for (field, reference) in references {
+        let directory = match &resource.spec {
+            SsoConnectorSpec::Oidc(s) => s.directory.as_ref(),
+            SsoConnectorSpec::Saml(s) => s.directory.as_ref(),
+            _ => None,
+        };
+        for (field, reference) in references.into_iter().chain(
+            directory.map(|d| ("directory_credential", d.credential()))
+        ) {
             let secret = resolver.resolve(reference).await.map_err(|_| {
                 Error::bad_parameter(format!(
                     "connector '{}' has an unresolved {field} reference",
@@ -478,6 +536,9 @@ pub struct CandidateVerifier {
 }
 
 impl CandidateVerifier {
+    pub fn select_callback_uri(&self, requested: Option<&str>) -> std::result::Result<Option<String>, ProviderError> {
+        self.authority.provider.select_callback_uri(requested)
+    }
     pub fn binding(&self, actor_binding: &str) -> String {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         hash.update(self.material.as_ref());

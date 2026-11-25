@@ -95,6 +95,7 @@ socket=/var/run/docker.sock
 if [[ -S ${XDG_RUNTIME_DIR:-/nonexistent}/docker.sock ]]; then socket=$XDG_RUNTIME_DIR/docker.sock; fi
 clean=(env -i "PATH=$PATH" "HOME=$work/home" "DOCKER_CONFIG=$work/docker" "DOCKER_HOST=unix://$socket" COMPOSE_DISABLE_ENV_FILE=1)
 clean+=("FIXTURE_DIR=$work/fixture" "COMPOSE_PROJECT_NAME=$project" "PATHWARD_OKTA_SCENARIO=$mode")
+if [[ $mode == candidates ]]; then clean+=(COMPOSE_PROFILES=entra); fi
 compose_files=(-f "$lab/compose.yaml")
 compose() {
     "${clean[@]}" "PATHWARD_IMAGE=$image_id" docker compose --env-file /dev/null \
@@ -113,6 +114,7 @@ cleanup() {
             grep -E 'pathward-server failed:|loaded [0-9]+ SSO connector\(s\)|admin web console enabled on the proxy ingress' >&2 || :
         compose logs --no-color pathward-a pathward-b 2>&1 |
             grep -oE 'sso callback failed category=[A-Za-z]+|OIDC callback rejected: (token exchange|signing keys|signature or claims|nonce|username claim)' >&2 || :
+        if [[ $mode == candidates ]]; then compose logs --no-color entra | grep -oE 'Entra fixture: [a-z]+ [0-9]{3}' >&2 || :; fi
         compose logs --no-color pathward-a pathward-b 2>&1 |
             grep -oE 'TLS (trust refresh|authority reload) deadline exceeded|proxy identity refresh deadline exceeded|conditional batch check failed: /ca/tls/trust-ledger' | sort | uniq -c >&2 || :
         compose exec -T postgres psql -U pathwarden -At -c "
@@ -170,13 +172,16 @@ if [[ -n $prior ]]; then
 fi
 "${clean[@]}" bash "$lab/verify-images.sh"
 "${clean[@]}" bash "$lab/setup.sh"
-compose --profile scim config --format json | python3 -IB "$root/scripts/okta-isolation.py" "$lab" "$work/fixture"
+profiles=(--profile scim)
+peers=(provider idp)
+if [[ $mode == candidates ]]; then profiles+=(--profile entra); peers+=(entra); fi
+compose "${profiles[@]}" config --format json | python3 -IB "$root/scripts/okta-isolation.py" "$lab" "$work/fixture" "$root/test/cross-provider/entra_fixture.py"
 # Set before up: partial provisioning also needs removal. A fresh project owns its resources.
 started=1
 # Bootstrap the cluster once before a second replica loads its shared authority.
 # Realm import performs JVM augmentation. Do not contend with the browser
 # startup until the real HTTPS discovery document is available.
-compose up -d --pull never --no-build provider idp
+compose up -d --pull never --no-build "${peers[@]}"
 # A configured connector performs discovery at startup; do not race realm import.
 compose exec -T provider python -I - <<'PY'
 import json, ssl, time

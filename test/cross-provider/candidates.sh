@@ -5,7 +5,28 @@ events() { "${compose[@]}" exec -T postgres psql -U pathwarden -Atc "select coun
 for replica in pw-a.test pw-b.test; do
   docker run --rm -i "${net[@]}" -v "$ca" -e CHECK_REPLICA="$replica" "$python_image" python -I - <"$root/seed-operators.py"
 done
-for target in test-oidc test-saml test-ghes; do
+"${compose[@]}" exec -T provider python -I - <<'PY'
+import http.client, json, ssl
+ctx = ssl.create_default_context(cafile="/tls/ca.pem")
+ctx.set_alpn_protocols(["pathward-auth"])
+for selection, expected in [
+    ({"identifier":"member@routing.example"}, "okta"),
+    ({"identifier":"unmatched.example"}, None),
+    ({"identifier":"withdrawn.example"}, None),
+    ({"connector":"local","identifier":"member@routing.example"}, "local"),
+    ({"connector":"offline-issuer","identifier":"member@routing.example"}, "denied"),
+]:
+    conn = http.client.HTTPSConnection("pw.test", context=ctx, timeout=5)
+    conn.request("POST", "/auth/v1/login_tokens", json.dumps(selection), {"Content-Type":"application/json"})
+    response = conn.getresponse()
+    if expected == "denied":
+        if response.status != 403: raise SystemExit("explicit offline connector did not deny")
+    elif response.status != 200 or json.load(response).get("connector") != expected:
+        raise SystemExit("incorrect native identifier routing decision")
+    conn.close()
+print("Device routing: matched, unmatched, withdrawn, explicit local and explicit unavailable verified")
+PY
+for target in test-entra test-oidc test-saml test-ghes; do
   jq --arg name "$target" '.[]|select(.name==$name)' "$root/../cross-provider/candidates.json" >"$temp/connector.json"
   "${ctl[@]}" draft "$target" --expected-revision 0 --file /input/connector.json | jq -e '.revision==1 and .candidate_revision==1 and .active_revision==null' >/dev/null
   if "${ctl[@]}" publish "$target" --expected-revision 1 --candidate-revision 1 >"$temp/denied" 2>&1; then echo 'Untested activation granted' >&2; exit 1; fi
@@ -21,6 +42,26 @@ for target in test-oidc test-saml test-ghes; do
   fi
   [[ $(events) == "$before" ]] || { echo 'Candidate issued a device credential' >&2; exit 1; }
   "${ctl[@]}" publish "$target" --expected-revision 1 --candidate-revision 1 --make-default |jq -e '.revision==2 and .active_revision==2 and .default' >/dev/null
+  if [[ $target == test-entra ]]; then
+    docker run --rm -i "${net[@]}" -v "$ca" "$python_image" python -I - <<'PY'
+import http.client, json, ssl, time
+ctx = ssl.create_default_context(cafile="/cluster-ca.pem")
+ctx.set_alpn_protocols(["http/1.1"])
+for host in ("pw-a.test", "pw-b.test"):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        conn = http.client.HTTPSConnection(host, context=ctx, timeout=5)
+        try:
+            conn.request("GET", "/web/auth/connectors")
+            response = conn.getresponse()
+            if response.status == 200 and any(row["name"] == "test-entra" and row["default"] for row in json.load(response)): break
+        finally:
+            conn.close()
+        time.sleep(0.25)
+    else: raise SystemExit(host + ": published Entra connector not ready")
+PY
+    PATHWARD_DEVICE_AUTH=test-entra bash "$root/device.sh"
+  fi
   if [[ $target == test-oidc ]]; then
     ticket=$("${ctl[@]}" test "$target" --expected-revision 2 --candidate-revision 1 --web-url https://pw.test | jq -er .url)
     "${compose[@]}" exec -T -e TARGET="$target" -e HANDOFF="$ticket" -e STALE_DRAFT="$(jq -c . "$temp/connector.json")" management node --input-type=module - <"$root/candidates-browser.mjs"

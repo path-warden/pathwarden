@@ -39,8 +39,11 @@ pub struct WebState {
     /// Throttles failed local logins (keyed by username) to blunt online password guessing. The
     /// counter resets on success, so a correct login is never blocked.
     pub login_rate: Arc<pw_join::RateLimiter>,
-    pub login_ttl: Duration,
     pub cluster: String,
+    pub login_ttl: Duration,
+    /// Validated cluster preference and identifier routes. This is immutable for a process lifetime;
+    /// transactions therefore remain bound to the selected connector revision.
+    pub routing: Arc<pw_config::SsoRoutingConfig>,
 }
 /// Legacy connectors remain transaction-bound. A reviewed connector TTL opts in
 /// to a longer authority, still clamped by local and signed upstream caps.
@@ -99,6 +102,7 @@ pub fn web_app(web: Arc<WebState>, console: Option<Router>) -> Router {
         // POST so the session-revoking logout can't be triggered by link prefetching.
         .route("/web/auth/logout", post(logout))
         .route("/web/auth/connectors", get(connectors))
+        .route("/web/auth/route", post(route_connector_post))
         .route("/web/auth/default/login", get(default_login))
         .route("/web/auth/candidate-result.js", get(|| async {
             ([(header::CONTENT_TYPE, "application/javascript")], include_str!("candidate-result.js"))
@@ -233,12 +237,19 @@ async fn login_submit(
         }
     };
     let mut traits = Traits::new();
-    let login_token_check = match form.login_token_id.as_deref() {
-        Some(token) => match web.device_logins.pending_guard(token).await {
-            Ok(check) => Some(check),
-            Err(_) => return err(StatusCode::FORBIDDEN, "invalid or expired login token"),
-        },
-        None => None,
+    let (login_token_check, login_return_uri) = match form.login_token_id.as_deref() {
+        Some(token) => {
+            let check = match web.device_logins.pending_guard_for(token, "local", None).await {
+                Ok(check) => check,
+                Err(_) => return err(StatusCode::FORBIDDEN, "invalid or expired login token"),
+            };
+            let return_uri = match web.device_logins.return_uri(token).await {
+                Ok(value) => value,
+                Err(_) => return err(StatusCode::FORBIDDEN, "invalid or expired login token"),
+            };
+            (Some(check), return_uri)
+        }
+        None => (None, None),
     };
     traits.insert("username".to_string(), vec![form.username.clone()]);
     let operation_id = crate::handlers::operation_id_for(&headers, &form.username, "session.issue");
@@ -278,7 +289,14 @@ async fn login_submit(
     };
     match web.sessions.issue(&operation_id, &context).await {
         Ok((token, _session)) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
+            let mut response = match login_return_uri.as_deref() {
+                Some(uri) => (
+                    StatusCode::SEE_OTHER,
+                    [(header::LOCATION, uri.to_string())],
+                )
+                    .into_response(),
+                None => StatusCode::NO_CONTENT.into_response(),
+            };
             let headers = response.headers_mut();
             headers.append(
                 header::SET_COOKIE,
@@ -306,6 +324,7 @@ async fn issue_session_redirect(
     operation_id: &str,
     login: CompletedLogin,
     browser_nonce: &str,
+    return_uri: Option<String>,
 ) -> Response {
     let context = match web.sessions.complete_login(operation_id, login).await {
         Ok(context) => context,
@@ -319,11 +338,21 @@ async fn issue_session_redirect(
     };
     match web.sessions.issue(operation_id, &context).await {
         Ok((token, _session)) => {
-            let mut response = (
-                StatusCode::FOUND,
-                [(header::LOCATION, "/web/admin".to_string())],
-            )
-                .into_response();
+            let has_return_uri = return_uri.is_some();
+            let mut response = match return_uri {
+                Some(uri) => (StatusCode::SEE_OTHER, [(header::LOCATION, uri)]).into_response(),
+                None => (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "/web/admin".to_string())],
+                )
+                    .into_response(),
+            };
+            if has_return_uri {
+                response.headers_mut().insert(
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                );
+            }
             for cookie in [
                 session_cookie(&token),
                 browser_binding_cookie(browser_nonce),
@@ -341,39 +370,93 @@ async fn issue_session_redirect(
             .into_response(),
     }
 }
+
+#[derive(Deserialize)]
+struct RouteQuery {
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RouteResult {
+    preference: pw_config::SsoPreference,
+    connector: Option<String>,
+    label: Option<String>,
+}
+
+
+async fn route_connector_post(
+    State(web): State<Arc<WebState>>,
+    Json(query): Json<RouteQuery>,
+) -> Response {
+    let snapshot = web.providers.snapshot();
+    let route = query.hint.as_deref().and_then(|hint| web.routing.route(hint));
+    let available = route.filter(|rule| snapshot.revision(&rule.connector).is_some());
+    let mut preference = web.routing.preference;
+    if available.is_none() && preference == pw_config::SsoPreference::NamedDefault {
+        // Do not send a known-but-offline route to a different organization's IdP.
+        // Without a healthy default, leave the chooser and local recovery available.
+        let default = if route.is_none() {
+            pw_adminops::okta::login_default(&web.backend, &web.audit, &web.cluster).await.ok().flatten()
+        } else { None };
+        if !default.is_some_and(|(name, revision)| snapshot.revision(&name) == Some(revision)) {
+            preference = pw_config::SsoPreference::Chooser;
+        }
+    }
+    Json(RouteResult {
+        preference,
+        connector: available.map(|rule| rule.connector.clone()),
+        label: available.and_then(|rule| rule.label.clone()),
+    }).into_response()
+}
 #[derive(Serialize)]
 struct LoginConnector {
     name: String,
     login_path: String,
     default: bool,
+    label: Option<String>,
     /// Visible lifetime authority preview; absent means callback transaction-bound.
     credential_ttl_secs: Option<u64>,
     cap_by_evidence_expiry: bool,
 }
 async fn connectors(State(web): State<Arc<WebState>>) -> Response {
-    let default = match pw_adminops::okta::login_default(&web.backend, &web.audit, &web.cluster).await {
-        Ok(value) => value,
-        Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "Default SSO unavailable."),
+    let default = if matches!(web.routing.preference, pw_config::SsoPreference::NamedDefault) {
+        match pw_adminops::okta::login_default(&web.backend, &web.audit, &web.cluster).await {
+            Ok(value) => value,
+            Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "Default SSO unavailable."),
+        }
+    } else {
+        None
     };
     let summaries = web.providers.snapshot().summaries();
     let mut result = Vec::with_capacity(summaries.len());
     for connector in summaries {
-        let selected = default.as_ref().is_some_and(|(name, revision)| {
-            *name == connector.name && *revision == connector.revision
-        });
+        let selected = matches!(web.routing.preference, pw_config::SsoPreference::NamedDefault)
+            && default.as_ref().is_some_and(|(name, revision)| {
+                *name == connector.name && *revision == connector.revision
+            });
+        let label = web
+            .routing
+            .rules
+            .iter()
+            .find(|rule| rule.connector == connector.name)
+            .and_then(|rule| rule.label.clone());
         result.push(LoginConnector {
             login_path: if selected {
                 "/web/auth/default/login".into()
             } else {
                 format!("/web/sso/{}/login", connector.name)
             },
+            label,
             name: connector.name,
             default: selected,
             credential_ttl_secs: connector.credential_ttl_secs,
             cap_by_evidence_expiry: connector.cap_by_evidence_expiry,
         });
     }
-    if default.is_some() && !result.iter().any(|entry| entry.default) {
+    if matches!(web.routing.preference, pw_config::SsoPreference::NamedDefault)
+        && default.is_some()
+        && !result.iter().any(|entry| entry.default) {
         return err(StatusCode::SERVICE_UNAVAILABLE, "Default SSO unavailable.");
     }
     result.sort_unstable_by(|a, b| b.default.cmp(&a.default).then_with(|| a.name.cmp(&b.name)));
@@ -384,6 +467,10 @@ async fn connectors(State(web): State<Arc<WebState>>) -> Response {
 struct SsoStartQuery {
     #[serde(default)]
     login_token_id: Option<String>,
+    #[serde(default, alias = "callback")]
+    callback_uri: Option<String>,
+    #[serde(default, alias = "return_uri")]
+    return_to: Option<String>,
 }
 
 async fn default_login(
@@ -391,11 +478,46 @@ async fn default_login(
     Extension(transport): Extension<TransportContext>,
     Query(query): Query<SsoStartQuery>,
 ) -> Response {
+    if !matches!(web.routing.preference, pw_config::SsoPreference::NamedDefault) {
+        return err(StatusCode::NOT_FOUND, "No default SSO connector.");
+    }
     match pw_adminops::okta::login_default(&web.backend, &web.audit, &web.cluster).await {
         Ok(Some((name, revision))) => start_sso(&web, transport, name, Some(revision), query).await,
         Ok(None) => err(StatusCode::NOT_FOUND, "No default SSO connector."),
         Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "Default SSO unavailable."),
     }
+}
+fn verified_console_return(value: Option<&str>) -> Option<String> {
+    let route = value?;
+    if route.contains('%')
+        || route.contains('?')
+        || route.contains('#')
+        || !route.starts_with('/')
+        || route.starts_with("//")
+    {
+        return None;
+    }
+    matches!(
+        route,
+        "/web/admin"
+            | "/web/admin/connectors"
+            | "/web/admin/okta"
+            | "/web/admin/roles"
+            | "/web/admin/relays"
+            | "/web/admin/config"
+            | "/web/admin/locks"
+            | "/web/admin/users"
+            | "/web/admin/webusers"
+            | "/web/admin/recordings"
+            | "/web/admin/remote-clusters"
+            | "/web/admin/trusted-clusters"
+            | "/web/admin/connector-agents"
+            | "/web/admin/pathways"
+            | "/web/admin/hosts"
+            | "/web/admin/resources"
+            | "/web/admin/audit"
+    )
+    .then(|| route.to_string())
 }
 
 async fn sso_login(
@@ -422,6 +544,10 @@ async fn start_sso(
     else {
         return (StatusCode::NOT_FOUND, "unknown connector").into_response();
     };
+    let redirect_target = verified_console_return(query.return_to.as_deref());
+    if query.return_to.is_some() && redirect_target.is_none() {
+        return (StatusCode::BAD_REQUEST, "invalid console return route").into_response();
+    };
     let browser_nonce = match fresh_browser_nonce() {
         Ok(nonce) => nonce,
         Err(()) => return (StatusCode::SERVICE_UNAVAILABLE, "sso unavailable").into_response(),
@@ -445,6 +571,13 @@ async fn start_sso(
         Ok(authority) => authority.provider,
         Err(_) => return (StatusCode::NOT_FOUND, "unknown connector").into_response(),
     };
+    if !provider.validate_callback_uri(query.callback_uri.as_deref()) {
+        return (StatusCode::FORBIDDEN, "unregistered callback").into_response();
+    }
+    let selected_callback = match provider.select_callback_uri(query.callback_uri.as_deref()) {
+        Ok(value) => value,
+        Err(_) => return (StatusCode::FORBIDDEN, "unregistered callback").into_response(),
+    };
     let transaction = match web
         .login_transactions
         .create(pw_sso::transaction::NewLoginTransaction {
@@ -454,7 +587,7 @@ async fn start_sso(
             login_token_id: query.login_token_id,
             revision: summary.revision,
             protocol,
-            redirect_target: None,
+            redirect_target,
             requested_auth_context: pw_sso::transaction::RequestedAuthContext::default(),
             source_binding,
         })
@@ -463,6 +596,11 @@ async fn start_sso(
         Ok(transaction) => transaction,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "sso unavailable").into_response(),
     };
+    if let Some(callback) = selected_callback.as_ref() {
+        if web.login_transactions.attach_callback_uri(&transaction.state, callback.clone()).await.is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "sso unavailable").into_response();
+        }
+    }
     let Some(cookie_name) = flow_cookie_name(&transaction.state) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "sso unavailable").into_response();
     };
@@ -473,7 +611,7 @@ async fn start_sso(
             state: transaction.state,
             nonce: transaction.nonce,
             pkce_verifier: transaction.pkce_verifier,
-            return_to: None,
+            return_to: selected_callback,
         })
         .await
     {
@@ -610,7 +748,7 @@ async fn sso_landing(
             authentication: staged.authentication,
             source_binding,
             device: staged.login_token_id,
-            // SAML assertions are verified before staging. The transaction deadline
+            return_target: staged.redirect_target,
             // only governs callback delivery; it must not shorten the reviewed
             // connector authority granted by the web layer.
             authority_until: credential_authority_deadline(
@@ -636,6 +774,7 @@ struct VerifiedFlow {
     authentication: pw_sso::registry::Authentication,
     source_binding: String,
     device: Option<String>,
+    return_target: Option<String>,
     /// Absolute authority deadline for the issued credential. This is deliberately
     /// independent of the one-use transaction's consume-by deadline.
     authority_until: std::time::SystemTime,
@@ -756,7 +895,11 @@ async fn release_federated_login(
     }
     checks.add_conditions(vec![flow.consumed]);
     if let Some(token) = flow.device.as_deref() {
-        match web.device_logins.pending_guard(token).await {
+        match web
+            .device_logins
+            .pending_guard_for(token, &auth.connector, Some(flow.connector_revision))
+            .await
+        {
             Ok(check) => checks.add_conditions(vec![check]),
             Err(_) => {
                 return (StatusCode::FORBIDDEN, "invalid or expired login token").into_response()
@@ -794,6 +937,16 @@ async fn release_federated_login(
             let mut traits = auth.traits;
             traits.insert("username".into(), vec![auth.username.clone()]);
             let operation_id = crate::handlers::operation_id_for(headers, &auth.username, "session.issue");
+            let return_uri = match flow.return_target.clone() {
+                Some(route) => Some(route),
+                None => match flow.device.as_deref() {
+                    Some(token_id) => match web.device_logins.return_uri(token_id).await {
+                        Ok(value) => value,
+                        Err(_) => return Ok((StatusCode::FORBIDDEN, "invalid device login").into_response()),
+                    },
+                    None => None,
+                },
+            };
             let login = CompletedLogin {
                 identity: Identity {
                     username: auth.username,
@@ -813,7 +966,7 @@ async fn release_federated_login(
                 flow_id: operation_id.clone(),
                 checks: conditions,
             };
-            Ok(issue_session_redirect(web, &operation_id, login, nonce).await)
+            Ok(issue_session_redirect(web, &operation_id, login, nonce, return_uri).await)
         })
         .await
         .unwrap_or_else(|_| {
@@ -870,6 +1023,28 @@ async fn sso_callback_get(
     Query(params): Query<CallbackParams>,
 ) -> Response {
     sso_callback_inner(web, transport, http::Method::GET, headers, name, params).await
+}
+
+fn callback_route_matches(uri: &str, connector: &str, headers: &HeaderMap) -> bool {
+    let Ok(url) = reqwest::Url::parse(uri) else { return false };
+    let expected = format!("/web/sso/{connector}/callback");
+    if url.path() != expected || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = http::uri::Authority::from_maybe_shared(host.to_owned()) else {
+        return false;
+    };
+    let expected_port = url.port_or_known_default();
+    let actual_port = authority.port_u16().or_else(|| match url.scheme() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    });
+    url.host_str().is_some_and(|value| value.eq_ignore_ascii_case(authority.host()))
+        && expected_port == actual_port
 }
 
 async fn callback_denied(
@@ -932,8 +1107,11 @@ async fn sso_callback_inner(
     let Some(cookie_name) = flow_cookie_name(&params.state) else {
         return (StatusCode::FORBIDDEN, "invalid or expired login state").into_response();
     };
-    match web.login_transactions.candidate_callback_protocol(&params.state, &name).await {
-        Ok(Some(protocol)) => {
+    match web.login_transactions.candidate_callback_route(&params.state, &name).await {
+        Ok(Some((protocol, destination))) => {
+            if destination.as_deref().is_some_and(|uri| !callback_route_matches(uri, &name, &headers)) {
+                return (StatusCode::FORBIDDEN, "unregistered callback").into_response();
+            }
             use pw_sso::transaction::LoginProtocol;
             if !matches!(
                 (protocol, method),
@@ -976,6 +1154,9 @@ async fn sso_callback_inner(
                 return (StatusCode::FORBIDDEN, "invalid or expired login state").into_response()
             }
         };
+        if transaction.callback_uri.as_deref().is_some_and(|uri| !callback_route_matches(uri, &name, &headers)) {
+            return (StatusCode::FORBIDDEN, "unregistered callback").into_response();
+        }
         let provider_authority = match web
             .providers
             .provider_authority(&name, transaction.revision)
@@ -998,6 +1179,7 @@ async fn sso_callback_inner(
                 error: params.error,
                 pkce_verifier: Some(transaction.pkce_verifier),
                 expected_nonce: Some(transaction.nonce),
+                redirect_uri: transaction.callback_uri.clone(),
                 saml_request: transaction.saml_request,
             })
             .await
@@ -1032,6 +1214,9 @@ async fn sso_callback_inner(
         Ok(transaction) => transaction,
         Err(_) => return (StatusCode::FORBIDDEN, "invalid or expired login state").into_response(),
     };
+    if transaction.callback_uri.as_deref().is_some_and(|uri| !callback_route_matches(uri, &name, &headers)) {
+        return (StatusCode::FORBIDDEN, "unregistered callback").into_response();
+    }
     let provider_authority = match web
         .providers
         .provider_authority(&name, transaction.revision)
@@ -1054,6 +1239,7 @@ async fn sso_callback_inner(
             error: params.error,
             pkce_verifier: Some(transaction.pkce_verifier),
             expected_nonce: Some(transaction.nonce),
+            redirect_uri: transaction.callback_uri.clone(),
             saml_request: transaction.saml_request,
         })
         .await
@@ -1073,6 +1259,7 @@ async fn sso_callback_inner(
                     authentication,
                     source_binding: transaction.source_binding,
                     device: transaction.login_token_id,
+                    return_target: transaction.redirect_target,
                     authority_until: credential_authority_deadline(
                         &web,
                         std::time::UNIX_EPOCH
@@ -1183,5 +1370,36 @@ mod lifetime_tests {
         assert_eq!(deadline(Some(3600), Some(14 * 60)), at(14));
         assert_eq!(deadline(Some(3600), Some(8 * 60)), at(8));
         assert_eq!(deadline(Some(3600), Some(u64::MAX)), UNIX_EPOCH);
+    }
+
+    #[test]
+    fn callback_host_is_pinned_without_forwarded_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("proxy.example:443"));
+        assert!(callback_route_matches(
+            "https://proxy.example/web/sso/acme/callback",
+            "acme",
+            &headers
+        ));
+        headers.insert(header::HOST, HeaderValue::from_static("attacker.example:443"));
+        assert!(!callback_route_matches(
+            "https://proxy.example/web/sso/acme/callback",
+            "acme",
+            &headers
+        ));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("proxy.example:443"));
+        assert!(!callback_route_matches(
+            "https://proxy.example/web/sso/acme/callback",
+            "acme",
+            &headers
+        ));
+    }
+
+    #[test]
+    fn console_return_routes_are_exact_internal_paths() {
+        assert_eq!(verified_console_return(Some("/web/admin")), Some("/web/admin".into()));
+        assert!(verified_console_return(Some("https://evil.test/web/admin")).is_none());
+        assert!(verified_console_return(Some("/web/admin?next=/evil")).is_none());
+        assert!(verified_console_return(Some("/web/admin%2Fevil")).is_none());
     }
 }

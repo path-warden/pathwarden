@@ -73,6 +73,7 @@ pub struct ConsumedLoginTransaction {
     pub pkce_verifier: String,
     pub login_token_id: Option<String>,
     pub redirect_target: Option<String>,
+    pub callback_uri: Option<String>,
     pub tester: Option<String>,
     pub requested_auth_context: RequestedAuthContext,
     pub created_at_unix: u64,
@@ -221,7 +222,10 @@ struct StoredConsumedLoginTransaction {
     revision: u64,
     protocol: LoginProtocol,
     login_token_id: Option<String>,
+    #[serde(default)]
     redirect_target: Option<String>,
+    #[serde(default)]
+    callback_uri: Option<String>,
     tester: Option<String>,
     requested_auth_context: RequestedAuthContext,
     created_at_unix: u64,
@@ -242,7 +246,10 @@ struct StoredLoginTransaction {
     protocol: LoginProtocol,
     nonce: String,
     pkce_verifier: String,
+    #[serde(default)]
     redirect_target: Option<String>,
+    #[serde(default)]
+    callback_uri: Option<String>,
     requested_auth_context: RequestedAuthContext,
     created_at_unix: u64,
     expires_at_unix: u64,
@@ -259,6 +266,7 @@ pub struct StagedLogin {
     pub connector: String,
     pub revision: u64,
     pub login_token_id: Option<String>,
+    pub redirect_target: Option<String>,
     pub expires_at_unix: u64,
     pub source_binding: String,
     pub authority: Condition,
@@ -277,13 +285,13 @@ impl LoginTransactionStore {
         Arc::ptr_eq(&self.backend, backend)
     }
 
-    /// Return the protocol for an unconsumed candidate callback. Missing,
+    /// Return the protocol and registered destination of an unconsumed candidate callback. Missing,
     /// malformed, consumed, or expired state is deliberately indistinguishable.
-    pub async fn candidate_callback_protocol(
+    pub async fn candidate_callback_route(
         &self,
         raw_state: &str,
         connector: &str,
-    ) -> Result<Option<LoginProtocol>> {
+    ) -> Result<Option<(LoginProtocol, Option<String>)>> {
         let item = match self.backend.get(&transaction_key(raw_state)).await {
             Ok(item) => item,
             Err(Error::NotFound(_)) => return Ok(None),
@@ -299,7 +307,31 @@ impl LoginTransactionStore {
         {
             return Ok(None);
         }
-        Ok(Some(stored.protocol))
+        Ok(Some((stored.protocol, stored.callback_uri)))
+    }
+
+    /// Persist the exact callback selected for this transaction before any
+    /// provider redirect is emitted.
+    pub async fn attach_callback_uri(&self, raw_state: &str, callback_uri: String) -> Result<()> {
+        if callback_uri.trim().is_empty() {
+            return Err(Error::bad_parameter("callback URI is empty"));
+        }
+        let key = transaction_key(raw_state);
+        let item = self.backend.get(&key).await
+            .map_err(|_| Error::access_denied("invalid or expired login state"))?;
+        let mut stored: StoredLoginTransaction = serde_json::from_slice(&item.value)
+            .map_err(|_| Error::access_denied("invalid or expired login state"))?;
+        if stored.callback_uri.is_some() {
+            return Err(Error::access_denied("callback URI already selected"));
+        }
+        stored.callback_uri = Some(callback_uri);
+        let bytes = serde_json::to_vec(&stored)
+            .map_err(|_| Error::internal("login transaction encode failed"))?;
+        self.backend.compare_and_swap(item, Item::new(&key, bytes)
+            .with_expiry(UNIX_EPOCH + Duration::from_secs(stored.expires_at_unix)))
+            .await
+            .map_err(|_| Error::access_denied("invalid or expired login state"))?;
+        Ok(())
     }
 
     pub fn ttl(&self) -> Duration {
@@ -438,6 +470,7 @@ impl LoginTransactionStore {
             connector: stored.connector,
             revision: stored.revision,
             login_token_id: stored.login_token_id,
+            redirect_target: stored.redirect_target,
             expires_at_unix: stored.expires_at_unix,
             source_binding: stored.source_binding,
             authority: Condition::Revision {
@@ -513,6 +546,7 @@ impl LoginTransactionStore {
             pkce_verifier: pkce_verifier.clone(),
             login_token_id: input.login_token_id,
             redirect_target: input.redirect_target,
+            callback_uri: None,
             tester: input.tester,
             requested_auth_context: input.requested_auth_context,
             created_at_unix,
@@ -565,6 +599,7 @@ impl LoginTransactionStore {
             protocol: stored.protocol,
             login_token_id: stored.login_token_id.clone(),
             redirect_target: stored.redirect_target.clone(),
+            callback_uri: stored.callback_uri.clone(),
             tester: stored.tester.clone(),
             requested_auth_context: stored.requested_auth_context.clone(),
             created_at_unix: stored.created_at_unix,
@@ -594,6 +629,7 @@ impl LoginTransactionStore {
             pkce_verifier: stored.pkce_verifier,
             login_token_id: stored.login_token_id,
             redirect_target: stored.redirect_target,
+            callback_uri: stored.callback_uri,
             tester: stored.tester,
             requested_auth_context: stored.requested_auth_context,
             created_at_unix: stored.created_at_unix,
@@ -655,6 +691,7 @@ impl LoginTransactionStore {
                 error: callback.error,
                 expected_nonce: Some(stored.nonce.clone()),
                 pkce_verifier: Some(stored.pkce_verifier.clone()),
+                redirect_uri: stored.callback_uri.clone(),
                 saml_request: stored.saml_request.clone(),
             })
             .await;
@@ -692,6 +729,7 @@ impl LoginTransactionStore {
             protocol: stored.protocol,
             login_token_id: None,
             redirect_target: None,
+            callback_uri: stored.callback_uri.clone(),
             tester: stored.tester.clone(),
             requested_auth_context: stored.requested_auth_context.clone(),
             created_at_unix: stored.created_at_unix,
@@ -945,6 +983,26 @@ mod tests {
             .consume(&created.state, "okta", 7, "binding-a")
             .await
             .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn callback_selection_survives_replica_and_is_pinned_on_consume() -> TestResult {
+        let backend = MemoryBackend::new();
+        let first = LoginTransactionStore::new(backend.clone(), Duration::from_secs(60));
+        let second = LoginTransactionStore::new(backend, Duration::from_secs(60));
+        let created = first.create(input()).await?;
+        first
+            .attach_callback_uri(
+                &created.state,
+                "https://proxy.example/web/sso/okta/callback".to_string(),
+            )
+            .await?;
+        let consumed = second.consume(&created.state, "okta", 7, "binding-a").await?;
+        assert_eq!(
+            consumed.callback_uri.as_deref(),
+            Some("https://proxy.example/web/sso/okta/callback")
+        );
         Ok(())
     }
 

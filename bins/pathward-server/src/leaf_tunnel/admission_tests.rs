@@ -237,6 +237,7 @@ impl Cluster {
             scim_credentials: Default::default(),
             group_role_bindings: Default::default(),
             cluster: name.into(),
+            sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: Some(peers),
             credentials,
             join_cert_ttl: Duration::from_secs(120),

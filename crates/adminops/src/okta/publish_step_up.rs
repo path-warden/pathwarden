@@ -263,6 +263,7 @@ pub async fn finish(
                 error: None,
                 expected_nonce: Some(record.nonce),
                 pkce_verifier: Some(record.pkce_verifier),
+                redirect_uri: None,
                 saml_request: None,
             },
             record.started_at_unix,

@@ -138,6 +138,7 @@ pub async fn finish(
         error: input.error,
         pkce_verifier: None,
         expected_nonce: None,
+        redirect_uri: None,
         saml_request: None,
     };
     let report = controller(&s, &caller, &name)

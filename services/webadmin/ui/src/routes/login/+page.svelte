@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { base } from '$app/paths';
 	import { goto } from '$app/navigation';
-	import { login, connectors } from '$lib/api/auth';
+	import { login, connectors, routeIdentifier } from '$lib/api/auth';
 	import type { LoginConnector } from '$lib/api/types';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
@@ -13,26 +13,63 @@
 
 	let username = $state('');
 	let password = $state('');
+	let identifier = $state('');
 	let error = $state('');
 	let busy = $state(false);
 	let sso = $state<LoginConnector[]>([]);
 	let loginTokenId = $state<string | undefined>(undefined);
+	let returnTo = $state('');
+	function startPath(path: string) {
+		const query = new URLSearchParams();
+		if (loginTokenId) query.set('login_token_id', loginTokenId);
+		if (returnTo) query.set('return_to', returnTo);
+		return query.size ? `${path}?${query}` : path;
+	}
 
 	onMount(async () => {
-		loginTokenId = new URLSearchParams(window.location.search).get('login_token') || undefined;
+		const query = new URLSearchParams(window.location.search);
+		loginTokenId = query.get('login_token') || undefined;
+		const target = query.get('return_to') || '';
+		if (/^\/web\/admin(?:\/[a-z-]+)?$/.test(target)) returnTo = target;
 		sso = await connectors();
 	});
 
-	async function submit(e: SubmitEvent) {
+	async function submitLocal(e: SubmitEvent) {
 		e.preventDefault();
 		error = '';
 		busy = true;
 		const r = await login(username, password, loginTokenId);
 		if (r.ok) {
-			await goto(`${base}/admin`);
+			await goto(returnTo || `${base}/admin`);
 		} else {
 			error = r.error || 'Sign in failed.';
+			busy = false;
 		}
+	}
+
+	async function submitSso(e: SubmitEvent) {
+		e.preventDefault();
+		error = '';
+		busy = true;
+		const value = identifier.trim();
+		if (!value) {
+			error = 'Enter your organization or email.';
+			busy = false;
+			return;
+		}
+		const route = await routeIdentifier(value);
+		if (route?.connector) {
+			window.location.assign(startPath(`/web/sso/${encodeURIComponent(route.connector)}/login`));
+			return;
+		}
+		if (route?.preference === 'named_default') {
+			window.location.assign(startPath('/web/auth/default/login'));
+			return;
+		}
+		error = route?.preference === 'local'
+			? 'Use local sign in below.'
+			: 'No matching sign-in provider.';
+		busy = false;
 	}
 </script>
 
@@ -44,26 +81,27 @@
 			<Card.Description>Sign in to the admin console</Card.Description>
 		</Card.Header>
 		<Card.Content>
-			<form class="flex flex-col gap-4" onsubmit={submit}>
+			<form class="flex flex-col gap-4" onsubmit={submitSso}>
 				{#if error}
 					<p class="text-sm text-destructive" role="alert">{error}</p>
 				{/if}
 				<div class="flex flex-col gap-1.5">
+					<Label for="identifier">Organization or email</Label>
+					<Input id="identifier" bind:value={identifier} autocomplete="username" placeholder="you@example.com" />
+				</div>
+				<Button type="submit" disabled={busy}>{busy ? 'Checking…' : 'Continue with SSO'}</Button>
+			</form>
+			<Separator class="my-4" />
+			<form class="flex flex-col gap-4" onsubmit={submitLocal}>
+				<div class="flex flex-col gap-1.5">
 					<Label for="username">Username</Label>
-					<!-- svelte-ignore a11y_autofocus -->
-					<Input id="username" bind:value={username} autocomplete="username" autofocus required />
+					<Input id="username" bind:value={username} autocomplete="username" required />
 				</div>
 				<div class="flex flex-col gap-1.5">
 					<Label for="password">Password</Label>
-					<Input
-						id="password"
-						type="password"
-						bind:value={password}
-						autocomplete="current-password"
-						required
-					/>
+					<Input id="password" type="password" bind:value={password} autocomplete="current-password" required />
 				</div>
-				<Button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</Button>
+				<Button type="submit" variant="outline" disabled={busy}>Sign in locally</Button>
 			</form>
 
 			{#if sso.length}
@@ -74,7 +112,7 @@
 				</div>
 				<div class="flex flex-col gap-2">
 					{#each sso as c (c.name)}
-						<Button variant={c.default ? 'default' : 'outline'} href={loginTokenId ? `${c.login_path}?login_token_id=${encodeURIComponent(loginTokenId)}` : c.login_path}>Sign in with {c.name}{c.default ? ' (default)' : ''}</Button>
+						<Button variant={c.default ? 'default' : 'outline'} href={startPath(c.login_path)}>{c.label || `Sign in with ${c.name}`}{c.default ? ' (default)' : ''}</Button>
 					{/each}
 				</div>
 			{/if}

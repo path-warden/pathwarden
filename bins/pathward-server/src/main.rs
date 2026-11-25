@@ -1117,6 +1117,15 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             provider_factory.clone(),
         )
         .await?;
+    let mut connector_names: std::collections::BTreeSet<_> =
+        sso_resources.iter().map(|r| r.name.clone()).collect();
+    let connectors = pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?;
+    for rule in &sso_cfg.routing.rules {
+        if !connector_names.contains(&rule.connector) && connectors.get_publication(&rule.connector).await?.is_some() {
+            connector_names.insert(rule.connector.clone());
+        }
+    }
+    sso_cfg.routing.validate(&connector_names)?;
     supervisor.register_started(Box::new(AuthoritySvc::Providers(providers.clone())));
     if !providers.snapshot().is_empty() {
         tracing::info!("loaded {} SSO connector(s)", providers.snapshot().len());
@@ -1128,7 +1137,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         locks: locks.clone(),
         web_users: web_users.clone(),
         providers: providers.clone(),
-        connectors: pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?,
+        connectors,
         scim: pw_scim::ScimStore::new(backend.clone(), audit.clone())?,
         static_connectors: sso_resources.clone(),
         group_role_bindings: BTreeMap::new(),
@@ -1255,6 +1264,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         scim_credentials,
         group_role_bindings: Default::default(),
         cluster: settings.cluster.clone(),
+        sso_routing: Arc::new(sso_cfg.routing.clone()),
         credentials,
         join_cert_ttl: Duration::from_secs(12 * 3600),
         pathways: pathways.clone(),
@@ -1350,6 +1360,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         login_rate: Arc::new(pw_join::RateLimiter::default_limits()),
         login_ttl: Duration::from_secs(12 * 3600),
         cluster: settings.cluster.clone(),
+        routing: Arc::new(sso_cfg.routing.clone()),
     });
     let web = Some(pw_webadmin::web_app(web_state, console)
         .merge(pw_auth::workforce_scim_router(auth_state.clone())));

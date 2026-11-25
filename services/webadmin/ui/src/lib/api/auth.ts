@@ -4,7 +4,7 @@ import { buildHeaders, cookie } from './util';
 // Auth client for the SPA-side login/logout/connector flows. These hit the /web auth surface
 // (not /admin/v1). Local login is a client fetch (adapter-static has no SSR form actions); on
 // success the server sets the HttpOnly pathward_session cookie and returns 204.
-import type { LoginConnector } from './types';
+import type { LoginConnector, LoginRoute } from './types';
 
 export interface LoginResult {
 	ok: boolean;
@@ -48,6 +48,21 @@ export async function connectors(): Promise<LoginConnector[]> {
 		return (await resp.json()) as LoginConnector[];
 	} catch {
 		return [];
+	}
+}
+
+export async function routeIdentifier(hint: string): Promise<LoginRoute | undefined> {
+	try {
+		const resp = await fetch('/web/auth/route', {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ hint })
+		});
+		if (!resp.ok) return undefined;
+		return (await resp.json()) as LoginRoute;
+	} catch {
+		return undefined;
 	}
 }
 

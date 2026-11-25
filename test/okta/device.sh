@@ -13,6 +13,7 @@ out=$(mktemp)
 trap 'rm -f "$out"; docker rm -f "$device_name" >/dev/null 2>&1 || :; docker volume rm "$home_volume" >/dev/null 2>&1 || :' EXIT
 auth_args=()
 if [[ -n ${PATHWARD_DEVICE_AUTH:-} ]]; then auth_args=(--auth "$PATHWARD_DEVICE_AUTH"); fi
+if [[ ${PATHWARD_DEVICE_AUTH:-} == test-entra ]]; then auth_args+=(--identifier member@routing.example); fi
 binary="$(realpath "$PATHWARD_DEVICE_CLI"):/usr/local/bin/pathward-device:ro"
 docker volume create "$home_volume" >/dev/null
 docker run --rm --name "$device_name" --network "$network" \
@@ -52,6 +53,7 @@ if status != b"401":
 PY
 subject=sso:9f849671396a72675fb3da517f5aa2400358c836a2b66a700b63d1d7b6328450
 [[ $expected == workforce ]] && subject=sso:539561136290d42ad92df88cf002d248d6b2511424677452bf9d5372a39e5c4c
+[[ $expected == test-entra ]] && subject=sso:803a76afb2cea8c5572676b477b702d9a5c007c90e38db26689b4e55189a8858
 [[ ${PARITY_DEPARTMENT:-} == finance ]] && subject=sso:483f79bd7b1ebc939f67fc0ba5bb5170b948afbdbc082c79cf40cd4359cdf7ec
 if [[ ${PARITY_DEPARTMENT:-} ]]; then
   # Run renewal before device issuance, so revocation is tested with an unexpired certificate.

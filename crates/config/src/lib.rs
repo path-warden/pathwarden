@@ -173,6 +173,8 @@ pub struct SsoConfig {
     pub connectors: Vec<SsoConnectorConfig>,
     #[serde(default)]
     pub resources: Vec<pw_sso::resource::SsoConnectorResource>,
+    #[serde(default)]
+    pub routing: SsoRoutingConfig,
 }
 impl SsoConfig {
     pub fn to_resources(
@@ -236,6 +238,95 @@ fn validate_static_source(resource: &pw_sso::resource::SsoConnectorResource) -> 
         )));
     }
     Ok(())
+}
+
+/// Cluster-wide SSO selection and identifier routing. Absent configuration preserves the
+/// local-first recovery path and never implicitly chooses an unavailable connector.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SsoRoutingConfig {
+    #[serde(default)]
+    pub preference: SsoPreference,
+    #[serde(default)]
+    pub rules: Vec<SsoRouteRule>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SsoPreference {
+    Local,
+    Chooser,
+    #[default]
+    NamedDefault,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SsoRouteRule {
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub identifier: Option<String>,
+    pub connector: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl SsoRoutingConfig {
+    pub fn validate(&self, connector_names: &BTreeSet<String>) -> Result<()> {
+        for rule in &self.rules {
+            if rule.domain.is_none() == rule.identifier.is_none() {
+                return Err(Error::bad_parameter(
+                    "sso.routing rules require exactly one domain or identifier",
+                ));
+            }
+            if rule.connector.trim().is_empty() || !connector_names.contains(&rule.connector) {
+                return Err(Error::bad_parameter(format!(
+                    "sso.routing rule references unavailable connector '{}'",
+                    rule.connector
+                )));
+            }
+            if let Some(domain) = &rule.domain {
+                if domain.trim() != domain || !domain.contains('.') || domain.len() > 253 || domain.split('.').any(|part| {
+                    part.is_empty() || part.len() > 63 || part.starts_with('-') || part.ends_with('-') ||
+                    !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) {
+                    return Err(Error::bad_parameter("sso.routing domain must be a qualified name"));
+                }
+            }
+            if let Some(identifier) = &rule.identifier {
+                if identifier.trim().is_empty() || identifier.trim() != identifier || identifier.len() > 254 || identifier.chars().any(char::is_control) {
+                    return Err(Error::bad_parameter("sso.routing identifier must not be empty"));
+                }
+            }
+        }
+        for (index, left) in self.rules.iter().enumerate() {
+            for right in self.rules.iter().skip(index + 1) {
+                if left.domain.as_deref().zip(right.domain.as_deref()).is_some_and(|(l,r)| l.eq_ignore_ascii_case(r))
+                    || left.identifier.as_deref().zip(right.identifier.as_deref()).is_some_and(|(l,r)| l.eq_ignore_ascii_case(r))
+                {
+                    return Err(Error::bad_parameter(
+                        "sso.routing rules overlap; precedence must be unambiguous",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn route(&self, hint: &str) -> Option<&SsoRouteRule> {
+        let hint = hint.trim();
+        if hint.is_empty() || hint.len() > 254 || hint.chars().any(char::is_control) { return None; }
+        self.rules.iter().find(|rule| rule.identifier.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(hint)))
+            .or_else(|| {
+                let domain = match hint.split_once('@') {
+                    Some((local, domain)) if !local.is_empty() && !domain.contains('@') => domain,
+                    Some(_) => return None,
+                    None => hint,
+                };
+                self.rules.iter().find(|r| r.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(domain)))
+            })
+    }
 }
 
 
@@ -317,6 +408,7 @@ impl SsoConnectorConfig {
                 authorization: authorization.clone(),
                 token: token.clone(),
                 jwks: jwks.clone(),
+                userinfo: None,
             }),
             _ => {
                 return Err(Error::bad_parameter(format!(
@@ -340,6 +432,8 @@ impl SsoConnectorConfig {
             logout_policy: pw_sso::resource::LogoutPolicy::LocalOnly,
             login_rules: None,
             spec: SsoConnectorSpec::Oidc(OidcSpec {
+                directory: None,
+                token_endpoint_auth_method: None,
                 issuer: self.issuer.clone(),
                 client_id: self.client_id.clone(),
                 client_secret: SecretRef::new(self.client_secret.clone())?,
@@ -362,6 +456,13 @@ impl SsoConnectorConfig {
                 endpoints,
                 allowed_signing_algorithms: Vec::new(),
                 required_acr: Vec::new(),
+                callback_uris: Vec::new(),
+                cli_return_uris: Vec::new(),
+                prompt: None,
+                max_age_secs: None,
+                request_object: None,
+                userinfo: None,
+                mfa: None,
                 test_mode: false,
             }),
         };
@@ -1158,5 +1259,52 @@ resources:
         }
         assert!(secret.to_resources(&roles()).is_err());
         Ok(())
+    }
+    #[test]
+    fn routing_rejects_overlap_and_unavailable_targets() -> TestResult {
+        let config = SsoRoutingConfig {
+            preference: SsoPreference::Chooser,
+            rules: vec![
+                SsoRouteRule {
+                    domain: Some("example.com".into()),
+                    identifier: None,
+                    connector: "corp".into(),
+                    label: Some("Corporate".into()),
+                },
+                SsoRouteRule {
+                    domain: Some("example.com".into()),
+                    identifier: None,
+                    connector: "other".into(),
+                    label: None,
+                },
+            ],
+        };
+        assert!(config.validate(&["corp".to_string(), "other".to_string()].into_iter().collect()).is_err());
+        let unavailable = SsoRoutingConfig {
+            rules: vec![SsoRouteRule {
+                domain: Some("example.net".into()),
+                identifier: None,
+                connector: "missing".into(),
+                label: None,
+            }],
+            ..Default::default()
+        };
+        assert!(unavailable.validate(&["corp".to_string()].into_iter().collect()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn routing_matches_domain_hint_without_identity_authority() {
+        let config = SsoRoutingConfig {
+            rules: vec![SsoRouteRule {
+                domain: Some("example.com".into()),
+                identifier: None,
+                connector: "corp".into(),
+                label: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(config.route("alice@example.com").map(|rule| rule.connector.as_str()), Some("corp"));
+        assert!(config.route("alice@other.test").is_none());
     }
 }

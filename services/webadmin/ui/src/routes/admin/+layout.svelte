@@ -74,7 +74,7 @@
 			status = 'ok';
 		} catch (e) {
 			if (e instanceof AuthError && e.status === 403) status = 'forbidden';
-			else await goto(`${base}/login`);
+			else await goto(`${base}/login?return_to=${encodeURIComponent(page.url.pathname)}`);
 		}
 	});
 

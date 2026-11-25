@@ -109,6 +109,7 @@ pub struct AuthState {
     /// Group name → roles granted by membership (SCIM group-to-role binding).
     pub group_role_bindings: std::collections::BTreeMap<String, Vec<String>>,
     pub cluster: String,
+    pub sso_routing: Arc<pw_config::SsoRoutingConfig>,
     /// Exact enrolled proxy service certificates, including finite in-flight renewals.
     /// `None` disables the privileged proxy assertion endpoint.
     pub app_proxy_peers: Option<Arc<ProxyAssertionPeers>>,
@@ -612,6 +613,7 @@ mod tests {
                 m
             },
             cluster: "test".into(),
+            sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: None,
             credentials,
             join_cert_ttl: Duration::from_secs(12 * 3600),
@@ -824,6 +826,7 @@ mod tests {
             web_sessions,
             group_role_bindings: Default::default(),
             cluster: "test".into(),
+            sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: None,
             credentials,
             join_cert_ttl: Duration::from_secs(12 * 3600),
@@ -1396,6 +1399,7 @@ mod tests {
             web_sessions,
             group_role_bindings: Default::default(),
             cluster: "test".into(),
+            sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: None,
             credentials,
             join_cert_ttl: Duration::from_secs(12 * 3600),
