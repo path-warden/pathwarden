@@ -49,6 +49,9 @@ Subcommands (`Command`):
   - `pathway get <ID> --headless` — for a role requiring delegated `Pathway:Read`, approve the
     displayed target and action digests in the originating browser session. The ephemeral
     requester key signs one read. The result is the Pathway JSON, not a reusable credential.
+    Starting, polling and retrieving the result share a two-minute local deadline; an
+    earlier server expiry shortens it. Ctrl-C while waiting requests cancellation.
+    A timed-out result is not retried: the read may already have consumed the approval.
   - `pathway delete <ID>` — uses the durable delete operation and prints the acknowledged result.
   - `pathway ssh <ID>` — prints tunnel connection instructions; this action does not itself
     establish an SSH connection.
