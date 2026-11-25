@@ -97,6 +97,15 @@ then syncing the parent directory.
 - **Hardened lints.** `#![deny(clippy::unwrap_used, expect_used, panic)]` and
   `#![forbid(unsafe_code)]`.
 
+## Desktop client
+`bins/pathward-desktop` uses the `pathward` executable on `PATH` for device login,
+logout, and profile cleanup. Build in a separate directory with
+`qmake6 /path/to/bins/pathward-desktop/pathward-desktop.pro && make`.
+Configure the HTTPS server and CA, then enter the cluster profile. Review an action
+ID in the same browser session used for sign-in; compare the fingerprints with the
+requesting client before approving. The desktop does not receive a credential from
+an approval link or store a second copy of the CLI's key.
+
 ## Dependencies
 The crate manifest is authoritative. `pw-authclient` owns the verified transport boundary;
 `pw-join` owns enrollment types and target validation.
