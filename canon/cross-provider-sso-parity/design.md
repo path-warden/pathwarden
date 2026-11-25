@@ -36,6 +36,8 @@ Deepen `pw_adminops` existing candidate operations and `pw_sso::ProviderRegistry
 
 Generalize the single-use action record from managed publication. Bind original principal, compatible verified subject binding, session, action, target, request parameters or digest, connector/policy revisions, freshness and (for CLI) requesting key. Check again when consuming proof and performing the operation. OIDC validates fresh signed `auth_time` and accepted ACR; SAML requests ForceAuthn and validates fresh AuthnInstant and class on the same verified statement. Support same or separately registered MFA app only with an approved stable-subject correlation (pairwise subjects need explicit binding). Existing native WebAuthn remains available; GitHub alone cannot satisfy delegated MFA. No global MFA upgrade to the parent identity. Web/CLI/desktop use one approval contract. CLI enrollment signs a client-generated key, not a private key supplied by the server; headless approvals mint short-lived action-specific authority, no durable profile. Desktop approval is a separate client deliverable. Signout always revokes locally before best-effort authenticated upstream logout; browser explicitly performs top-level navigation to a validated destination, and CLI distinguishes local cleanup from central revocation.
 
+Delegated approval is an opt-in role rule scoped to resource and action. It does not replace `require_mfa`: native certificate MFA remains mandatory wherever that flag applies (`OKF-1JMDBJ6XZKN9`, REQ-142/143). When both rules match, admission requires both. Derive the target and action from the operation being admitted and bind approval to current role and connector revisions. A change to either invalidates approval. A role that omits the delegated rule keeps its existing behavior.
+
 ### Separately enrolled workforce, issuer and telemetry — REQ-009
 
 Generic SCIM binds an OAuth client, connector/tenant and pre-created governed lists; external groups affect membership, not role definitions. Entra workforce pull has its own graph scopes/checkpoints and reconciles users and nested list memberships from complete observations. AWS Identity Center reconciles scoped account/permission-set/principal assignments through durable intent, asynchronous completion and independent readback. Reuse fenced observation/denial/cleanup semantics, not Okta identifiers, event classifications or blanket writer authority. Existing local approvals do not automatically claim manual or inherited edges. A downstream SAML IdP is a separate issuer: registered SP metadata, exact ACS, independent signer/rotation, per-SP policy and attribute release, distinct audit. A telemetry reader ingests tenant logs/inventory with a cursor, deduplication and retention, but cannot grant, provision or repair access. Qualify these as separate products; no generic interactive OIDC IdP is inferred from cloud-specific signing.
@@ -66,6 +68,7 @@ TODO
 
 ## Related Requirements
 
+- OKF-1JMDBJ6XZKN9
 - OKF-765QEJJMF2T2
 - OKF-7WFE4W4DQX47
 
