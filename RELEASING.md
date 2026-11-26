@@ -4,6 +4,13 @@ PathWarden's release process is built for **trust**: a reproducible build, a bil
 tamper-evident signature over every published binary. This is Phase 3 #14 of the v1.0 gameplan
 (supply-chain hardening).
 
+### Unreleased: inbound SSO profiles and declarative management
+
+- [Provider recipes and evidence](docs/provider-qualification.md) distinguish a rendered preset, a tested local Keycloak flow and a live vendor tenant. Publishing a recipe does not qualify a vendor.
+- Use `pathwardctl sso schema` offline or `sso plan NAME --file FILE` against the cluster before staging a revision. [Terraform](deploy/terraform/README.md) and [Kubernetes](deploy/sso-controller/README.md) cannot activate new intent without a successful, revision-bound human callback. Protect the default and maintain an independent tested recovery route.
+- [Local declarative acceptance record](test/cross-provider/declarative-results.json): fixture versions, cases exercised, and cleanup. This is management lifecycle evidence, not vendor certification.
+- [Teleport import](docs/migrating-from-teleport.md) reports connector/rule compatibility offline. No credential is transferred. `--apply` refuses exports containing SSO, routing, or untranslated role predicates before creating any roles; the legacy role-only mapping of supported verbs/resources remains available.
+
 ## Prerequisites
 
 Install the supply-chain tools once:
