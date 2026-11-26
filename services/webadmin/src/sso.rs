@@ -1870,7 +1870,7 @@ fn valid_saml_pins_at(
         },
     ))
 }
-fn validate_saml_signing_identity(certificate: &str, key: &str) -> Result<()> {
+pub(crate) fn validate_saml_signing_identity(certificate: &str, key: &str) -> Result<()> {
     let mut cert_reader = std::io::BufReader::new(certificate.as_bytes());
     let chain = rustls_pemfile::certs(&mut cert_reader)
         .collect::<std::result::Result<Vec<_>, _>>()

@@ -10,6 +10,7 @@
 
 mod assets;
 mod auth;
+pub mod downstream;
 mod error;
 mod handlers;
 mod health;

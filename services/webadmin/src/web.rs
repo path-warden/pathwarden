@@ -47,6 +47,8 @@ pub struct WebState {
     /// Validated cluster preference and identifier routes. This is immutable for a process lifetime;
     /// transactions therefore remain bound to the selected connector revision.
     pub routing: Arc<pw_config::SsoRoutingConfig>,
+    /// Outbound SAML trust is enrolled separately from inbound login providers.
+    pub downstream: crate::downstream::Installations,
 }
 /// Legacy connectors remain transaction-bound. A reviewed connector TTL opts in
 /// to a longer authority, still clamped by local and signed upstream caps.
@@ -125,6 +127,7 @@ pub fn web_app(web: Arc<WebState>, console: Option<Router>) -> Router {
         )
         .route("/web/sso/:name/landing", get(sso_landing))
         .merge(portal)
+        .merge(crate::downstream::router(web.clone()))
         .with_state(web);
     // `console` (Some) already bundles the asset router; when it is None, mount the assets directly so
     // the SPA (login included) is always reachable.

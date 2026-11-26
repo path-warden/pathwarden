@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assignment_worker;
+pub mod aws_assignment;
 pub mod ca_recovery;
 mod dto;
 pub mod entra_workforce;
@@ -115,6 +116,7 @@ pub struct AuthState {
     pub workforce_readers: workforce::Readers,
     pub generic_workforce: generic_scim::Registrations,
     pub entra_workforce: entra_workforce::Readers,
+    pub aws_assignments: aws_assignment::Registrations,
     /// Workforce SCIM credentials, each bound to one immutable tenant/integration enrollment.
     pub scim_credentials: ScimCredentials,
     /// Group name → roles granted by membership (SCIM group-to-role binding).
@@ -236,6 +238,14 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/workforce/:tenant/:id/status", get(handlers::workforce_admin::status))
         .route("/auth/v1/workforce/:tenant/:id/adopt", post(handlers::workforce_admin::adopt))
         .route("/auth/v1/workforce/:tenant/:id/disconnect", post(handlers::workforce_admin::disconnect))
+        .route(
+            "/auth/v1/aws/assignments/:tenant/:id",
+            get(handlers::aws_assignment_admin::status).post(handlers::aws_assignment_admin::execute),
+        )
+        .route(
+            "/auth/v1/aws/assignments/:tenant/:id/edges/:edge",
+            get(handlers::aws_assignment_admin::observed),
+        )
         .route(
             "/auth/v1/okta/:tenant/:id",
             get(handlers::okta_status).post(handlers::okta_enroll),
@@ -423,7 +433,7 @@ mod tests {
         }
     }
 
-    async fn build() -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
+    pub(super) async fn build() -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
         build_state(true).await
     }
 
@@ -627,6 +637,7 @@ mod tests {
             workforce_readers: Default::default(),
             generic_workforce: Default::default(),
             entra_workforce: Default::default(),
+            aws_assignments: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             registry: Arc::new(BackendRegistry::new(backend.clone())),
             webauthn: webauthn_override.unwrap_or_else(|| {
@@ -882,6 +893,7 @@ mod tests {
             workforce_readers: Default::default(),
             generic_workforce: Default::default(),
             entra_workforce: Default::default(),
+            aws_assignments: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             locks,
             registry: Arc::new(BackendRegistry::new(backend.clone())),
@@ -1458,6 +1470,7 @@ mod tests {
             workforce_readers: Default::default(),
             generic_workforce: Default::default(),
             entra_workforce: Default::default(),
+            aws_assignments: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             locks,
             registry: Arc::new(BackendRegistry::new(backend.clone())),

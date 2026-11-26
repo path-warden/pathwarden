@@ -41,6 +41,9 @@ pub enum ResourceKind {
     OktaIntegration,
     /// Separately enrolled generic SCIM and Entra readers. Never inherited from Okta operations.
     WorkforceIntegration,
+    /// A direct AWS IAM Identity Center assignment. Inbound login and workforce
+    /// directory permissions do not authorize these operations.
+    AwsAssignment,
     CertAuthority,
     /// An ephemeral Pathways runtime (specs/pathways; Requirement 11.1). Gated with owner-scoped
     /// label selectors so a non-admin can act only on the Pathways they own.
@@ -79,6 +82,8 @@ pub enum Action {
     OktaReactivate,
     OktaEnableWrites,
     OktaCleanup,
+    AwsReview,
+    AwsConsent,
 }
 
 /// A label selector. An empty selector matches every resource of the rule's kind. The special
