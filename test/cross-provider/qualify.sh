@@ -59,11 +59,16 @@ def row_for(p):
     if absent:
         raise SystemExit(f"{p['id']}: required fields absent from preset: {sorted(absent)}")
     catalog_status = p.get("status")
+    if p.get("advertised", False):
+        raise SystemExit(f"{p['id']}: catalog rows cannot be advertised; publish only observed results")
     if catalog_status not in {"offline-fixture", "offline-fixture-only", "recipe-only"}:
         raise SystemExit(f"{p['id']}: invalid qualification status {catalog_status}")
+    if catalog_status != "offline-fixture" and p.get("fixture"):
+        raise SystemExit(f"{p['id']}: unqualified profile cannot name an executable fixture")
     return {
         "profile": p["id"], "provider": p["provider"], "protocol": p["protocol"],
         "version": p["version"], "status": "not-run", "catalog_status": catalog_status,
+        "advertised": False,
         "declared_cases": {k: bool(p["cases"][k]) for k in sorted(required)},
         "observed_cases": {k: False for k in sorted(required)},
         "negative_cases": p["negative_cases"], "live_qualified": False,
