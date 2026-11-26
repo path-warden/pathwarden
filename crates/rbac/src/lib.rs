@@ -39,6 +39,8 @@ pub enum ResourceKind {
     AccessRequest,
     /// Administrative Okta integration operations are isolated from generic access requests.
     OktaIntegration,
+    /// Separately enrolled generic SCIM and Entra readers. Never inherited from Okta operations.
+    WorkforceIntegration,
     CertAuthority,
     /// An ephemeral Pathways runtime (specs/pathways; Requirement 11.1). Gated with owner-scoped
     /// label selectors so a non-admin can act only on the Pathways they own.

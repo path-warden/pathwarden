@@ -34,6 +34,7 @@ use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 
 pub(crate) mod saml;
+pub(crate) mod workforce;
 
 const FIXTURE_BROWSER_NONCE: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -157,7 +158,7 @@ enum ConnectorSource {
     Backend,
     Static,
     Trusted(reqwest::Url),
-    Saml { metadata_url: String, pin: String },
+    Saml { metadata_url: String, pin: String, workforce: bool },
 }
 
 async fn state_inner_with(
@@ -225,13 +226,14 @@ async fn state_inner_with(
         .await?;
     let providers = Arc::new(pw_sso::registry::ProviderRegistry::new());
     let mut connector_resource: pw_sso::resource::SsoConnectorResource = serde_json::from_value(
-        if let ConnectorSource::Saml { metadata_url, .. } = &connector_source {
+        if let ConnectorSource::Saml { metadata_url, workforce, .. } = &connector_source {
             serde_json::json!({
                 "schema_version": 1, "name": "saml", "revision": 0, "enabled": true, "kind": "saml",
                 "metadata_url": metadata_url, "issuer": saml::ISSUER, "audience": saml::AUDIENCE,
                 "assertion_consumer_url": saml::ACS, "binding": "http_post", "test_mode": true,
                 "signing_certificates": ["test-pin"], "require_signed_assertions": true,
                 "use_email_name_id": true,
+                "stable_subject_attribute": workforce.then_some("subjectId"),
                 "mappings": [{"claim": "groups", "value": "operators", "roles": ["admin"]}]
             })
         } else { serde_json::json!({

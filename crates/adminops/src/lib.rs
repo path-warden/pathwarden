@@ -23,6 +23,7 @@ pub mod okta;
 pub mod actions;
 pub mod sso;
 pub mod sso_command;
+pub mod workforce;
 mod sso_secret_policy;
 pub mod upgrades;
 

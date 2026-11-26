@@ -234,6 +234,8 @@ impl Cluster {
             )),
             scim_token: None,
             workforce_readers: Default::default(),
+            generic_workforce: Default::default(),
+            entra_workforce: Default::default(),
             assignment_writers: std::sync::Arc::new(Default::default()),
             scim_credentials: Default::default(),
             group_role_bindings: Default::default(),

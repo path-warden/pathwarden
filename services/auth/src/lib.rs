@@ -11,6 +11,8 @@
 pub mod assignment_worker;
 pub mod ca_recovery;
 mod dto;
+pub mod entra_workforce;
+pub mod generic_scim;
 mod handlers;
 pub use handlers::issue_app_for_egress;
 mod scim;
@@ -111,6 +113,8 @@ pub struct AuthState {
     pub scim_token: Option<String>,
     pub assignment_writers: std::sync::Arc<pw_adminops::okta::assignment::Writers>,
     pub workforce_readers: workforce::Readers,
+    pub generic_workforce: generic_scim::Registrations,
+    pub entra_workforce: entra_workforce::Readers,
     /// Workforce SCIM credentials, each bound to one immutable tenant/integration enrollment.
     pub scim_credentials: ScimCredentials,
     /// Group name → roles granted by membership (SCIM group-to-role binding).
@@ -156,7 +160,7 @@ pub struct AuthState {
 /// Ordinary HTTPS provisioning. Never mount the mTLS auth API or global legacy
 /// provisioning endpoints on this listener.
 pub fn workforce_scim_router(state: Arc<AuthState>) -> axum::Router {
-    scim::router(state)
+    scim::router(state.clone()).merge(generic_scim::router(state))
 }
 
 /// Build the auth API router.
@@ -229,6 +233,9 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/login_tokens/:id", get(handlers::get_login_token))
         .route("/auth/v1/connectors/:name/manage", post(handlers::candidate::manage))
         .route("/auth/v1/connectors/:name/candidate/handoff", post(handlers::candidate::handoff))
+        .route("/auth/v1/workforce/:tenant/:id/status", get(handlers::workforce_admin::status))
+        .route("/auth/v1/workforce/:tenant/:id/adopt", post(handlers::workforce_admin::adopt))
+        .route("/auth/v1/workforce/:tenant/:id/disconnect", post(handlers::workforce_admin::disconnect))
         .route(
             "/auth/v1/okta/:tenant/:id",
             get(handlers::okta_status).post(handlers::okta_enroll),
@@ -375,11 +382,12 @@ pub(crate) fn token_hash(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod generic_workforce;
     mod workforce_acceptance;
-    use base64::Engine;
     use pw_backend::MemoryBackend;
     use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
     use pw_credentials::{BotInstance, BotRecord, CredentialAuthorityDeps, TtlCaps};
+    use base64::Engine;
     use pw_identity::parse_cert_der;
     use pw_inventory::BackendRegistry;
     use pw_join::{AllowedToken, TokenValidator};
@@ -419,7 +427,7 @@ mod tests {
         build_state(true).await
     }
 
-    async fn build_app() -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
+    pub(super) async fn build_app() -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
         let (state, ca) = build_state(true).await?;
         pw_adminops::relays::provision_relay(
             &state.backend,
@@ -617,6 +625,8 @@ mod tests {
             locks: locks.clone(),
             providers: Arc::new(pw_sso::registry::ProviderRegistry::new()),
             workforce_readers: Default::default(),
+            generic_workforce: Default::default(),
+            entra_workforce: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             registry: Arc::new(BackendRegistry::new(backend.clone())),
             webauthn: webauthn_override.unwrap_or_else(|| {
@@ -870,6 +880,8 @@ mod tests {
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             providers,
             workforce_readers: Default::default(),
+            generic_workforce: Default::default(),
+            entra_workforce: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             locks,
             registry: Arc::new(BackendRegistry::new(backend.clone())),
@@ -1146,7 +1158,7 @@ mod tests {
         )
         .await?)
     }
-    async fn transport_from_pair(
+    pub(super) async fn transport_from_pair(
         ca: &CertAuthority,
         cert_pem: &str,
         key_pem: &str,
@@ -1188,7 +1200,7 @@ mod tests {
         Ok(http::Request::builder().header("idempotency-key", pw_adminops::random_token()?))
     }
 
-    fn post(uri: &str, body: serde_json::Value) -> TestResult<http::Request<axum::body::Body>> {
+    pub(super) fn post(uri: &str, body: serde_json::Value) -> TestResult<http::Request<axum::body::Body>> {
         Ok(request()?
             .method("POST")
             .uri(uri)
@@ -1223,7 +1235,7 @@ mod tests {
             .body(axum::body::Body::from(serde_json::to_vec(&body)?))?)
     }
 
-    async fn send(
+    pub(super) async fn send(
         state: &Arc<AuthState>,
         req: http::Request<axum::body::Body>,
     ) -> TestResult<(StatusCode, Vec<u8>)> {
@@ -1444,6 +1456,8 @@ mod tests {
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
             providers: Arc::new(pw_sso::registry::ProviderRegistry::new()),
             workforce_readers: Default::default(),
+            generic_workforce: Default::default(),
+            entra_workforce: Default::default(),
             assignment_writers: Arc::new(Default::default()),
             locks,
             registry: Arc::new(BackendRegistry::new(backend.clone())),

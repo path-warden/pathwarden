@@ -164,6 +164,22 @@ impl OidcConnector {
                 return Err(Error::access_denied("oidc: authenticated session exceeded max_age"));
             }
         }
+        let workforce_upstream_id = if self.is_okta {
+            claims
+                .get("uid")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty() && !value.contains('\0'))
+                .map(str::to_owned)
+        } else if let Some(tenant) = claims.get("tid").and_then(|v|v.as_str()).filter(|t| {
+            t.len()==36 && t.bytes().enumerate().all(|(i,b)|if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_hexdigit()})
+        }) {
+            // Use only tenant-bound verified ID-token claims, never the pairwise `sub`,
+            // a mapped username, or a userinfo/directory-supplied object identifier.
+            (self.issuer == format!("https://login.microsoftonline.com/{tenant}/v2.0"))
+                .then(|| claims.get("oid").and_then(|v|v.as_str()).map(str::to_owned)).flatten()
+        } else {
+            None
+        };
         if let Some(userinfo) = &self.userinfo {
             let access_token = token_response
                 .access_token
@@ -244,15 +260,6 @@ impl OidcConnector {
             &self.release_claims,
         )
         .map_err(mapping_error)?;
-        let workforce_upstream_id = if self.is_okta {
-            claims
-                .get("uid")
-                .and_then(|value| value.as_str())
-                .filter(|value| !value.is_empty() && !value.contains('\0'))
-                .map(str::to_owned)
-        } else {
-            None
-        };
         let oidc_subject = claims
             .get("sub")
             .and_then(|value| value.as_str())

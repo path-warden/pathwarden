@@ -57,6 +57,15 @@ pub(crate) fn keypair(dir: &Path, name: &str) -> TestResult<(String, String)> {
 
 #[tokio::test]
 async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
+    exercise_signed_callback(false).await
+}
+
+#[tokio::test]
+async fn workforce_signed_saml_cookie_loses_resource_access_on_list_removal() -> TestResult {
+    exercise_signed_callback(true).await
+}
+
+async fn exercise_signed_callback(workforce:bool) -> TestResult {
     let dir = tempfile::tempdir()?;
     let (key, cert) = keypair(dir.path(), "idp")?;
     let idp = Saml::idp(
@@ -101,11 +110,20 @@ async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
         ConnectorSource::Saml {
             metadata_url,
             pin: cert,
+            workforce,
         },
     )
     .await;
     metadata_server.abort();
     let (state, sessions) = state?;
+    use pw_adminops::workforce::{Change,Enrollment,Group,List,Mode,Scope,Store,User};
+    let store=Store::new(state.backend.clone(),state.audit.clone());
+    let scope=Scope{cluster:state.cluster.clone(),tenant:"fixture".into(),integration:"provision".into()};
+    if workforce {
+        let enrolled=store.enroll(&Enrollment{scope:scope.clone(),connector:"saml".into(),issuer:ISSUER.into(),mode:Mode::Scim,lists:vec![List{id:"readers".into(),title:"Read Only".into(),roles:vec!["viewer".into()]}]},"fixture").await?;
+        let users=store.change(&scope,enrolled.revision,Change::PutUser(User{id:"u1".into(),external_id:"saml-object-1".into(),user_name:"upstream-label".into(),active:true}),"fixture").await?;
+        store.change(&scope,users.revision,Change::PutGroup(Group{id:"g1".into(),external_id:None,display_name:"  read   ONLY ".into(),members:vec!["u1".into()]}),"fixture").await?;
+    }
     let a = web_router(state.clone(), &sessions)?;
     let b = web_router(state, &sessions)?;
 
@@ -151,7 +169,7 @@ async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
                 "groups",
                 None,
                 vec![AttributeValue::new("operators")],
-            )])),
+            ),Attribute::new("subjectId",None,vec![AttributeValue::new("saml-object-1")])])),
     )?;
     let form = reply.post_form()?;
     // A signed form without a referring login transaction must neither issue a
@@ -195,10 +213,22 @@ async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
     let issued = send(&a, "GET", landing, Some(&initiating_cookies), None).await?;
     assert_eq!(issued.status(), StatusCode::FOUND);
     let cookies = cookie_header(&issued)?;
-    let who = send(&b, "GET", "/admin/v1/session", Some(&cookies), None).await?;
+    let session_path=if workforce{"/web/api/session"}else{"/admin/v1/session"};
+    let who = send(&b, "GET", session_path, Some(&cookies), None).await?;
     assert_eq!(who.status(), StatusCode::OK);
     let identity: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(who.into_body(), 8192).await?)?;
+    if workforce {
+        assert!(identity["username"].as_str().is_some_and(|s|s.starts_with("workforce:")));
+        assert_eq!(identity["roles"],serde_json::json!(["viewer"]));
+        let denied_admin=send(&b,"GET","/admin/v1/federated-aliases",Some(&cookies),None).await?;
+        assert_eq!(denied_admin.status(),StatusCode::FORBIDDEN);
+        let revision=store.snapshot(&scope).await?.revision;
+        store.change(&scope,revision,Change::DeleteGroup("g1".into()),"fixture").await?;
+        let denied=send(&b,"GET",session_path,Some(&cookies),None).await?;
+        assert!(!denied.status().is_success(),"removed member retained resource access");
+        return Ok(());
+    }
     let inventory = send(&b, "GET", "/admin/v1/federated-aliases", Some(&cookies), None).await?;
     assert_eq!(inventory.status(), StatusCode::OK);
     let aliases: Vec<pw_webuser::FederatedAlias> =

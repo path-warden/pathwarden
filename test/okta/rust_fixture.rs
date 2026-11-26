@@ -43,7 +43,7 @@ pub fn directory(dir: &Path) -> TestResult<(Directory, Value)> {
 }
 /// Private local control/observation plane; no bearer or provider HTTP route can reach it.
 pub fn control(dir: &Path, method: &str, path: &str, input: &Value) -> TestResult<Value> {
-    let body = serde_json::to_vec(input)?;
+    let body = if method == "GET" { Vec::new() } else { serde_json::to_vec(input)? };
     let mut socket = UnixStream::connect(dir.join("control.sock"))?;
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     write!(

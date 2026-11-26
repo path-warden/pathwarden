@@ -27,7 +27,7 @@ pub(super) fn list_response<T>(values: Vec<T>, q: &ScimQuery) -> Json<ListRespon
     page(values, q, std::convert::identity)
 }
 
-pub(super) fn page<T, R>(
+pub(crate) fn page<T, R>(
     values: Vec<T>,
     q: &ScimQuery,
     project: impl Fn(T) -> R,
@@ -56,7 +56,7 @@ pub(super) fn page<T, R>(
 }
 
 /// Only equality on advertised fields. A quoted literal may contain spaces and escapes.
-pub(super) fn equality(filter: &str, allowed: &[&str]) -> Result<(usize, String), ScimError> {
+pub(crate) fn equality(filter: &str, allowed: &[&str]) -> Result<(usize, String), ScimError> {
     let filter = filter.trim();
     let (field, rest) = filter
         .split_once(char::is_whitespace)
@@ -119,7 +119,7 @@ async fn admit(
     Ok(next.run(request).await)
 }
 
-async fn content(mut response: Response) -> Response {
+pub(crate) async fn content(mut response: Response) -> Response {
     let status = response.status();
     // Normalize extractor, method and body-limit rejections without echoing input or
     // serialization internals back to an identity provider. Preserve Allow on 405.

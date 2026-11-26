@@ -2,7 +2,7 @@
 #[path = "../../../../test/okta/rust_fixture.rs"]
 mod fixture;
 mod governance;
-mod sdk;
+pub(super) mod sdk;
 mod scim_profile;
 mod transport;
 mod writes;
