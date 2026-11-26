@@ -823,10 +823,33 @@ impl Client {
         ttl_secs: u64,
         operation_id: &str,
     ) -> Result<DatabaseCert> {
+        self.issue_database_with_delegation(
+            resource,
+            session_id,
+            ttl_secs,
+            operation_id,
+            None,
+            &[],
+        )
+        .await
+    }
+
+    /// Issue a database credential using a previously approved, single-use step-up.
+    pub async fn issue_database_with_delegation(
+        &self,
+        resource: &str,
+        session_id: Option<&str>,
+        ttl_secs: u64,
+        operation_id: &str,
+        challenge_id: Option<&str>,
+        requester_signature: &[u8],
+    ) -> Result<DatabaseCert> {
         let body = serde_json::json!({
             "resource": resource,
             "session_id": session_id.unwrap_or_default(),
             "ttl_secs": ttl_secs,
+            "challenge_id": challenge_id,
+            "requester_signature": requester_signature,
         });
         let body = serde_json::to_vec(&body)
             .map_err(|e| Error::internal(format!("database issuance encode: {e}")))?;

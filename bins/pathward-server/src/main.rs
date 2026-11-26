@@ -10,6 +10,7 @@
 mod leaf_tunnel;
 mod normal_identity;
 mod egress;
+use pw_auth::ssh_policy;
 
 use async_trait::async_trait;
 use pw_auth::AuthState;
@@ -957,13 +958,17 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     // The public address a kubectl client reaches the kube access listener at, for kubeconfigs issued
     // by `POST /kube/v1/kubeconfig` (Requirement 12.3). `Some` only when the kube access service will
     // actually run (both listen + upstream set), so a kubeconfig never points at a dead port.
-    let kube_public_addr = {
+    let kube_cluster = env_or("PATHWARD_KUBEACCESS_CLUSTER", &settings.cluster);
+    let kube_endpoint = {
         let listen = env_or("PATHWARD_KUBEACCESS_LISTEN", "");
         let upstream = env_or("PATHWARD_KUBEACCESS_UPSTREAM", "");
         if listen.is_empty() || upstream.is_empty() {
             None
         } else {
-            Some(format!("{}:{}", settings.proxy_hostname, port_of(&listen)))
+            Some(pw_auth::KubeEndpoint {
+                cluster: kube_cluster.clone(),
+                public_addr: format!("{}:{}", settings.proxy_hostname, port_of(&listen)),
+            })
         }
     };
 
@@ -1279,7 +1284,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         persistent_ca,
         proxy_public_addr: proxy_public_addr.clone(),
         proxy_sni: proxy_sni.clone(),
-        kube_public_addr,
+        kube_endpoint,
         k8s_join,
     });
 
@@ -1377,6 +1382,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     let guest_authority = pathways.as_ref().map(|orchestrator|
         egress::guest_authority(orchestrator.clone(), auth_state.clone(), session_runtime.clone()));
 
+    let ssh_policy = Arc::new(ssh_policy::ChannelPolicy::new(&auth_state));
     let enforcement = pw_proxy::Enforcement {
         backend: Some(backend.clone()),
         session_runtime: Some(session_runtime),
@@ -1385,6 +1391,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         resolver: Some(Arc::new(RelayDefResolver {
             backend: backend.clone(),
             roles: role_store.clone(),
+            ssh_policy: ssh_policy.clone(),
             pathways: pathways.clone(),
         })),
         locks: Some(locks.clone()),
@@ -1442,6 +1449,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             recorder: ssh_recorder,
             locks: locks.clone(),
             backend: backend.clone(),
+            ssh_policy,
             node_name,
             host_issuer,
             host_dir: ssh_host_dir(&config_root)?,
@@ -1466,7 +1474,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
                 "PATHWARD_KUBEACCESS_LISTEN is set but PATHWARD_KUBEACCESS_UPSTREAM is empty; kube access disabled"
             );
         } else {
-            let cluster_name = env_or("PATHWARD_KUBEACCESS_CLUSTER", &settings.cluster);
+            let cluster_name = kube_cluster;
             let role_kube_groups =
                 parse_role_kube_groups(&env_or("PATHWARD_KUBEACCESS_ROLE_GROUPS", ""));
             let registry: Arc<dyn Registry> = Arc::new(BackendRegistry::new(backend.clone()));
@@ -1480,11 +1488,12 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
                 ingress: ingress.clone(),
                 authorizer: Arc::new(pw_kube::KubeAuthorizer {
                     backend: backend.clone(),
+                    audit: audit.clone(),
                     roles: role_store.clone(),
                     locks: locks.clone(),
                     cluster: pw_rbac::KubeCluster {
-                        name: cluster_name,
-                        labels: Default::default(),
+                        name: cluster_name.clone(),
+                        labels: std::iter::once(("name".to_string(), cluster_name)).collect(),
                     },
                     role_kube_groups,
                 }),
@@ -2174,11 +2183,21 @@ struct ProxySvc {
 struct RelayDefResolver {
     backend: Arc<dyn Backend>,
     roles: Arc<pw_rbac::BackendRoleStore>,
+    ssh_policy: Arc<ssh_policy::ChannelPolicy>,
     pathways: Option<Arc<pw_pathways_svc::Orchestrator>>,
 }
 
 #[async_trait]
 impl pw_proxy::TargetResolver for RelayDefResolver {
+    fn ssh_channel_authorizer(
+        &self,
+        target: &str,
+        outer: &pw_identity::AuthContext,
+        device: Option<&pw_identity::AuthContext>,
+    ) -> Result<Arc<dyn pw_session::execution::SshChannelAuthorizer>> {
+        self.ssh_policy.forwarded(target, outer, device)
+    }
+
     async fn targets_for(&self, relay_cn: &str) -> Vec<String> {
         let node = relay_cn.rsplit('/').next().unwrap_or(relay_cn);
         let key = format!("{}{}", pw_adminops::relays::RELAY_DEF_PREFIX, node);
@@ -2487,6 +2506,7 @@ struct SshAccessSvc {
     recorder: Arc<dyn pw_session::Recorder>,
     locks: Arc<BackendLockStore>,
     backend: Arc<dyn pw_backend::Backend>,
+    ssh_policy: Arc<ssh_policy::ChannelPolicy>,
     node_name: String,
     /// Issues + renews this server's host certificate (delegates to the in-process CA).
     host_issuer: Arc<dyn pw_ssh::host::HostCertIssuer>,
@@ -2610,9 +2630,12 @@ impl Service for SshAccessSvc {
                     let node = self.node_name.clone();
                     let trust = ssh_trust.clone();
                     let runtime = runtime.clone();
+                    let source = self.ssh_policy.clone();
+                    let target: Arc<str> = node.as_str().into();
+                    let policy: Arc<pw_ssh::server::SshPolicyFactory> = Arc::new(move |peer, signed| source.direct(target.clone(), peer, signed));
                     connections.spawn(async move {
-                        if let Err(e) = pw_ssh::server::serve_ssh_session(
-                            tcp, host_key, &trust, recorder, node, locks, runtime,
+                        if let Err(e) = pw_ssh::server::serve_ssh_session_with_policy(
+                            tcp, host_key, &trust, recorder, node, locks, runtime, policy,
                         )
                         .await
                         {
@@ -2794,9 +2817,10 @@ mod tests {
         use pw_proxy::TargetResolver;
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
-        let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit, Vec::new()).await?;
+        let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), Vec::new()).await?;
         let resolver = RelayDefResolver {
             backend: backend.clone(),
+            ssh_policy: Arc::new(ssh_policy::ChannelPolicy::from_authorities(backend.clone(), audit, roles.clone(), Arc::new(pw_sso::registry::ProviderRegistry::new()))),
             roles,
             pathways: None,
         };

@@ -15,8 +15,9 @@ pw-ca = { path = "../../crates/ca" }
 pw-identity = { path = "../../crates/identity" }
 pw-authclient = { path = "../../crates/authclient" }
 pw-join = { path = "../../crates/join" }
-pw-tls = { path = "../../crates/tls" }
 pw-mux = { path = "../../crates/mux" }
+pw-session = { path = "../../crates/session" }
+pw-tls = { path = "../../crates/tls" }
 rcgen = { workspace = true }
 x509-parser = { workspace = true }
 tokio = { workspace = true }

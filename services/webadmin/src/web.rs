@@ -169,8 +169,17 @@ struct ActionStartInput {
     ttl_secs: u64,
 }
 
+fn action_operation_id(caller: &crate::Caller, context: &str, headers: &http::HeaderMap) -> Option<String> {
+    let key = headers.get("idempotency-key")?.to_str().ok()?;
+    if key.is_empty() || key.len() > 128 {
+        return None;
+    }
+    Some(crate::handlers::operation_id_for(headers, &caller.identity.username, context))
+}
 
-async fn action_start(State(web): State<Arc<WebState>>, Extension(caller): Extension<crate::Caller>, Json(input): Json<ActionStartInput>) -> Response {
+
+async fn action_start(State(web): State<Arc<WebState>>, Extension(caller): Extension<crate::Caller>, headers: http::HeaderMap, Json(input): Json<ActionStartInput>) -> Response {
+    let operation_id = action_operation_id(&caller, &input.context, &headers);
     let connector = caller.context.connector_id();
     let Some(revision) = web.providers.snapshot().revision(connector) else {
         return err(StatusCode::FORBIDDEN, "approval provider is not active");
@@ -186,7 +195,7 @@ async fn action_start(State(web): State<Arc<WebState>>, Extension(caller): Exten
             Err(_) => return err(StatusCode::FORBIDDEN, "verified federated subject required"),
         },
         session_id: caller.session_id,
-        operation_id: None,
+        operation_id,
         target_digest: input.target_digest,
         action_digest: input.action_digest,
         policy_revision,

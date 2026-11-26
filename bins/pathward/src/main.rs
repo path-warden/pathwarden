@@ -13,11 +13,13 @@ use pw_authclient::{Client, TrustEnrollment};
 use pw_errs::{Error, Result};
 use pw_join::{JoinCtx, JoinMethod, JoinTarget};
 use ring::signature::KeyPair;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use tokio::process::Command as ProcessCommand;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
+
 
 #[derive(Parser)]
 #[command(name = "pathward", about = "pathwarden end-user CLI")]
@@ -26,7 +28,7 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:443", env = "PATHWARD_PROXY_ADDR")]
     proxy_addr: String,
     /// Cluster name (selects the key directory).
-    #[arg(long, default_value = "pathwarden")]
+    #[arg(long, default_value = "pathwarden", env = "PATHWARD_CLUSTER")]
     cluster: String,
     #[command(subcommand)]
     command: Command,
@@ -103,6 +105,9 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         target_port: u16,
     },
+    /// Internal stdio-only OpenSSH ProxyCommand helper.
+    #[command(hide = true)]
+    SshProxy,
     /// Manage ephemeral Pathways (create/list/get/delete).
     Pathway {
         #[command(subcommand)]
@@ -149,15 +154,30 @@ enum PathwayAction {
         headless: bool,
     },
     Delete { id: String },
-    /// Print how to SSH into a Pathway.
-    Ssh { id: String },
+    /// Open an interactive protected SSH session to the selected Pathway.
+    Ssh {
+        id: String,
+        #[arg(long, default_value = "root")]
+        login: String,
+        /// Execute exactly one command instead of opening a shell.
+        #[arg(long)]
+        exec: Option<String>,
+        /// Operator-issued routed TLS certificate (must route to pathway/<ID>).
+        #[arg(long, env = "PATHWARD_PATHWAY_CERT")]
+        route_cert: PathBuf,
+        /// Private key corresponding to --route-cert.
+        #[arg(long, env = "PATHWARD_PATHWAY_KEY")]
+        route_key: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
         Ok(msg) => {
-            println!("{msg}");
+            if !msg.is_empty() {
+                println!("{msg}");
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -418,6 +438,7 @@ async fn run() -> Result<String> {
                 keys_dir.display()
             ))
         }
+        Command::SshProxy => ssh_proxy_stdio(&keys_dir, &cli.proxy_addr).await,
         Command::Pathway { action } => {
             let client = user_client(&cli.proxy_addr, &keys_dir).await?;
             pathway_command(
@@ -535,14 +556,144 @@ async fn pathway_command(
             .await?;
             Ok(format!("deleted pathway {id}"))
         }
-        PathwayAction::Ssh { id } => Ok(format!(
-            "To reach pathway {id}, connect through the proxy on ALPN pathward-proxy-ssh presenting a \
-             certificate routed to `pathway/{id}` (issued by your operator). The in-VM agent serves \
-             the SSH session over that tunnel."
-        )),
+        PathwayAction::Ssh {
+            id,
+            login,
+            exec,
+            route_cert,
+            route_key,
+        } => pathway_ssh(
+            client,
+            keys_dir,
+            proxy_addr,
+            cluster,
+            &id,
+            &login,
+            exec.as_deref(),
+            &route_cert,
+            &route_key,
+        )
+        .await,
     }
 }
 
+async fn pathway_ssh(
+    client: &Client,
+    keys_dir: &Path,
+    proxy_addr: &str,
+    cluster: &str,
+    id: &str,
+    login: &str,
+    exec: Option<&str>,
+    route_cert: &Path,
+    route_key: &Path,
+) -> Result<String> {
+    let _ = safe_pathway_path(id)?;
+    if id.starts_with('-') || exec.is_some_and(|s| s.is_empty() || s.contains('\0')) {
+        return Err(Error::bad_parameter("invalid SSH destination or empty exec command"));
+    }
+    if login.is_empty() || !login.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return Err(Error::bad_parameter("invalid SSH login"));
+    }
+    let credentials = UserCredentials::load(keys_dir)?;
+    let route_pem = std::fs::read_to_string(route_cert)
+        .map_err(|e| Error::not_found(format!("read routed certificate: {e}")))?;
+    let route_identity = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&route_pem)?)?;
+    let expected_route = format!("pathway/{id}");
+    if route_identity.route_to_app.as_ref().map(|r| r.name.as_str()) != Some(expected_route.as_str()) {
+        return Err(Error::access_denied("routed certificate does not select requested pathway"));
+    }
+    if route_identity.cluster != cluster || route_identity.is_expired(SystemTime::now()) {
+        return Err(Error::access_denied("routed certificate is not valid for this profile"));
+    }
+    let action = pw_session::execution::SshChannelAction::new(exec, None);
+    let signer = requester_key()?;
+    let request = pw_authclient::NativeActionRequest {
+        target_digest: pw_session::execution::ssh_target_digest(&expected_route, login),
+        action_digest: action.action_digest,
+        context: if exec.is_some() { "ssh-exec" } else { "ssh-shell" }.into(),
+        kind: "ssh".into(),
+        requester_key: hex::encode(signer.public_key().as_ref()),
+        operation_id: None,
+        ttl_secs: NATIVE_ACTION_MAX_WAIT.as_secs(),
+    };
+    let (challenge_id, signature, _) = await_native_approval(
+        client, proxy_addr, &credentials.identity.identity.username, &signer, &request,
+    ).await?;
+    let mut child = ProcessCommand::new("ssh");
+    child.arg("-F").arg("/dev/null")
+        .arg("-o").arg("ProxyCommand=\"$PATHWARD_SSH_HELPER\" ssh-proxy")
+        .arg("-o").arg("IdentitiesOnly=yes")
+        .arg("-o").arg("StrictHostKeyChecking=yes")
+        .arg("-o").arg(format!("CertificateFile={}", keys_dir.join("ssh-cert").display()))
+        .arg("-i").arg(keys_dir.join("ssh-key"))
+        .arg("-o").arg("SendEnv=PATHWARD_ACTION_ID")
+        .arg("-o").arg("SendEnv=PATHWARD_ACTION_SIGNATURE")
+        .arg("-l").arg(login).arg("--").arg(id);
+    if let Some(command) = exec { child.arg(command); }
+    child.env("PATHWARD_PROXY_ADDR", proxy_addr)
+        .env("PATHWARD_CLUSTER", cluster)
+        .env("PATHWARD_SSH_HELPER", std::env::current_exe().map_err(|e| Error::internal(format!("locate pathward: {e}")))?)
+        .env("PATHWARD_PATHWAY_ID", id)
+        .env("PATHWARD_PATHWAY_CERT", route_cert).env("PATHWARD_PATHWAY_KEY", route_key)
+        .env("PATHWARD_ACTION_ID", challenge_id).env("PATHWARD_ACTION_SIGNATURE", signature);
+    let status = child.status().await.map_err(|e| Error::unavailable(format!("start ssh: {e}")))?;
+    if status.success() { Ok(String::new()) } else { Err(Error::unavailable(format!("ssh exited with {status}"))) }
+}
+
+async fn ssh_proxy_stdio(keys_dir: &Path, proxy_addr: &str) -> Result<String> {
+    let id = std::env::var("PATHWARD_PATHWAY_ID").map_err(|_| Error::bad_parameter("missing pathway route"))?;
+    let route_cert = std::env::var("PATHWARD_PATHWAY_CERT").map_err(|_| Error::bad_parameter("missing routed certificate"))?;
+    let route_key = std::env::var("PATHWARD_PATHWAY_KEY").map_err(|_| Error::bad_parameter("missing routed key"))?;
+    let credentials = UserCredentials::load(keys_dir)?;
+    let route_pem = std::fs::read_to_string(&route_cert).map_err(|e| Error::not_found(format!("read routed certificate: {e}")))?;
+    let expected = format!("pathway/{id}");
+    let identity = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&route_pem)?)?;
+    if identity.route_to_app.as_ref().map(|r| r.name.as_str()) != Some(expected.as_str()) {
+        return Err(Error::access_denied("routed certificate route mismatch"));
+    }
+    let view = credentials.trust.live_view(&credentials.identity.cluster, SystemTime::now())?;
+    let key = std::fs::read_to_string(&route_key).map_err(|e| Error::not_found(format!("read routed key: {e}")))?;
+    let outer = pw_tls::client_config(view.public_keys(), Some((&route_pem, &key)), &[pw_mux::ALPN_PROXY_SSH_DEVICE])?;
+    let inner = pw_tls::client_config(view.public_keys(), Some((&credentials.cert, &credentials.key)), &[pw_mux::ALPN_SSH_DEVICE_V1])?;
+    let authority = proxy_addr.parse::<http::uri::Authority>().map_err(|e| Error::bad_parameter(format!("proxy address: {e}")))?;
+    let name = rustls::pki_types::ServerName::try_from(authority.host().trim_matches(['[', ']']).to_owned())
+        .map_err(|e| Error::bad_parameter(format!("proxy server name: {e}")))?;
+    let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(proxy_addr)).await
+        .map_err(|_| Error::unavailable("proxy connect timed out"))?.map_err(|e| Error::unavailable(format!("proxy connect: {e}")))?;
+    let outer = tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(Arc::new(outer)).connect(name.clone(), tcp))
+        .await.map_err(|_| Error::unavailable("outer TLS timed out"))?
+        .map_err(|e| Error::unauthenticated(format!("outer TLS: {e}")))?;
+    if outer.get_ref().1.alpn_protocol() != Some(pw_mux::ALPN_PROXY_SSH_DEVICE) {
+        return Err(Error::unauthenticated("outer TLS negotiated unexpected ALPN"));
+    }
+    let mut tls = tokio::time::timeout(Duration::from_secs(10), tokio_rustls::TlsConnector::from(Arc::new(inner)).connect(name, outer))
+        .await.map_err(|_| Error::unavailable("inner TLS timed out"))?
+        .map_err(|e| Error::unauthenticated(format!("inner TLS: {e}")))?;
+    if tls.get_ref().1.alpn_protocol() != Some(pw_mux::ALPN_SSH_DEVICE_V1) {
+        return Err(Error::unauthenticated("inner TLS negotiated unexpected ALPN"));
+    }
+    let (mut read, mut write) = tokio::io::split(&mut tls);
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    use tokio::io::AsyncWriteExt;
+    let output = async {
+        let count = tokio::io::copy(&mut read, &mut stdout).await?;
+        stdout.flush().await?;
+        Ok::<_, std::io::Error>(count)
+    };
+    tokio::pin!(output);
+    let count = tokio::select! {
+        drained = &mut output => drained,
+        uploaded = tokio::io::copy(&mut stdin, &mut write) => {
+            uploaded.map_err(|e| Error::unavailable(format!("SSH input: {e}")))?;
+            write.shutdown().await.map_err(|e| Error::unavailable(format!("SSH half-close: {e}")))?;
+            output.await
+        }
+    }.map_err(|e| Error::unavailable(format!("SSH output: {e}")))?;
+    if count == 0 { return Err(Error::unavailable("SSH peer closed before data exchange")); }
+    Ok(String::new())
+}
 fn validate_native_id(id: &str) -> Result<()> {
     let (prefix, hex_part) = id
         .split_once('.')
@@ -611,11 +762,7 @@ async fn headless_pathway_get(
     }
     let (target_digest, action_digest) =
         pw_authclient::pathway_read_digests(cluster, id)?;
-    let rng = ring::rand::SystemRandom::new();
-    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| Error::internal("requester key generation failed"))?;
-    let signer = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-        .map_err(|_| Error::internal("requester key initialization failed"))?;
+    let signer = requester_key()?;
     let requester_key = hex::encode(signer.public_key().as_ref());
     let request = pw_authclient::NativeActionRequest {
         target_digest,
@@ -626,20 +773,55 @@ async fn headless_pathway_get(
         operation_id,
         ttl_secs: NATIVE_ACTION_MAX_WAIT.as_secs(),
     };
+    let path = safe_pathway_path(id)?;
+    let (challenge_id, signature_hex, deadline) = await_native_approval(
+        client, proxy_addr, &credentials.identity.identity.username, &signer, &request,
+    ).await?;
+    let response = tokio::time::timeout_at(
+        deadline,
+        client.do_with_headers(
+            Method::GET,
+            &path,
+            &[],
+            &[
+                ("pathwarden-action-id", &challenge_id),
+                ("pathwarden-action-signature", &signature_hex),
+            ],
+        ),
+    )
+    .await
+    .map_err(|_| Error::unavailable("native read result not confirmed before approval expired"))??
+    .into_result()?;
+    let value: serde_json::Value = serde_json::from_slice(&response)
+        .map_err(|error| Error::unavailable(format!("pathway response: {error}")))?;
+    serde_json::to_string_pretty(&value)
+        .map_err(|error| Error::internal(format!("pathway response encode: {error}")))
+}
+
+fn requester_key() -> Result<ring::signature::Ed25519KeyPair> {
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .map_err(|_| Error::internal("requester key generation failed"))?;
+    ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| Error::internal("requester key initialization failed"))
+}
+
+async fn await_native_approval(
+    client: &Client,
+    proxy_addr: &str,
+    username: &str,
+    signer: &ring::signature::Ed25519KeyPair,
+    request: &pw_authclient::NativeActionRequest,
+) -> Result<(String, String, Instant)> {
     let local_end = Instant::now() + NATIVE_ACTION_MAX_WAIT;
-    let start = tokio::time::timeout_at(local_end, client.native_action_start(&request))
+
+    let start = tokio::time::timeout_at(local_end, client.native_action_start(request))
         .await.map_err(|_| Error::unavailable("native approval start timed out"))??;
     if start.subject_binding.is_empty() || start.session_id.is_empty() {
         return Err(Error::access_denied("native approval origin echo missing"));
     }
-    let payload = Client::verify_native_signing_payload(&start, &request)?;
-    verify_native_identity_payload(
-        &payload,
-        &start,
-        &credentials.identity.identity.username,
-    )?;
+    let payload = Client::verify_native_signing_payload(&start, request)?;
+    verify_native_identity_payload(&payload, &start, username)?;
     validate_native_id(&start.id)?;
-    let path = safe_pathway_path(id)?;
     eprintln!(
         "approval required: https://{proxy_addr}/web/review/action?id={} (target {}, action {})",
         start.id,
@@ -675,25 +857,7 @@ async fn headless_pathway_get(
     }
     let signature = signer.sign(&payload);
     let signature_hex = hex::encode(signature.as_ref());
-    let response = tokio::time::timeout_at(
-        deadline,
-        client.do_with_headers(
-            Method::GET,
-            &path,
-            &[],
-            &[
-                ("pathwarden-action-id", &start.id),
-                ("pathwarden-action-signature", &signature_hex),
-            ],
-        ),
-    )
-    .await
-    .map_err(|_| Error::unavailable("native read result not confirmed before approval expired"))??
-    .into_result()?;
-    let value: serde_json::Value = serde_json::from_slice(&response)
-        .map_err(|error| Error::unavailable(format!("pathway response: {error}")))?;
-    serde_json::to_string_pretty(&value)
-        .map_err(|error| Error::internal(format!("pathway response encode: {error}")))
+    Ok((start.id, signature_hex, deadline))
 }
 
 const NATIVE_ACTION_MAX_WAIT: Duration = Duration::from_secs(120);

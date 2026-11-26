@@ -40,20 +40,21 @@ hex = { workspace = true }
 ring = { workspace = true }
 base64 = { workspace = true }
 tracing = { workspace = true }
+async-trait = { workspace = true }
 pw-upgrade = { path = "../../crates/upgrade" }
 
+pw-session = { path = "../../crates/session" }
 [dev-dependencies]
+pw-kube = { path = "../kube" }
 chrono = "0.4"
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
-async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
 ciborium = { workspace = true }
 pw-config = { path = "../../crates/config" }
 pw-test-support = { path = "../../crates/test-support" }
-pw-session = { path = "../../crates/session" }
 ssh-key = { version = "=0.7.0-rc.11", features = ["ed25519", "std"] }
 pw-tls = { path = "../../crates/tls" }
 rustls = { workspace = true }

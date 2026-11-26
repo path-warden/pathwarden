@@ -1243,6 +1243,85 @@ async fn roles_list_includes_builtins() -> TestResult {
 // --- mutations (Requirements 8, 11, 13, 14) --------------------------------------------------
 
 #[tokio::test]
+async fn browser_role_approval_releases_only_the_reviewed_update() -> TestResult {
+    let (st, sessions) = state().await?;
+    let rule = Rule {
+        resources: vec![ResourceKind::Cluster],
+        actions: vec![Action::Write],
+        labels: LabelSelector::default(),
+    };
+    let protected = Role {
+        name: "sensitive".into(), allow: vec![rule.clone()], delegated_step_up: vec![rule],
+        deny: vec![], require_mfa: false, session_ttl: None,
+    };
+    pw_adminops::roles::create(&st.roles, &st.audit, "fixture", protected, "seed-sensitive", vec![]).await?;
+    let mut readers: Role = serde_json::from_value(serde_json::json!({
+        "name":"readers", "allow":[{"resources":["app"],"actions":["read"],"labels":{}}],"deny":[]
+    }))?;
+    pw_adminops::roles::create(&st.roles, &st.audit, "fixture", readers.clone(), "seed-readers", vec![]).await?;
+    let revision = required(st.providers.snapshot().revision("default"), "connector not active")?;
+    let provider = st.providers.provider_authority("default", revision).await?;
+    let transport = anonymous_transport_context(Some("192.0.2.7".parse()?)).await?;
+    let subject = "default|root";
+    let flow = "protected-admin-login";
+    let login = CompletedLogin {
+        identity: pw_identity::Identity {
+            username: "root".into(), roles: vec!["admin".into(), "sensitive".into()],
+            traits: Traits::new(), mfa_verified: false,
+        },
+        connector_id: "default".into(), connector_revision: Some(revision),
+        authentication_methods: vec!["oidc".into()], oidc_subject_binding: Some(subject.into()),
+        saml_subject_binding: None, saml_logout: None,
+        source_binding: transport.browser_binding(FIXTURE_BROWSER_NONCE)?,
+        source_ip: Some("192.0.2.7".parse()?), credential_expires_at: SystemTime::now() + Duration::from_secs(600),
+        flow_id: flow.into(), checks: provider.checks.conditions().to_vec(), login_token_id: None,
+    };
+    let grant = sessions.complete_login(flow, login).await?;
+    let (token, _) = sessions.issue(flow, &grant).await?;
+    let app = web_router(st.clone(), &sessions)?;
+    let request = |method: &str, path: &str, approval: Option<&str>| {
+        let builder = Request::builder().method(method).uri(path)
+            .header("cookie", format!("pathward_session={token}; __Host-pathward_browser={FIXTURE_BROWSER_NONCE}; csrf=x"))
+            .header("x-csrf-token", "x").header("idempotency-key", "edit-readers")
+            .header("content-type", "application/json");
+        if let Some(id) = approval { builder.header("x-admin-approval-id", id) } else { builder }
+    };
+    readers.session_ttl = Some(90);
+    let bytes = serde_json::to_vec(&readers)?;
+    let digest = |b: &[u8]| hex::encode(ring::digest::digest(&ring::digest::SHA256, b).as_ref());
+    let intent = serde_json::json!({
+        "kind":"admin", "context":"role.update", "algorithm":"provider", "requester_key":"",
+        "target_digest":digest(b"readers"), "action_digest":digest(&bytes), "ttl_secs":60,
+    });
+    let start = request_with_transport(request("POST", "/web/api/actions", None),
+        Body::from(serde_json::to_vec(&intent)?), FIXTURE_BROWSER_NONCE).await?;
+    let response = app.clone().oneshot(start).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let challenge: pw_adminops::actions::Challenge = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192).await?)?;
+    pw_adminops::actions::approve_provider(&st.backend, &challenge.id,
+        &pw_sso::registry::FreshAuthentication {username:"root".into(), subject_binding:subject.into()},
+        provider.checks.conditions().to_vec()).await?;
+    let mut changed = readers.clone();
+    changed.session_ttl = Some(900);
+    for (body, approval, allowed) in [
+        (bytes.clone(), None, false),
+        (serde_json::to_vec(&changed)?, Some(challenge.id.as_str()), false),
+        (bytes.clone(), Some(challenge.id.as_str()), true),
+        (bytes, Some(challenge.id.as_str()), false),
+    ] {
+        let update = request_with_transport(request("PUT", "/admin/v1/roles/readers", approval),
+            Body::from(body), FIXTURE_BROWSER_NONCE).await?;
+        let res = app.clone().oneshot(update).await?;
+        let status = res.status();
+        let message = axum::body::to_bytes(res.into_body(), 8192).await?;
+        assert_eq!(status.is_success(), allowed, "{status}: {}", String::from_utf8_lossy(&message));
+    }
+    assert_eq!(required(st.roles.get("readers").await?, "role missing")?.role, readers);
+    Ok(())
+}
+
+#[tokio::test]
 async fn role_create_update_delete_lifecycle_with_audit() -> TestResult {
     let (st, _) = state().await?;
     let role = serde_json::json!({

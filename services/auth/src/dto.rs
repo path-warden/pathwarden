@@ -107,6 +107,10 @@ pub struct SshResp {
 pub struct KubeconfigReq {
     #[serde(default)]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub challenge_id: Option<String>,
+    #[serde(default)]
+    pub requester_signature: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,6 +185,10 @@ pub struct IssueAppReq {
     pub session_id: String,
     #[serde(default)]
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub challenge_id: Option<String>,
+    #[serde(default)]
+    pub requester_signature: Vec<u8>,
 }
 
 /// Request a short-lived certificate scoped to one reviewed database resource.
@@ -192,22 +200,21 @@ pub struct IssueDatabaseReq {
     pub session_id: String,
     #[serde(default)]
     pub ttl_secs: u64,
+    /// Optional single-use delegated approval; omitted preserves ordinary role/MFA admission.
+    #[serde(default)]
+    pub challenge_id: Option<String>,
+    #[serde(default)]
+    pub requester_signature: Vec<u8>,
 }
 
 /// Start a native requester approval bound to the authenticated parent credential.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeActionStartReq {
-    #[serde(default)]
     pub target_digest: String,
-    #[serde(default)]
     pub action_digest: String,
     pub context: String,
     pub kind: pw_adminops::actions::Kind,
-    #[serde(default)]
-    pub app_name: String,
-    #[serde(default)]
-    pub target_port: u16,
     pub requester_key: String,
     #[serde(default)]
     pub operation_id: Option<String>,

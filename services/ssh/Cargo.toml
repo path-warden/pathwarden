@@ -31,8 +31,8 @@ nix = { version = "=0.31.3", features = ["user"] }
 tokio = { workspace = true, features = ["test-util"] }
 pw-test-support = { path = "../../crates/test-support" }
 pw-tls = { path = "../../crates/tls" }
-pw-adminops = { path = "../../crates/adminops" }
 pw-recording = { path = "../../crates/recording" }
+pw-adminops = { path = "../../crates/adminops" }
 signature = "3.0.0"
 rand = { version = "0.10", features = ["thread_rng"] }
 ssh-encoding = "0.3.0"

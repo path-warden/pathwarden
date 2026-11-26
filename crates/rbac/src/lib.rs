@@ -187,6 +187,9 @@ pub trait Checker: Send + Sync {
     ) -> Result<AdmissionChecks>;
     fn cache_state(&self) -> CacheState;
 
+    /// An unlabelled relay cannot demonstrate that it serves a specific Connect target.
+    async fn check_unlabelled_kube_relay(&self, id: &Identity) -> Result<AdmissionChecks>;
+
     /// A checker without a delegated-policy authority may never admit a delegated spend.
     async fn check_action(
         &self, id: &Identity, kind: ResourceKind, action: Action, labels: &Labels,
@@ -530,6 +533,22 @@ impl RoleAuthority {
         }
     }
 
+    /// Legacy resource policies sometimes grant Read without a distinct Connect action.
+    /// A deny-only or delegated-only Connect policy is still explicit and must not fall back.
+    pub fn defines_action(&self, kind: ResourceKind, action: Action) -> bool {
+        self.roles.values().any(|stored| {
+            let role = &stored.role;
+            role.allow.iter().chain(&role.deny).chain(&role.delegated_step_up)
+                .any(|rule| rule.resources.contains(&kind) && rule.actions.contains(&action))
+        })
+    }
+
+    /// Evaluate a label set on this snapshot. Its checks must fence the final release.
+    pub fn requires_step_up(&self, id: &Identity, kind: ResourceKind, action: Action, labels: &Labels) -> Result<bool> {
+        let held = id.roles.iter().filter_map(|name| self.roles.get(name).map(|s| &s.role));
+        evaluate_action(held, id, kind, action, labels)
+    }
+
     pub fn check_action(
         self,
         id: &Identity,
@@ -537,11 +556,7 @@ impl RoleAuthority {
         action: Action,
         labels: &Labels,
     ) -> Result<ActionAdmission> {
-        let held = id
-            .roles
-            .iter()
-            .filter_map(|name| self.roles.get(name).map(|s| &s.role));
-        if evaluate_action(held, id, kind, action, labels)? {
+        if self.requires_step_up(id, kind, action, labels)? {
             let policy_digest = self.policy_digest()?;
             Ok(ActionAdmission::Delegated {
                 checks: self.checks,
@@ -575,7 +590,17 @@ pub trait RoleStore: Send + Sync {
         audit: Arc<dyn Log>,
         intent: AuditIntent,
     ) -> Result<AuditReceipt> {
-        let _ = (role, audit, intent);
+        self.put_audited_with_approval(role, audit, intent, None).await
+    }
+    /// Optionally delete one exact, revision-fenced action challenge with the role write.
+    async fn put_audited_with_approval(
+        &self,
+        role: Role,
+        audit: Arc<dyn Log>,
+        intent: AuditIntent,
+        approval: Option<Condition>,
+    ) -> Result<AuditReceipt> {
+        let _ = (role, audit, intent, approval);
         Err(Error::unavailable(
             "role store does not support audited mutations",
         ))
@@ -696,6 +721,25 @@ impl Checker for DynamicChecker {
             .authority(&id.roles)
             .await?
             .check_access(id, kind, action, labels)
+    }
+
+    async fn check_unlabelled_kube_relay(&self, id: &Identity) -> Result<AdmissionChecks> {
+        let authority = self.store.authority(&id.roles).await?;
+        // Unknown labels cannot rule out a deny or a delegated rule, even when
+        // another held role grants unconditional access.
+        if authority.roles.values().any(|stored| {
+            stored.role.deny.iter().chain(&stored.role.delegated_step_up).any(|rule| {
+                rule.resources.contains(&ResourceKind::KubeCluster)
+                    && (rule.actions.contains(&Action::Read) || rule.actions.contains(&Action::Connect))
+            })
+        }) {
+            return Err(Error::access_denied("Kubernetes policy requires a named target"));
+        }
+        let labels = Labels::new();
+        if authority.defines_action(ResourceKind::KubeCluster, Action::Connect) {
+            authority.requires_step_up(id, ResourceKind::KubeCluster, Action::Connect, &labels)?;
+        }
+        authority.check_access(id, ResourceKind::KubeCluster, Action::Read, &labels)
     }
 
     async fn check_action(
@@ -1037,15 +1081,27 @@ impl RoleStore for BackendRoleStore {
             checks: AdmissionChecks::new(checks, lease),
         })
     }
-    async fn put_audited(
+    async fn put_audited_with_approval(
         &self,
         role: Role,
         audit: Arc<dyn Log>,
         mut intent: AuditIntent,
+        approval: Option<Condition>,
     ) -> Result<AuditReceipt> {
         let _mutation = self.mutation.lock().await;
         validate_role_name(&role.name)?;
         role.validate()?;
+        let consume = match approval {
+            None => None,
+            Some(Condition::Revision { key, revision })
+                if !revision.is_empty() && key.strip_prefix("/actions/challenges/").is_some_and(
+                    |id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                ) => {
+                    intent.checks.push(Condition::Revision { key: key.clone(), revision: revision.clone() });
+                    Some(Mutation::Delete { key, expected_revision: Some(revision) })
+                }
+            Some(_) => return Err(Error::access_denied("invalid role approval fence")),
+        };
         if self.immutable.contains_key(&role.name) {
             return Err(Error::already_exists(format!(
                 "role '{}' is immutable",
@@ -1085,13 +1141,14 @@ impl RoleStore for BackendRoleStore {
         intent.checks = checks.clone();
         let encoded = serde_json::to_vec(&stored)
             .map_err(|e| Error::internal(format!("role encode: {e}")))?;
+        let mut writes = Vec::with_capacity(2 + usize::from(consume.is_some()));
+        writes.push(Mutation::Put(Item::new(key, encoded)));
+        writes.push(Mutation::Put(Item::new(AUTHORITY_KEY, Vec::new())));
+        writes.extend(consume);
         let batch = Batch {
             operation_id: intent.event.operation_id.clone(),
             checks,
-            writes: vec![
-                Mutation::Put(Item::new(key, encoded)),
-                Mutation::Put(Item::new(AUTHORITY_KEY, Vec::new())),
-            ],
+            writes,
         };
         self.cache.store(Arc::new(BTreeMap::new()));
         audit.commit(intent, batch).await

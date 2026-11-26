@@ -17,10 +17,10 @@ pub(crate) enum SourceKind {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 /// Accepted source identity, independent of a particular transport's finite trust deadline.
 pub(crate) struct SourceProvenance {
-    pub kind: SourceKind,
-    pub operation_id: String,
-    pub credential_id: String,
-    pub expires_at: SystemTime,
+    pub(crate) kind: SourceKind,
+    pub(crate) operation_id: String,
+    pub(crate) credential_id: String,
+    pub(crate) expires_at: SystemTime,
 }
 
 pub(crate) async fn source_authority(
