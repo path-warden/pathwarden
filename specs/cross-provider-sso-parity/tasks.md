@@ -69,6 +69,8 @@ Each item below traces to REQ-009. Reuse the existing [Okta lifecycle and consen
 
 P22 local qualification: [reviewed protocol and permission boundary](p22-okta-telemetry-review.md), [operator setup and teardown](../../docs/okta-operations.md#identity-security-telemetry-p22). The local HTTPS fixture, SQLite reopen tests and admin-console tests cover this implementation; real-org grants and operational storage retention require separate sign-off.
 
+The [P18–P22 release qualification record](../../docs/provider-qualification.md#p18p22-release-qualification-record) distinguishes the candidate's isolated results from the outstanding deployment and owner sign-offs.
+
 **Explicit differences:** per-edge writer consent, mandatory S256 and correlated inbound SAML remain. A Teleport deployment depending on unsolicited inbound assertions, blanket takeover of existing assignments, unsupported rule semantics, or an unavailable client/resource is **not migration-equivalent**. Provide the alternative (fresh dashboard-initiated SP login, separately consented assignments, reviewed rule translation) or record an unmet requirement. Cloud-specific outbound OIDC tokens, proprietary Duo APIs and a general interactive OIDC issuer are not implied by the SAML IdP work.
 
 ## Rollout, rollback and sign-off
