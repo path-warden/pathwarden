@@ -3296,6 +3296,7 @@ dependencies = [
  "pw-audit",
  "pw-authclient",
  "pw-backend",
+ "pw-backend-sqlite",
  "pw-ca",
  "pw-config",
  "pw-credentials",
@@ -3336,6 +3337,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

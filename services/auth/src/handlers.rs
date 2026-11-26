@@ -32,6 +32,8 @@ use std::time::{Duration, SystemTime};
 pub(crate) mod workforce;
 #[path = "workforce_admin.rs"]
 pub(crate) mod workforce_admin;
+#[path = "aws_assignment_admin.rs"]
+pub(crate) mod aws_assignment_admin;
 
 /// Request headers carry protocol inputs only. Identity and source binding come exclusively from
 /// the TLS adapter's in-process extension; neither reserved headers nor JSON can construct it.

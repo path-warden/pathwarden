@@ -72,6 +72,8 @@ pub struct Challenge {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Stored {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_at: Option<SystemTime>,
     request: Request,
     challenge: String,
     status: Status,
@@ -118,6 +120,7 @@ pub struct Operation<'a> {
 /// callers cannot accidentally authorize a spend without consuming the exact challenge.
 #[derive(Debug)]
 pub struct AdmittedSpend {
+    verified_at: Option<SystemTime>,
     fence: Condition,
     consume: Mutation,
     operation_id: Option<String>,
@@ -127,6 +130,10 @@ pub struct AdmittedSpend {
 }
 
 impl AdmittedSpend {
+    /// When Pathwarden accepted this action's fresh provider callback. Never
+    /// refreshed by viewing, polling or spending an approved challenge.
+    pub fn verified_at(&self) -> Option<SystemTime> { self.verified_at }
+
     pub fn fence(&self) -> &Condition {
         &self.fence
     }
@@ -218,6 +225,7 @@ pub async fn start(backend: &Arc<dyn Backend>, request: Request) -> Result<Chall
         .checked_add(request.ttl_secs)
         .ok_or_else(|| Error::bad_parameter("step-up expiry overflow"))?;
     let stored = Stored {
+        verified_at: None,
         request,
         challenge: challenge.clone(),
         status: Status::Pending,
@@ -273,6 +281,7 @@ pub async fn approve_provider(
         ));
     }
     stored.status = Status::Approved;
+    stored.verified_at = Some(SystemTime::now());
     let value = serde_json::to_vec(&stored).map_err(|_| Error::internal("encode approval"))?;
     checks.push(Condition::Revision {
         key: item.key.clone(),
@@ -377,6 +386,7 @@ pub async fn admit(
             .map_err(|_| Error::access_denied("invalid requester proof"))?;
     }
     Ok(AdmittedSpend {
+        verified_at: stored.verified_at,
         fence: Condition::Revision {
             key: item.key.clone(),
             revision: item.revision.clone(),

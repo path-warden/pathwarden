@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 
+mod downstream;
 pub(crate) mod saml;
 pub(crate) mod workforce;
 
@@ -1962,7 +1963,12 @@ async fn web_harness() -> TestResult<(axum::Router, Arc<pw_websession::Manager>)
 }
 
 fn web_router(admin_state: Arc<AdminState>, sessions: &Arc<pw_websession::Manager>) -> TestResult<axum::Router> {
+    let web=portal_state(&admin_state,sessions,Default::default())?;
+    Ok(crate::web_app(web, Some(crate::console_app(admin_state))))
+}
+fn portal_state(admin_state:&AdminState,sessions:&Arc<pw_websession::Manager>,downstream:crate::downstream::Installations)->TestResult<Arc<crate::WebState>>{
     let web = Arc::new(crate::WebState {
+        downstream,
         backend: admin_state.backend.clone(),
         sessions: sessions.clone(),
         web_users: admin_state.web_users.clone(),
@@ -1983,7 +1989,7 @@ fn web_router(admin_state: Arc<AdminState>, sessions: &Arc<pw_websession::Manage
         cluster: "test-cluster".into(),
         routing: Arc::new(pw_config::SsoRoutingConfig::default()),
     });
-    Ok(crate::web_app(web, Some(crate::console_app(admin_state))))
+    Ok(web)
 }
 
 
@@ -2276,6 +2282,7 @@ async fn login_throttles_repeated_failures() -> TestResult {
     // A tight limiter: 2 attempts/window. The 3rd failed attempt is throttled with 429.
     let (admin_state, sessions) = state().await?;
     let web = Arc::new(crate::WebState {
+        downstream: Default::default(),
         backend: admin_state.backend.clone(),
         sessions,
         web_users: admin_state.web_users.clone(),
@@ -2479,6 +2486,7 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
         routing: pw_config::SsoRoutingConfig::default(),
     };
     let web = Arc::new(crate::WebState {
+        downstream: Default::default(),
         backend: admin_state.backend.clone(),
         sessions,
         web_users: admin_state.web_users.clone(),
@@ -2830,6 +2838,7 @@ async fn login_works_without_console_mounted() -> TestResult {
     let (admin_state, sessions) = state().await?;
     let web_users = admin_state.web_users.clone();
     let web = Arc::new(crate::WebState {
+        downstream: Default::default(),
         backend: admin_state.backend.clone(),
         sessions,
         web_users,

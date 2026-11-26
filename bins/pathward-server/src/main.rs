@@ -405,7 +405,7 @@ fn optional_env(key: &str) -> Result<Option<String>> {
 
 /// An explicitly configured owner file is mandatory. Never fall back to disabled on a
 /// parse or I/O error: different replicas must not silently install different authority.
-fn workforce_file<T: Default>(
+fn owner_file<T: Default>(
     key: &str,
     cluster: &str,
     parse: impl FnOnce(&[u8], &str) -> Result<T>,
@@ -1277,10 +1277,17 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             .transpose()?
             .unwrap_or_default(),
     );
-    let generic_workforce = workforce_file("PATHWARD_GENERIC_SCIM_FILE", &settings.cluster,
+    let generic_workforce = owner_file("PATHWARD_GENERIC_SCIM_FILE", &settings.cluster,
         pw_auth::generic_scim::Registrations::parse)?;
-    let entra_workforce = workforce_file("PATHWARD_ENTRA_WORKFORCE_FILE", &settings.cluster,
+    let entra_workforce = owner_file("PATHWARD_ENTRA_WORKFORCE_FILE", &settings.cluster,
         pw_auth::entra_workforce::Readers::parse)?;
+    let aws_assignments = owner_file("PATHWARD_AWS_ASSIGNMENTS_FILE", &settings.cluster,
+        pw_auth::aws_assignment::Registrations::parse)?;
+    let downstream = owner_file("PATHWARD_DOWNSTREAM_SAML_FILE", &settings.cluster,
+        pw_webadmin::downstream::Installations::parse)?;
+    if !kind.is_durable() && (!aws_assignments.is_empty() || !downstream.is_empty()) {
+        return Err(Error::bad_parameter("AWS assignments and outbound SAML require durable storage"));
+    }
     let workforce_authority = pw_adminops::workforce::Store::new(backend.clone(), audit.clone());
     // Reject orphaned, managed or mismatched sources before starting a reader.
     // Entra's confidential reader is not the interactive OIDC application.
@@ -1330,6 +1337,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         webauthn,
         generic_workforce,
         entra_workforce,
+        aws_assignments,
         workforce_readers: optional_env("PATHWARD_OKTA_READERS")?
             .map(|raw| pw_auth::workforce::Readers::from_json(raw.as_bytes()))
             .transpose()?.unwrap_or_default(),
@@ -1356,6 +1364,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         k8s_join,
     });
 
+    auth_state.aws_assignments.enroll(&auth_state).await?;
     // Assemble the admin console when enabled. All handles are shared with the running services so
     // the console reflects live state. Login always works (below) regardless of this flag.
     let admin_ui_enabled = effective_root
@@ -1436,7 +1445,9 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         login_ttl: Duration::from_secs(12 * 3600),
         cluster: settings.cluster.clone(),
         routing: Arc::new(sso_cfg.routing.clone()),
+        downstream,
     });
+    web_state.downstream.install(&web_state).await?;
     let web = Some(pw_webadmin::web_app(web_state, console)
         .merge(pw_auth::workforce_scim_router(auth_state.clone())));
     let session_runtime = Arc::new(pw_session::guard::SessionRuntime::new(backend.clone()));
@@ -1578,6 +1589,15 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         health: supervisor.health(),
     }));
 
+    if !auth_state.aws_assignments.is_empty() {
+        let state = auth_state.clone();
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "aws-assignments",
+            task: AuthorityTask::spawn("AWS assignment reconciliation", move |shutdown| {
+                pw_auth::aws_assignment::run_scheduled(state, shutdown)
+            }),
+        }));
+    }
     if !auth_state.entra_workforce.is_empty() {
         let state = auth_state.clone();
         supervisor.register_started(Box::new(AuthoritySvc::Task {
