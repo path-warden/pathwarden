@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// One `claims_to_roles` rule.
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimMapping {
@@ -26,6 +27,7 @@ pub struct ClaimMapping {
 }
 
 /// Bounded ordered policy applied after provider verification.
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MappingPolicy {
@@ -38,6 +40,7 @@ pub struct MappingPolicy {
     pub transforms: Vec<TraitTransform>,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TraitTransform {

@@ -43,7 +43,7 @@ pub async fn manage(
     Path(name): Path<String>,
     Json(input): Json<Command>,
 ) -> AdminResult<impl IntoResponse> {
-    let action = if matches!(input, Command::Status) {
+    let action = if matches!(input, Command::Schema | Command::Status | Command::Plan { .. }) {
         Action::Read
     } else {
         Action::Write

@@ -474,6 +474,10 @@ async fn run() -> Result<String> {
         return run_release(action);
     }
 
+    if matches!(&cli.command, Command::Sso { action: sso::Action::Schema }) {
+        return Ok(pw_sso::resource::connector_schema().to_string());
+    }
+
     let client = admin_client(&cli).await?;
 
     match cli.command {
@@ -958,11 +962,24 @@ async fn run_import(cli: &Cli, from_teleport: &std::path::Path, apply: bool) -> 
 
     let plan = teleport_import::build_plan(teleport_import::parse_resources(&input)?)?;
     print!("{}", teleport_import::render_report(&plan));
+    let review_only = !plan.sso.is_empty() || !plan.login_rules.is_empty()
+        || plan.role_reports.iter().any(|r| r.status == teleport_import::TranslationStatus::Unsupported);
 
     if !apply {
+        if review_only {
+            return Ok(format!(
+                "offline review complete: {} role(s), {} SSO connector(s), {} login/routing rule(s); nothing was applied",
+                plan.roles.len(), plan.sso.len(), plan.login_rules.len()
+            ));
+        }
         return Ok(format!(
             "dry run: {} role(s) would be created; re-run with --apply to create them",
             plan.roles.len()
+        ));
+    }
+    if review_only {
+        return Err(Error::bad_parameter(
+            "--apply refuses exports containing review-only SSO, routing, or unsupported role predicates; resolve them offline",
         ));
     }
 

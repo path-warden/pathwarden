@@ -33,6 +33,7 @@ impl<'a> WorkspaceOrigins<'a> {
 }
 
 /// Which Google API membership semantics are used.
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceMembershipMode {
@@ -43,6 +44,7 @@ pub enum WorkspaceMembershipMode {
 }
 
 /// Read-only Workspace directory configuration.
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {

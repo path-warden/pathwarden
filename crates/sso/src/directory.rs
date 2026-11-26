@@ -11,6 +11,7 @@ pub mod workspace;
 
 pub const GROUP_CLAIM: &str = "directory_groups";
 
+#[derive(schemars::JsonSchema)]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectorySpec {
@@ -19,6 +20,7 @@ pub struct DirectorySpec {
     pub allowed_groups: BTreeSet<String>,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DirectoryProvider {

@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pathwarden-sso-controller
+  namespace: pathwarden-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pathwarden-sso-controller
+  namespace: pathwarden-system
+rules:
+- apiGroups: [sso.pathwarden.dev]
+  resources: [ssoconnectors]
+  verbs: [get, list, watch, update]
+- apiGroups: [sso.pathwarden.dev]
+  resources: [ssoconnectors/status]
+  verbs: [update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pathwarden-sso-controller
+  namespace: pathwarden-system
+subjects:
+- kind: ServiceAccount
+  name: pathwarden-sso-controller
+  namespace: pathwarden-system
+roleRef:
+  kind: Role
+  name: pathwarden-sso-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pathwarden-sso-controller
+  namespace: pathwarden-system
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: pathwarden-sso-controller}}
+  template:
+    metadata: {labels: {app: pathwarden-sso-controller}}
+    spec:
+      securityContext: {fsGroup: 65532}
+      serviceAccountName: pathwarden-sso-controller
+      containers:
+      - name: controller
+        image: pathwarden-sso-controller:local
+        env:
+        - {name: WATCH_NAMESPACE, value: pathwarden-system}
+        - {name: PATHWARDCTL_PROXY_ADDR, valueFrom: {secretKeyRef: {name: pathwardenctl-mtls, key: proxy-addr}}}
+        - {name: PATHWARDCTL_CERT, value: /tls/tls.crt}
+        - {name: PATHWARDCTL_KEY, value: /tls/tls.key}
+        - {name: PATHWARDCTL_TRUST, value: /trust/trust.json}
+        volumeMounts:
+        - {name: mtls, mountPath: /tls, readOnly: true}
+        - {name: trust, mountPath: /trust}
+        - {name: tmp, mountPath: /tmp}
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true}
+      volumes:
+      - name: mtls
+        secret: {secretName: pathwardenctl-mtls}
+      - name: trust
+        persistentVolumeClaim: {claimName: pathwardenctl-trust}
+      - name: tmp
+        emptyDir: {medium: Memory, sizeLimit: 16Mi}
