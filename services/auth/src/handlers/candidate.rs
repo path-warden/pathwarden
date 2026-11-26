@@ -19,7 +19,7 @@ pub async fn manage(
     Path(name): Path<String>,
     Json(input): Json<Command>,
 ) -> ApiResult<Value> {
-    let action = if matches!(input, Command::Status) {
+    let action = if matches!(input, Command::Schema | Command::Status | Command::Plan { .. }) {
         Action::Read
     } else {
         Action::Write

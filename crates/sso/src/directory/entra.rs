@@ -14,6 +14,7 @@ const MAX_GROUPS: usize = 4096;
 const GRAPH_V1: &str = "https://graph.microsoft.com/v1.0";
 const LOGIN_V2: &str = "https://login.microsoftonline.com";
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntraCloud {
@@ -48,6 +49,7 @@ impl EntraCloud {
     }
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntraGroupType {
@@ -59,6 +61,7 @@ pub enum EntraGroupType {
 
 /// Read-only Graph enrollment. `client_id` and `credential` are dedicated to
 /// directory reads and must not be reused as the login application's secret.
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntraSpec {

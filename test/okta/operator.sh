@@ -29,6 +29,10 @@ done
 python_image=$(grep '^python:' "$root/images.lock")
 docker run --rm -i "${net[@]}" -v "$ca" -e DEVICE_ID="$id" "$python_image" python -I - <"$root/seed-operators.py"
 wait "$pid"
+if [[ ${PATHWARD_DECLARATIVE:-} == 1 ]]; then
+  source "$root/../cross-provider/declarative.sh"
+  exit 0
+fi
 if [[ ${PATHWARD_OKTA_SCENARIO:-} == candidates ]]; then
   source "$root/../cross-provider/candidates.sh"
   exit 0

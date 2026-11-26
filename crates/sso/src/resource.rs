@@ -6,9 +6,19 @@ use std::fmt;
 
 pub const SSO_CONNECTOR_SCHEMA_VERSION: u32 = 1;
 
+/// Versioned input shape only: never reads an enrolled resource or resolves a secret.
+pub fn connector_schema() -> serde_json::Value {
+    let mut schema = schemars::schema_for!(SsoConnectorResource).to_value();
+    // Protocol fields are flattened beside the envelope; close the composed
+    // object after oneOf rather than rejecting legal fields in each branch.
+    schema["unevaluatedProperties"] = false.into();
+    schema
+}
+
+#[derive(schemars::JsonSchema)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct SecretRef(String);
+pub struct SecretRef(#[schemars(regex(pattern = r"^env:[A-Za-z_][A-Za-z0-9_]*$"))] String);
 
 impl SecretRef {
     pub fn new(reference: impl Into<String>) -> Result<Self> {
@@ -43,9 +53,12 @@ impl fmt::Debug for SecretRef {
     }
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsoConnectorResource {
+    #[schemars(range(min = 1, max = 1))]
     pub schema_version: u32,
+    #[schemars(length(min = 1, max = 128), regex(pattern = r"^[A-Za-z0-9_.-]+$"))]
     pub name: String,
     pub revision: u64,
     #[serde(default = "enabled_by_default")]
@@ -70,6 +83,7 @@ fn enabled_by_default() -> bool {
     true
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogoutPolicy {
@@ -79,6 +93,7 @@ pub enum LogoutPolicy {
     SamlSingleLogout,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SsoConnectorSpec {
@@ -88,6 +103,7 @@ pub enum SsoConnectorSpec {
     Saml(SamlSpec),
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimMapping {
@@ -96,6 +112,7 @@ pub struct ClaimMapping {
     pub roles: Vec<String>,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExplicitOidcEndpoints {
@@ -107,6 +124,7 @@ pub struct ExplicitOidcEndpoints {
 }
 
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcRequestObjectSpec {
@@ -122,6 +140,7 @@ pub struct OidcRequestObjectSpec {
     pub algorithm: String,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcUserInfoSpec {
@@ -130,6 +149,7 @@ pub struct OidcUserInfoSpec {
     pub mapped_claims: Vec<String>,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcMfaSpec {
@@ -141,6 +161,7 @@ pub struct OidcMfaSpec {
     pub required_acr: Vec<String>,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OidcClientAuthentication {
@@ -154,6 +175,7 @@ impl Default for OidcClientAuthentication {
     }
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcSpec {
@@ -207,6 +229,7 @@ pub struct OidcSpec {
     pub test_mode: bool,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OktaOidcSpec {
@@ -217,6 +240,7 @@ pub struct OktaOidcSpec {
     pub client_authentication: OidcClientAuthentication,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubSpec {
@@ -237,6 +261,7 @@ pub struct GithubSpec {
     pub test_mode: bool,
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamlBinding {
@@ -250,6 +275,7 @@ impl Default for SamlBinding {
     }
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamlAuthnContextComparison {
@@ -266,6 +292,7 @@ impl Default for SamlAuthnContextComparison {
 }
 
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamlSigningKeySlot {
@@ -279,6 +306,7 @@ impl Default for SamlSigningKeySlot {
     }
 }
 
+#[derive(schemars::JsonSchema)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamlSpec {

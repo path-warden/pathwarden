@@ -26,6 +26,15 @@ pub struct Projection {
     pub candidate_revision: Option<u64>,
     pub active_revision: Option<u64>,
     pub enabled: bool,
+    /// Source draft of the active publication. Older heads may not record it.
+    #[serde(default)]
+    pub published_candidate_revision: Option<u64>,
+    /// Historical activations below this floor must never resurrect deleted intent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    deleted_revision: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 #[derive(Serialize)]
 pub struct Status {
@@ -33,6 +42,9 @@ pub struct Status {
     pub projection: Projection,
     pub pointer_revision: Option<String>,
     pub default: bool,
+    pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches_candidate: Option<bool>,
 }
 impl std::ops::Deref for Status {
     type Target = Projection;
@@ -160,6 +172,8 @@ impl Controller<'_> {
             active_revision,
             enabled,
             candidate_revision: None,
+            published_candidate_revision: None,
+            deleted_revision: 0,
         });
         if head.name != self.name
             || head.active_revision != active_revision
@@ -197,6 +211,8 @@ impl Controller<'_> {
             _ => None,
         });
         Ok(Status {
+            present: projection.candidate_revision.is_some() || projection.active_revision.is_some(),
+            matches_candidate: None,
             projection,
             pointer_revision,
             default,
@@ -206,6 +222,31 @@ impl Controller<'_> {
         let s = self.snapshot(checks).await?;
         s.checks.check()?;
         self.status_for(s.head).await
+    }
+
+    /// Compare the submitted typed resource without returning the stored document.
+    pub async fn plan(
+        &self, checks: AdmissionChecks, mut desired: SsoConnectorResource,
+    ) -> Result<Status> {
+        let mut s = self.snapshot(checks).await?;
+        if desired.name != self.name {
+            return Err(Error::bad_parameter("draft and target names differ"));
+        }
+        desired.enabled = true;
+        desired.revision = s.head.candidate_revision.unwrap_or(1);
+        desired.validate(&s.roles)?;
+        sso_secret_policy::authorize(self.cluster, &desired)?;
+        let matches = if let Some(revision) = s.head.candidate_revision {
+            let (stored, check) = self.read::<SsoConnectorResource>(self.key("draft", revision)).await?;
+            s.checks.add_conditions(vec![check]);
+            stored.ok_or_else(|| Error::access_denied("candidate record missing"))? == desired
+        } else {
+            false
+        };
+        s.checks.check()?;
+        let mut status = self.status_for(s.head).await?;
+        status.matches_candidate = Some(matches);
+        Ok(status)
     }
     fn advance(head: &mut Projection, expected: u64) -> Result<u64> {
         if head.revision != expected {
@@ -288,7 +329,7 @@ impl Controller<'_> {
     )> {
         if s.head.revision != expected
             || (!historical && s.head.candidate_revision != Some(candidate))
-            || candidate == 0
+            || candidate <= s.head.deleted_revision
             || candidate > expected
         {
             return Err(Error::already_exists("selected candidate changed"));
@@ -478,6 +519,7 @@ impl Controller<'_> {
         rollback: bool,
         select: bool,
         pointer_revision: Option<&str>,
+        tested_by: Option<&str>,
         op: &str,
     ) -> Result<Status> {
         let (mut head, mut resource, policy, verifier) = self
@@ -500,6 +542,11 @@ impl Controller<'_> {
                 op,
             )
             .with("candidate_revision", candidate.to_string());
+        let event = if rollback {
+            event
+        } else {
+            event.with("tested_by", tested_by.unwrap_or(self.actor))
+        };
         let release = event.release_ref();
         let mut writes = Vec::new();
         if rollback {
@@ -521,7 +568,7 @@ impl Controller<'_> {
                 "",
                 self.name,
                 candidate,
-                self.actor,
+                tested_by.unwrap_or(self.actor),
             )
             .await?;
             if proof.enrollment_revision != expected
@@ -544,6 +591,7 @@ impl Controller<'_> {
             )?);
         }
         head.active_revision = Some(next);
+        head.published_candidate_revision = Some(candidate);
         head.enabled = true;
         resource.revision = next;
         resource.enabled = true;
@@ -575,6 +623,7 @@ impl Controller<'_> {
         active.resource.revision = next;
         active.resource.enabled = false;
         s.head.active_revision = Some(next);
+        s.head.published_candidate_revision = None;
         s.head.enabled = false;
         let mut writes = vec![connector_write(
             active.resource,
@@ -584,6 +633,50 @@ impl Controller<'_> {
         self.pointer(&mut s.checks, &mut writes, false, None, None, release)
             .await?;
         self.commit(s.checks, event, s.head, writes, op).await
+    }
+
+    pub async fn delete(&self, checks: AdmissionChecks, expected: u64, op: &str) -> Result<Status> {
+        let mut s = self.snapshot(checks).await?;
+        let next = Self::advance(&mut s.head, expected)?;
+        if s.active.is_none() && s.head.candidate_revision.is_none() {
+            return Err(Error::not_found("connector not found"));
+        }
+        let pointer = okta::default_pointer_snapshot(self.backend, self.audit, self.cluster).await?;
+        if pointer.as_ref().is_some_and(|(p, _)| p.tenant.is_empty() && p.integration_id == self.name) {
+            return Err(Error::access_denied("select a different default before deletion"));
+        }
+        s.checks.add_conditions(vec![pointer.map(|(_, c)| c).unwrap_or_else(|| {
+            Condition::Absent { key: okta::default_key(self.cluster) }
+        })]);
+        let mut writes = Vec::new();
+        if let Some(active) = s.active {
+            if active.resource.enabled {
+                // Fence a different runtime-ready route in this same commit. Two
+                // concurrent deletions cannot each rely on the other as recovery.
+                let mut alternative = None;
+                for route in self.providers.snapshot().summaries() {
+                    if route.name != self.name {
+                        if let Ok(authority) = self.providers.provider_authority(&route.name, route.revision).await {
+                            alternative = Some(authority.checks);
+                            break;
+                        }
+                    }
+                }
+                s.checks.extend(alternative.ok_or_else(|| {
+                    Error::access_denied("another ready sign-in route is required before deletion")
+                })?);
+            }
+            let Condition::Revision { key, revision } = active.check else {
+                return Err(Error::access_denied("active connector lacks revision fence"));
+            };
+            writes.push(Mutation::Delete { key, expected_revision: Some(revision) });
+        }
+        s.head.deleted_revision = next;
+        s.head.candidate_revision = None;
+        s.head.published_candidate_revision = None;
+        s.head.active_revision = None;
+        s.head.enabled = false;
+        self.commit(s.checks, self.event("sso.connector.deleted", next, op), s.head, writes, op).await
     }
 }
 fn connector_write(

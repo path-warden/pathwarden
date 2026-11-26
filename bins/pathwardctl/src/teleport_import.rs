@@ -18,6 +18,57 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// Confidence assigned to an offline translation. `Equivalent` is safe to recreate from the
+/// report; the other two statuses are intentionally never applied by this command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationStatus {
+    Equivalent,
+    NeedsReview,
+    Unsupported,
+}
+
+impl std::fmt::Display for TranslationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Equivalent => "equivalent",
+            Self::NeedsReview => "needs-review",
+            Self::Unsupported => "unsupported",
+        })
+    }
+}
+
+/// Field-level classification used by offline connector/routing reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldTranslation {
+    pub field: String,
+    pub status: TranslationStatus,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleReport {
+    pub name: String,
+    pub status: TranslationStatus,
+    pub reasons: Vec<String>,
+}
+
+/// Offline-only report for a Teleport SSO connector. Secrets are deliberately not retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsoReport {
+    pub kind: String,
+    pub name: String,
+    pub status: TranslationStatus,
+    pub fields: Vec<FieldTranslation>,
+}
+
+/// Offline-only report for a Teleport login/routing rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginRuleReport {
+    pub name: String,
+    pub status: TranslationStatus,
+    pub fields: Vec<FieldTranslation>,
+}
+
 /// A Teleport user, reported (never created) — a role assignment with no password (REQ-179).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserReport {
@@ -36,8 +87,11 @@ pub struct NodeReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportPlan {
     pub roles: Vec<Role>,
+    pub role_reports: Vec<RoleReport>,
     pub users: Vec<UserReport>,
     pub nodes: Vec<NodeReport>,
+    pub sso: Vec<SsoReport>,
+    pub login_rules: Vec<LoginRuleReport>,
     pub skipped: Vec<Skipped>,
 }
 
@@ -127,7 +181,7 @@ pub fn parse_resources(input: &str) -> Result<Vec<serde_yaml::Value>> {
     let mut out = Vec::new();
     for doc in serde_yaml::Deserializer::from_str(input) {
         let value = serde_yaml::Value::deserialize(doc)
-            .map_err(|e| Error::bad_parameter(format!("parse teleport export: {e}")))?;
+            .map_err(|_| Error::bad_parameter("invalid Teleport YAML/JSON export"))?;
         match value {
             serde_yaml::Value::Null => {} // blank document between `---` separators
             serde_yaml::Value::Sequence(seq) => out.extend(seq),
@@ -162,11 +216,33 @@ pub fn build_plan(resources: Vec<serde_yaml::Value>) -> Result<ImportPlan> {
         match kind {
             "role" => {
                 let (role, skipped) = translate_role(&res, &name)?;
+                let reasons = skipped.iter().map(|s| s.reason.clone()).collect::<Vec<_>>();
+                let status = if reasons.is_empty() {
+                    TranslationStatus::Equivalent
+                } else if ["allow", "deny"].into_iter().any(|side| {
+                    res.get("spec").and_then(|s| s.get(side)).and_then(|s| s.get("rules"))
+                        .and_then(|v| v.as_sequence())
+                        .is_some_and(|rules| rules.iter().any(|entry| unsupported_predicate(entry).is_some()))
+                }) {
+                    TranslationStatus::Unsupported
+                } else {
+                    // REQ-174/182: retain the explicitly requested partial role import.
+                    TranslationStatus::NeedsReview
+                };
+                plan.role_reports.push(RoleReport { name: name.clone(), status, reasons });
                 plan.roles.push(role);
                 plan.skipped.extend(skipped);
             }
             "user" => plan.users.push(translate_user(&res, &name)),
             "node" => plan.nodes.push(translate_node(&res, &name)),
+            "oidc" | "oidc_connector" | "saml" | "saml_connector" | "github"
+            | "github_connector" => {
+                let connector_kind = kind.strip_suffix("_connector").unwrap_or(kind);
+                plan.sso.push(translate_sso(&res, connector_kind, &name))
+            }
+            "login_rule" | "login_rules" | "routing_rule" | "routing_rules" => {
+                plan.login_rules.push(translate_login_rule(&res, &name))
+            }
             other => plan.skipped.push(Skipped {
                 context: format!("kind \"{other}\" ({name})"),
                 reason: "unsupported resource kind".into(),
@@ -174,6 +250,88 @@ pub fn build_plan(resources: Vec<serde_yaml::Value>) -> Result<ImportPlan> {
         }
     }
     Ok(plan)
+}
+/// Classify fields without copying any credential or token value.
+fn translate_sso(res: &serde_yaml::Value, kind: &str, name: &str) -> SsoReport {
+    let spec = res.get("spec");
+    let mut fields = Vec::new();
+    let required = match kind {
+        "oidc" => ["issuer_url", "client_id"].as_slice(),
+        "saml" => ["issuer", "entity_descriptor"].as_slice(),
+        "github" => ["client_id"].as_slice(),
+        _ => &[] as &[&str],
+    };
+    for field in required {
+        let present = spec.and_then(|s| s.get(*field)).and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty());
+        let status = if present { TranslationStatus::Equivalent } else { TranslationStatus::Unsupported };
+        let reason = if present { "supported connector field".into() } else { format!("required {kind} field is missing, null, empty, or wrong type") };
+        fields.push(FieldTranslation { field: (*field).into(), status, reason });
+    }
+    for field in ["client_secret", "secret", "private_key", "signing_key"] {
+        if spec.and_then(|s| s.get(field)).is_some() {
+            let reason = String::from("secret omitted; provision a new credential out of band");
+            fields.push(FieldTranslation { field: field.into(), status: TranslationStatus::NeedsReview, reason });
+        }
+    }
+    let mapping_field = match kind {
+        "oidc" => "claims_to_roles", "saml" => "attributes_to_roles", "github" => "teams_to_roles",
+        _ => "",
+    };
+    if spec.and_then(|s| s.get(mapping_field)).is_some() {
+        let reason = format!("{mapping_field} requires manual PathWarden role mapping review");
+        fields.push(FieldTranslation { field: mapping_field.into(), status: TranslationStatus::NeedsReview, reason });
+    }
+    if matches!(kind, "oidc" | "github") && spec.and_then(|s| s.get("client_secret")).is_none() {
+        fields.push(FieldTranslation { field: "client_secret".into(), status: TranslationStatus::NeedsReview, reason: "enroll a fresh scoped secret reference; no credential was translated".into() });
+    }
+    if spec.and_then(|s| s.as_mapping()).is_none_or(|map| map.keys().any(|key| {
+        key.as_str().is_none_or(|key| !required.contains(&key) && key != mapping_field && !matches!(key, "client_secret" | "secret" | "private_key" | "signing_key"))
+    })) {
+        fields.push(FieldTranslation { field: "spec".into(), status: TranslationStatus::Unsupported, reason: "untranslated connector fields; review the source locally".into() });
+    }
+    let status = if fields.iter().any(|f| f.status == TranslationStatus::Unsupported) {
+        TranslationStatus::Unsupported
+    } else if fields.iter().any(|f| f.status == TranslationStatus::NeedsReview) {
+        TranslationStatus::NeedsReview
+    } else { TranslationStatus::Equivalent };
+    SsoReport { kind: kind.into(), name: name.into(), status, fields }
+}
+
+fn translate_login_rule(res: &serde_yaml::Value, name: &str) -> LoginRuleReport {
+    let spec = res.get("spec");
+    let mut fields = Vec::new();
+    if spec.and_then(|s| s.get("match")).is_some() || spec.and_then(|s| s.get("traits")).is_some() {
+        fields.push(FieldTranslation { field: "match".into(), status: TranslationStatus::NeedsReview, reason: "predicate semantics are not translated; review against explicit Pathwarden claims".into() });
+    } else {
+        let reason = String::from("no recognizable match predicate");
+        fields.push(FieldTranslation { field: "match".into(), status: TranslationStatus::Unsupported, reason });
+    }
+    if spec.and_then(|s| s.get("roles")).is_some() || spec.and_then(|s| s.get("route_to_roles")).is_some() {
+        let reason = String::from("role routing must be reviewed; no broader grant is generated");
+        fields.push(FieldTranslation { field: "roles".into(), status: TranslationStatus::NeedsReview, reason });
+    }
+    if spec.and_then(|s| s.get("deny")).is_some() {
+        let reason = String::from("deny/routing precedence requires manual review");
+        fields.push(FieldTranslation { field: "deny".into(), status: TranslationStatus::NeedsReview, reason });
+    }
+    if let Some(map) = spec.and_then(|s| s.as_mapping()) {
+        for key in map.keys() {
+            let known = ["match", "traits", "roles", "route_to_roles", "deny"]
+                .iter().any(|known| key.as_str() == Some(*known));
+            if !known {
+                let reason = "unknown login-rule field is unsupported".to_string();
+                fields.push(FieldTranslation { field: "unknown".into(), status: TranslationStatus::Unsupported, reason });
+                break;
+            }
+        }
+    }
+    let status = if fields.iter().any(|f| f.status == TranslationStatus::Unsupported) {
+        TranslationStatus::Unsupported
+    } else if fields.iter().any(|f| f.status == TranslationStatus::NeedsReview) {
+        TranslationStatus::NeedsReview
+    } else { TranslationStatus::Equivalent };
+    LoginRuleReport { name: name.into(), status, fields }
 }
 
 // --- role translation (REQ-172..178) ----------------------------------------------------------
@@ -239,6 +397,10 @@ fn translate_role(res: &serde_yaml::Value, name: &str) -> Result<(Role, Vec<Skip
     Ok((role, skipped))
 }
 
+fn unsupported_predicate(entry: &serde_yaml::Value) -> Option<&'static str> {
+    ["where", "conditions", "actions"].into_iter().find(|key| entry.get(*key).is_some())
+}
+
 /// Translate one `allow`/`deny` section: explicit `rules[]` plus the label-selector shortcuts.
 fn translate_rule_set(
     section: Option<&serde_yaml::Value>,
@@ -253,6 +415,13 @@ fn translate_rule_set(
 
     if let Some(seq) = section.get("rules").and_then(|r| r.as_sequence()) {
         for entry in seq {
+            if let Some(predicate) = unsupported_predicate(entry) {
+                skipped.push(Skipped {
+                    context: format!("role \"{role}\" / {which} rule"),
+                    reason: format!("unsupported predicate \"{predicate}\"; no unconditional grant generated"),
+                });
+                continue;
+            }
             let resources = collect_resources(entry.get("resources"), role, which, skipped);
             let actions = collect_verbs(entry.get("verbs"), role, which, skipped);
             if !resources.is_empty() && !actions.is_empty() {
@@ -403,27 +572,66 @@ pub fn render_report(plan: &ImportPlan) -> String {
             r.deny.len()
         ));
     }
+    for review in &plan.role_reports {
+        if review.status != TranslationStatus::Equivalent {
+            out.push_str(&format!("  {} [{}]", review.name, review.status));
+            for reason in &review.reasons {
+                out.push_str(&format!(": {reason}"));
+            }
+            out.push('\n');
+        }
+    }
 
     out.push_str("== users (configure via SSO / role bindings; not created) ==\n");
     if plan.users.is_empty() {
         out.push_str("  (none)\n");
     }
-    for u in &plan.users {
-        out.push_str(&format!("  {} -> [{}]\n", u.name, u.roles.join(", ")));
+    if plan.sso.is_empty() && plan.login_rules.is_empty() {
+        for u in &plan.users {
+            out.push_str(&format!("  {} -> [{}]\n", u.name, u.roles.join(", ")));
+        }
+    } else if !plan.users.is_empty() {
+        out.push_str(&format!("  ({} user record(s) withheld in mixed SSO review)\n", plan.users.len()));
     }
 
     out.push_str("== nodes (labels applied at join; not created) ==\n");
     if plan.nodes.is_empty() {
         out.push_str("  (none)\n");
     }
-    for n in &plan.nodes {
-        let labels = n
-            .labels
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("  {} [{labels}]\n", n.name));
+    if plan.sso.is_empty() && plan.login_rules.is_empty() {
+        for n in &plan.nodes {
+            let labels = n.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
+            out.push_str(&format!("  {} [{labels}]\n", n.name));
+        }
+    } else if !plan.nodes.is_empty() {
+        out.push_str(&format!("  ({} node record(s) withheld in mixed SSO review)\n", plan.nodes.len()));
+    }
+
+    out.push_str("== SSO connectors (offline review only; never created) ==\n");
+    if plan.sso.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for connector in &plan.sso {
+        out.push_str(&format!(
+            "  {} \"{}\" [{}]",
+            connector.kind, connector.name, connector.status
+        ));
+        for field in &connector.fields {
+            out.push_str(&format!("; {} [{}]: {}", field.field, field.status, field.reason));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("== login/routing rules (review only; never created) ==\n");
+    if plan.login_rules.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for rule in &plan.login_rules {
+        out.push_str(&format!("  \"{}\" [{}]", rule.name, rule.status));
+        for field in &rule.fields {
+            out.push_str(&format!("; {} [{}]: {}", field.field, field.status, field.reason));
+        }
+        out.push('\n');
     }
 
     out.push_str("== skipped (manual follow-up) ==\n");
@@ -570,10 +778,10 @@ spec:
         assert_eq!(plan.roles.len(), 1);
         assert_eq!(plan.users.len(), 1);
         assert_eq!(plan.nodes.len(), 1);
-        // The unknown `github` kind is skipped, not fatal.
-        assert!(plan.skipped.iter().any(
-            |s| s.context.contains("github") && s.reason.contains("unsupported resource kind")
-        ));
+        // GitHub is now classified as an offline-only connector, never an unknown resource.
+        assert_eq!(plan.sso.len(), 1);
+        assert_eq!(plan.sso[0].kind, "github");
+        assert_eq!(plan.sso[0].status, TranslationStatus::Unsupported);
         Ok(())
     }
 
@@ -644,6 +852,25 @@ spec:
     }
 
     #[test]
+    fn unsupported_role_predicate_never_becomes_unconditional_grant() -> TestResult {
+        let yaml = r#"
+kind: role
+metadata: {name: conditional}
+spec:
+  allow:
+    rules:
+      - resources: [node]
+        verbs: [read]
+        where: "labels.env == 'prod'"
+"#;
+        let plan = build_plan(parse_resources(yaml)?)?;
+        assert!(plan.roles[0].allow.is_empty());
+        assert_eq!(plan.role_reports[0].status, TranslationStatus::Unsupported);
+        assert!(plan.role_reports[0].reasons.iter().any(|r| r.contains("unconditional")));
+        Ok(())
+    }
+
+    #[test]
     fn translate_role_reports_wildcard_and_unlimited_ttl() -> TestResult {
         let yaml = r#"
 kind: role
@@ -691,6 +918,29 @@ spec:
     // --- report rendering ----------------------------------------------------------------------
 
     #[test]
+    fn sso_is_review_only_and_never_reveals_secret() -> TestResult {
+        let input = r#"
+kind: oidc
+metadata: {name: workforce}
+spec:
+  issuer_url: https://idp.example
+  client_id: client
+  client_secret: SUPER_SECRET_VALUE
+  claims_to_roles: [{claim: groups, value: eng, roles: [dev]}]
+---
+kind: login_rule
+metadata: {name: engineering}
+spec: {match: {groups: [eng]}, roles: [dev]}
+"#;
+        let report = render_report(&build_plan(parse_resources(input)?)?);
+        assert!(report.contains("oidc \"workforce\" [needs-review]"));
+        assert!(report.contains("secret omitted"));
+        assert!(report.contains("login/routing rules"));
+        assert!(!report.contains("SUPER_SECRET_VALUE"));
+        Ok(())
+    }
+
+    #[test]
     fn render_report_lists_roles_users_nodes_skips_and_summary() -> TestResult {
         let mixed = format!(
             "{ROLE_YAML}\n---\nkind: user\nmetadata: {{name: alice}}\nspec: {{roles: [dev, auditor]}}\n\
@@ -706,10 +956,10 @@ spec:
                 && report.contains("session_ttl=28800s")
                 && report.contains("require_mfa")
         );
-        assert!(report.contains("alice -> [dev, auditor]"));
-        assert!(report.contains("n1 [env=dev]"));
-        // Skipped fields are named with reasons (unknown kind + unsupported resource/verb/label).
-        assert!(report.contains("unsupported resource kind"));
+        assert!(report.contains("user record(s) withheld"));
+        assert!(report.contains("node record(s) withheld"));
+        // Connector review is explicit; role mapping skips remain actionable.
+        assert!(report.contains("github \"gh\" [unsupported]"));
         assert!(report.contains("session") && report.contains("proxy") && report.contains("team"));
         // Summary counts reflect the plan.
         assert!(report.contains("1 role(s), 1 user(s), 1 node(s),"));

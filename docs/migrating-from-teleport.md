@@ -124,16 +124,38 @@ A **multi-valued or glob-list** matcher (e.g. `env: ['dev','staging']`) cannot b
 single label selector and is skipped — split it into one role per value, or use a `*` matcher if any
 value is acceptable.
 
-## 6. Not translated (recreate manually)
+## 6. SSO connectors and login/routing rules (review only)
 
-These have no automatic mapping and appear in the `skipped` report or are simply not read:
+The importer also accepts Teleport `oidc`, `saml`, and `github` connector resources and
+`login_rule`/`routing_rule` resources. It prints an `equivalent`, `needs-review`, or `unsupported`
+classification with reasons, but **never creates or enables imported SSO**. Client secrets,
+private keys, and other credentials are never printed or retained; provision replacement
+credentials separately. Role mappings and login/routing precedence always require review, and
+the importer never broadens a partially translated role.
 
-- `logins`, `kubernetes_groups`, `kubernetes_users` — model these as PathWarden traits/roles.
-- `impersonate`, `review_requests`, `request` rules — recreate with explicit PathWarden rules where an
-  equivalent exists.
-- SSO connectors (`saml`/`oidc`/`github`), provision tokens, apps, and databases — configure directly
-  (OIDC via `sso.connectors`; join via a static/dynamic token or the Kubernetes ServiceAccount join).
-- The `*` wildcard resource and multi-valued label selectors — see §5.
+For example, this is a real offline dry run (no `--cert`, `--key`, or cluster access):
+
+```bash
+cat > teleport-sso.yaml <<'YAML'
+kind: oidc
+metadata: {name: workforce}
+spec:
+  issuer_url: https://idp.example/issuer
+  client_id: teleport-client
+  client_secret: DO_NOT_PRINT_THIS
+  claims_to_roles: [{claim: groups, value: engineering, roles: [dev]}]
+---
+kind: github
+metadata: {name: github}
+spec: {client_id: gh-client, client_secret: DO_NOT_PRINT_THIS}
+YAML
+pathwardctl import --from-teleport teleport-sso.yaml
+```
+
+The output contains connector names and review reasons, never `DO_NOT_PRINT_THIS`. Use the report
+to configure PathWarden's SSO connector APIs manually after reviewing role mappings.
+
+## 7. Not translated (recreate manually)
 
 ### Ordinary SSO identity cutover
 

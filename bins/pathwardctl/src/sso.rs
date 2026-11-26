@@ -28,8 +28,16 @@ pub(super) struct Activation {
 }
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Print this CLI's versioned JSON Schema without connecting to a cluster.
+    Schema,
     Status {
         name: String,
+    },
+    /// Compare local intent to the current draft, without returning server configuration.
+    Plan {
+        name: String,
+        #[arg(long)]
+        file: PathBuf,
     },
     /// Stage resource JSON as an inactive candidate. For a file-owned source, use a new name in the copy.
     Draft {
@@ -47,13 +55,30 @@ pub(super) enum Action {
         #[arg(long)]
         web_url: String,
     },
-    Publish(Activation),
+    Publish {
+        #[command(flatten)]
+        activation: Activation,
+        /// Operator whose completed browser test must match this candidate.
+        #[arg(long)]
+        tested_by: Option<String>,
+    },
     Rollback(Activation),
     Disable(Target),
+    /// Delete a managed draft/publication; preserves default and last ready routes.
+    Delete(Target),
+}
+
+fn read_resource(path: PathBuf) -> Result<Box<pw_sso::resource::SsoConnectorResource>> {
+    let reader = BufReader::new(File::open(path).map_err(|_| Error::not_found("cannot open candidate file"))?);
+    serde_json::from_reader(reader).map_err(|_| Error::bad_parameter("invalid connector resource JSON"))
 }
 
 impl Action {
-    pub(super) async fn execute(self, client: &Client) -> Result<String> {
+    pub(super) async fn execute(mut self, client: &Client) -> Result<String> {
+        let tested_by = match &mut self {
+            Self::Publish { tested_by, .. } => tested_by.take(),
+            _ => None,
+        };
         let rollback = matches!(self, Self::Rollback(_));
         let manage = |name, cmd| -> Result<_> {
             Ok((
@@ -64,6 +89,7 @@ impl Action {
             ))
         };
         let (name, suffix, body, origin) = match self {
+            Self::Schema => return Ok(pw_sso::resource::connector_schema().to_string()),
             Self::Test {
                 target,
                 candidate_revision,
@@ -90,17 +116,14 @@ impl Action {
                 )
             }
             Self::Status { name } => manage(name, Command::Status)?,
+            Self::Plan { name, file } => manage(name, Command::Plan { resource: read_resource(file)? })?,
+            Self::Delete(target) => manage(target.name, Command::Delete { expected_revision: target.expected_revision })?,
             Self::Draft { target, file } => {
-                let reader = BufReader::new(
-                    File::open(file).map_err(|_| Error::not_found("cannot open candidate file"))?,
-                );
-                let resource = serde_json::from_reader(reader)
-                    .map_err(|_| Error::bad_parameter("invalid connector resource JSON"))?;
                 manage(
                     target.name,
                     Command::Save {
                         expected_revision: target.expected_revision,
-                        resource,
+                        resource: read_resource(file)?,
                     },
                 )?
             }
@@ -110,7 +133,7 @@ impl Action {
                     expected_revision: target.expected_revision,
                 },
             )?,
-            Self::Publish(input) | Self::Rollback(input) => {
+            Self::Publish { activation: input, .. } | Self::Rollback(input) => {
                 let Activation {
                     target,
                     candidate_revision,
@@ -133,6 +156,7 @@ impl Action {
                             candidate_revision,
                             make_default,
                             expected_pointer_revision,
+                            tested_by,
                         }
                     },
                 )?
