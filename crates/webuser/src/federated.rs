@@ -159,6 +159,12 @@ impl WebUserStore {
         Ok((principal, checks))
     }
 
+    /// Read one receipt-backed reservation for an explicit operator ownership decision.
+    pub async fn federated_alias(&self, alias: &str) -> Result<FederatedAlias> {
+        let item = self.backend.get(&alias_key(alias)).await?;
+        self.accepted_alias(&item).await
+    }
+
     /// Accepted reservations only. Contains provider provenance and labels but never raw subjects,
     /// authentication tokens or assertions. Old and current labels group by the same principal.
     pub async fn federated_aliases(&self) -> Result<Vec<FederatedAlias>> {

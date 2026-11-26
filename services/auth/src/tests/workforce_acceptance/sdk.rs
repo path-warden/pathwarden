@@ -9,7 +9,7 @@ from httpx2 import Client, HTTPTransport
 from scim2_client.engines.httpx2 import SyncSCIMClient
 from scim2_models import Group, ResourceType, Schema, ServiceProviderConfig, User
 
-base = 'http://fixture/scim/v2/okta/offline/workforce/'
+base = os.environ.get('PATHWARD_SCIM_BASE', 'http://fixture/scim/v2/okta/offline/workforce/')
 token = os.environ['SCIM_TOKEN']
 headers = {'Authorization': 'Bearer ' + token}
 with Client(transport=HTTPTransport(uds='/run/scim/fixture.sock'), base_url=base,
@@ -85,7 +85,15 @@ async fn proxy(listener: UnixListener, addr: SocketAddr) {
     }
 }
 
-pub(super) async fn check(addr: SocketAddr, token: &str) -> TestResult {
+pub(crate) async fn check(addr: SocketAddr, token: &str) -> TestResult {
+    check_with_base(addr, token, None).await
+}
+
+pub(crate) async fn check_with_base(
+    addr: SocketAddr,
+    token: &str,
+    base: Option<&str>,
+) -> TestResult {
     if std::env::var("PATHWARD_TEST_SCIM_SDK").as_deref() != Ok("1") {
         return Ok(());
     }
@@ -109,6 +117,8 @@ pub(super) async fn check(addr: SocketAddr, token: &str) -> TestResult {
         .arg(format!("{}:{}", owner.uid(), owner.gid()))
         .arg("-e")
         .arg("SCIM_TOKEN")
+        .arg("-e")
+        .arg("PATHWARD_SCIM_BASE")
         .arg("-v")
         .arg(format!("{}:/run/scim:ro", dir.path().display()))
         .args([
@@ -120,6 +130,10 @@ pub(super) async fn check(addr: SocketAddr, token: &str) -> TestResult {
         .arg("pathwarden-okta-scim:fixture")
         .args(["-IB", "-c", SDK_SCRIPT])
         .env("SCIM_TOKEN", token)
+        .env(
+            "PATHWARD_SCIM_BASE",
+            base.unwrap_or("http://fixture/scim/v2/okta/offline/workforce/"),
+        )
         .spawn()?;
     let status = child.wait().await?;
     proxy_task.abort();

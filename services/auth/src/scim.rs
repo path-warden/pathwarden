@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 #[cfg(test)]
 mod credential_tests;
-mod discovery;
+pub(crate) mod discovery;
 mod groups;
-mod protocol;
+pub(crate) mod protocol;
 pub(super) use protocol::router;
 use protocol::{equality, list_response, ListResponse};
 

@@ -363,6 +363,15 @@ impl Manager {
                 "session authority generation or identity is invalid",
             ));
         }
+        // Do not refresh a delegated source epoch to its current value: that would
+        // resurrect a cookie on the first request after deprovisioning.
+        for ancestor in session.authority_checks.iter().filter(|check| {
+            pw_locks::revocation::subject_epoch_condition(check).is_some()
+        }) {
+            if !guards.contains(ancestor) {
+                guards.push(ancestor.clone());
+            }
+        }
         guards.push(Condition::Revision {
             key: accepted.item.key.clone(),
             revision: accepted.item.revision.clone(),
@@ -708,6 +717,14 @@ impl Manager {
                 )
             }
         };
+        // The grant is consumed at issuance. Its revocation ancestors, unlike the
+        // one-shot grant and callback predicates, must survive issuance and renewal.
+        if source_revision.is_none() {
+            let primary = subject_key(&decision.identity.username);
+            authority_checks.extend(checks.iter().filter(|check| {
+                pw_locks::revocation::subject_epoch_condition(check).is_some_and(|key| key != primary)
+            }).cloned());
+        }
         let mut admission = decision.checks;
         if let Some(extra) = extra_admission.take() {
             admission.extend(extra);

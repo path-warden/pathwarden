@@ -9,7 +9,7 @@ const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 const TYPE: &str = "urn:ietf:params:scim:schemas:core:2.0:ResourceType";
 
-static CONFIG: LazyLock<Value> = LazyLock::new(|| {
+pub(crate) static CONFIG: LazyLock<Value> = LazyLock::new(|| {
     json!({
         "schemas":["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
         "patch":{"supported":true}, "bulk":{"supported":false,"maxOperations":0,"maxPayloadSize":0},
@@ -19,7 +19,7 @@ static CONFIG: LazyLock<Value> = LazyLock::new(|| {
         "meta":{"resourceType":"ServiceProviderConfig"}
     })
 });
-static TYPES: LazyLock<[Value; 2]> = LazyLock::new(|| {
+pub(crate) static TYPES: LazyLock<[Value; 2]> = LazyLock::new(|| {
     [
         json!({"schemas":[TYPE],"id":"User","name":"User","endpoint":"/Users","schema":USER,"meta":{"resourceType":"ResourceType"}}),
         json!({"schemas":[TYPE],"id":"Group","name":"Group","endpoint":"/Groups","schema":GROUP,"meta":{"resourceType":"ResourceType"}}),
@@ -35,7 +35,7 @@ fn attribute(
 ) -> Value {
     json!({"name":name,"type":ty,"multiValued":false,"required":required,"caseExact":case_exact,"mutability":mutability,"returned":"default","uniqueness":uniqueness})
 }
-static SCHEMAS: LazyLock<[Value; 2]> = LazyLock::new(|| {
+pub(crate) static SCHEMAS: LazyLock<[Value; 2]> = LazyLock::new(|| {
     let mut members = attribute("members", "complex", false, false, "readWrite", "none");
     members["multiValued"] = json!(true);
     members["subAttributes"] = json!([attribute(

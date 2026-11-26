@@ -403,6 +403,33 @@ fn optional_env(key: &str) -> Result<Option<String>> {
     }
 }
 
+/// An explicitly configured owner file is mandatory. Never fall back to disabled on a
+/// parse or I/O error: different replicas must not silently install different authority.
+fn workforce_file<T: Default>(
+    key: &str,
+    cluster: &str,
+    parse: impl FnOnce(&[u8], &str) -> Result<T>,
+) -> Result<T> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    const LIMIT: u64 = 1024 * 1024;
+    let Some(path) = optional_env(key)? else { return Ok(T::default()) };
+    let denied = || Error::bad_parameter(format!("{key}: expected a private, bounded regular file"));
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(open(path.as_str(), flags, Mode::empty()).map_err(|_| denied())?);
+    let meta = file.metadata().map_err(|_| denied())?;
+    if !meta.is_file() || meta.len() > LIMIT || meta.mode() & 0o077 != 0
+        || (meta.uid() != 0 && meta.uid() != rustix::process::geteuid().as_raw())
+    {
+        return Err(denied());
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| denied())?;
+    if bytes.len() as u64 > LIMIT { return Err(denied()) }
+    parse(&bytes, cluster)
+}
+
 /// Construct the Kubernetes ServiceAccount delegated-join token from the environment, or `None` when
 /// `PATHWARD_JOIN_K8S_JWKS` is unset (the method is simply not offered — a request that declares it is
 /// then denied). The JWKS value is treated as inline JSON when it begins with `{`, otherwise as a path
@@ -1250,6 +1277,45 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             .transpose()?
             .unwrap_or_default(),
     );
+    let generic_workforce = workforce_file("PATHWARD_GENERIC_SCIM_FILE", &settings.cluster,
+        pw_auth::generic_scim::Registrations::parse)?;
+    let entra_workforce = workforce_file("PATHWARD_ENTRA_WORKFORCE_FILE", &settings.cluster,
+        pw_auth::entra_workforce::Readers::parse)?;
+    let workforce_authority = pw_adminops::workforce::Store::new(backend.clone(), audit.clone());
+    // Reject orphaned, managed or mismatched sources before starting a reader.
+    // Entra's confidential reader is not the interactive OIDC application.
+    use pw_sso::resource::SsoConnectorSpec;
+    use std::borrow::Cow;
+    let publications = pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?;
+    let registrations = generic_workforce.enrollments().map(|(e, b)| (Cow::Borrowed(e), b, None));
+    let readers = entra_workforce.enrollments().map(|(e, b, id)| (Cow::Owned(e), b, Some(id)));
+    for (enrollment, binding, reader) in registrations.chain(readers) {
+        let published = publications.get(&enrollment.connector, &role_names_set).await?;
+        let source = published.as_ref().map(|p| &p.resource)
+            .or_else(|| sso_resources.iter().find(|r| r.name == enrollment.connector))
+            .ok_or_else(|| Error::bad_parameter("workforce source is not registered"))?;
+        let matches = match (&source.spec, reader) {
+            (SsoConnectorSpec::Saml(s), reader) => {
+                s.require_signed_assertions && s.issuer == enrollment.issuer &&
+                    s.stable_subject_attribute.as_deref().is_some_and(|attribute| {
+                        reader.is_none() || attribute == "http://schemas.microsoft.com/identity/claims/objectidentifier"
+                    })
+            }
+            (SsoConnectorSpec::Oidc(s), Some(id)) => {
+                s.issuer == enrollment.issuer && !s.client_id.eq_ignore_ascii_case(id)
+            }
+            _ => false,
+        };
+        if !matches || !source.enabled || published.as_ref().is_some_and(|p| p.managed_owner.is_some())
+            || enrollment.lists.iter().flat_map(|l| &l.roles).any(|r| !role_names_set.contains(r))
+        {
+            return Err(Error::bad_parameter("workforce source, reader or governed roles do not match enrollment"));
+        }
+        let check = published.map(|p| p.check).unwrap_or_else(|| pw_backend::Condition::Absent {
+            key: format!("{}{}", pw_sso::registry::SSO_CONNECTOR_PREFIX, enrollment.connector),
+        });
+        workforce_authority.enroll_checked(&enrollment, binding, "workforce-config", vec![check]).await?;
+    }
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
         app_proxy_peers: Some(proxy_peers),
@@ -1262,6 +1328,8 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         audit: audit.clone(),
         web_sessions: web_sessions.clone(),
         webauthn,
+        generic_workforce,
+        entra_workforce,
         workforce_readers: optional_env("PATHWARD_OKTA_READERS")?
             .map(|raw| pw_auth::workforce::Readers::from_json(raw.as_bytes()))
             .transpose()?.unwrap_or_default(),
@@ -1510,6 +1578,15 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         health: supervisor.health(),
     }));
 
+    if !auth_state.entra_workforce.is_empty() {
+        let state = auth_state.clone();
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "entra-workforce-sync",
+            task: AuthorityTask::spawn("Entra workforce synchronization", move |shutdown| {
+                pw_auth::entra_workforce::run_scheduled(state, shutdown)
+            }),
+        }));
+    }
     if auth_state.workforce_readers.has_cluster(&auth_state.cluster) {
         let state = auth_state.clone();
         supervisor.register_started(Box::new(AuthoritySvc::Task {

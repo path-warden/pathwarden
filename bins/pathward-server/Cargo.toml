@@ -49,6 +49,8 @@ pw-mux = { path = "../../crates/mux" }
 pw-tls = { path = "../../crates/tls" }
 pw-authclient = { path = "../../crates/authclient" }
 rustls = { workspace = true }
+rustix.workspace = true
+zeroize.workspace = true
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 http = { workspace = true }

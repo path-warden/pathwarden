@@ -2833,6 +2833,7 @@ dependencies = [
  "pw-webauthn",
  "pw-websession",
  "pw-webuser",
+ "rustix 1.1.4",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -2844,6 +2845,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

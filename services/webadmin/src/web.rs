@@ -923,6 +923,54 @@ struct VerifiedFlow {
     connector_revision: u64,
 }
 
+/// Apply generic workforce admission after provider verification and before role-catalog checks.
+/// The store receives the verified issuer and immutable provider subject; aliases are only used for
+/// explicit, operator-approved temporary adoption and never become the external identity.
+pub(crate) async fn apply_generic_workforce(
+    store: &pw_adminops::workforce::Store,
+    web_cluster: &str,
+    auth: &mut pw_sso::registry::Authentication,
+    checks: &mut pw_backend::authority::AdmissionChecks,
+    authority_until: &mut std::time::SystemTime,
+) -> pw_errs::Result<bool> {
+    let issuer = auth
+        .auth_context
+        .issuer
+        .as_deref()
+        .ok_or_else(|| pw_errs::Error::access_denied("verified issuer missing"))?;
+    let method = auth
+        .auth_context
+        .methods
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| pw_errs::Error::access_denied("verified authentication method missing"))?;
+    let decision = store
+        .admit(
+            web_cluster,
+            &auth.connector,
+            issuer,
+            method,
+            if method=="oidc" {auth.auth_context.workforce_upstream_id.as_deref()} else {auth.auth_context.stable_subject.as_deref()},
+            &auth.username,
+        )
+        .await?;
+    checks.add_conditions(decision.checks);
+    let granted = if let Some(grant) = decision.grant {
+        auth.username = grant.username;
+        auth.roles = grant.roles;
+        if grant.fresh_until != i64::MAX {
+            let until = std::time::UNIX_EPOCH
+                .checked_add(Duration::from_secs(grant.fresh_until.max(0) as u64))
+                .ok_or_else(|| pw_errs::Error::access_denied("workforce freshness is invalid"))?;
+            *authority_until = (*authority_until).min(until);
+        }
+        true
+    } else {
+        false
+    };
+    Ok(granted)
+}
+
 /// Both callback paths must issue against the same role, provider and device authority.
 async fn release_federated_login(
     web: &WebState,
@@ -930,7 +978,7 @@ async fn release_federated_login(
     transport: &TransportContext,
     nonce: &str,
     mut checks: pw_backend::authority::AdmissionChecks,
-    flow: VerifiedFlow,
+    mut flow: VerifiedFlow,
 ) -> Response {
     let mut auth = flow.authentication;
     let saml_subject_binding = if auth.auth_context.methods.iter().any(|method| method == "saml") {
@@ -975,6 +1023,7 @@ async fn release_federated_login(
                     "authentication authority unavailable",
                 )
                     .into_response()
+
             }
         };
         checks.add_conditions(vec![integration_check]);
@@ -1019,6 +1068,23 @@ async fn release_federated_login(
             checks.add_conditions(vec![subject_check]);
             auth.username = binding.subject;
             workforce_bound = true;
+        }
+    }
+    if flow.managed_owner.is_none() {
+        let workforce = pw_adminops::workforce::Store::new(web.backend.clone(), web.audit.clone());
+        match apply_generic_workforce(
+            &workforce,
+            &web.cluster,
+            &mut auth,
+            &mut checks,
+            &mut flow.authority_until,
+        )
+        .await
+        {
+            Ok(bound) => workforce_bound = bound,
+            Err(_) => {
+                return (StatusCode::FORBIDDEN, "workforce authentication failed").into_response()
+            }
         }
     }
     match web.roles.authority(&auth.roles).await {
