@@ -4,6 +4,7 @@
 //! configured origin and endpoint. Portal and policy commands never use a writer.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub mod catalog;
+pub mod telemetry;
 mod writer;
 pub use writer::{AppAssignmentWriter, AssignmentState, PreparedAssignment};
 use jsonwebtoken::{crypto, Algorithm, DecodingKey, EncodingKey, Header};

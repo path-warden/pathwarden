@@ -291,3 +291,27 @@ no user identifiers. A failed refresh never restores a stale provider.
 Before expiry, alert on the reported `pin_expires_at_unix` or `key_expires_at_unix`. If a
 rotation fails, disable the connector through its normal revision-fenced lifecycle operation,
 preserve the audit receipt, and re-test the replacement candidate before re-enabling it.
+
+## Identity security telemetry (P22)
+
+This collector is opt-in and independent of login, workforce sync and assignment writers. Use a durable backend. Register a **dedicated** Okta OAuth service app with its own RSA key, grant only `okta.logs.read`, `okta.apps.read`, `okta.roles.read` and `okta.apiTokens.read`, and constrain its Okta admin role and resource set. Do not give the app Super Admin. Confirm effective grants in the intended org; local fixture tests do not qualify them.
+
+Set `PATHWARD_OKTA_TELEMETRY_FILE` on each server to a process-owner-only JSON file (mode `0600`) containing an array of registrations. For each registration supply:
+
+| Fields | Meaning |
+|---|---|
+| `cluster`, `tenant`, `integration` | Exact local scope; use the same manifest on each replica. |
+| `org_id`, `org_origin`, `app_ids` | Immutable org ID, canonical HTTPS origin without a trailing slash, and 1–32 distinct application IDs. |
+| `client_id`, `public_jwk`, `private_key_env` | Dedicated client, public RSA JWK (`kid`, `kty`, `n`, `e`), and name of the environment variable containing its PEM private key. The variable name must begin with `PATHWARD_TELEMETRY_KEY_`. Never put the private key in the file. |
+| `ca_cert_pem` | Optional additional TLS trust anchor, for example for a local fixture. |
+| `retention_days`, `interval_secs`, `stale_after_secs` | Defaults: 7 days, 60 seconds and 900 seconds. Allowed: 1–30 days; 5–3600 seconds; polling interval through 86400 seconds, respectively. |
+
+In **Admin → Identity security**, enter the exact tenant and integration. In addition to console access, grant `read` on `identity_security` with `cluster`, `tenant` and `integration` label selectors. Disable and purge each require read plus their own action (`telemetry_disable` or `telemetry_purge`). Reads and lifecycle actions do not grant roles or queue provider writes.
+
+The System Log cursor is private. An empty poll is healthy; a failed poll retains the last checkpoint, and a detected coverage gap remains visible after recovery. Inventory is replaced only after a complete scan. Observed direct/group-derived app assignments and role assignments are not effective permissions. A path joined through an API-token owner is **inferred**. Token values, profiles, debug context and headers are not collected.
+
+Per enrollment, the collector retains at most 256 events and 4096 inventory facts. A log page or snapshot has a 160 KiB storage budget. Overflow is a coverage limitation; a partial inventory is not a new baseline. The dashboard marks truncated inferred paths (4096 maximum). Do not use it as a complete Okta audit archive.
+
+For offboarding or an unrecoverable cursor, disable the exact enrollment before removing its manifest or changing its binding. Purge clears the live events, facts and checkpoint; a disabled tombstone fences late responses and prevents silent re-enrollment. Use a new integration ID for a replacement binding, including key rotation. Revoke obsolete service-app grants separately. Removing a file alone is not a durable disable; a local purge does not erase Okta history, backups or backend journals.
+
+See the [P22 permission and protocol review](../specs/cross-provider-sso-parity/p22-okta-telemetry-review.md) for the exact endpoints and qualification boundary.

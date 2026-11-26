@@ -44,6 +44,8 @@ pub enum ResourceKind {
     /// A direct AWS IAM Identity Center assignment. Inbound login and workforce
     /// directory permissions do not authorize these operations.
     AwsAssignment,
+    /// A separately enrolled Okta telemetry stream; never a source of login or assignment authority.
+    IdentitySecurity,
     CertAuthority,
     /// An ephemeral Pathways runtime (specs/pathways; Requirement 11.1). Gated with owner-scoped
     /// label selectors so a non-admin can act only on the Pathways they own.
@@ -84,6 +86,8 @@ pub enum Action {
     OktaCleanup,
     AwsReview,
     AwsConsent,
+    TelemetryDisable,
+    TelemetryPurge,
 }
 
 /// A label selector. An empty selector matches every resource of the rule's kind. The special

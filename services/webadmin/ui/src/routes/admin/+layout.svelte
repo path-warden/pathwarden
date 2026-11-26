@@ -46,7 +46,7 @@
 		},
 		{ href: '/hosts', label: 'Host agents' },
 		{ href: '/connectors', label: 'SSO connectors' },
-		{ href: '/okta', label: 'Okta enrollment' },
+		{ href: '/identity-security', label: 'Identity security' },
 		{ href: '/webusers', label: 'Web users' },
 		{ href: '/users', label: 'Users / groups' },
 		{ href: '/config', label: 'Configuration' },

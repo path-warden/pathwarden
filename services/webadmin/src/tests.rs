@@ -36,6 +36,7 @@ use tower::ServiceExt;
 mod downstream;
 pub(crate) mod saml;
 pub(crate) mod workforce;
+mod telemetry;
 
 const FIXTURE_BROWSER_NONCE: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -180,6 +181,13 @@ async fn state_inner_with(
                 resources: vec![ResourceKind::User, ResourceKind::Cluster],
                 actions: vec![Action::Read, Action::List],
                 labels: LabelSelector::default(),
+            }, Rule {
+                resources: vec![ResourceKind::IdentitySecurity],
+                actions: vec![Action::Read, Action::TelemetryDisable],
+                labels: LabelSelector([
+                    ("tenant".into(), "north".into()),
+                    ("integration".into(), "secops".into()),
+                ].into_iter().collect()),
             }],
             deny: vec![],
             session_ttl: None,

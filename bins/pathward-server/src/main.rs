@@ -1271,8 +1271,18 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         .map(|value| pw_auth::ScimCredentials::from_json(&value))
         .transpose()?
         .unwrap_or_default();
+    let telemetry = owner_file("PATHWARD_OKTA_TELEMETRY_FILE", &settings.cluster,
+        pw_auth::telemetry::Registrations::parse)?;
+    let writer_manifest = optional_env("PATHWARD_OKTA_WRITERS")?;
+    let reader_manifest = optional_env("PATHWARD_OKTA_READERS")?;
+    for manifest in writer_manifest.iter().chain(&reader_manifest) {
+        telemetry.reject_workforce_reuse(manifest)?;
+    }
+    let workforce_readers = reader_manifest
+        .map(|raw| pw_auth::workforce::Readers::from_json(raw.as_bytes()))
+        .transpose()?.unwrap_or_default();
     let assignment_writers = Arc::new(
-        optional_env("PATHWARD_OKTA_WRITERS")?
+        writer_manifest
             .map(|raw| pw_adminops::okta::assignment::Writers::from_json(raw.as_bytes()))
             .transpose()?
             .unwrap_or_default(),
@@ -1285,8 +1295,8 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         pw_auth::aws_assignment::Registrations::parse)?;
     let downstream = owner_file("PATHWARD_DOWNSTREAM_SAML_FILE", &settings.cluster,
         pw_webadmin::downstream::Installations::parse)?;
-    if !kind.is_durable() && (!aws_assignments.is_empty() || !downstream.is_empty()) {
-        return Err(Error::bad_parameter("AWS assignments and outbound SAML require durable storage"));
+    if !kind.is_durable() && (!telemetry.is_empty() || !aws_assignments.is_empty() || !downstream.is_empty()) {
+        return Err(Error::bad_parameter("Okta telemetry, AWS assignments and outbound SAML require durable storage"));
     }
     let workforce_authority = pw_adminops::workforce::Store::new(backend.clone(), audit.clone());
     // Reject orphaned, managed or mismatched sources before starting a reader.
@@ -1294,6 +1304,22 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     use pw_sso::resource::SsoConnectorSpec;
     use std::borrow::Cow;
     let publications = pw_sso::registry::ConnectorStore::new(backend.clone(), audit.clone())?;
+    if !telemetry.is_empty() {
+        let published = publications.list(&role_names_set).await?;
+        for resource in sso_resources.iter().chain(published.iter().map(|p| &p.resource)) {
+            let oidc = match &resource.spec {
+                SsoConnectorSpec::Oidc(s) => s,
+                SsoConnectorSpec::OktaOidc(s) => &s.oidc,
+                _ => continue,
+            };
+            if telemetry.reserves_client(&oidc.client_id)
+                || oidc.mfa.as_ref().is_some_and(|mfa| telemetry.reserves_client(&mfa.client_id)) {
+                return Err(Error::bad_parameter("Okta telemetry cannot reuse a login client"));
+            }
+        }
+    }
+    let telemetry_store = Arc::new(pw_adminops::telemetry::Store::new(backend.clone(), audit.clone()));
+    telemetry.enroll(&telemetry_store).await?;
     let registrations = generic_workforce.enrollments().map(|(e, b)| (Cow::Borrowed(e), b, None));
     let readers = entra_workforce.enrollments().map(|(e, b, id)| (Cow::Owned(e), b, Some(id)));
     for (enrollment, binding, reader) in registrations.chain(readers) {
@@ -1338,9 +1364,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         generic_workforce,
         entra_workforce,
         aws_assignments,
-        workforce_readers: optional_env("PATHWARD_OKTA_READERS")?
-            .map(|raw| pw_auth::workforce::Readers::from_json(raw.as_bytes()))
-            .transpose()?.unwrap_or_default(),
+        workforce_readers,
         assignment_writers: assignment_writers.clone(),
         // SCIM provisioning token from the environment; absent → SCIM disabled (deny-all, Req 3.1).
         scim_token: optional_env("PATHWARD_SCIM_TOKEN")?.filter(|token| !token.trim().is_empty()),
@@ -1589,6 +1613,14 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         health: supervisor.health(),
     }));
 
+    if !telemetry.is_empty() {
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "okta-telemetry",
+            task: AuthorityTask::spawn("Okta telemetry collection", move |shutdown| {
+                telemetry.run(telemetry_store, shutdown)
+            }),
+        }));
+    }
     if !auth_state.aws_assignments.is_empty() {
         let state = auth_state.clone();
         supervisor.register_started(Box::new(AuthoritySvc::Task {

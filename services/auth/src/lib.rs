@@ -21,6 +21,7 @@ pub use scim::ScimCredentials;
 
 mod session_policy;
 pub mod ssh_policy;
+pub mod telemetry;
 pub mod workforce;
 
 pub use dto::*;

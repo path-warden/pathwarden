@@ -16,6 +16,9 @@ impl Drop for Directory {
     }
 }
 pub fn directory(dir: &Path) -> TestResult<(Directory, Value)> {
+    directory_with_args(dir, &[])
+}
+pub fn directory_with_args(dir: &Path, args: &[&str]) -> TestResult<(Directory, Value)> {
     let mut child = Directory(
         Command::new("python3")
             .args(["-I", "-B"])
@@ -24,6 +27,7 @@ pub fn directory(dir: &Path) -> TestResult<(Directory, Value)> {
                     .join("../../crates/okta-client/tests/fixture_server.py"),
             )
             .arg(dir)
+            .args(args)
             .spawn()?,
     );
     let deadline = Instant::now() + Duration::from_secs(20);
