@@ -2,6 +2,41 @@
 
 `test/cross-provider/provider-profiles.json` is the versioned catalog. A profile is a protocol recipe, not a vendor dialect implementation. Each row pins its version, required fields, bindings/authentication modes, negative cases, and evidence status.
 
+The catalog is not an availability or support advertisement. `recipe-only` and
+`offline-fixture-only` rows must remain unadvertised; only a result row with
+`status: observed-offline` may be surfaced, and that status still describes
+the named disposable fixture rather than the vendor. The runner emits
+`advertised: false` for unrun rows and rejects catalog rows that try to set an
+advertisement flag.
+
+OIDC presets pin the interoperable choices needed by an operator recipe:
+`token_endpoint_auth_method` and `pkce_method` are explicit (`client_secret_basic`
+and `S256` in the installed profiles). SAML presets keep ACS/request/logout
+bindings separate from assertion, response, and metadata signing. An omitted
+binding is an unqualified gap, not an implicit default.
+
+## Rendering a typed inactive draft
+
+Catalog presets intentionally include vendor/operator notes that are not
+Pathwarden connector fields. Render only the supported schema fields after
+supplying every required value:
+
+```sh
+python3 test/cross-provider/render-profile.py keycloak-oidc-v1 --name kc \
+  --set issuer=https://idp.example/realms/acme \
+  --set client_id=pathwarden --set client_secret=env:KC_SECRET \
+  --set redirect_uri=https://pathwarden.example/web/sso/kc/callback
+```
+
+The command emits one `enabled:false`, revision-zero draft. Overrides are
+restricted to inputs present in the selected profile and are type-checked
+(including certificate string lists and exact `env:NAME` secret references).
+It refuses unknown connector fields, unresolved placeholders, duplicate/unknown
+mappings, malformed or inline secrets; unsupported recipe hints such as
+`pkce_method` are printed as operator notes rather than silently serialized.
+Supply claims and mappings only after inspecting the target discovery document
+or signed metadata.
+
 ## Preset facts
 
 The generic Keycloak presets follow the provider's documented realm-scoped
@@ -88,6 +123,27 @@ four candidate providers. Neither suite infers OIDC evidence from SAML.
   Observed rows record the Keycloak reference pinned in `test/okta/images.lock`
   and the local Pathwarden image ID inspected for the run. Local revocation
   is recorded separately from protocol-specific upstream logout.
+
+## Actual fixture proof inventory
+
+The checked-in result record contains observed output only for the disposable
+generic Keycloak lanes:
+
+- `keycloak-oidc-v1`: Keycloak `26.8.2` image digest
+  `sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3`;
+  Pathwarden image ID and before/after realm signer fingerprints are recorded
+  in `qualification-results.json`.
+- `keycloak-saml-v1`: the same pinned Keycloak image and a separate
+  before/after signer-fingerprint pair are recorded there.
+
+These records prove only the fixture markers listed in each result row. The
+OIDC record has no observed MFA case, and the SAML record has no observed
+candidate or MFA case; neither is promoted to live qualification. No Okta,
+GitLab, OneLogin, AD FS, JumpCloud, Ping, NetIQ, or Duo tenant output is
+present. Required prerequisites for those lanes are an authorized
+non-production deployment, disposable users/groups, and permission to collect
+issuer/metadata, callback, logout, rollover, and MFA evidence without changing
+the historical result file.
 
 No profile in this catalog is live-qualified. There are no remote tenant
 credentials, deployment writes, propagation measurements, production SLA
