@@ -3,6 +3,7 @@
 //! Transport handlers (web, CLI and desktop) should only authenticate the caller and delegate
 //! here.  The record deliberately stores digests rather than request parameters.
 use pw_backend::{Backend, Condition, Item, Mutation};
+use pw_ca::{canonical_digest, TlsAdmission, TlsCertReq};
 use pw_errs::{Error, Result};
 use ring::{
     digest::{digest, SHA256},
@@ -122,11 +123,19 @@ pub struct AdmittedSpend {
     operation_id: Option<String>,
     principal: String,
     kind: Kind,
+    kube_connect: Option<pw_ca::KubeConnectScope>,
 }
 
 impl AdmittedSpend {
     pub fn fence(&self) -> &Condition {
         &self.fence
+    }
+
+    pub(crate) fn into_admin_fence(self, actor: &str, operation_id: &str) -> Result<Condition> {
+        if self.kind != Kind::Admin || self.principal != actor || self.operation_id.as_deref() != Some(operation_id) {
+            return Err(Error::access_denied("approval does not authorize this admin operation"));
+        }
+        Ok(self.fence)
     }
 
     /// Consume this challenge in the protected operation's conditional batch.
@@ -172,8 +181,8 @@ fn validate(r: &Request) -> Result<()> {
     if r.ttl_secs == 0 || r.ttl_secs > MAX_TTL {
         return Err(Error::bad_parameter("step-up TTL is outside bounds"));
     }
-    if matches!(r.kind, Kind::Cli) && r.requester_key.trim().is_empty() {
-        return Err(Error::bad_parameter("CLI requester key is required"));
+    if matches!(r.kind, Kind::Cli | Kind::Ssh) && r.requester_key.trim().is_empty() {
+        return Err(Error::bad_parameter("native requester key is required"));
     }
     if r.connector.is_empty()
         || r.connector_revision.parse::<u64>().is_err()
@@ -331,7 +340,10 @@ pub async fn admit(
     expected: &Operation<'_>,
     requester_signature: &[u8],
 ) -> Result<AdmittedSpend> {
-    let item = backend.get(&key(id)).await?;
+    let item = backend.get(&key(id)).await.map_err(|error| match error {
+        Error::NotFound(_) => Error::access_denied("approval is missing, expired or spent"),
+        other => other,
+    })?;
     let stored: Stored = serde_json::from_slice(&item.value)
         .map_err(|_| Error::access_denied("invalid action challenge"))?;
     let r = &stored.request;
@@ -350,6 +362,7 @@ pub async fn admit(
         || r.connector != expected.connector
         || r.connector_revision.parse::<u64>() != Ok(expected.connector_revision)
         || r.kind != expected.kind
+        || (r.kind == Kind::Ssh && (r.requester_key.is_empty() || r.algorithm != "ed25519"))
     {
         return Err(Error::access_denied(
             "approval does not match this operation",
@@ -375,6 +388,10 @@ pub async fn admit(
         operation_id: expected.operation_id.map(str::to_owned),
         principal: expected.principal.to_owned(),
         kind: expected.kind,
+        kube_connect: (expected.kind == Kind::Kubernetes).then(|| pw_ca::KubeConnectScope {
+            target_digest: expected.target_digest.to_owned(),
+            policy_revision: expected.policy_revision.to_owned(),
+        }),
     })
 }
 
@@ -406,6 +423,26 @@ pub async fn pending(backend: &Arc<dyn Backend>, id: &str) -> Result<Pending> {
         status: stored.status,
         expires_at_unix,
     })
+}
+
+impl AdmittedSpend {
+    /// Bind and consume this capability for one exact TLS request and role policy.
+    pub fn into_tls(self, request: &TlsCertReq, kind: Kind) -> Result<TlsAdmission> {
+        if self.operation_id.as_deref() != Some(request.operation_id.as_str())
+            || self.principal != request.actor
+            || self.kind != kind
+            || !matches!(kind, Kind::App | Kind::Kubernetes | Kind::Database)
+        {
+            return Err(Error::access_denied("TLS request does not match admitted actor"));
+        }
+        TlsAdmission::new(
+            self.consume,
+            request.operation_id.clone(),
+            request.actor.clone(),
+            canonical_digest(request)?,
+            self.kube_connect,
+        )
+    }
 }
 
 #[cfg(test)]

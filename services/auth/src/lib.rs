@@ -17,6 +17,7 @@ mod scim;
 pub use scim::ScimCredentials;
 
 mod session_policy;
+pub mod ssh_policy;
 pub mod workforce;
 
 pub use dto::*;
@@ -87,6 +88,12 @@ impl ProxyAssertionPeers {
     }
 }
 
+/// The served Kubernetes target is not necessarily the name of the issuing Pathwarden cluster.
+pub struct KubeEndpoint {
+    pub cluster: String,
+    pub public_addr: String,
+}
+
 /// Shared dependencies for all auth handlers.
 pub struct AuthState {
     pub ca: Arc<dyn Issuer>,
@@ -139,7 +146,7 @@ pub struct AuthState {
     /// The public `host:port` a `kubectl` client reaches the kube access listener at, embedded as the
     /// `server` in kubeconfigs issued by `POST /kube/v1/kubeconfig` (Requirement 12.3). `None` when the
     /// kube access service is not enabled, in which case the endpoint returns `503`.
-    pub kube_public_addr: Option<String>,
+    pub kube_endpoint: Option<KubeEndpoint>,
     /// The Kubernetes ServiceAccount delegated-join token, when configured (specs/kubernetes-
     /// serviceaccount-join). `None` means the Kubernetes join method is not offered — a request that
     /// declares it is denied (REQ-162). The secret-token path is unaffected either way.
@@ -384,8 +391,11 @@ mod tests {
     use tower::ServiceExt;
 
     mod accounts;
+    mod app_action;
+    mod kube_action;
     mod egress;
     mod headless;
+    mod direct_ssh;
     mod hosts;
     mod join;
     mod mfa;
@@ -600,7 +610,7 @@ mod tests {
             persistent_ca,
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
-            kube_public_addr: None,
+            kube_endpoint: None,
             k8s_join,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
@@ -734,23 +744,30 @@ mod tests {
         let mut vm_registry = VmRegistry::new();
         vm_registry.register(Arc::new(MockBackend::new("mock")));
 
-        let role = pw_rbac::Role {
+        let mut role = pw_rbac::Role {
             name: "pathway-user".into(),
-            allow: vec![pw_rbac::Rule {
-                resources: vec![pw_rbac::ResourceKind::Pathway],
-                actions: vec![
-                    pw_rbac::Action::Create,
-                    pw_rbac::Action::Read,
-                    pw_rbac::Action::Write,
-                    pw_rbac::Action::Delete,
-                    pw_rbac::Action::List,
-                ],
-                labels: pw_rbac::LabelSelector({
-                    let mut m = std::collections::BTreeMap::new();
-                    m.insert("owner".into(), "{{internal.username}}".into());
-                    m
-                }),
-            }],
+            allow: vec![
+                pw_rbac::Rule {
+                    resources: vec![pw_rbac::ResourceKind::Pathway],
+                    actions: vec![
+                        pw_rbac::Action::Create,
+                        pw_rbac::Action::Read,
+                        pw_rbac::Action::Write,
+                        pw_rbac::Action::Delete,
+                        pw_rbac::Action::List,
+                    ],
+                    labels: pw_rbac::LabelSelector({
+                        let mut m = std::collections::BTreeMap::new();
+                        m.insert("owner".into(), "{{internal.username}}".into());
+                        m
+                    }),
+                },
+                pw_rbac::Rule {
+                    resources: vec![pw_rbac::ResourceKind::Database],
+                    actions: vec![pw_rbac::Action::Connect],
+                    labels: Default::default(),
+                },
+            ],
             deny: Vec::new(),
             session_ttl: None,
             delegated_step_up: if protect { vec![pw_rbac::Rule {
@@ -760,6 +777,22 @@ mod tests {
             }] } else { vec![] },
             require_mfa: false,
         };
+        if protect {
+            use pw_rbac::{Action, ResourceKind, Rule};
+            role.allow.push(Rule {
+                resources: vec![ResourceKind::App, ResourceKind::KubeCluster],
+                actions: vec![Action::Read], labels: Default::default(),
+            });
+            for (resource, action) in [(ResourceKind::Node, Action::Ssh), (ResourceKind::App, Action::Connect), (ResourceKind::KubeCluster, Action::Connect)] {
+                let rule = Rule { resources: vec![resource], actions: vec![action], labels: Default::default() };
+                role.allow.push(rule.clone());
+                role.delegated_step_up.push(rule);
+            }
+            role.delegated_step_up.push(Rule {
+                resources: vec![ResourceKind::Database],
+                actions: vec![Action::Connect], labels: Default::default(),
+            });
+        }
         let mut role_limits = std::collections::BTreeMap::new();
         role_limits.insert(
             "pathway-user".to_string(),
@@ -831,7 +864,7 @@ mod tests {
             persistent_ca: true,
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
-            kube_public_addr: None,
+            kube_endpoint: Some(KubeEndpoint { cluster: "workloads".into(), public_addr: "kube:443".into() }),
             k8s_join: None,
             validator,
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
@@ -1405,7 +1438,7 @@ mod tests {
             persistent_ca: true,
             proxy_public_addr: "proxy:443".into(),
             proxy_sni: "proxy".into(),
-            kube_public_addr: None,
+            kube_endpoint: None,
             k8s_join: None,
             validator: Arc::new(TokenValidator::new(vec![], backend.clone())),
             rate: Arc::new(RateLimiter::new(0, Duration::from_secs(60))),
@@ -2869,7 +2902,7 @@ mod tests {
         let (mut state, ca) = build_app().await?;
         Arc::get_mut(&mut state)
             .ok_or("shared fixture state")?
-            .kube_public_addr = Some("https://kube.example.test".into());
+            .kube_endpoint = Some(KubeEndpoint { cluster: "test".into(), public_addr: "https://kube.example.test".into() });
         let parent = verified_cert(&ca, "alice", vec!["viewer".into()], false, None).await?;
         let mut issue = post(
             "/auth/v1/issue/tls/app",
@@ -3702,6 +3735,35 @@ mod tests {
             .get("/database_admissions/db-session")
             .await
             .is_ok());
+        // A second independent admission is available to the proxy, while replaying the
+        // single-use session is rejected.
+        let req = request()?
+            .method("POST")
+            .uri("/auth/v1/issue/database")
+            .extension(admin.clone())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({ "resource": "payments", "session_id": "db-session-2" })
+                    .to_string(),
+            ))?;
+        let (status, _) = send(&state, req).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state
+            .backend
+            .get("/database_admissions/db-session-2")
+            .await
+            .is_ok());
+        let req = request()?
+            .method("POST")
+            .uri("/auth/v1/issue/database")
+            .extension(admin.clone())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({ "resource": "payments", "session_id": "db-session" })
+                    .to_string(),
+            ))?;
+        let (status, _) = send(&state, req).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         pw_adminops::locks::create(
             &state.locks,
             &state.audit,

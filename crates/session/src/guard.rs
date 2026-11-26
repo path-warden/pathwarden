@@ -1,7 +1,7 @@
 //! Live stream ownership, authority continuity, and durable stopped acknowledgements.
 //! A stopped record is published only after owned work and protocol cleanup have been joined.
 
-use crate::execution::{ExecutionAudit, PendingLaunch};
+use crate::execution::{ExecutionAudit, PendingLaunch, SshChannelAuthorizer};
 use pw_backend::authority::{
     AdmissionChecks, AuthorityStatus, AuthorityWatch, CONTINUITY_DEADLINE, HEARTBEAT_INTERVAL,
 };
@@ -302,6 +302,18 @@ impl SessionGuard {
         self.execution_audit
             .clone()
             .ok_or_else(|| Error::unavailable("session has no mandatory execution auditor"))
+    }
+
+    /// Attach source-owned SSH channel policy.
+    pub fn with_ssh_channel_authorizer(
+        &mut self,
+        authorizer: Arc<dyn SshChannelAuthorizer>,
+    ) -> Result<()> {
+        self.check()?;
+        self.execution_audit
+            .as_ref()
+            .ok_or_else(|| Error::unavailable("session has no execution auditor"))?
+            .with_authorizer(authorizer)
     }
 
     pub(crate) fn install_execution_audit(

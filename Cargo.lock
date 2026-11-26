@@ -2757,6 +2757,7 @@ dependencies = [
  "pw-identity",
  "pw-join",
  "pw-mux",
+ "pw-session",
  "pw-test-support",
  "pw-tls",
  "rcgen",
@@ -3296,6 +3297,7 @@ dependencies = [
  "pw-identity",
  "pw-inventory",
  "pw-join",
+ "pw-kube",
  "pw-locks",
  "pw-mux",
  "pw-okta-client",
@@ -3687,6 +3689,7 @@ name = "pw-kube"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hex",
  "pw-adminops",
  "pw-audit",
  "pw-backend",
@@ -4126,6 +4129,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "tracing",

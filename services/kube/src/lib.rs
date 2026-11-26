@@ -48,6 +48,7 @@ pub fn impersonation_headers(
 /// Current policy and lock authority for a Kubernetes target.
 pub struct KubeAuthorizer {
     pub backend: Arc<dyn pw_backend::Backend>,
+    pub audit: Arc<dyn pw_audit::Log>,
     pub roles: Arc<dyn pw_rbac::RoleStore>,
     pub locks: Arc<dyn pw_locks::LockStore>,
     pub cluster: pw_rbac::KubeCluster,
@@ -55,10 +56,22 @@ pub struct KubeAuthorizer {
 }
 
 impl KubeAuthorizer {
-    /// Derive groups only from current roles; a deleted role cannot retain impersonation scope.
-    pub async fn authorize(
+    /// Authorize the actual downstream certificate before the first upstream dial.
+    pub async fn authorize_connection(&self, context: &pw_identity::AuthContext) -> Result<(
+        Vec<(String, String)>, pw_backend::authority::AdmissionChecks,
+    )> {
+        let certificate = context.certificate()
+            .ok_or_else(|| Error::unauthenticated("Kubernetes requires a verified certificate"))?;
+        if certificate.route_to_app.is_some() || certificate.route_to_database.is_some() || certificate.route_to_cluster.is_some() {
+            return Err(Error::access_denied("credential is scoped to another service"));
+        }
+        self.admission(context.identity(), context.certificate_fingerprint()).await
+    }
+
+    async fn admission(
         &self,
         id: &pw_identity::Identity,
+        fingerprint: Option<&str>,
     ) -> Result<(
         Vec<(String, String)>,
         pw_backend::authority::AdmissionChecks,
@@ -67,12 +80,42 @@ impl KubeAuthorizer {
         let authority = self.roles.authority(&id.roles).await?;
         let headers =
             impersonation_headers(&id.username, authority.roles.keys(), &self.role_kube_groups);
-        checks.extend(authority.check_access(
-            id,
-            pw_rbac::ResourceKind::KubeCluster,
-            pw_rbac::Action::Read,
-            &self.cluster.labels,
-        )?);
+        use pw_rbac::{Action, ResourceKind::KubeCluster};
+        let labels = &self.cluster.labels;
+        if authority.requires_step_up(id, KubeCluster, Action::Read, labels)? {
+            return Err(Error::mfa_required("Kubernetes Read requires separate approval"));
+        }
+        let delegated = authority.defines_action(KubeCluster, Action::Connect)
+            && authority.requires_step_up(id, KubeCluster, Action::Connect, labels)?;
+        if !delegated {
+            checks.extend(authority.checks);
+            return Ok((headers, checks));
+        }
+        let policy_digest = hex::encode(authority.policy_digest()?);
+        checks.extend(authority.checks);
+        let fingerprint = fingerprint.ok_or_else(|| {
+            Error::access_denied("delegated Kubernetes Connect requires a verified leaf")
+        })?;
+        let origin = pw_ca::credential_origin(
+            self.backend.as_ref(),
+            self.audit.as_ref(),
+            fingerprint,
+        )
+        .await
+        .map_err(|_| Error::access_denied("delegated Kubernetes Connect receipt unavailable"))?;
+        let target_digest = pw_ca::canonical_digest(&self.cluster.name)?;
+        if !origin.kube_connect.as_ref().is_some_and(|scope| {
+            scope.target_digest == target_digest && scope.policy_revision == policy_digest
+        })
+        {
+            return Err(Error::access_denied(
+                "delegated Kubernetes Connect receipt does not match target",
+            ));
+        }
+        checks.add_conditions(origin.authority_conditions());
+        checks.clone().commit(|conditions| async move {
+            pw_ca::spend_kube_receipt(self.audit.as_ref(), fingerprint, origin.expires, conditions).await
+        }).await?;
         Ok((headers, checks))
     }
 }
@@ -209,10 +252,11 @@ mod tests {
     ) -> TestResult<KubeAuthorizer> {
         let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
         let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
-        let roles = BackendRoleStore::new(backend.clone(), audit, vec![kube_role()]).await?;
+        let roles = BackendRoleStore::new(backend.clone(), audit.clone(), vec![kube_role()]).await?;
         let locks = Arc::new(pw_locks::BackendLockStore::new(backend.clone()).await?);
         Ok(KubeAuthorizer {
             backend,
+            audit,
             roles,
             locks,
             cluster: cluster(),
@@ -284,7 +328,7 @@ mod tests {
         // Impersonate-User + mapped Impersonate-Group headers.
         let m = map(&[("kube-dev", &["developers", "viewers"])]);
         let authorizer = authorizer(m).await?;
-        let (headers, checks) = authorizer.authorize(&ident("alice", &["kube-dev"])).await?;
+        let (headers, checks) = authorizer.admission(&ident("alice", &["kube-dev"]), None).await?;
         checks
             .commit(|conditions| {
                 let backend = &authorizer.backend;
@@ -307,7 +351,7 @@ mod tests {
         // Deny-by-default: an identity lacking the kube role is refused, yielding no headers.
         let m = map(&[("kube-dev", &["developers"])]);
         let authorizer = authorizer(m).await?;
-        let res = authorizer.authorize(&ident("mallory", &["other"])).await;
+        let res = authorizer.admission(&ident("mallory", &["other"]), None).await;
         assert!(matches!(res, Err(pw_errs::Error::AccessDenied(_))));
         Ok(())
     }

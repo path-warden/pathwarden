@@ -580,7 +580,7 @@ pub async fn renew_host(
                     host_binding: Some(binding.clone()),
                     route_to_database: None,
                     checks: conditions.clone(),
-                })
+                    })
                 .await?;
             state.audit.check_release(&pair.release_ref).await?;
             let lease = pw_identity::HostLease {
@@ -1051,35 +1051,15 @@ pub async fn native_action_start(
     let policy_revision = hex::encode(
         state.roles.authority(&id.identity.roles).await?.policy_digest()?,
     );
-    let (target_digest, action_digest, operation_id) =
-        if req.kind == pw_adminops::actions::Kind::App {
-            if req.app_name.is_empty() || req.target_port == 0 {
-                return Err(ApiError(Error::bad_parameter(
-                    "native app approval requires app_name and target_port",
-                )));
-            }
-            let target = app_action_target_digest(
-                &req.app_name,
-                req.target_port,
-                &session_id,
-                &state.cluster,
-                req_ttl(req.ttl_secs, state.credentials.caps().app_cert).as_secs(),
-            )?;
-            let action = hex::encode(sha2::Sha256::digest(b"app.connect"));
-            let operation = Some(issuance_operation_id(&headers, &id.identity.username, "issue_app")?);
-            (target, action, operation)
-        } else {
-            (req.target_digest, req.action_digest, req.operation_id)
-        };
     let challenge = pw_adminops::actions::start(
         &state.backend,
         pw_adminops::actions::Request {
             principal: id.identity.username.clone(),
             subject_binding: subject.clone(),
             session_id: session_id.clone(),
-            operation_id,
-            target_digest,
-            action_digest,
+            operation_id: req.operation_id,
+            target_digest: req.target_digest,
+            action_digest: req.action_digest,
             policy_revision,
             connector,
             connector_revision: revision.to_string(),
@@ -1754,7 +1734,7 @@ pub async fn kube_kubeconfig(
     let state = state.as_ref();
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let id = authed_identity(&state, &headers).await?;
-    let server = state.kube_public_addr.clone().ok_or_else(|| {
+    let endpoint = state.kube_endpoint.as_ref().ok_or_else(|| {
         ApiError(Error::unavailable(
             "kube access is not configured on this cluster",
         ))
@@ -1768,14 +1748,80 @@ pub async fn kube_kubeconfig(
     )
     .await?;
     checks.extend(role_checks);
+    let mut kube_labels = pw_rbac::Labels::new();
+    kube_labels.insert("name".into(), endpoint.cluster.clone());
+    let authority = state.roles.authority(&id.identity.roles).await?;
+    let role_admission = if authority.defines_action(pw_rbac::ResourceKind::KubeCluster, pw_rbac::Action::Connect) {
+        authority.check_action(&id.identity, pw_rbac::ResourceKind::KubeCluster, pw_rbac::Action::Connect, &kube_labels)?
+    } else {
+        // Legacy kube roles authorize Read at the actual target; there is no Connect grant to spend.
+        pw_rbac::ActionAdmission::Ordinary(authority.checks)
+    };
+    let delegated = match (req.challenge_id.as_deref(), role_admission) {
+        (None, pw_rbac::ActionAdmission::Ordinary(role_checks)) => {
+            checks.extend(role_checks);
+            None
+        }
+        (Some(challenge), pw_rbac::ActionAdmission::Delegated { checks: role_checks, policy_digest }) => {
+            checks.extend(role_checks);
+            Some((challenge, policy_digest))
+        }
+        (None, pw_rbac::ActionAdmission::Delegated { .. }) => {
+            return Err(ApiError(Error::mfa_required("delegated approval required")));
+        }
+        (Some(_), pw_rbac::ActionAdmission::Ordinary(_)) => {
+            return Err(ApiError(Error::access_denied(
+                "delegated approval is not required for this operation",
+            )));
+        }
+    };
     let operation_id = issuance_operation_id(&headers, &id.identity.username, "kubeconfig")?;
+    let spend = if let Some((challenge, policy_digest)) = delegated {
+        let context = headers.context()?;
+        let (subject, parent_session, parent_checks, connector, revision) =
+            delegated_parent(state, context, &id.identity.username).await?;
+        checks.add_conditions(parent_checks);
+        let target_digest = pw_ca::canonical_digest(&endpoint.cluster)?;
+        let action_digest = pw_ca::canonical_digest(&("kubernetes.connect", req.ttl_secs))?;
+        let revision = revision
+            .or_else(|| state.providers.snapshot().revision(&connector))
+            .ok_or_else(|| Error::access_denied("delegated approval provider is not active"))?;
+        let provider = state.providers.provider_authority(&connector, revision).await?;
+        checks.extend(provider.checks);
+        let policy_revision = hex::encode(policy_digest);
+        let expected = pw_adminops::actions::Operation {
+            operation_id: Some(&operation_id),
+            principal: &id.identity.username,
+            subject_binding: &subject,
+            session_id: &parent_session,
+            target_digest: &target_digest,
+            action_digest: &action_digest,
+            policy_revision: &policy_revision,
+            context: "kubernetes",
+            connector: &connector,
+            connector_revision: revision,
+            kind: pw_adminops::actions::Kind::Kubernetes,
+        };
+        let spend = pw_adminops::actions::admit(
+            &state.backend,
+            challenge,
+            &expected,
+            &req.requester_signature,
+        )
+        .await?;
+        checks.add_conditions(vec![spend.fence().clone()]);
+        Some(spend)
+    } else if !req.requester_signature.is_empty() {
+        return Err(ApiError(Error::bad_parameter(
+            "requester signature requires a delegated challenge",
+        )));
+    } else {
+        None
+    };
     let authority = state.credentials.bind(headers.context()?)?;
     let pair = checks
         .commit(|conditions| async move {
-            authority
-                .derive_tls(
-                    Purpose::Kubernetes,
-                    TlsCertReq {
+            let request = TlsCertReq {
                         operation_id,
                         actor: id.identity.username.clone(),
                         expires: Some(id.not_after),
@@ -1795,14 +1841,16 @@ pub async fn kube_kubeconfig(
                         host_binding: None,
                         route_to_database: None,
                         checks: conditions,
-                    },
-                )
-                .await
+            };
+            match spend {
+                Some(spend) => authority.derive_tls_admitted(Purpose::Kubernetes, request, spend).await,
+                None => authority.derive_tls(Purpose::Kubernetes, request).await,
+            }
         })
         .await?;
     let credentials = certificate_response(state, pair).await?.0;
     Ok(Json(KubeconfigResp {
-        server_addr: server,
+        server_addr: endpoint.public_addr.clone(),
         credentials,
     }))
 }
@@ -2134,12 +2182,50 @@ pub async fn issue_tls_app(
             "impersonated cert required for app access",
         )));
     }
-    let checks = certificate_checks(&state, id).await?;
+    let mut checks = certificate_checks(&state, id).await?;
+    let parent = headers.context()?;
+    let role_admission = if req.app_name.starts_with("pathway/") {
+        // This namespace resolves through the owner's accepted Pathway grant at the signer,
+        // not a relay catalog entry. SSH step-up applies at each shell/exec channel.
+        pw_rbac::ActionAdmission::Ordinary(state.roles.authority(&id.identity.roles).await?.checks)
+    } else {
+        state.credentials.app_connect_admission(parent, &req.app_name, req.target_port).await?
+    };
+    let delegated = match (req.challenge_id.as_deref(), role_admission) {
+        (None, pw_rbac::ActionAdmission::Ordinary(role_checks)) => {
+            checks.extend(role_checks);
+            None
+        }
+        (
+            Some(challenge),
+            pw_rbac::ActionAdmission::Delegated {
+                checks: role_checks,
+                policy_digest,
+            },
+        ) => {
+            checks.extend(role_checks);
+            Some((challenge, policy_digest))
+        }
+        (None, pw_rbac::ActionAdmission::Delegated { .. }) => {
+            return Err(ApiError(Error::mfa_required("delegated approval required")));
+        }
+        (Some(_), pw_rbac::ActionAdmission::Ordinary(_)) => {
+            return Err(ApiError(Error::access_denied(
+                "delegated approval is not required for this operation",
+            )));
+        }
+    };
     let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_app")?;
+    let delegated_session = if delegated.is_some() && req.session_id.is_empty() {
+        let context = headers.context()?;
+        Some(delegated_parent(&state, context, &id.identity.username).await?.1)
+    } else {
+        None
+    };
     let session_id = if req.session_id.is_empty() {
-        id.route_to_app
-            .as_ref()
-            .map_or_else(|| operation_id.clone(), |route| route.session_id.clone())
+        delegated_session
+            .or_else(|| id.route_to_app.as_ref().map(|route| route.session_id.clone()))
+            .unwrap_or_else(|| operation_id.clone())
     } else {
         req.session_id
     };
@@ -2151,13 +2237,63 @@ pub async fn issue_tls_app(
     };
     let ttl = req_ttl(req.ttl_secs, state.credentials.caps().app_cert);
     let state = state.as_ref();
+    let spend = if let Some((challenge, policy_digest)) = delegated {
+        let context = headers.context()?;
+        let (subject, parent_session, parent_checks, connector, revision) =
+            delegated_parent(state, context, &id.identity.username).await?;
+        if route.session_id != parent_session {
+            return Err(ApiError(Error::access_denied(
+                "delegated session is not bound to the parent credential",
+            )));
+        }
+        checks.add_conditions(parent_checks);
+        let target_digest = app_action_target_digest(
+            &route.name,
+            route.target_port,
+            &route.session_id,
+            &route.cluster,
+            ttl.as_secs(),
+        )?;
+        let action_digest = hex::encode(sha2::Sha256::digest(b"app.connect"));
+        let revision = revision
+            .or_else(|| state.providers.snapshot().revision(&connector))
+            .ok_or_else(|| Error::access_denied("delegated approval provider is not active"))?;
+        let provider = state.providers.provider_authority(&connector, revision).await?;
+        checks.extend(provider.checks);
+        let policy_revision = hex::encode(policy_digest);
+        let expected = pw_adminops::actions::Operation {
+            operation_id: Some(&operation_id),
+            principal: &id.identity.username,
+            subject_binding: &subject,
+            session_id: &parent_session,
+            target_digest: &target_digest,
+            action_digest: &action_digest,
+            policy_revision: &policy_revision,
+            context: "app",
+            connector: &connector,
+            connector_revision: revision,
+            kind: pw_adminops::actions::Kind::App,
+        };
+        let spend = pw_adminops::actions::admit(
+            &state.backend,
+            challenge,
+            &expected,
+            &req.requester_signature,
+        )
+        .await?;
+        checks.add_conditions(vec![spend.fence().clone()]);
+        Some(spend)
+    } else if !req.requester_signature.is_empty() {
+        return Err(ApiError(Error::bad_parameter(
+            "requester signature requires a delegated challenge",
+        )));
+    } else {
+        None
+    };
     let authority = state.credentials.bind(headers.context()?)?;
     let pair = checks
         .commit(|conditions| async move {
-            authority
-                .derive_tls(
-                    Purpose::App,
-                    TlsCertReq {
+            let request = TlsCertReq {
                         operation_id,
                         actor: id.identity.username.clone(),
                         expires: Some(id.not_after),
@@ -2177,9 +2313,11 @@ pub async fn issue_tls_app(
                         host_binding: None,
                         route_to_database: None,
                         checks: conditions,
-                    },
-                )
-                .await
+            };
+            match spend {
+                Some(spend) => authority.derive_tls_admitted(Purpose::App, request, spend).await,
+                None => authority.derive_tls(Purpose::App, request).await,
+            }
         })
         .await?;
     certificate_response(&state, pair).await
@@ -2194,23 +2332,58 @@ pub async fn issue_database(
     Json(req): Json<IssueDatabaseReq>,
 ) -> ApiResult<CertResp> {
     let id = authed_identity(&state, &headers).await?;
-    let mut checks = certificate_checks(&state, id).await?;
-    let role_authority = state.roles.authority(&id.identity.roles).await?;
-    checks.extend(role_authority.check_access(
-        &id.identity,
-        pw_rbac::ResourceKind::Database,
-        pw_rbac::Action::Connect,
-        &pw_rbac::Labels::new(),
-    )?);
     let store = pw_database::DatabaseResourceStore::new(state.backend.clone());
     let stored = store.get(&req.resource).await?;
-    checks.add_conditions(vec![stored.authority_condition()]);
-    let resource = stored.resource;
+    let resource = stored.resource.clone();
     if !resource.enabled {
         return Err(ApiError(Error::access_denied(
             "database resource is disabled",
         )));
     }
+    let mut database_labels = pw_rbac::Labels::new();
+    database_labels.insert("name".into(), resource.name.clone());
+    let role_authority = state.roles.authority(&id.identity.roles).await?;
+    let action_admission = role_authority.check_action(
+        &id.identity,
+        pw_rbac::ResourceKind::Database,
+        pw_rbac::Action::Connect,
+        &database_labels,
+    )?;
+    let mut checks = certificate_checks(&state, id).await?;
+    let delegated = match action_admission {
+        pw_rbac::ActionAdmission::Ordinary(role_checks) => {
+            if req.challenge_id.is_some() || !req.requester_signature.is_empty() {
+                return Err(ApiError(Error::access_denied(
+                    "delegated approval is not required for this operation",
+                )));
+            }
+            checks.extend(role_checks);
+            None
+        }
+        pw_rbac::ActionAdmission::Delegated {
+            checks: role_checks,
+            policy_digest,
+        } => {
+            checks.extend(role_checks);
+            let challenge = req
+                .challenge_id
+                .as_deref()
+                .ok_or_else(|| Error::mfa_required("delegated approval required"))?;
+            let context = headers.context()?;
+            let (subject, parent_session, parent_checks, connector, connector_revision) =
+                delegated_parent(&state, context, &id.identity.username).await?;
+            checks.add_conditions(parent_checks);
+            Some((
+                challenge.to_owned(),
+                policy_digest,
+                subject,
+                parent_session,
+                connector,
+                connector_revision,
+            ))
+        }
+    };
+    checks.add_conditions(vec![stored.authority_condition()]);
     let traits: Vec<(&str, &str)> = id
         .identity
         .traits
@@ -2223,7 +2396,13 @@ pub async fn issue_database(
         )));
     }
     let operation_id = issuance_operation_id(&headers, &id.identity.username, "issue_database")?;
-    let session_id = if req.session_id.is_empty() {
+    let session_id = if let Some((_, _, _, parent_session, _, _)) = delegated.as_ref() {
+        if req.session_id.is_empty() {
+            parent_session.clone()
+        } else {
+            req.session_id
+        }
+    } else if req.session_id.is_empty() {
         operation_id.clone()
     } else {
         req.session_id
@@ -2263,6 +2442,54 @@ pub async fn issue_database(
         .with("session_id", &session_id);
     let state = state.as_ref();
     let authority = state.credentials.bind(headers.context()?)?;
+    let delegated_spend = if let Some((
+        challenge,
+        policy_digest,
+        subject_binding,
+        parent_session,
+        connector,
+        connector_revision,
+    )) = delegated
+    {
+        let target_digest = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(resource.name.as_str(), protocol, session_id.as_str(), &stored.revision, ttl.as_secs()))
+                .map_err(|_| Error::internal("database target encoding"))?,
+        ));
+        let action_digest = hex::encode(Sha256::digest(b"database.connect"));
+        let policy_revision = hex::encode(policy_digest);
+        let connector_revision = connector_revision
+            .or_else(|| state.providers.snapshot().revision(&connector))
+            .ok_or_else(|| Error::access_denied("delegated approval provider is not active"))?;
+        let provider_authority = state
+            .providers
+            .provider_authority(&connector, connector_revision)
+            .await?;
+        checks.extend(provider_authority.checks);
+        let expected = pw_adminops::actions::Operation {
+            operation_id: Some(&operation_id),
+            principal: &id.identity.username,
+            subject_binding: &subject_binding,
+            session_id: &parent_session,
+            target_digest: &target_digest,
+            action_digest: &action_digest,
+            policy_revision: &policy_revision,
+            context: "database",
+            connector: &connector,
+            connector_revision,
+            kind: pw_adminops::actions::Kind::Database,
+        };
+        let spend = pw_adminops::actions::admit(
+            &state.backend,
+            &challenge,
+            &expected,
+            &req.requester_signature,
+        )
+        .await?;
+        checks.add_conditions(vec![spend.fence().clone()]);
+        Some(spend)
+    } else {
+        None
+    };
     let pair = checks
         .commit(|conditions| async move {
             state
@@ -2280,36 +2507,35 @@ pub async fn issue_database(
                     },
                 )
                 .await?;
-            authority
-                .derive_tls(
-                    Purpose::Database,
-                    TlsCertReq {
-                        operation_id: operation_id.clone(),
-                        actor: id.identity.username.clone(),
-                        expires: Some(id.not_after),
-                        username: id.identity.username.clone(),
-                        roles: id.identity.roles.clone(),
-                        traits: id.identity.traits.clone(),
-                        cluster: state.cluster.clone(),
-                        ttl,
-                        renewable: false,
-                        bot_name: None,
-                        pinned_ip: id.pinned_ip,
-                        route_to_app: None,
-                        route_to_database: Some(RouteToDatabase {
-                            resource: resource.name.clone(),
-                            protocol: protocol.into(),
-                            session_id: session_id.clone(),
-                        }),
-                        route_to_cluster: None,
-                        bot_instance: None,
-                        generation: None,
-                        mfa_verified: id.identity.mfa_verified,
-                        host_binding: None,
-                        checks: conditions,
-                    },
-                )
-                .await
+            let request = TlsCertReq {
+                operation_id: operation_id.clone(),
+                actor: id.identity.username.clone(),
+                expires: Some(id.not_after),
+                username: id.identity.username.clone(),
+                roles: id.identity.roles.clone(),
+                traits: id.identity.traits.clone(),
+                cluster: state.cluster.clone(),
+                ttl,
+                renewable: false,
+                bot_name: None,
+                pinned_ip: id.pinned_ip,
+                route_to_app: None,
+                route_to_database: Some(RouteToDatabase {
+                    resource: resource.name.clone(),
+                    protocol: protocol.into(),
+                    session_id: session_id.clone(),
+                }),
+                route_to_cluster: None,
+                bot_instance: None,
+                generation: None,
+                mfa_verified: id.identity.mfa_verified,
+                host_binding: None,
+                checks: conditions,
+            };
+            match delegated_spend {
+                Some(spend) => authority.derive_tls_admitted(Purpose::Database, request, spend).await,
+                None => authority.derive_tls(Purpose::Database, request).await,
+            }
         })
         .await?;
     certificate_response(&state, pair).await

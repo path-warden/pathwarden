@@ -53,8 +53,12 @@ Subcommands (`Command`):
     earlier server expiry shortens it. Ctrl-C while waiting requests cancellation.
     A timed-out result is not retried: the read may already have consumed the approval.
   - `pathway delete <ID>` — uses the durable delete operation and prints the acknowledged result.
-  - `pathway ssh <ID>` — prints tunnel connection instructions; this action does not itself
-    establish an SSH connection.
+-  `pathway ssh <ID> --route-cert <PEM> --route-key <PEM> [--login <user>] [--exec <command>]`
+   opens an interactive, session-scoped approved SSH channel. It validates that the separately
+   operator-issued certificate routes to exactly `pathway/<ID>`, performs nested verified TLS
+   (`pathward-proxy-ssh-device` then `pathward-ssh-device-v1`), and starts OpenSSH with strict
+   host-key checking. Shell and one exact exec request receive independent native approval
+   bindings; no private key, proof, or command is placed on a command line or logged.
 
 ## Architecture & Implementation
 `main()` runs `run().await`, printing the success message or `error: …` to
@@ -114,6 +118,16 @@ The crate manifest is authoritative. `pw-authclient` owns the verified transport
 `pw-join` owns enrollment types and target validation.
 
 ## Testing
+
+## Protected SSH smoke steps
+
+1. Log in with the native profile: `pathward login --ca <root.pem> --browser`.
+2. Run `pathward ssh <user>@<ID>` to write the SSH key and certificate for that login.
+3. Obtain a routed TLS certificate/key for `pathway/<ID>`. Verify the guest host key out of band and install it in OpenSSH's known-hosts file under `<ID>`; the client requires strict host verification.
+4. Run `pathward pathway ssh <ID> --route-cert <routed.pem> --route-key <routed.key> --login <user>`.
+5. Approve the exact shell request in the originating browser session; verify the guest prompt.
+6. Repeat with `--exec 'printf smoke'` and approve only that exact command; reject a changed command.
+7. Confirm a route certificate for another Pathway is rejected before any proxy connection.
 Unit coverage includes durable operation reuse and mismatched-request rejection.
 Auth's Pathways roundtrip and service concurrency/fault tests cover the server contract.
 T23 smoke evidence includes HTTPS admin create/retry/delete and browser Ready/termination

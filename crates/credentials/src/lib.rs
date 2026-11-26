@@ -14,6 +14,155 @@ use delegation_grant::{DelegationGrantStore, StoredDelegationGrant};
 pub use policy::{bot_instance_key, bot_key, BotInstance, BotRecord, TtlCaps};
 
 use pw_errs::{Error, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use pw_backend::{Backend, Condition};
+use std::time::SystemTime;
+
+#[derive(Deserialize)]
+struct SshUserAdmissionRequest {
+    operation_id: String,
+    actor: String,
+    username: String,
+}
+
+#[derive(Deserialize)]
+enum AdmissionRequest {
+    SshUser(SshUserAdmissionRequest),
+}
+
+/// Recover the verified identity which directly authorized an ordinary SSH credential.
+///
+/// The SSH certificate's authority extension is only a locator.  The identity is accepted after
+/// re-reading the exact credential-admission record and its immediate, accepted source.
+pub async fn direct_ssh_identity(
+    backend: &Arc<dyn Backend>,
+    audit: &Arc<dyn pw_audit::Log>,
+    subject: &str,
+    signed_checks: &[Condition],
+) -> Result<pw_identity::Identity> {
+    let (key, revision) = {
+        let mut found = None;
+        for check in signed_checks {
+            if let Condition::Revision { key, revision } = check {
+                if key.starts_with("/auth/derivations/") {
+                    if found.is_some() {
+                        return Err(Error::access_denied("SSH credential admission is ambiguous"));
+                    }
+                    found = Some((key.as_str(), revision.as_str()));
+                }
+            }
+        }
+        found.ok_or_else(|| Error::access_denied("SSH credential admission is missing"))?
+    };
+    let item = backend.get(key).await?;
+    if item.revision != revision {
+        return Err(Error::access_denied("SSH credential admission revision changed"));
+    }
+    let record: authority::Admission = serde_json::from_slice(&item.value)
+        .map_err(|_| Error::access_denied("invalid credential admission"))?;
+    let (
+        format_version,
+        request_source_hash,
+        request_parent,
+        _source_checks,
+        request_purpose,
+        request,
+    ): (String, String, source::SourceProvenance, serde::de::IgnoredAny, String, AdmissionRequest) =
+        serde_json::from_str(&record.request_json)
+            .map_err(|_| Error::access_denied("invalid credential admission request"))?;
+    let expected_purpose = serde_json::to_string(&Purpose::SshUser)
+        .map_err(|_| Error::internal("SSH purpose encode"))?;
+    let AdmissionRequest::SshUser(request) = request;
+    if format_version != "credential-admission-v4"
+        || record.purpose != expected_purpose
+        || request_source_hash != record.source_hash
+        || request_parent != record.parent
+        || request_purpose != record.purpose
+        || request.operation_id != record.operation_id
+        || request.actor != subject
+        || request.username != subject
+    {
+        return Err(Error::access_denied("SSH credential admission request mismatch"));
+    }
+    if record.operation_id.is_empty()
+        || record.source_hash.is_empty()
+        || record.request_hash.is_empty()
+        || record.parent.operation_id.is_empty()
+        || record.parent.credential_id.is_empty()
+        || record.release.phase != "credential-admission"
+        || record.event.kind() != "credential.derivation.authorized"
+        || record.event.release_ref() != record.release
+        || record.release.operation_id != record.operation_id
+        || record.event.fields.get("source_hash") != Some(&record.source_hash)
+        || record.event.fields.get("scope_hash") != Some(&record.request_hash)
+        || record.event.fields.get("parent_operation_id") != Some(&record.parent.operation_id)
+        || record.event.fields.get("parent_credential_id") != Some(&record.parent.credential_id)
+        || record.event.fields.get("purpose") != Some(&record.purpose)
+        || format!("{:x}", Sha256::digest(record.request_json.as_bytes())) != record.request_hash
+        || record.authority_until <= SystemTime::now()
+        || record.expires <= SystemTime::now()
+        || record.expires > record.authority_until
+        || key != format!(
+            "/auth/derivations/{:x}",
+            Sha256::digest(record.operation_id.as_bytes())
+        )
+    {
+        return Err(Error::access_denied("credential admission is not accepted"));
+    }
+    let receipt = audit.check_release(&record.release).await?;
+    if receipt.operation_id != record.operation_id
+        || receipt.phase != "credential-admission"
+        || receipt.committed_revision != item.revision
+        || receipt.scope_hash.as_deref() != Some(record.request_hash.as_str())
+    {
+        return Err(Error::access_denied("credential admission is not accepted"));
+    }
+
+    let (identity, expiry) = match record.parent.kind {
+        source::SourceKind::Tls => {
+            pw_ca::accepted_tls_identity(
+                backend.as_ref(),
+                audit.as_ref(),
+                &record.parent.operation_id,
+                &record.parent.credential_id,
+                record.parent.expires_at,
+            )
+            .await?
+        }
+        source::SourceKind::Session => {
+            let accepted = pw_identity::grants::read_session_context(
+                backend,
+                audit,
+                &record.parent.credential_id,
+            )
+            .await?;
+            let session_item = accepted.item;
+            let session: pw_websession::Session = serde_json::from_slice(&session_item.value)
+                .map_err(|_| Error::access_denied("invalid parent web session"))?;
+            let session_revision = signed_checks.iter().find_map(|check| match check {
+                Condition::Revision { key, revision } if key == &session_item.key => Some(revision),
+                _ => None,
+            });
+            let receipt = audit.check_release(&session.release_ref).await?;
+            if session.id != record.parent.credential_id
+                || session_revision != Some(&session_item.revision)
+                || session.release_ref.operation_id != record.parent.operation_id
+                || receipt.committed_revision != session_item.revision
+                || receipt.operation_id != session.release_ref.operation_id
+                || receipt.phase != "session.outcome"
+                || session.context.expires_at <= SystemTime::now()
+            {
+                return Err(Error::access_denied("parent web session is not accepted"));
+            }
+            (session.context.identity, session.context.expires_at)
+        }
+    };
+    if identity.username != subject || expiry != record.parent.expires_at || expiry <= SystemTime::now() {
+        return Err(Error::access_denied("parent identity does not match SSH subject"));
+    }
+    Ok(identity)
+}
 use pw_identity::AuthContext;
 use std::sync::Arc;
 
@@ -62,6 +211,16 @@ impl CredentialAuthority {
 
     pub fn caps(&self) -> &TtlCaps {
         &self.deps.caps
+    }
+
+    /// Evaluate app connect against the live reviewed relay catalog.
+    pub async fn app_connect_admission(
+        &self,
+        parent: &AuthContext,
+        name: &str,
+        target_port: u16,
+    ) -> Result<pw_rbac::ActionAdmission> {
+        app_authority::connect_admission(&self.deps, parent, name, target_port).await
     }
 
     /// Validate a guest against its accepted immutable delegation, not merely its signed CN.

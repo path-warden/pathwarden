@@ -276,6 +276,7 @@ impl AuthorityStore {
             let id = format!("{}:{}", request.id, uuid::Uuid::new_v4());
             let result = async {
                 let started = self.begin(OperationRequest {
+                    kube_connect: None,
                     id: &id, checks, credential_id: None, ..request
                 }).await?;
                 if let Some(view) = acknowledged {
@@ -404,6 +405,7 @@ impl CertAuthority {
         };
         self.state.update_ledger(T::CLASS, OperationRequest {
             kind: OperationKind::Internal, credential_id: None, id: "ca-view",
+            kube_connect: None,
             action: "ca.trust_view.issued", actor: "system:ca-view", resource: key,
             arguments: &view, checks: snapshot.checks(key), expires: None,
         }, valid_until, None, |ledger| {
@@ -533,6 +535,7 @@ impl CertAuthority {
         };
         self.state.update_ledger(class, OperationRequest {
             kind: OperationKind::Internal, credential_id: None, id: "ca-ack",
+            kube_connect: None,
             action: "ca.trust_view.acknowledged", actor, resource: consumer_id,
             arguments: &(view.as_signed(), consumer_id), checks, expires: None,
         }, view.valid_until(), Some(&view), |ledger| {
@@ -668,6 +671,7 @@ impl CertAuthority {
             .begin(OperationRequest {
                 kind: OperationKind::Internal,
                 credential_id: None,
+                kube_connect: None,
                 id: &id,
                 action: "ca.rotation.phase_changed",
                 actor,
@@ -782,6 +786,7 @@ impl CertAuthority {
             .begin(OperationRequest {
                 kind: OperationKind::Internal,
                 credential_id: None,
+                kube_connect: None,
                 id: operation_id,
                 action: "ca.rotation.prepared",
                 actor,
@@ -903,6 +908,7 @@ impl RecordingVerifier {
             .begin(OperationRequest {
                 kind: OperationKind::Internal,
                 credential_id: None,
+                kube_connect: None,
                 id: operation_id,
                 action: "ca.recording_key.read",
                 actor,

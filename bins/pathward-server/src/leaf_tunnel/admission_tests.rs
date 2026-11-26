@@ -250,7 +250,7 @@ impl Cluster {
             persistent_ca: true,
             proxy_public_addr: logical_address,
             proxy_sni: "localhost".into(),
-            kube_public_addr: None,
+            kube_endpoint: None,
             k8s_join: None,
         });
         let enforcement = pw_proxy::Enforcement {
@@ -260,6 +260,7 @@ impl Cluster {
             resolver: Some(Arc::new(crate::RelayDefResolver {
                 backend: backend.clone(),
                 roles: roles.clone(),
+                ssh_policy: Arc::new(crate::ssh_policy::ChannelPolicy::new(&auth)),
                 pathways: None,
             })),
             locks: Some(locks),

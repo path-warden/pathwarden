@@ -428,12 +428,20 @@ pub struct CertPair {
     /// Accepted audit authorization for the exact certificate issuance operation.
     pub release_ref: pw_audit::ReleaseRef,
 }
+/// Scope of the one Kubernetes connection released by an accepted TLS operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KubeConnectScope {
+    pub target_digest: String,
+    pub policy_revision: String,
+}
+
 /// Secret-free provenance for an accepted locally issued TLS certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialOrigin {
     pub operation_id: String,
     pub credential_id: String,
     pub expires: SystemTime,
+    pub kube_connect: Option<KubeConnectScope>,
     index_key: String,
     operation_key: String,
     index_revision: String,
@@ -441,7 +449,8 @@ pub struct CredentialOrigin {
 }
 
 impl CredentialOrigin {
-    /// Retain account epochs and accepted provenance, not consumed issuance predicates.
+    /// Retain accepted provenance and account epochs. Delegated connections also
+    /// retain the parent and policy predicates that survived challenge consumption.
     pub fn authority_conditions(&self) -> Vec<Condition> {
         let mut checks = self.checks.clone();
         checks.extend([
@@ -475,6 +484,7 @@ fn origin_key(fingerprint: &str) -> String {
 }
 
 /// Resolve accepted provenance for a verified TLS leaf fingerprint.
+
 pub async fn credential_origin(
     backend: &dyn Backend,
     audit: &dyn Log,
@@ -537,19 +547,99 @@ pub async fn credential_origin(
             "TLS credential lacks account epoch authority",
         ));
     }
+    // finish() removes predicates consumed by issuance. Keep the remaining session,
+    // connector and policy fences for a pending transport approval.
+    let mut checks = operation.checks;
+    if operation.kube_connect.is_none() {
+        checks.retain(|c| pw_locks::revocation::subject_epoch_condition(c).is_some());
+    }
     Ok(CredentialOrigin {
         operation_id: record.operation_id,
         credential_id: record.credential_id,
         expires: record.expires,
+        kube_connect: operation.kube_connect,
         index_key: key,
         operation_key,
         index_revision: item.revision,
-        checks: operation
-            .checks
-            .into_iter()
-            .filter(|check| pw_locks::revocation::subject_epoch_condition(check).is_some())
-            .collect(),
+        checks,
     })
+}
+/// Commit one transport receipt with the verified origin and live policy conditions.
+pub async fn spend_kube_receipt(
+    audit: &dyn Log,
+    fingerprint: &str,
+    expires: SystemTime,
+    mut checks: Vec<Condition>,
+) -> Result<()> {
+    if expires <= SystemTime::now() {
+        return Err(Error::access_denied("delegated TLS receipt expired"));
+    }
+    let marker_key = format!("/ca/kube/spent/{fingerprint}");
+    checks.push(Condition::Absent {
+        key: marker_key.clone(),
+    });
+    let operation_id = format!("kube:transport:{fingerprint}:{}", uuid::Uuid::new_v4());
+    audit
+        .commit(
+            AuditIntent::new(
+                AuditEvent::new("ca.kube.receipt_spent")
+                    .for_operation(&operation_id, "spend")
+                    .with("fingerprint", fingerprint),
+                checks.clone(),
+                Some(expires),
+            ),
+            Batch {
+                operation_id,
+                checks,
+                writes: vec![Mutation::Put(
+                    Item::new(marker_key, fingerprint).with_expiry(expires),
+                )],
+            },
+        )
+        .await
+        .map_err(|_| Error::access_denied("delegated TLS receipt already spent"))?;
+    Ok(())
+}
+
+/// Resolve the identity carried by an accepted TLS credential operation.
+pub async fn accepted_tls_identity(
+    backend: &dyn Backend,
+    audit: &dyn Log,
+    operation_id: &str,
+    credential_id: &str,
+    expires: SystemTime,
+) -> Result<(Identity, SystemTime)> {
+    if !audit.is_bound_to(backend) || operation_id.is_empty() || credential_id.is_empty() {
+        return Err(Error::access_denied("invalid parent TLS provenance"));
+    }
+    let key = format!("/ca/operations/{}", digest(operation_id.as_bytes()));
+    let item = backend.get(&key).await?;
+    let record: OperationRecord = serde_json::from_slice(&item.value)
+        .map_err(|_| Error::access_denied("invalid parent TLS operation"))?;
+    let certificate = record.public_certificate.as_deref()
+        .ok_or_else(|| Error::access_denied("parent TLS certificate is unavailable"))?;
+    let deadline = record.expires
+        .ok_or_else(|| Error::access_denied("parent TLS expiry is unavailable"))?;
+    let receipt = audit.check_release(&record.release_ref).await?;
+    let certificate_hash = digest(certificate.as_bytes());
+    if record.release_ref.operation_id != operation_id
+        || receipt.operation_id != operation_id
+        || receipt.phase != "outcome"
+        || record.release_ref.phase != "outcome"
+        || receipt.committed_revision != item.revision
+        || record.phase != CaOperationState::Committed
+        || !record.accepted
+        || record.credential_id.as_deref() != Some(credential_id)
+        || deadline != expires
+        || record.result_hash.as_deref() != Some(certificate_hash.as_str())
+    {
+        return Err(Error::access_denied("parent TLS operation is not accepted"));
+    }
+    let identity = pw_identity::parse_cert_der(&pem_to_der(certificate)?)?.identity;
+    if identity.username.is_empty() || deadline <= SystemTime::now() {
+        return Err(Error::access_denied("parent TLS credential expired"));
+    }
+    Ok((identity, deadline))
 }
 
 /// Request for a TLS client/leaf certificate.
@@ -574,6 +664,51 @@ pub struct TlsCertReq {
     pub host_binding: Option<pw_identity::HostBinding>,
     pub mfa_verified: bool,
     pub checks: Vec<Condition>,
+}
+
+/// A single-use delegated TLS admission.  The only backend effect permitted by
+/// this capability is deleting an action challenge during the signing journal.
+#[derive(Debug)]
+pub struct TlsAdmission {
+    mutation: Mutation,
+    operation_id: String,
+    actor: String,
+    request_digest: String,
+    kube_connect: Option<KubeConnectScope>,
+}
+
+impl TlsAdmission {
+    pub fn new(
+        mutation: Mutation,
+        operation_id: String,
+        actor: String,
+        request_digest: String,
+        kube_connect: Option<KubeConnectScope>,
+    ) -> Result<Self> {
+        if !matches!(&mutation, Mutation::Delete { key, expected_revision: Some(rev) }
+            if !rev.is_empty() && key.strip_prefix("/actions/challenges/")
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())))
+            || operation_id.is_empty()
+            || actor.is_empty()
+            || request_digest.is_empty()
+        {
+            return Err(Error::access_denied("invalid TLS admission capability"));
+        }
+        Ok(Self {
+            mutation,
+            operation_id,
+            actor,
+            request_digest,
+            kube_connect,
+        })
+    }
+
+}
+
+/// Stable SHA-256 digest used when binding authorization to serialized requests.
+pub fn canonical_digest<T: Serialize>(value: &T) -> Result<String> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::internal("canonical digest encode"))?;
+    Ok(hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
 }
 
 /// Request for an SSH user certificate.
@@ -660,6 +795,10 @@ pub struct AppJwtClaims {
 #[async_trait]
 pub trait Issuer: Send + Sync {
     async fn issue_tls(&self, req: TlsCertReq) -> Result<CertPair>;
+    async fn issue_tls_admitted(&self, req: TlsCertReq, spend: TlsAdmission) -> Result<CertPair> {
+        let _ = (req, spend);
+        Err(Error::access_denied("atomic delegated TLS admission is not supported"))
+    }
     /// Sign a caller-held key represented by a PKCS#10 CSR. Implementations must never return
     /// private key material for this entry point.
     async fn issue_tls_csr(&self, req: TlsCertReq, csr_pem: &str) -> Result<CertPair> {
@@ -927,6 +1066,7 @@ impl CertAuthority {
                 arguments: &(&req.name, &req.dns_names, req.ttl),
                 checks: recovery_checks,
                 expires: Some(deadline),
+                kube_connect: None,
             })
             .await?;
         let ca_key_pem = String::from_utf8(self.enc.open(&self.recovery.key_sealed)?)
@@ -1114,6 +1254,7 @@ impl JwtSigner {
                 arguments: &(&token, request.expires),
                 checks: request.checks,
                 expires: request.expires,
+                kube_connect: None,
             })
             .await?;
         let private = self.enc.open(&ca.private_sealed)?;
@@ -1355,6 +1496,7 @@ impl AuthorityStore {
                     },
                 ],
                 expires: None,
+                kube_connect: None,
             })
             .await?;
         let classes = BTreeMap::from([(1, Arc::new(generate()?))]);
@@ -1437,6 +1579,8 @@ struct OperationRecord {
     claim_id: Option<String>,
     result_hash: Option<String>,
     public_certificate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kube_connect: Option<KubeConnectScope>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1457,6 +1601,7 @@ struct OperationRequest<'a, T> {
     checks: Vec<Condition>,
     expires: Option<SystemTime>,
     credential_id: Option<String>,
+    kube_connect: Option<KubeConnectScope>,
 }
 
 struct Operation {
@@ -1471,6 +1616,7 @@ struct Operation {
     expires: Option<SystemTime>,
     created: SystemTime,
     credential_id: Option<String>,
+    kube_connect: Option<KubeConnectScope>,
 }
 
 /// Only the successful CAS owner can construct a value accepted by `finish`.
@@ -1548,6 +1694,7 @@ impl AuthorityStore {
             expires: input.expires,
             created: observed_at,
             credential_id: input.credential_id,
+            kube_connect: input.kube_connect,
         };
         // Freeze every nondeterministic value before audit preparation can persist its fingerprint.
         // This row contains no generated key or bearer credential and authorizes no effect.
@@ -1566,6 +1713,7 @@ impl AuthorityStore {
             claim_id: None,
             result_hash: None,
             public_certificate: None,
+            kube_connect: operation.kube_connect.clone(),
         };
         let item = match self.backend.get(&operation.key).await {
             Ok(item) => item,
@@ -1806,6 +1954,7 @@ impl AuthorityStore {
             claim_id: None,
             result_hash: Some(result_hash.into()),
             public_certificate,
+            kube_connect: operation.kube_connect.clone(),
         };
         if operation.kind == OperationKind::Tls {
             let certificate = record
@@ -2025,6 +2174,7 @@ async fn load_or_create_recovery(state: &AuthorityStore, enc: &Encryptor) -> Res
                         key: RECOVERY_KEY.into(),
                     }],
                     expires: None,
+                    kube_connect: None,
                 })
                 .await?;
             let recovery =
@@ -2051,6 +2201,7 @@ impl CertAuthority {
         mut req: TlsCertReq,
         csr_pem: Option<&str>,
         spend: Vec<Mutation>,
+        kube_connect: Option<KubeConnectScope>,
     ) -> Result<CertPair> {
         use rcgen::{CertificateSigningRequestParams, CertificateParams};
         req.checks.extend(
@@ -2093,6 +2244,7 @@ impl CertAuthority {
                 arguments: &arguments,
                 checks,
                 expires: Some(deadline),
+                kube_connect,
             })
             .await?;
         let ca = snapshot.newest()?;
@@ -2291,11 +2443,11 @@ impl CertAuthority {
 #[async_trait]
 impl Issuer for CertAuthority {
     async fn issue_tls(&self, req: TlsCertReq) -> Result<CertPair> {
-        self.issue_tls_with_csr(req, None, Vec::new()).await
+        self.issue_tls_with_csr(req, None, Vec::new(), None).await
     }
 
     async fn issue_tls_csr(&self, req: TlsCertReq, csr_pem: &str) -> Result<CertPair> {
-        self.issue_tls_with_csr(req, Some(csr_pem), Vec::new()).await
+        self.issue_tls_with_csr(req, Some(csr_pem), Vec::new(), None).await
     }
 
     async fn issue_ssh_user(&self, mut req: SshUserReq) -> Result<CertPair> {
@@ -2320,6 +2472,7 @@ impl Issuer for CertAuthority {
                 actor: &req.actor,
                 checks,
                 expires: Some(deadline),
+                kube_connect: None,
             })
             .await?;
         let (cert_pem, key_pem) = self.issue_ssh(
@@ -2373,6 +2526,7 @@ impl Issuer for CertAuthority {
                 actor: &req.actor,
                 checks,
                 expires: Some(deadline),
+                kube_connect: None,
             })
             .await?;
         let (cert_pem, key_pem) = self.issue_ssh(
@@ -2427,6 +2581,7 @@ impl Issuer for CertAuthority {
                 actor: &req.actor,
                 checks,
                 expires: Some(deadline),
+                kube_connect: None,
             })
             .await?;
         let ca = snapshot.newest()?;
@@ -2461,6 +2616,16 @@ impl Issuer for CertAuthority {
         self.state.check_signing(&snapshot).await?;
         Ok((token, SystemTime::UNIX_EPOCH + Duration::from_secs(exp)))
     }
+    async fn issue_tls_admitted(&self, req: TlsCertReq, spend: TlsAdmission) -> Result<CertPair> {
+        if spend.operation_id != req.operation_id
+            || spend.actor != req.actor
+            || spend.request_digest != canonical_digest(&req)?
+        {
+            return Err(Error::access_denied("TLS admission does not match request"));
+        }
+        self.issue_tls_with_csr(req, None, vec![spend.mutation], spend.kube_connect).await
+    }
+
     async fn operation_status(&self, operation_id: &str, actor: &str) -> Result<CaOperationStatus> {
         let key = format!("/ca/operations/{}", digest(operation_id.as_bytes()));
         let item = self.state.backend.get(&key).await?;

@@ -11,6 +11,7 @@ pw-backend = { path = "../backend" }
 pw-identity = { path = "../identity" }
 pw-locks = { path = "../locks" }
 pw-audit = { path = "../audit" }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt", "codec"] }
 tracing = { workspace = true }

@@ -5,7 +5,9 @@ use crate::{bot_instance_key, bot_key, BotInstance, BotRecord, CredentialAuthori
 use pw_audit::{AuditEvent, AuditIntent, ReleaseRef};
 use pw_backend::authority::AdmissionChecks;
 use pw_backend::{Batch, Condition, Item, Mutation};
-use pw_ca::{CaOperationState, CertPair, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
+use pw_ca::{
+    CaOperationState, CertPair, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq,
+};
 use pw_errs::{Error, Result};
 use pw_identity::{AuthContext, CertIdentity};
 use serde::{Deserialize, Serialize};
@@ -56,17 +58,17 @@ impl Request<'_> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Admission {
-    operation_id: String,
-    source_hash: String,
-    parent: SourceProvenance,
-    request_hash: String,
-    purpose: String,
-    expires: SystemTime,
-    authority_until: SystemTime,
-    release: ReleaseRef,
-    event: AuditEvent,
-    request_json: String,
+pub(crate) struct Admission {
+    pub(crate) operation_id: String,
+    pub(crate) source_hash: String,
+    pub(crate) parent: SourceProvenance,
+    pub(crate) request_hash: String,
+    pub(crate) purpose: String,
+    pub(crate) expires: SystemTime,
+    pub(crate) authority_until: SystemTime,
+    pub(crate) release: ReleaseRef,
+    pub(crate) event: AuditEvent,
+    pub(crate) request_json: String,
 }
 
 pub struct CredentialDerivation<'a> {
@@ -117,7 +119,16 @@ impl<'a> CredentialDerivation<'a> {
     }
 
     pub async fn derive_tls(&self, purpose: Purpose, request: TlsCertReq) -> Result<CertPair> {
-        self.derive_tls_bound(purpose, request, None).await
+        self.derive_tls_bound(purpose, request, None, None).await
+    }
+
+    pub async fn derive_tls_admitted(
+        &self,
+        purpose: Purpose,
+        request: TlsCertReq,
+        spend: pw_adminops::actions::AdmittedSpend,
+    ) -> Result<CertPair> {
+        self.derive_tls_bound(purpose, request, None, Some(spend)).await
     }
 
     /// Continue a verified source through a trusted CP application connection.
@@ -129,7 +140,7 @@ impl<'a> CredentialDerivation<'a> {
         request: TlsCertReq,
         connection: &tokio::net::TcpStream,
     ) -> Result<CertPair> {
-        self.derive_tls_bound(Purpose::App, request, Some(connection)).await
+        self.derive_tls_bound(Purpose::App, request, Some(connection), None).await
     }
 
     async fn derive_tls_bound(
@@ -137,6 +148,7 @@ impl<'a> CredentialDerivation<'a> {
         purpose: Purpose,
         mut request: TlsCertReq,
         connection: Option<&tokio::net::TcpStream>,
+        spend: Option<pw_adminops::actions::AdmittedSpend>,
     ) -> Result<CertPair> {
         if let Some(connection) = connection {
             request.pinned_ip = Some(connection.local_addr().map_err(Error::unavailable)?.ip());
@@ -265,7 +277,7 @@ impl<'a> CredentialDerivation<'a> {
             }
             _ => {}
         }
-        self.authorize_resource_scope(&mut request, &mut checks)
+        self.authorize_resource_scope(&mut request, &mut checks, spend.is_some())
             .await?;
         checks
             .commit(|conditions| async move {
@@ -276,7 +288,19 @@ impl<'a> CredentialDerivation<'a> {
                 admission_checks
                     .commit(|conditions| async move {
                         request.checks.extend(conditions);
-                        self.state.ca.issue_tls(request).await
+                        if let Some(spend) = spend {
+                            use pw_adminops::actions::Kind;
+                            let kind = match purpose {
+                                Purpose::App => Kind::App,
+                                Purpose::Database => Kind::Database,
+                                Purpose::Kubernetes => Kind::Kubernetes,
+                                _ => return Err(Error::access_denied("unsupported delegated TLS purpose")),
+                            };
+                            let admission = spend.into_tls(&request, kind)?;
+                            self.state.ca.issue_tls_admitted(request, admission).await
+                        } else {
+                            self.state.ca.issue_tls(request).await
+                        }
                     })
                     .await
             })
@@ -287,6 +311,7 @@ impl<'a> CredentialDerivation<'a> {
         &self,
         request: &mut TlsCertReq,
         checks: &mut AdmissionChecks,
+        delegated_capability: bool,
     ) -> Result<()> {
         if let Some(cluster) = &request.route_to_cluster {
             let route = request
@@ -365,6 +390,7 @@ impl<'a> CredentialDerivation<'a> {
                         self.parent,
                         &route.name,
                         route.target_port,
+                        delegated_capability,
                     )
                     .await?,
                 );
@@ -372,12 +398,24 @@ impl<'a> CredentialDerivation<'a> {
         }
         if let Some(route) = &request.route_to_database {
             let authority = self.state.roles.authority(&request.roles).await?;
-            checks.extend(authority.check_access(
+            let mut labels = pw_rbac::Labels::new();
+            labels.insert("name".into(), route.resource.clone());
+            let role_checks = match authority.check_action(
                 self.parent.identity(),
                 pw_rbac::ResourceKind::Database,
                 pw_rbac::Action::Connect,
-                &pw_rbac::Labels::new(),
-            )?);
+                &labels,
+            )? {
+                pw_rbac::ActionAdmission::Ordinary(checks) => checks,
+                pw_rbac::ActionAdmission::Delegated { checks, .. }
+                    if delegated_capability => checks,
+                pw_rbac::ActionAdmission::Delegated { .. } => {
+                    return Err(Error::mfa_required(
+                        "database connect requires delegated approval",
+                    ));
+                }
+            };
+            checks.extend(role_checks);
             let store = pw_database::DatabaseResourceStore::new(self.state.backend.clone());
             let stored = store.get(&route.resource).await?;
             let resource = &stored.resource;
@@ -708,6 +746,7 @@ impl<'a> CredentialDerivation<'a> {
                 self.parent,
                 &route.name,
                 route.target_port,
+                false,
             )
             .await?,
         );

@@ -25,20 +25,17 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{Acceptor, WebPkiClientVerifier};
 use rustls::{RootCertStore, ServerConfig};
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
-use tokio_rustls::LazyConfigAcceptor;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
 /// A fully accepted connection: the TLS stream, the negotiated ALPN, and the real peer address.
 pub struct Accepted {
     pub stream: AcceptedStream,
     pub alpn: Option<Vec<u8>>,
     transport: pw_identity::TransportContext,
-    /// The remote peer's socket address, captured before the TLS handshake. Used as the trusted
-    /// source IP the proxy injects for the auth service (Requirement 2.1).
     pub peer_addr: Option<std::net::SocketAddr>,
-    /// The TLS SNI server name from the ClientHello, used to address an application by its
-    /// cluster-facing hostname (Requirement 16.2).
     pub sni: Option<String>,
 }
 
@@ -85,8 +82,8 @@ impl AcceptedStream {
                 .close
                 .as_mut()
                 .is_some_and(|close| close.as_mut().poll(cx).is_ready())
-            || self.timer.as_mut().poll(cx).is_ready()
             || self.snapshot.check().is_err()
+            || self.timer.as_mut().poll(cx).is_ready()
             || std::time::SystemTime::now() >= self.deadline
         {
             self.expired = true;
@@ -181,6 +178,27 @@ fn build_tunnel_cfg(
     cfg.alpn_protocols = pw_mux::tunnel_alpns();
     Ok(cfg)
 }
+/// Build a mandatory-cert config for the protected SSH outer or inner transport.
+fn build_device_cfg(
+    provider: &Arc<CryptoProvider>,
+    server_chain: &[CertificateDer<'static>],
+    server_key: &PrivateKeyDer<'static>,
+    ca_ders: &[CertificateDer<'static>],
+    alpn: Vec<Vec<u8>>,
+) -> Result<ServerConfig> {
+    let roots = Arc::new(roots_from_ders(ca_ders)?);
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+        .build()
+        .map_err(|e| Error::internal(format!("device verifier: {e}")))?;
+    let mut cfg = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_chain.to_vec(), server_key.clone_key())
+        .map_err(|e| Error::internal(format!("device server cert: {e}")))?;
+    cfg.alpn_protocols = alpn;
+    Ok(cfg)
+}
 
 /// Build the open `ServerConfig`: the client certificate is optional (browser-compatible) but, when
 /// presented, is verified against `ca_ders` (the active cluster CA set). Rebuilt on CA rotation so a
@@ -213,6 +231,7 @@ fn build_open_cfg(
 pub struct Ingress {
     tunnel: ArcSwap<TlsSnapshot>,
     open: ArcSwap<TlsSnapshot>,
+    device: ArcSwap<TlsSnapshot>,
     recovery: ArcSwap<TlsSnapshot>,
     server_chain: Mutex<Vec<CertificateDer<'static>>>,
     server_key: Mutex<PrivateKeyDer<'static>>,
@@ -223,6 +242,7 @@ pub struct Ingress {
 
 struct TlsSnapshot {
     config: Arc<ServerConfig>,
+    inner_config: Option<Arc<ServerConfig>>,
     conditions: Arc<Vec<Condition>>,
     trust_deadline: Option<std::time::SystemTime>,
     server_deadline: std::time::SystemTime,
@@ -275,6 +295,7 @@ struct AuthorityBinding {
 
 fn snapshot(
     config: ServerConfig,
+    inner_config: Option<ServerConfig>,
     conditions: Vec<Condition>,
     trust_deadline: Option<std::time::SystemTime>,
     server_deadline: std::time::SystemTime,
@@ -282,12 +303,23 @@ fn snapshot(
 ) -> TlsSnapshot {
     TlsSnapshot {
         config: Arc::new(config),
+        inner_config: inner_config.map(Arc::new),
         conditions: Arc::new(conditions),
         trust_deadline,
         server_deadline,
         views,
         clock: Mutex::new(Some(std::time::SystemTime::now())),
     }
+}
+
+fn device_configs(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+    chain: &[CertificateDer<'static>],
+    key: &PrivateKeyDer<'static>,
+    local_roots: &[CertificateDer<'static>],
+) -> Result<(ServerConfig, ServerConfig)> {
+    let config = |protocol: &[u8]| build_device_cfg(provider, chain, key, local_roots, vec![protocol.to_vec()]);
+    Ok((config(pw_mux::ALPN_PROXY_SSH_DEVICE)?, config(pw_mux::ALPN_SSH_DEVICE_V1)?))
 }
 
 fn parse_server_identity(
@@ -363,31 +395,28 @@ impl Ingress {
         let server_deadline = source.not_after;
         let tunnel_cfg = build_tunnel_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
         let open_cfg = build_open_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
+        let (device_cfg, inner_cfg) = device_configs(&provider, &server_chain, &server_key, &base_ca_ders)?;
         let mut recovery_cfg =
             build_tunnel_cfg(&provider, &server_chain, &server_key, &base_ca_ders)?;
         recovery_cfg.alpn_protocols = vec![pw_mux::ALPN_CA_RECOVERY.to_vec()];
         let expired = Some(std::time::SystemTime::UNIX_EPOCH);
         Ok(Ingress {
             tunnel: ArcSwap::from_pointee(snapshot(
-                tunnel_cfg,
-                Vec::new(),
-                expired,
-                server_deadline,
-                Vec::new(),
+                tunnel_cfg, None, Vec::new(), expired, server_deadline, Vec::new(),
             )),
             open: ArcSwap::from_pointee(snapshot(
-                open_cfg,
+                open_cfg, None, Vec::new(), expired, server_deadline, Vec::new(),
+            )),
+            device: ArcSwap::from_pointee(snapshot(
+                device_cfg,
+                Some(inner_cfg),
                 Vec::new(),
                 expired,
                 server_deadline,
                 Vec::new(),
             )),
             recovery: ArcSwap::from_pointee(snapshot(
-                recovery_cfg,
-                Vec::new(),
-                expired,
-                server_deadline,
-                Vec::new(),
+                recovery_cfg, None, Vec::new(), expired, server_deadline, Vec::new(),
             )),
             server_chain: Mutex::new(server_chain),
             server_key: Mutex::new(server_key),
@@ -483,6 +512,7 @@ impl Ingress {
         all.extend(roots.foreign.iter().cloned());
         let open_cfg = build_open_cfg(&self.provider, &chain, &key, &local)?;
         let tunnel_cfg = build_tunnel_cfg(&self.provider, &chain, &key, &all)?;
+        let (device_cfg, inner_cfg) = device_configs(&self.provider, &chain, &key, &local)?;
         let local_checks = checks.clone();
         let foreign_deadline = roots
             .foreign_views
@@ -504,8 +534,13 @@ impl Ingress {
         roots.local_checks = local_checks;
         roots.base = local;
         roots.local_view = Some(view.clone());
+        self.device.store(Arc::new(snapshot(
+            device_cfg, Some(inner_cfg), open_conditions.clone(),
+            Some(view.valid_until()), server_deadline, vec![view.clone()],
+        )));
         self.open.store(Arc::new(snapshot(
             open_cfg,
+            None,
             open_conditions,
             Some(view.valid_until()),
             server_deadline,
@@ -513,6 +548,7 @@ impl Ingress {
         )));
         self.tunnel.store(Arc::new(snapshot(
             tunnel_cfg,
+            None,
             tunnel_conditions,
             Some(tunnel_deadline),
             server_deadline,
@@ -558,6 +594,7 @@ impl Ingress {
         verify_server_chain(&self.provider, &server_chain, &local, now)?;
         let open_cfg = build_open_cfg(&self.provider, &server_chain, &server_key, &local)?;
         let tunnel_cfg = build_tunnel_cfg(&self.provider, &server_chain, &server_key, &all)?;
+        let (device_cfg, inner_cfg) = device_configs(&self.provider, &server_chain, &server_key, &local)?;
         let foreign_deadline = roots
             .foreign_views
             .values()
@@ -575,8 +612,13 @@ impl Ingress {
             .chain(roots.foreign_views.values().cloned())
             .collect();
         roots.local_checks = local_checks;
+        self.device.store(Arc::new(snapshot(
+            device_cfg, Some(inner_cfg), open_conditions.clone(),
+            Some(view.valid_until()), server_deadline, vec![view.clone()],
+        )));
         self.open.store(Arc::new(snapshot(
             open_cfg,
+            None,
             open_conditions,
             Some(view.valid_until()),
             server_deadline,
@@ -584,6 +626,7 @@ impl Ingress {
         )));
         self.tunnel.store(Arc::new(snapshot(
             tunnel_cfg,
+            None,
             tunnel_checks,
             Some(tunnel_deadline),
             server_deadline,
@@ -656,6 +699,7 @@ impl Ingress {
             .collect();
         self.tunnel.store(Arc::new(snapshot(
             tunnel_cfg,
+            None,
             tunnel_checks,
             tunnel_deadline,
             server_deadline,
@@ -702,6 +746,7 @@ impl Ingress {
         }
         self.recovery.store(Arc::new(snapshot(
             cfg,
+            None,
             checks,
             Some(recovery_deadline),
             server_deadline,
@@ -759,8 +804,16 @@ impl Ingress {
                 None => None,
             }
         };
+        let offers_device = allow_remote
+            && !offers_recovery
+            && start
+                .client_hello()
+                .alpn()
+                .map(|mut it| it.any(|alpn| alpn == pw_mux::ALPN_PROXY_SSH_DEVICE))
+                .unwrap_or(false);
         let offers_tunnel = allow_remote
             && !offers_recovery
+            && !offers_device
             && start
                 .client_hello()
                 .alpn()
@@ -788,6 +841,8 @@ impl Ingress {
                 .map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
             if offers_recovery {
                 self.recovery.load_full()
+            } else if offers_device {
+                self.device.load_full()
             } else if offers_tunnel {
                 self.tunnel.load_full()
             } else {
@@ -893,6 +948,14 @@ pub trait TargetResolver: Send + Sync {
         target: &str,
         caller: &pw_identity::CertIdentity,
     ) -> Result<AdmissionChecks>;
+    fn ssh_channel_authorizer(
+        &self,
+        _target: &str,
+        _outer: &pw_identity::AuthContext,
+        _device: Option<&pw_identity::AuthContext>,
+    ) -> Result<Arc<dyn pw_session::execution::SshChannelAuthorizer>> {
+        Err(Error::access_denied("SSH channel authorization is unavailable"))
+    }
 }
 
 /// Source-side authorization of a delegated guest's exact runtime registration.
@@ -967,6 +1030,34 @@ pub async fn serve(
     Ok(())
 }
 
+
+async fn accept_nested_device(
+    accepted: Accepted,
+) -> Result<(TlsStream<AcceptedStream>, pw_identity::AuthContext, Option<String>)> {
+    let deadline = accepted.stream.snapshot.check()?;
+    let config = accepted.stream.snapshot.inner_config.clone()
+        .ok_or_else(|| Error::access_denied("protected SSH inner TLS is unavailable"))?;
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        TlsAcceptor::from(config).accept(accepted.stream),
+    )
+    .await
+    .map_err(|_| Error::unavailable("inner TLS handshake deadline exceeded"))?
+    .map_err(|error| Error::unauthenticated(format!("inner TLS handshake: {error}")))?;
+    if tls.get_ref().1.alpn_protocol() != Some(pw_mux::ALPN_SSH_DEVICE_V1) {
+        return Err(Error::access_denied("inner TLS ALPN is not protected SSH"));
+    }
+    let context = pw_identity::TransportContext::from_tls(
+        tls.get_ref().1,
+        accepted.peer_addr.map(|address| address.ip()),
+    )?.shorten_trust_cutoff(deadline)?;
+    let auth = context
+        .auth_context()
+        .cloned()
+        .ok_or_else(|| Error::access_denied("inner TLS requires a device certificate"))?;
+    Ok((tls, auth, accepted.sni))
+}
+
 async fn dispatch(
     accepted: Accepted,
     auth_router: axum::Router,
@@ -1010,12 +1101,24 @@ async fn dispatch(
                 tracing::warn!("tunnel registration failed: {error}");
             }
         }
+        Some(pw_mux::Route::ProxySshDevice) => {
+            match accept_nested_device(accepted).await {
+                Ok((stream, device, sni)) => {
+                    if let Err(error) =
+                        route_relay(sni, stream, transport, pool, pw_mux::Route::ProxySsh, enforcement, Some(device)).await
+                    {
+                        tracing::debug!("protected SSH routing failed: {error}");
+                    }
+                }
+                Err(error) => tracing::debug!("protected SSH inner TLS failed: {error}"),
+            }
+        }
         Some(
             route @ (pw_mux::Route::ProxyApp | pw_mux::Route::ProxySsh | pw_mux::Route::ProxyKube),
         ) => {
-            // App, SSH, and Kube proxying all bridge through a relay/pathway channel. The proxy is the
-            // single mandatory control-plane gate: it authorizes per-app roles + locks before bridging
-            if let Err(e) = route_relay(accepted, transport, pool, route, enforcement).await {
+            let sni = accepted.sni;
+            let stream = accepted.stream;
+            if let Err(e) = route_relay(sni, stream, transport, pool, route, enforcement, None).await {
                 tracing::debug!("relay routing failed: {e}");
             }
         }
@@ -1281,11 +1384,13 @@ async fn register_guest_tunnel(
 /// carries the source certificate and monitored ownership framing. Guest SSH additionally proves
 /// possession of its inner SSH credential; it never bypasses source revocation framing.
 async fn route_relay(
-    accepted: Accepted,
+    sni: Option<String>,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     transport: pw_identity::TransportContext,
     pool: &Arc<pw_tunnel::RelayPool>,
     route: pw_mux::Route,
     enforcement: &Enforcement,
+    device: Option<pw_identity::AuthContext>,
 ) -> Result<()> {
     let auth = transport
         .auth_context()
@@ -1294,12 +1399,35 @@ async fn route_relay(
         .certificate()
         .ok_or_else(|| Error::access_denied("proxy access requires a client certificate"))?;
     let context = auth.clone();
+    if let Some(device) = device.as_ref() {
+        let inner = device
+            .certificate()
+            .ok_or_else(|| Error::access_denied("inner TLS requires a device certificate"))?;
+        let outer_route = cert
+            .route_to_app
+            .as_ref()
+            .filter(|route| route.name.starts_with("pathway/"))
+            .ok_or_else(|| Error::access_denied("protected SSH requires a Pathway route"))?;
+        if inner.identity.username != cert.identity.username
+            || inner.cluster != cert.cluster
+            || inner.identity.traits != cert.identity.traits
+            || inner.route_to_app.is_some()
+            || inner.route_to_cluster.is_some()
+            || inner.route_to_database.is_some()
+            || outer_route.cluster != cert.cluster
+        {
+            return Err(Error::access_denied("outer and inner device principals do not match"));
+        }
+    }
     let username = cert.identity.username.clone();
     let cross_cluster = cert.route_to_cluster.as_deref();
     let mut expires_at = cert
         .not_after
         .min(context.expires_at())
-        .min(context.source_expires_at());
+        .min(context.source_expires_at())
+        .min(device.as_ref().map_or(cert.not_after, |device| {
+            device.expires_at().min(device.source_expires_at())
+        }));
     let pathway_target = cert
         .route_to_app
         .as_ref()
@@ -1316,9 +1444,9 @@ async fn route_relay(
         None
     } else {
         let cert_route = cert.route_to_app.as_ref().map(|r| r.name.as_str());
-        resolve_app_target(&enforcement.resolver, cert_route, accepted.sni.as_deref()).await?
+        resolve_app_target(&enforcement.resolver, cert_route, sni.as_deref()).await?
     };
-    let (relay_id, admission) = if let Some(cluster) = cross_cluster {
+    let (relay_id, mut admission) = if let Some(cluster) = cross_cluster {
         let checker = enforcement
             .checker
             .as_ref()
@@ -1361,8 +1489,13 @@ async fn route_relay(
                     .ok_or_else(|| Error::unavailable("no relay tunnels available"))?,
             },
         };
+        // A guest can be reached only by the Pathway name signed into the outer leaf,
+        // never by SNI, an advertised target, or selection of an arbitrary live relay.
+        if relay_id.starts_with("pathway/") && pathway_target.as_deref() != Some(relay_id.as_str()) {
+            return Err(Error::access_denied("guest tunnel requires its signed Pathway route"));
+        }
         let admission = if route == pw_mux::Route::ProxyKube {
-            if pathway_target.is_some() || app_target.is_some() {
+            if pathway_target.is_some() || app_target.is_some() || cert.route_to_database.is_some() {
                 return Err(Error::access_denied(
                     "Kubernetes access requires a Kubernetes relay target",
                 ));
@@ -1375,6 +1508,11 @@ async fn route_relay(
         };
         (relay_id, admission)
     };
+    if let Some(device) = &device {
+        let leaf = device.certificate()
+            .ok_or_else(|| Error::access_denied("device certificate unavailable"))?;
+        admission.add_conditions(leaf.account_authority()?.to_vec());
+    }
     let backend = enforcement
         .backend
         .as_ref()
@@ -1420,20 +1558,30 @@ async fn route_relay(
         .session_runtime
         .as_ref()
         .ok_or_else(|| Error::unavailable("session runtime required for relay admission"))?;
-    let guard = SessionGuard::admit(
+    let mut guard = SessionGuard::admit(
         runtime,
         context.clone(),
         guard_admission.clone(),
         expires_at,
     )
     .await?;
+    if route == pw_mux::Route::ProxySsh {
+        if let Some(target) = pathway_target.as_deref() {
+            let resolver = enforcement
+                .resolver
+                .as_ref()
+                .ok_or_else(|| Error::unavailable("SSH target resolver unavailable"))?;
+            let authorizer = resolver.ssh_channel_authorizer(target, auth, device.as_ref())?;
+            guard.with_ssh_channel_authorizer(authorizer)?;
+        }
+    }
     let pool = pool.clone();
     if route == pw_mux::Route::ProxyApp && cross_cluster.is_none() {
         return serve_application(
             pool,
             relay_id,
             guard,
-            accepted.stream,
+            stream,
             guard_admission,
             enforcement,
         )
@@ -1449,7 +1597,7 @@ async fn route_relay(
         protocol,
         app_assertion: None,
     };
-    pw_session::forwarded::relay(guard, accepted.stream, request, async move {
+    pw_session::forwarded::relay(guard, stream, request, async move {
         let der = context
             .certificate_der()
             .ok_or_else(|| Error::access_denied("forwarding requires certificate provenance"))?;
@@ -1612,14 +1760,7 @@ async fn enforce_kube(
         .checker
         .as_ref()
         .ok_or_else(|| Error::unavailable("Kubernetes role authority is not configured"))?;
-    let mut checks = checker
-        .check_access(
-            identity,
-            pw_rbac::ResourceKind::KubeCluster,
-            pw_rbac::Action::Read,
-            &pw_rbac::Labels::new(),
-        )
-        .await?;
+    let mut checks = checker.check_unlabelled_kube_relay(identity).await?;
     let locks = e
         .locks
         .as_ref()
@@ -2365,6 +2506,84 @@ mod tests {
         Ok(())
     }
 
+    /// Exercise the protected SSH path as a real two-layer TLS connection. The outer
+    /// connection selects the device config and carries the ingress client certificate;
+    /// `accept_nested_device` then consumes that stream for the inner, device-authenticated
+    /// handshake.
+    async fn nested_device_attempt(
+        pki: &Pki,
+        inner_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+        inner_alpn: &[u8],
+    ) -> TestResult<Option<String>> {
+        let ingress = Arc::new(pki.ingress()?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (reported, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let result = async {
+                let (tcp, _) = listener.accept().await.ok()?;
+                let accepted = ingress.accept(tcp).await.ok()?;
+                let (_, auth, _) = accept_nested_device(accepted).await.ok()?;
+                Some(auth.identity().username.clone())
+            }
+            .await;
+            let _ = reported.send(result);
+        });
+
+        let outer_config = client_config(
+            &pki.ca_der,
+            pw_mux::ALPN_PROXY_SSH_DEVICE,
+            Some((pki.client_chain.clone(), pki.client_key.clone_key())),
+        )?;
+        let outer = connect(addr, outer_config).await?;
+        let inner_config = client_config(&pki.ca_der, inner_alpn, inner_auth)?;
+        let connector = TlsConnector::from(Arc::new(inner_config));
+        let name = ServerName::try_from("localhost")
+            .map_err(|e| std::io::Error::other(format!("server name: {e}")))?;
+        let _inner = connector.connect(name, outer).await;
+        let observed = received
+            .await
+            .map_err(|_| std::io::Error::other("nested server task dropped"))?;
+        server
+            .await
+            .map_err(|e| std::io::Error::other(format!("nested server task: {e}")))?;
+        Ok(observed)
+    }
+
+    #[tokio::test]
+    async fn nested_device_mtls_observes_original_device_principal() -> TestResult {
+        let pki = make_pki().await?;
+        let original = Some((pki.client_chain.clone(), pki.client_key.clone_key()));
+        let observed =
+            nested_device_attempt(&pki, original, pw_mux::ALPN_SSH_DEVICE_V1).await?;
+        assert_eq!(observed.as_deref(), Some("test-cluster/relay-1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_device_mtls_rejects_missing_or_untrusted_cert() -> TestResult {
+        let pki = make_pki().await?;
+        let other = make_pki().await?;
+        let missing =
+            nested_device_attempt(&pki, None, pw_mux::ALPN_SSH_DEVICE_V1).await?;
+        assert!(missing.is_none(), "inner certless client must be rejected");
+        let untrusted = other.cert_with_roles("untrusted-device", &["device"]).await?;
+        let rejected =
+            nested_device_attempt(&pki, Some(untrusted), pw_mux::ALPN_SSH_DEVICE_V1).await?;
+        assert!(rejected.is_none(), "inner cert from another CA must be rejected");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_device_mtls_rejects_wrong_inner_alpn() -> TestResult {
+        let pki = make_pki().await?;
+        let device = pki.cert_with_roles("device-1", &["device"]).await?;
+        let observed =
+            nested_device_attempt(&pki, Some(device), pw_mux::ALPN_PROXY_SSH).await?;
+        assert!(observed.is_none(), "unprotected inner ALPN must be rejected");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn dynamic_tunnel_roots_gate_leaf_certs() -> TestResult {
         let pki = make_pki().await?;
@@ -3088,12 +3307,13 @@ mod tests {
                         let audit: Arc<dyn pw_audit::Log> =
                             Arc::new(pw_audit::BackendLog::new(backend.clone()));
                         let roles =
-                            pw_rbac::BackendRoleStore::new(backend.clone(), audit, Vec::new())
+                            pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), Vec::new())
                                 .await?;
                         let locks =
                             Arc::new(pw_locks::BackendLockStore::new(backend.clone()).await?);
                         let authorizer = Arc::new(pw_kube::KubeAuthorizer {
                             backend,
+                            audit,
                             roles,
                             locks,
                             cluster: pw_rbac::KubeCluster {

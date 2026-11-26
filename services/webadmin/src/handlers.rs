@@ -71,6 +71,8 @@ pub(crate) fn operation_id_for(headers: &HeaderMap, actor: &str, action: &str) -
     hex::encode(digest.as_ref())
 }
 
+
+
 /// Merge the request's fresh session-policy proof with a fresh monitored RBAC decision.
 async fn admin_proof(
     state: &AdminState,
@@ -1523,6 +1525,10 @@ pub async fn create_role(
     ))
 }
 
+/// Role updates optionally require a same-browser `Kind::Admin` action. When supplied, its
+/// server-derived operation/role/connector bindings are fenced and its spend is published with
+/// the audited role mutation; create/delete and legacy callers retain their existing fail-closed
+/// admission path.
 pub async fn update_role(
     State(state): State<Arc<AdminState>>,
     Extension(caller): Extension<Caller>,
@@ -1533,26 +1539,62 @@ pub async fn update_role(
     role.name = name.clone();
     match state.roles.get(&name).await? {
         Some(sr) if !sr.origin.editable() => {
-            return Err(AdminError(Error::bad_parameter(format!(
-                "role '{name}' is not editable"
-            ))))
+            return Err(AdminError(Error::bad_parameter(format!("role '{name}' is not editable"))))
         }
         Some(_) => {}
         None => return Err(AdminError(Error::not_found(format!("role '{name}'")))),
     }
     let op = operation_id_for(&headers, &caller.identity.username, "role.update");
-    let checks = admin_proof(&state, &caller, ResourceKind::Cluster, Action::Write).await?;
+    let mut checks = caller.admission.clone();
+    let policy = match state.checker.check_action(
+        &caller.identity, ResourceKind::Cluster, Action::Write, &Labels::new()
+    ).await? {
+        pw_rbac::ActionAdmission::Ordinary(fresh) => { checks.extend(fresh); None }
+        pw_rbac::ActionAdmission::Delegated { checks: fresh, policy_digest } => {
+            checks.extend(fresh);
+            Some(hex::encode(policy_digest))
+        }
+    };
+    let approval = headers.get("x-admin-approval-id").and_then(|v| v.to_str().ok());
+    if policy.is_some() != approval.is_some() {
+        return Err(AdminError(Error::mfa_required("role update approval does not match current policy")));
+    }
+    let mut spend = None;
+    if let (Some(id), Some(policy)) = (approval, policy) {
+        let connector = caller.context.connector_id();
+        let revision = state.providers.snapshot().revision(connector)
+            .ok_or_else(|| AdminError(Error::access_denied("approval provider is not active")))?;
+        if caller.context.connector_revision() != Some(revision) {
+            return Err(AdminError(Error::access_denied("approval session has a stale connector revision")));
+        }
+        checks.extend(state.providers.provider_authority(connector, revision).await?.checks);
+        let target = hex::encode(ring::digest::digest(&ring::digest::SHA256, name.as_bytes()).as_ref());
+        let encoded = serde_json::to_vec(&role).map_err(|_| AdminError(Error::bad_parameter("invalid role")))?;
+        let action = hex::encode(ring::digest::digest(&ring::digest::SHA256, &encoded).as_ref());
+        let subject = caller.context.federated_subject_binding()
+            .ok_or_else(|| AdminError(Error::access_denied("verified federated subject required")))?;
+        let expected = pw_adminops::actions::Operation {
+            operation_id: Some(&op), principal: &caller.identity.username, subject_binding: subject,
+            session_id: &caller.session_id, target_digest: &target, action_digest: &action,
+            policy_revision: &policy, context: "role.update", connector,
+            connector_revision: revision, kind: pw_adminops::actions::Kind::Admin,
+        };
+        let admitted = pw_adminops::actions::admit(&state.backend, id, &expected, &[]).await?;
+        spend = Some(admitted);
+    }
     let roles = state.roles.clone();
     let audit = state.audit.clone();
     let actor = caller.identity.username.clone();
-    checks
-        .commit(|conditions| async move {
+    if let Some(spend) = spend {
+        checks.commit(|conditions| async move {
+            pw_adminops::roles::put_approved(&roles, &audit, &actor, role, &op, conditions, spend).await
+        }).await?;
+    } else {
+        checks.commit(|conditions| async move {
             pw_adminops::roles::put(&roles, &audit, &actor, role, &op, conditions).await
-        })
-        .await?;
-    Ok(Json(
-        serde_json::json!({ "status": "updated", "name": name }),
-    ))
+        }).await?;
+    }
+    Ok(Json(serde_json::json!({ "status": "updated", "name": name })))
 }
 pub async fn delete_role(
     State(state): State<Arc<AdminState>>,

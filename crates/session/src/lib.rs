@@ -12,7 +12,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
-mod execution;
+pub mod execution;
 pub use execution::ExecutionAudit;
 
 pub mod app;

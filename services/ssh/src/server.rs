@@ -26,6 +26,7 @@ use pw_locks::LockStore;
 use pw_session::guard::{SessionGuard, SessionRuntime};
 #[cfg(test)]
 use pw_session::NoopRecorder;
+use pw_session::execution::{SshChannelAction, SshChannelAuthorizer, SshChannelProof};
 use pw_session::{CloseReason, ExecutionAudit, Recorder, SessionKind, SessionMeta};
 use russh::server::{Auth, Config, Handler, Msg, Session};
 use russh::{Channel, ChannelId};
@@ -319,18 +320,47 @@ async fn tee_output(recorder: &Arc<dyn Recorder>, session_id: &str, chunk: &[u8]
     }
 }
 
+
+#[derive(Default)]
+struct ChannelProof {
+    id: Option<String>,
+    signature: Option<String>,
+    invalid: bool,
+}
+
+impl ChannelProof {
+    fn receive(&mut self, name: &str, value: &str) -> bool {
+        let (slot, hex) = match name {
+            "PATHWARD_ACTION_ID" => (&mut self.id, value.strip_prefix("a1.").filter(|id| id.len() == 64)),
+            "PATHWARD_ACTION_SIGNATURE" => (&mut self.signature, Some(value).filter(|s| s.len() == 128)),
+            _ => return false,
+        };
+        if self.invalid || slot.is_some() || !hex.is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+            self.invalid = true;
+            return false;
+        }
+        *slot = Some(value.to_owned());
+        true
+    }
+
+    fn finish(self) -> Result<SshChannelProof> {
+        match (self.invalid, self.id, self.signature) {
+            (false, Some(id), Some(signature)) => Ok(SshChannelProof { id, signature }),
+            _ => Err(Error::access_denied("incomplete or invalid SSH channel proof")),
+        }
+    }
+}
+
 /// Per-connection SSH access handler.
 struct SshAccessHandler {
     ca_pubkeys: Arc<Vec<PublicKey>>,
     login: String,
-    /// The node/target identifier recorded in session metadata.
     target: String,
     recorder: Arc<dyn Recorder>,
     resolver: OsIdentityResolver,
     shells: HashMap<ChannelId, ShellSession>,
-    /// Validated terminal name and geometry; absent for ordinary pipe-based execution.
+    channel_proofs: HashMap<ChannelId, ChannelProof>,
     ptys: HashMap<ChannelId, PtyRequest>,
-    /// Live recording session id per channel, for resize/finalize correlation.
     session_ids: HashMap<ChannelId, String>,
     authority: Vec<pw_backend::Condition>,
     authenticated: Option<oneshot::Sender<Authentication>>,
@@ -355,6 +385,7 @@ impl SshAccessHandler {
             recorder,
             resolver,
             shells: HashMap::new(),
+            channel_proofs: HashMap::new(),
             ptys: HashMap::new(),
             session_ids: HashMap::new(),
             authority: Vec::new(),
@@ -381,6 +412,8 @@ impl SshAccessHandler {
             Some(command) => resolver.prepare_exec(account, command)?,
             None => resolver.prepare_shell(account, None)?,
         };
+        let proof = self.channel_proofs.remove(&channel).map(ChannelProof::finish).transpose()?;
+        let action = SshChannelAction::new(command, proof);
         let geometry = self.ptys.get(&channel).map(|pty| (pty.cols, pty.rows));
         if let Some(pty) = self.ptys.get(&channel) {
             plan = plan.with_terminal(&pty.term)?;
@@ -400,30 +433,20 @@ impl SshAccessHandler {
         }
         self.recorder.start(&meta).await?;
         let launch = async {
-            let audit = self
-                .execution_audit
-                .as_ref()
-                .ok_or_else(|| Error::unavailable("SSH execution auditor is missing"))?;
-            audit
-                .ssh_launch(
-                    &session_id,
-                    plan.account().name(),
-                    plan.account().uid(),
-                    plan.account().gid(),
-                )
-                .await?;
+            let audit = self.execution_audit.as_ref().ok_or_else(|| Error::unavailable("SSH execution auditor is missing"))?;
+            audit.ssh_channel_launch(
+                &session_id,
+                plan.account().name(),
+                plan.account().uid(),
+                plan.account().gid(),
+                Some(action),
+            ).await?;
             self.session_ids.insert(channel, session_id.clone());
-            self.spawn_process(channel, session, session_id.clone(), plan, geometry)
-                .await
-        }
-        .await;
+            self.spawn_process(channel, session, session_id.clone(), plan, geometry).await
+        }.await;
         if launch.is_err() {
             self.session_ids.remove(&channel);
-            if let Err(error) = self
-                .recorder
-                .close_with(&session_id, CloseReason::Interrupted)
-                .await
-            {
+            if let Err(error) = self.recorder.close_with(&session_id, CloseReason::Interrupted).await {
                 tracing::warn!(%error, "failed to finalize rejected SSH launch recording");
             }
         }
@@ -695,11 +718,18 @@ impl Handler for SshAccessHandler {
     async fn env_request(
         &mut self,
         channel: ChannelId,
-        _variable_name: &str,
-        _variable_value: &str,
+        variable_name: &str,
+        variable_value: &str,
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        session.channel_failure(channel)?;
+        let accepted = matches!(variable_name, "PATHWARD_ACTION_ID" | "PATHWARD_ACTION_SIGNATURE")
+            && !self.session_ids.contains_key(&channel)
+            && self.channel_proofs.entry(channel).or_default().receive(variable_name, variable_value);
+        if accepted {
+            session.channel_success(channel)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
         Ok(())
     }
 
@@ -761,14 +791,19 @@ impl Handler for SshAccessHandler {
     ) -> std::result::Result<(), Self::Error> {
         // The channel token stops the owned group; Resources joins process and recording cleanup.
         self.shells.remove(&channel);
+        self.channel_proofs.remove(&channel);
         self.ptys.remove(&channel);
         self.session_ids.remove(&channel);
         Ok(())
     }
 }
 
+pub type SshPolicyFactory =
+    dyn Fn(&AuthContext, &[pw_backend::Condition]) -> Arc<dyn SshChannelAuthorizer>
+        + Send
+        + Sync;
 enum Admission {
-    Local(Arc<dyn LockStore>),
+    Local(Arc<dyn LockStore>, Option<Arc<SshPolicyFactory>>),
     Forwarded(SessionGuard),
 }
 /// Serve SSH using an explicitly finite live trust view.
@@ -793,7 +828,7 @@ where
         recorder,
         target.into(),
         runtime,
-        Admission::Local(lock_store),
+        Admission::Local(lock_store, None),
         trust.valid_until(),
         OsIdentityResolver::default(),
     )
@@ -829,6 +864,35 @@ where
     )
     .await
 }
+pub async fn serve_ssh_session_with_policy<R>(
+    stream: R,
+    host_key: PrivateKey,
+    trust: &pw_ca::TrustView,
+    recorder: Arc<dyn Recorder>,
+    target: impl Into<String>,
+    lock_store: Arc<dyn LockStore>,
+    runtime: Arc<SessionRuntime>,
+    factory: Arc<SshPolicyFactory>,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    trust.check(SystemTime::now())?;
+    let keys = parse_ssh_ca_pubkeys(trust.public_keys())?;
+    serve_connection(
+        stream,
+        host_key,
+        keys,
+        recorder,
+        target.into(),
+        runtime,
+        Admission::Local(lock_store, Some(factory)),
+        trust.valid_until(),
+        OsIdentityResolver::default(),
+    )
+    .await
+}
+
 
 async fn serve_connection<R>(
     stream: R,
@@ -853,11 +917,11 @@ where
     });
     let parent_context = match &admission {
         Admission::Forwarded(parent) => Some(parent.context().clone()),
-        Admission::Local(_) => None,
+        Admission::Local(_, _) => None,
     };
     let parent_cancel = match &admission {
         Admission::Forwarded(parent) => parent.cancellation_token(),
-        Admission::Local(_) => CancellationToken::new(),
+        Admission::Local(_, _) => CancellationToken::new(),
     };
     let (auth_tx, auth_rx) = oneshot::channel();
     let (result_tx, result_rx) = oneshot::channel();
@@ -920,28 +984,23 @@ where
     };
     let guard = match admission {
         Admission::Forwarded(parent) => parent.restrict_to(authenticated.context)?,
-        Admission::Local(locks) => {
+        Admission::Local(locks, policy) => {
             let subject = authenticated.context.source_identity().username.as_str();
             let subject_key = pw_locks::revocation::subject_key(subject);
             let has_canonical_epoch = authenticated.authority.iter().any(|condition| {
-                pw_locks::revocation::subject_epoch_condition(condition)
-                    == Some(subject_key.as_str())
+                pw_locks::revocation::subject_epoch_condition(condition) == Some(subject_key.as_str())
             });
             if !has_canonical_epoch {
-                return Err(Error::access_denied(
-                    "SSH certificate lacks signed canonical subject epoch",
-                ));
+                return Err(Error::access_denied("SSH certificate lacks signed canonical subject epoch"));
             }
             let mut checks = locks.check_guarded(subject).await?;
+            let policy_authorizer = policy.map(|factory| factory(&authenticated.context, &authenticated.authority));
             checks.add_conditions(authenticated.authority);
             let expires_at = authenticated.context.expires_at();
-            let guard = SessionGuard::admit(
-                &runtime,
-                authenticated.context,
-                checks,
-                expires_at.min(trust_deadline),
-            )
-            .await?;
+            let mut guard = SessionGuard::admit(&runtime, authenticated.context, checks, expires_at.min(trust_deadline)).await?;
+            if let Some(policy_authorizer) = policy_authorizer {
+                guard.with_ssh_channel_authorizer(policy_authorizer)?;
+            }
             let owner = owner.ok_or_else(|| Error::internal("SSH connection owner missing"))?;
             guard.with_cleanup(owner.close())
         }
@@ -2216,5 +2275,18 @@ exit
     #[ignore = "requires isolated root launcher fixture with alice NSS account"]
     async fn inner_ssh_expiry_stops_jobs_before_live_parent_expires() -> TestResult {
         revoke_live_shell(Revoke::InnerExpiry).await
+    }
+
+    #[test]
+    fn partial_or_repeated_env_proof_cannot_downgrade_to_an_ordinary_launch() {
+        let id = format!("a1.{}", "a".repeat(64));
+        let mut partial = ChannelProof::default();
+        assert!(partial.receive("PATHWARD_ACTION_ID", &id));
+        assert!(partial.finish().is_err());
+        let mut duplicate = ChannelProof::default();
+        assert!(duplicate.receive("PATHWARD_ACTION_SIGNATURE", &"1".repeat(128)));
+        assert!(duplicate.receive("PATHWARD_ACTION_ID", &id));
+        assert!(!duplicate.receive("PATHWARD_ACTION_ID", &id));
+        assert!(duplicate.finish().is_err());
     }
 }

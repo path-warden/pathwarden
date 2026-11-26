@@ -356,8 +356,7 @@ pub async fn serve_kube_http_guarded<D>(
 where
     D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let identity = context.identity().clone();
-    let (headers, checks) = authorizer.authorize(&identity).await?;
+    let (headers, checks) = authorizer.authorize_connection(&context).await?;
     let conditions = checks.conditions().to_vec();
     let expiry = context.expires_at();
     let guard = pw_session::guard::SessionGuard::admit(runtime, context, checks, expiry).await?;

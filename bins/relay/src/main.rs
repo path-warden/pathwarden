@@ -384,10 +384,11 @@ async fn build_kube_authorizer(kube: &KubeSettings) -> Result<Arc<pw_kube::KubeA
     // current central RBAC and lock admission before opening any Kubernetes channel.
     let backend: Arc<dyn pw_backend::Backend> = pw_backend::MemoryBackend::new();
     let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
-    let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit, vec![kube_role_def]).await?;
+    let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), vec![kube_role_def]).await?;
     let locks = Arc::new(pw_locks::BackendLockStore::new(backend.clone()).await?);
     Ok(Arc::new(pw_kube::KubeAuthorizer {
         backend,
+        audit,
         roles,
         locks,
         cluster: KubeCluster {

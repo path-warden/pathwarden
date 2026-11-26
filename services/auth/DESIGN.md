@@ -43,6 +43,25 @@ Certificate / token issuance (all cert-authed unless noted):
   impersonated cert (non-`bot` role AND non-renewable); rejects bot certs. TTL capped to
   `caps.app_cert`. Current reviewed relay definitions, required roles, port policy, and app RBAC
   are mandatory; there is no permissive legacy issuance path.
+  An explicit `App:Connect` rule also applies; it does not replace `App:Read`. Delegated
+  issuance binds the reviewed name or alias, port, cluster, session and effective TTL.
+  `pathway/<id>` is a different namespace, checked against the owner's accepted grant.
+  A routed Pathway credential alone cannot authorize a protected SSH shell or exec.
+  Each such channel needs fresh approval bound to its destination, login and command.
+- `POST /kube/v1/kubeconfig` binds a delegated `KubeCluster:Connect` to the configured
+  Kubernetes target (`PATHWARD_KUBEACCESS_CLUSTER`), not the Pathwarden issuer name.
+  Before dialing upstream, the service checks the verified leaf's issuance receipt,
+  the live policy and parent session. It spends that receipt once per connection.
+  An unnamed reverse tunnel cannot satisfy a target-specific grant or rule out a
+  deny or delegated rule. Unconditional ordinary relay access is unchanged.
+- Delegated database approval releases one scoped certificate, binding the database resource
+  revision, protocol, session and effective TTL. This does **not** enable database proxying:
+  the public proxy rejects database ALPN until a database session coordinator is wired in.
+- For a delegated `Cluster:Write` role update, the browser submits `x-admin-approval-id`
+  on `PUT /admin/v1/roles/{name}` with the reviewed operation key and role definition.
+  The role write and challenge consumption share an audited transaction. Approval does
+  not set `mfa_verified` or authorize other admin mutations. Remote desktop and moderated
+  sessions need their own resource and admission point before they can use this flow.
 - `POST /auth/v1/issue/tls/delegated` — issue from an accepted Pathway delegation grant.
   The TLS caller must hold `pathways-orchestrator`. `DelegatedReq` accepts only `pathway_id` and
   optional `ttl_secs`; caller-supplied owner, roles, and traits are rejected. Subject, traits,

@@ -53,6 +53,32 @@ pub async fn put(
         .await?;
     Ok(())
 }
+/// Publish a role and consume a delegated action in the same audited transaction.
+pub async fn put_approved(
+    roles: &Arc<dyn RoleStore>,
+    audit: &Arc<dyn Log>,
+    actor: &str,
+    role: Role,
+    operation_id: &str,
+    checks: Vec<Condition>,
+    approval: crate::actions::AdmittedSpend,
+) -> Result<()> {
+    let name = role.name.clone();
+    let event = AuditEvent::new("role.upserted")
+        .with("role", &name)
+        .with("actor", actor)
+        .with("delegated", "admin")
+        .for_operation(operation_id, "commit");
+    roles
+        .put_audited_with_approval(
+            role,
+            audit.clone(),
+            AuditIntent::new(event, checks, None),
+            Some(approval.into_admin_fence(actor, operation_id)?),
+        )
+        .await?;
+    Ok(())
+}
 
 /// List every role.
 pub async fn list(roles: &Arc<dyn RoleStore>) -> Result<Vec<StoredRole>> {
