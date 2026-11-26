@@ -54,6 +54,29 @@ fn start_fixture(dir: &TempDir, args: &[&str]) -> Result<(Fixture, Metadata), Bo
 }
 
 #[tokio::test]
+async fn telemetry_pages_empty_poll_expired_cursor_and_token_only_owner() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let (_fixture, m) = start_fixture(&dir, &["--telemetry"])?;
+    let reader = pw_okta_client::telemetry::Reader::new(m.origin.parse()?, Credential {
+        client_id: "telemetry".into(), private_key_pem: m.replacement_key.into_bytes(), public_jwk: m.replacement_jwk,
+    }, Some(m.ca.as_bytes()))?;
+    let first = reader.logs(None, 1).await?;
+    assert_eq!(first.events[0].actor.as_deref(), Some("User:00u-synthetic"));
+    let stored = serde_json::to_string(&first.events)?;
+    assert!(!stored.contains('@') && !stored.contains("NEVER-STORE"));
+    let empty = reader.logs(Some(&first.next), 0).await?;
+    assert!(empty.events.is_empty()); assert_eq!(first.next, empty.next);
+    let expired = format!("{}/api/v1/logs?after=expired", m.origin);
+    assert!(reader.logs(Some(&expired), 0).await.is_err_and(|e| e.gap()));
+    let facts = reader.inventory(&[m.app]).await?;
+    assert!(facts.iter().any(|f| f.kind == "app_direct"));
+    assert!(facts.iter().any(|f| f.kind == "app_group"));
+    assert!(facts.iter().any(|f| f.kind == "assigned_role" && f.from == "user:00u-token-only" && f.to == "role:assignment-1:APP_ADMIN"));
+    assert!(!serde_json::to_string(&facts)?.contains("NEVER-STORE"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn reader_auth_paging_final_page_and_provider_error() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = TempDir::new()?;

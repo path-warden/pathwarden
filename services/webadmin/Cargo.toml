@@ -49,6 +49,7 @@ rustls-pemfile = { workspace = true }
 time = { version = "0.3", features = ["parsing"] }
 
 [dev-dependencies]
+pw-okta-client = { path = "../../crates/okta-client" }
 pw-credentials = { path = "../../crates/credentials" }
 tokio = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

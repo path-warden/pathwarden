@@ -47,6 +47,10 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/v1/logout", post(handlers::logout))
         .route("/admin/v1/overview", get(handlers::overview))
         .route(
+            "/admin/v1/identity-security/:tenant/:integration",
+            get(handlers::telemetry::view).post(handlers::telemetry::change),
+        )
+        .route(
             "/admin/v1/okta/:tenant/:id",
             get(handlers::okta_status).post(handlers::okta_enroll),
         )

@@ -24,6 +24,7 @@ pub mod actions;
 pub mod sso;
 pub mod sso_command;
 pub mod workforce;
+pub mod telemetry;
 mod sso_secret_policy;
 pub mod upgrades;
 

@@ -665,6 +665,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -3790,8 +3791,8 @@ name = "pw-okta-client"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "jsonwebtoken",
- "percent-encoding",
  "rcgen",
  "reqwest",
  "serde",
@@ -4317,6 +4318,7 @@ dependencies = [
  "pw-join",
  "pw-locks",
  "pw-metrics",
+ "pw-okta-client",
  "pw-pathways",
  "pw-pathways-remote",
  "pw-pathways-svc",
