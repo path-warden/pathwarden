@@ -53,7 +53,7 @@ interop_mode=false
 if [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-assurance ]]; then assurance_mode=true; fi
 if [[ ${PATHWARD_OKTA_SCENARIO:-} == saml-interop ]]; then interop_mode=true; fi
 rotation=false
-if $interop_mode || [[ ${PATHWARD_KEYCLOAK_QUALIFICATION:-} == 1 ]]; then rotation=true; fi
+if $interop_mode || [[ ${PATHWARD_KEYCLOAK_QUALIFICATION:-} == 1 || ${PATHWARD_SAML_PILOT:-} == 1 ]]; then rotation=true; fi
 next_descriptor=''
 if $rotation; then
   next_key="$FIXTURE_DIR/realm-next.key"

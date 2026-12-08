@@ -39,12 +39,19 @@ pub(super) enum Action {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Stage resource JSON as an inactive candidate. For a file-owned source, use a new name in the copy.
+    /// Stage an inactive native connector or a versioned SAML YAML resource.
     Draft {
         #[command(flatten)]
         target: Target,
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Print the public SP metadata XML for this exact, inactive SAML candidate.
+    Metadata {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        candidate_revision: u64,
     },
     /// Print a one-use browser handoff; sign in as the same operator to complete the real callback.
     Test {
@@ -69,8 +76,20 @@ pub(super) enum Action {
 }
 
 fn read_resource(path: PathBuf) -> Result<Box<pw_sso::resource::SsoConnectorResource>> {
-    let reader = BufReader::new(File::open(path).map_err(|_| Error::not_found("cannot open candidate file"))?);
-    serde_json::from_reader(reader).map_err(|_| Error::bad_parameter("invalid connector resource JSON"))
+    let reader = BufReader::new(File::open(&path).map_err(|error| {
+        Error::not_found(format!("cannot open candidate file {}: {error}", path.display()))
+    })?);
+    // A parser message may echo a supplied scalar. Report location, not candidate contents.
+    if matches!(path.extension().and_then(|ext| ext.to_str()), Some("yaml" | "yml")) {
+        pw_sso::saml_document::read_candidate_yaml(reader)
+            .map(Box::new)
+            .map_err(|error| Error::bad_parameter(format!("{}: {error}", path.display())))
+    } else {
+        serde_json::from_reader(reader).map_err(|error| {
+            Error::bad_parameter(format!("{}:{}:{}: invalid connector resource JSON",
+                path.display(), error.line(), error.column()))
+        })
+    }
 }
 
 impl Action {
@@ -80,6 +99,7 @@ impl Action {
             _ => None,
         };
         let rollback = matches!(self, Self::Rollback(_));
+        let metadata = matches!(self, Self::Metadata { .. });
         let manage = |name, cmd| -> Result<_> {
             Ok((
                 name,
@@ -116,6 +136,9 @@ impl Action {
                 )
             }
             Self::Status { name } => manage(name, Command::Status)?,
+            Self::Metadata { target, candidate_revision } => manage(target.name, Command::Metadata {
+                expected_revision: target.expected_revision, candidate_revision,
+            })?,
             Self::Plan { name, file } => manage(name, Command::Plan { resource: read_resource(file)? })?,
             Self::Delete(target) => manage(target.name, Command::Delete { expected_revision: target.expected_revision })?,
             Self::Draft { target, file } => {
@@ -189,6 +212,10 @@ impl Action {
                 result.status
             )));
         }
+        if metadata {
+            return serde_json::from_slice(&result.body)
+                .map_err(|_| Error::internal("invalid SAML metadata response"));
+        }
         let result: serde_json::Value = serde_json::from_slice(&result.body)
             .map_err(|_| Error::internal("invalid SSO response"))?;
         if let Some(origin) = origin {
@@ -200,5 +227,26 @@ impl Action {
         }
         serde_json::to_string_pretty(&result)
             .map_err(|_| Error::internal("encode connector status"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_saml_draft_requires_its_mapped_role() -> Result<()> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/config/resources/okta-saml.yaml");
+        let candidate = read_resource(path)?;
+        assert!(candidate.validate(&Default::default()).is_err());
+        candidate.validate(&["viewer".to_owned()].into_iter().collect())
+    }
+
+    #[test]
+    fn source_registration_without_destination_trust_is_not_a_candidate() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/config/teleport/resources/okta-saml.yaml");
+        assert!(matches!(read_resource(path), Err(Error::BadParameter(_))));
     }
 }

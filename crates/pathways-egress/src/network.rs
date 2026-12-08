@@ -8,7 +8,8 @@ use pw_errs::{Error, Result};
 use pw_pathways::EffectFence;
 use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
-use tokio::{io::{AsyncWriteExt, unix::AsyncFd}, process::{Child, Command}, time::{Instant, timeout_at}};
+use tokio::{io::AsyncWriteExt, process::{Child, Command}, time::{Instant, timeout_at}};
+use async_io::Async;
 use crate::tun::Tap;
 
 const HELLO: &[u8; 4] = b"PWN1";
@@ -18,7 +19,7 @@ const REAP: Duration = Duration::from_secs(2);
 
 pub struct NetworkNamespace {
     child: Child,
-    control: Option<AsyncFd<OwnedFd>>,
+    control: Option<Async<OwnedFd>>,
     namespaces: Option<(OwnedFd, OwnedFd)>,
     pid: u32,
     probe: bool,
@@ -128,7 +129,7 @@ pub async fn prepare(
     let expires: u64 = expires.try_into().map_err(Error::bad_parameter)?;
     let (parent, child_socket) = net::socketpair(net::AddressFamily::UNIX, net::SocketType::SEQPACKET,
         net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK, None).map_err(Error::unavailable)?;
-    let control = AsyncFd::new(parent).map_err(Error::unavailable)?;
+    let control = Async::new(parent).map_err(Error::unavailable)?;
     // The trusted helper joins through the pinned descriptor before reading its
     // gate. EOF causes exit without namespace effects; no numeric PID is moved.
     let mut command = Command::new(helper_executable);
@@ -183,7 +184,7 @@ pub async fn prepare(
 /// already-recorded runtime cgroup. The control socket is private to that owner.
 pub async fn run_launcher() -> Result<()> {
     attach_child()?;
-    let control = AsyncFd::new(std::io::stdin().as_fd().try_clone_to_owned()
+    let control = Async::new(std::io::stdin().as_fd().try_clone_to_owned()
         .map_err(Error::unavailable)?).map_err(Error::unavailable)?;
     let mut gate = [0u8; 13];
     let count = timeout_at(Instant::now() + Duration::from_secs(5),
@@ -219,7 +220,7 @@ pub async fn run_helper() -> Result<()> {
         return Err(Error::access_denied("network helper requires a single-user private namespace"));
     }
     let stdin = std::io::stdin();
-    let control = AsyncFd::new(stdin.as_fd().try_clone_to_owned().map_err(Error::unavailable)?)
+    let control = Async::new(stdin.as_fd().try_clone_to_owned().map_err(Error::unavailable)?)
         .map_err(Error::unavailable)?;
     let mut request = [0u8; 14];
     let count = timeout_at(Instant::now() + Duration::from_secs(5), receive_bytes(&control, &mut request)).await
@@ -322,79 +323,56 @@ async fn run_command(binary: &str, args: &[&str], input: &[u8], deadline: Instan
     }
 }
 
-async fn send_bytes(socket: &AsyncFd<OwnedFd>, bytes: &[u8]) -> std::io::Result<()> {
-    loop {
-        let mut ready = socket.writable().await?;
-        match ready.try_io(|fd| rustix::io::write(fd.get_ref(), bytes).map_err(std::io::Error::from)) {
-            Ok(Ok(n)) if n == bytes.len() => return Ok(()),
-            Ok(Ok(_)) => return Err(std::io::Error::other("partial namespace control packet")),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => continue,
-        }
-    }
+async fn send_bytes(socket: &Async<OwnedFd>, bytes: &[u8]) -> std::io::Result<()> {
+    let written = socket.write_with(|fd| {
+        rustix::io::write(fd, bytes).map_err(std::io::Error::from)
+    }).await?;
+    if written == bytes.len() { Ok(()) } else { Err(std::io::Error::other("partial namespace control packet")) }
 }
 
-async fn receive_bytes(socket: &AsyncFd<OwnedFd>, bytes: &mut [u8]) -> std::io::Result<usize> {
-    loop {
-        let mut ready = socket.readable().await?;
-        match ready.try_io(|fd| rustix::io::read(fd.get_ref(), &mut *bytes).map_err(std::io::Error::from)) {
-            Ok(result) => return result,
-            Err(_) => continue,
-        }
-    }
+async fn receive_bytes(socket: &Async<OwnedFd>, bytes: &mut [u8]) -> std::io::Result<usize> {
+    socket.read_with(|fd| {
+        rustix::io::read(fd, &mut *bytes).map_err(std::io::Error::from)
+    }).await
 }
 
-async fn send_descriptors(socket: &AsyncFd<OwnedFd>, descriptors: &[OwnedFd]) -> Result<()> {
+async fn send_descriptors(socket: &Async<OwnedFd>, descriptors: &[OwnedFd]) -> Result<()> {
     if descriptors.len() > 4 {
         return Err(Error::unavailable("namespace descriptor capacity exceeded"));
     }
     let mut fds = [socket.get_ref().as_fd(); 4];
     for (slot, descriptor) in fds.iter_mut().zip(descriptors) { *slot = descriptor.as_fd(); }
-    loop {
-        let mut ready = socket.writable().await.map_err(Error::unavailable)?;
+    let sent = socket.write_with(|fd| {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
         let mut ancillary = SendAncillaryBuffer::new(&mut space);
         if !ancillary.push(SendAncillaryMessage::ScmRights(&fds[..descriptors.len()])) {
-            return Err(Error::unavailable("TAP handoff exceeds descriptor capacity"));
+            return Err(std::io::Error::other("TAP handoff exceeds descriptor capacity"));
         }
-        match ready.try_io(|fd| net::sendmsg(fd.get_ref(), &[IoSlice::new(HELLO)], &mut ancillary, SendFlags::NOSIGNAL)
-            .map_err(std::io::Error::from)) {
-            Ok(Ok(4)) => return Ok(()),
-            Ok(Ok(_)) => return Err(Error::unavailable("partial TAP descriptor handoff")),
-            Ok(Err(error)) => return Err(Error::unavailable(error)),
-            Err(_) => continue,
-        }
-    }
+        net::sendmsg(fd, &[IoSlice::new(HELLO)], &mut ancillary, SendFlags::NOSIGNAL)
+            .map_err(std::io::Error::from)
+    }).await.map_err(Error::unavailable)?;
+    if sent == 4 { Ok(()) } else { Err(Error::unavailable("partial TAP descriptor handoff")) }
 }
 
-async fn receive_descriptors(socket: &AsyncFd<OwnedFd>, expected: usize) -> Result<Vec<OwnedFd>> {
-    loop {
-        let mut ready = socket.readable().await.map_err(Error::unavailable)?;
+async fn receive_descriptors(socket: &Async<OwnedFd>, expected: usize) -> Result<Vec<OwnedFd>> {
+    let result = socket.read_with(|fd| {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
         let mut ancillary = RecvAncillaryBuffer::new(&mut space);
         let mut bytes = [0; 5];
-        let result = ready.try_io(|fd| net::recvmsg(fd.get_ref(), &mut [IoSliceMut::new(&mut bytes)],
-            &mut ancillary, RecvFlags::CMSG_CLOEXEC).map_err(std::io::Error::from));
-        match result {
-            Err(_) => continue,
-            Ok(Err(error)) => return Err(Error::unavailable(error)),
-            Ok(Ok(message)) => {
-                if message.bytes != 4 || &bytes[..4] != HELLO
-                    || message.flags.intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC) {
-                    return Err(Error::unavailable("invalid or truncated TAP handoff"));
-                }
-                let mut descriptors = Vec::with_capacity(4);
-                for message in ancillary.drain() {
-                    match message {
-                        RecvAncillaryMessage::ScmRights(rights) => descriptors.extend(rights),
-                        _ => return Err(Error::unavailable("unexpected TAP ancillary message")),
-                    }
-                }
-                if descriptors.len() != expected {
-                    return Err(Error::unavailable("wrong TAP descriptor count"));
-                }
-                return Ok(descriptors);
+        let message = net::recvmsg(fd, &mut [IoSliceMut::new(&mut bytes)],
+            &mut ancillary, RecvFlags::CMSG_CLOEXEC).map_err(std::io::Error::from)?;
+        if message.bytes != 4 || &bytes[..4] != HELLO
+            || message.flags.intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC) {
+            return Err(std::io::Error::other("invalid or truncated TAP handoff"));
+        }
+        let mut descriptors = Vec::with_capacity(4);
+        for message in ancillary.drain() {
+            match message {
+                RecvAncillaryMessage::ScmRights(rights) => descriptors.extend(rights),
+                _ => return Err(std::io::Error::other("unexpected TAP ancillary message")),
             }
         }
-    }
+        Ok(descriptors)
+    }).await.map_err(Error::unavailable)?;
+    if result.len() == expected { Ok(result) } else { Err(Error::unavailable("wrong TAP descriptor count")) }
 }

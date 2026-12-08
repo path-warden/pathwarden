@@ -18,9 +18,10 @@ pub async fn put_connector(
     existing_roles: &BTreeSet<String>,
     audit: &Arc<dyn Log>,
     actor: &str,
-    operation_id: &str,
-    mut checks: Vec<Condition>,
+    context: crate::OperationContext,
 ) -> Result<SsoConnectorResource> {
+    let operation_id = &context.operation_id;
+    let mut checks = context.checks;
     checks.push(Condition::Absent { key: candidate::head_key(&resource.name) });
     resource.validate(existing_roles)?;
     let key = connector_key(&resource.name);
@@ -104,9 +105,10 @@ pub async fn delete_connector(
     existing_roles: &BTreeSet<String>,
     audit: &Arc<dyn Log>,
     actor: &str,
-    operation_id: &str,
-    mut checks: Vec<Condition>,
+    context: crate::OperationContext,
 ) -> Result<()> {
+    let operation_id = &context.operation_id;
+    let mut checks = context.checks;
     checks.push(Condition::Absent { key: candidate::head_key(name) });
     let key = connector_key(name);
     let current = ConnectorStore::new(backend.clone(), audit.clone())?
@@ -204,8 +206,7 @@ mod tests {
             &roles,
             &audit,
             "test",
-            "put",
-            Vec::new(),
+            crate::OperationContext { operation_id: "put".to_owned(), checks: Vec::new() },
         )
         .await?;
         let mut stale = created.clone();
@@ -216,8 +217,7 @@ mod tests {
             &roles,
             &audit,
             "test",
-            "stale",
-            Vec::new()
+            crate::OperationContext { operation_id: "stale".to_owned(), checks: Vec::new() },
         )
         .await
         .is_err());

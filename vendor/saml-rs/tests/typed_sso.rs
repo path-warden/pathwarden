@@ -49,9 +49,10 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use url::Url;
 
 const SP_ENTITY_ID: &str = "https://sp.example.com/metadata";
-const IDP_ENTITY_ID: &str = "https://idp.example.com/metadata";
 const SP_ACS_POST: &str = "https://sp.example.com/acs/post";
+const DISTINCT_AUDIENCE: &str = "https://audience.example.com/metadata";
 const SP_ACS_SIMPLESIGN: &str = "https://sp.example.com/acs/simple-sign";
+const IDP_ENTITY_ID: &str = "https://idp.example.com/metadata";
 const IDP_SSO_POST: &str = "https://idp.example.com/sso/post";
 const IDP_SSO_REDIRECT: &str = "https://idp.example.com/sso/redirect";
 const IDP_SSO_SIMPLESIGN: &str = "https://idp.example.com/sso/simple-sign";
@@ -2769,6 +2770,51 @@ fn recommended_sso_accept_rejects_messages_a_receiver_must_reject(
         Err(SamlError::DestinationMismatch { .. }) => Ok(()),
         other => Err(format!("expected DestinationMismatch, got {other:?}").into()),
     }
+}
+
+#[test]
+fn typed_sso_accepts_distinct_configured_audience_and_rejects_sp_entity_audience(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = sp_with_validation(recommended_sso_accept_validation())?;
+    config.expected_audience = Some(DISTINCT_AUDIENCE.to_owned());
+    let sp = Saml::sp(config)?;
+    let idp = Saml::idp(idp_with_validation(recommended_sso_accept_idp_validation())?)?;
+    let (sp_descriptor, idp_descriptor) = descriptors(&sp, &idp)?;
+    let started = sp.start_sso(&idp_descriptor, StartSso::post())?;
+    let received = idp.receive_sso(
+        &sp_descriptor,
+        BrowserInput::<AuthnRequest>::post(post_fields(&started.outbound)?),
+        validation(),
+    )?;
+    let response = idp.respond_sso(&sp_descriptor, &received, subject(), RespondSso::post())?;
+    let fields = post_fields(&response)?;
+    let xml = response_xml_from_fields(&fields)?;
+    let expected_xml = resign_response(&xml.replace(
+        &format!("<saml:Audience>{SP_ENTITY_ID}</saml:Audience>"),
+        &format!("<saml:Audience>{DISTINCT_AUDIENCE}</saml:Audience>"),
+    ))?;
+    let expected = sp.finish_sso(
+        &idp_descriptor,
+        &PendingAuthnRequest::from_snapshot(started.pending.snapshot())?,
+        BrowserInput::<SsoResponse>::post(response_fields_with_xml(fields.clone(), &expected_xml)?),
+        validation(),
+    )?;
+    assert_response_root_signature(&expected)?;
+
+    let wrong_xml = resign_response(&expected_xml.replace(
+        &format!("<saml:Audience>{DISTINCT_AUDIENCE}</saml:Audience>"),
+        &format!("<saml:Audience>{SP_ENTITY_ID}</saml:Audience>"),
+    ))?;
+    match sp.finish_sso(
+        &idp_descriptor,
+        &PendingAuthnRequest::from_snapshot(started.pending.snapshot())?,
+        BrowserInput::<SsoResponse>::post(response_fields_with_xml(fields, &wrong_xml)?),
+        validation(),
+    ) {
+        Err(SamlError::AudienceMismatch { .. }) => {}
+        other => return Err(format!("expected distinct-audience rejection, got {other:?}").into()),
+    }
+    Ok(())
 }
 
 #[test]

@@ -59,6 +59,18 @@ pub(crate) struct DelegationGrantStore {
     audit: Arc<dyn Log>,
 }
 
+pub(crate) struct DelegationGrantRequest<'a> {
+    pub(crate) parent: &'a AuthContext,
+    pub(crate) cluster: &'a str,
+    pub(crate) origin: SourceProvenance,
+    pub(crate) roles: Vec<String>,
+    pub(crate) pathway_id: &'a str,
+    pub(crate) ttl: Duration,
+    pub(crate) operation_id: &'a str,
+    pub(crate) checks: Vec<Condition>,
+}
+
+
 fn grant_key(pathway_id: &str) -> Result<String> {
     if pathway_id.is_empty()
         || pathway_id.len() > 128
@@ -84,15 +96,18 @@ impl DelegationGrantStore {
 
     pub async fn create(
         &self,
-        parent: &AuthContext,
-        cluster: &str,
-        origin: SourceProvenance,
-        roles: Vec<String>,
-        pathway_id: &str,
-        ttl: Duration,
-        operation_id: &str,
-        checks: Vec<Condition>,
+        request: DelegationGrantRequest<'_>,
     ) -> Result<StoredDelegationGrant> {
+        let DelegationGrantRequest {
+            parent,
+            cluster,
+            origin,
+            roles,
+            pathway_id,
+            ttl,
+            operation_id,
+            checks,
+        } = request;
         if !self.audit.is_bound_to(self.backend.as_ref()) {
             return Err(Error::bad_parameter(
                 "delegation audit and authority must share a backend",

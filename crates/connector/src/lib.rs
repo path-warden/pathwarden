@@ -126,7 +126,7 @@ impl CredentialStore {
                 if creds.is_expired(now)? {
                     return Err(Error::access_denied("stored connector credentials expired"));
                 }
-                Ok(StartupAction::Renew(creds))
+                Ok(StartupAction::Renew(Box::new(creds)))
             }
         }
     }
@@ -138,7 +138,7 @@ pub enum StartupAction {
     /// No stored credentials or an explicit token change — join with the token.
     Join,
     /// Valid credentials exist — renew immediately and continue.
-    Renew(Credentials),
+    Renew(Box<Credentials>),
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {

@@ -5,6 +5,9 @@ This is the operator runbook for an Okta workforce integration. Commands below a
 proxy URL, and revision (`N`) returned by `status`. Every mutating command is revision
 fenced. Keep an independently tested local administrator login throughout.
 
+For **inbound login only**, use the [Okta Custom SAML worksheet](okta-saml-worksheet.md).
+It uses `pathwardctl sso`; no Okta lifecycle integration or directory-write credential is required.
+
 ## Fixture versus Okta
 
 The repository's integration checks use disposable loopback HTTPS providers, local

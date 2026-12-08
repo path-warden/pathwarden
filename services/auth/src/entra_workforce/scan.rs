@@ -1,3 +1,4 @@
+use jiff::Timestamp;
 use super::{guid, Reader};
 use pw_adminops::workforce::{GraphCheckpoint, GraphObservation, Group, Store, User};
 use pw_audit::{AuditEvent, AuditIntent, Log, ReleaseRef};
@@ -212,7 +213,7 @@ impl Sync {
         let (base, cursor) = self.store.graph_baseline(&r.scope, &r.fingerprint).await?;
         let key = format!("/workforce_graph_pages/{}", r.fingerprint);
         let (old, mut predicate) = self.load(r, &key).await?;
-        let now = chrono::Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let ceiling = r.config.stale_after_secs as i64;
         let mut p = old
             .filter(|p| p.base == base && p.started <= now && p.started + ceiling > now)
@@ -231,7 +232,7 @@ impl Sync {
             });
         let token = self.token(r).await?;
         while let Some(query) = p.queue.front().cloned() {
-            if p.pages >= 2048 || p.started + ceiling <= chrono::Utc::now().timestamp() {
+            if p.pages >= 2048 || p.started + ceiling <= Timestamp::now().as_second() {
                 return Err(Error::unavailable(
                     "Graph pass exceeds freshness or page limit",
                 ));

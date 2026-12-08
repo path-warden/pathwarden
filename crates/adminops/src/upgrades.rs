@@ -21,7 +21,16 @@ use std::sync::Arc;
 
 const VERSION_PREFIX: &str = "/versions/";
 const ARTIFACT_PREFIX: &str = "/artifacts/";
-
+pub struct ArtifactRegistration<'a> {
+    pub backend: &'a Arc<dyn Backend>,
+    pub audit: &'a Arc<dyn Log>,
+    pub actor: &'a str,
+    pub signer: &'a JwtSigner,
+    pub kind: &'a str,
+    pub version: &'a str,
+    pub artifact: &'a [u8],
+    pub context: crate::OperationContext,
+}
 fn version_key(kind: &str) -> String {
     format!("{VERSION_PREFIX}{kind}")
 }
@@ -123,17 +132,19 @@ struct StoredArtifact<M = ArtifactMeta, A = String> {
 
 /// Register an artifact using the opaque cluster signer. Signing binds the exact bytes, identity,
 /// coordinates, CA snapshot, and immutable slot before publication.
-pub async fn register_artifact(
-    backend: &Arc<dyn Backend>,
-    audit: &Arc<dyn Log>,
-    actor: &str,
-    signer: &JwtSigner,
-    kind: &str,
-    version: &str,
-    artifact: &[u8],
-    operation_id: &str,
-    checks: Vec<Condition>,
-) -> Result<ArtifactMeta> {
+pub async fn register_artifact(request: ArtifactRegistration<'_>) -> Result<ArtifactMeta> {
+    let ArtifactRegistration {
+        backend,
+        audit,
+        actor,
+        signer,
+        kind,
+        version,
+        artifact,
+        context,
+    } = request;
+    let operation_id = &context.operation_id;
+    let checks = context.checks;
     pw_upgrade::Version::parse(version).map_err(|_| {
         Error::bad_parameter(format!(
             "artifact version {version:?} is not valid semver (MAJOR.MINOR.PATCH)"
@@ -156,7 +167,7 @@ pub async fn register_artifact(
     match backend.get(&slot).await {
         Ok(item) => {
             let stored = accepted_artifact(audit.as_ref(), item, kind, version).await?;
-            if stored.release_ref.operation_id == operation_id
+            if &stored.release_ref.operation_id == operation_id
                 && stored.actor == actor
                 && stored.meta.location == location
                 && stored.meta.size == artifact.len() as u64
@@ -423,32 +434,20 @@ mod tests {
         let signer = ca.jwt_signer().await?;
         log.fail_once("upgrade.artifact_registered");
         assert!(matches!(
-            register_artifact(
-                &backend,
-                &audit,
-                "alice",
-                &signer,
-                "relay",
-                "2.0.0",
-                b"bytes",
-                "op-fail",
-                Vec::new()
-            )
+            register_artifact(ArtifactRegistration {
+                backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+                kind: "relay", version: "2.0.0", artifact: b"bytes",
+                context: crate::OperationContext { operation_id: "op-fail".into(), checks: Vec::new() },
+            })
             .await,
             Err(Error::Unavailable(_))
         ));
         assert!(matches!(
-            register_artifact(
-                &backend,
-                &audit,
-                "alice",
-                &signer,
-                "relay",
-                "2.0.0",
-                b"bytes",
-                "op-fail",
-                Vec::new()
-            )
+            register_artifact(ArtifactRegistration {
+                backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+                kind: "relay", version: "2.0.0", artifact: b"bytes",
+                context: crate::OperationContext { operation_id: "op-fail".into(), checks: Vec::new() },
+            })
             .await,
             Err(Error::Indeterminate(_))
         ));
@@ -476,17 +475,11 @@ mod tests {
         let signer = ca.jwt_signer().await?;
         log.rotate_before_publish(Arc::downgrade(&ca));
         assert!(matches!(
-            register_artifact(
-                &backend,
-                &audit,
-                "alice",
-                &signer,
-                "relay",
-                "3.0.0",
-                b"bytes",
-                "op-race",
-                Vec::new()
-            )
+            register_artifact(ArtifactRegistration {
+                backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+                kind: "relay", version: "3.0.0", artifact: b"bytes",
+                context: crate::OperationContext { operation_id: "op-race".into(), checks: Vec::new() },
+            })
             .await,
             Err(Error::AlreadyExists(_))
         ));
@@ -495,17 +488,11 @@ mod tests {
             .is_none());
         assert_eq!(log.search(Some("jwt.signed".into()), 20).await?.len(), 1);
         let fresh_signer = ca.jwt_signer().await?;
-        register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &fresh_signer,
-            "relay",
-            "3.0.0",
-            b"bytes",
-            "op-fresh",
-            Vec::new(),
-        )
+        register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &fresh_signer,
+            kind: "relay", version: "3.0.0", artifact: b"bytes",
+            context: crate::OperationContext { operation_id: "op-fresh".into(), checks: Vec::new() },
+        })
         .await?;
         assert_eq!(log.search(Some("jwt.signed".into()), 20).await?.len(), 2);
         Ok(())
@@ -527,30 +514,18 @@ mod tests {
         );
         let signer = ca.jwt_signer().await?;
         log.fail_after_once("upgrade.artifact_registered");
-        let first = register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &signer,
-            "relay",
-            "4.0.0",
-            b"bytes",
-            "op-lost",
-            Vec::new(),
-        )
+        let first = register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "4.0.0", artifact: b"bytes",
+            context: crate::OperationContext { operation_id: "op-lost".into(), checks: Vec::new() },
+        })
         .await;
         assert!(matches!(first, Err(Error::Unavailable(_))));
-        let retry = register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &signer,
-            "relay",
-            "4.0.0",
-            b"bytes",
-            "op-lost",
-            Vec::new(),
-        )
+        let retry = register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "4.0.0", artifact: b"bytes",
+            context: crate::OperationContext { operation_id: "op-lost".into(), checks: Vec::new() },
+        })
         .await?;
         let stored = required(
             get_artifact(&backend, &audit, "relay", "4.0.0").await?,
@@ -662,17 +637,11 @@ mod tests {
         let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         let signer = signer(&backend, &audit).await?;
         let bytes = b"relay-binary-bytes-v1.2.0";
-        let meta = register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &signer,
-            "relay",
-            "1.2.0",
-            bytes,
-            "op-artifact",
-            Vec::new(),
-        )
+        let meta = register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "1.2.0", artifact: bytes,
+            context: crate::OperationContext { operation_id: "op-artifact".into(), checks: Vec::new() },
+        })
         .await?;
         assert_eq!(meta.size, bytes.len() as u64);
         let stored = required(
@@ -691,17 +660,11 @@ mod tests {
         let signer = signer(&backend, &audit).await?;
         let too_big = vec![0u8; pw_upgrade::MAX_INLINE_ARTIFACT + 1];
         assert!(matches!(
-            register_artifact(
-                &backend,
-                &audit,
-                "alice",
-                &signer,
-                "relay",
-                "9.9.9",
-                &too_big,
-                "op-big",
-                Vec::new()
-            )
+            register_artifact(ArtifactRegistration {
+                backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+                kind: "relay", version: "9.9.9", artifact: &too_big,
+                context: crate::OperationContext { operation_id: "op-big".into(), checks: Vec::new() },
+            })
             .await,
             Err(Error::BadParameter(_))
         ));
@@ -734,17 +697,11 @@ mod tests {
             .await?
             .is_none());
         let signer = signer(&backend, &audit).await?;
-        assert!(register_artifact(
-            &backend,
-            &wrong_audit,
-            "alice",
-            &signer,
-            "relay",
-            "1.2.3",
-            b"artifact",
-            "op-sign-fail",
-            Vec::new()
-        )
+        assert!(register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &wrong_audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "1.2.3", artifact: b"artifact",
+            context: crate::OperationContext { operation_id: "op-sign-fail".into(), checks: Vec::new() },
+        })
         .await
         .is_err());
         assert!(get_artifact(&backend, &audit, "relay", "1.2.3")
@@ -758,30 +715,18 @@ mod tests {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         let signer = signer(&backend, &audit).await?;
-        register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &signer,
-            "relay",
-            "1.2.3",
-            b"first",
-            "op-first",
-            Vec::new(),
-        )
+        register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "1.2.3", artifact: b"first",
+            context: crate::OperationContext { operation_id: "op-first".into(), checks: Vec::new() },
+        })
         .await?;
         assert!(matches!(
-            register_artifact(
-                &backend,
-                &audit,
-                "alice",
-                &signer,
-                "relay",
-                "1.2.3",
-                b"changed",
-                "op-second",
-                Vec::new()
-            )
+            register_artifact(ArtifactRegistration {
+                backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+                kind: "relay", version: "1.2.3", artifact: b"changed",
+                context: crate::OperationContext { operation_id: "op-second".into(), checks: Vec::new() },
+            })
             .await,
             Err(Error::AlreadyExists(_))
         ));
@@ -801,17 +746,11 @@ mod tests {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         let signer = signer(&backend, &audit).await?;
-        register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &signer,
-            "relay",
-            "1.2.3",
-            b"first",
-            "op-rewrite",
-            Vec::new(),
-        )
+        register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "1.2.3", artifact: b"first",
+            context: crate::OperationContext { operation_id: "op-rewrite".into(), checks: Vec::new() },
+        })
         .await?;
         let key = artifact_key("relay", "1.2.3");
         let item = backend.get(&key).await?;
@@ -827,30 +766,18 @@ mod tests {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
         let signer = signer(&backend, &audit).await?;
-        register_artifact(
-            &backend,
-            &audit,
-            "alice",
-            &signer,
-            "relay",
-            "1.2.3",
-            b"first",
-            "op-bound",
-            Vec::new(),
-        )
+        register_artifact(ArtifactRegistration {
+            backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+            kind: "relay", version: "1.2.3", artifact: b"first",
+            context: crate::OperationContext { operation_id: "op-bound".into(), checks: Vec::new() },
+        })
         .await?;
         assert!(matches!(
-            register_artifact(
-                &backend,
-                &audit,
-                "alice",
-                &signer,
-                "relay",
-                "1.2.4",
-                b"changed",
-                "op-bound",
-                Vec::new()
-            )
+            register_artifact(ArtifactRegistration {
+                backend: &backend, audit: &audit, actor: "alice", signer: &signer,
+                kind: "relay", version: "1.2.4", artifact: b"changed",
+                context: crate::OperationContext { operation_id: "op-bound".into(), checks: Vec::new() },
+            })
             .await,
             Err(Error::AlreadyExists(_)) | Err(Error::AccessDenied(_))
         ));

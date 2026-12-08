@@ -30,8 +30,19 @@ use pw_kube::relay::{KubeRelayConfig, KubeRelayDialer};
 use pw_rbac::{Action, KubeCluster, LabelSelector, ResourceKind, Role, Rule};
 
 #[derive(Parser)]
-#[command(name = "relay", about = "pathwarden reverse-tunnel relay")]
+#[command(name = "relay", about = "pathwarden reverse-tunnel relay", subcommand_negates_reqs = true)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// Require the operator document to name this single proxy; never override its address.
+    #[arg(long, conflicts_with_all = ["proxy_addr", "proxy_sni", "node_name", "app_name", "app_uri", "kube_upstream"])]
+    expected_proxy_addr: Option<String>,
+    /// Expose only read-only GET /readyz, derived from authenticated supervisor health.
+    #[arg(long)]
+    readiness_addr: Option<std::net::SocketAddr>,
+    /// Request authenticated renewal after restoring a durable identity. No effect on initial join.
+    #[arg(long, env = "PATHWARD_RENEW_ON_START")]
+    renew_on_start: bool,
     /// Path to a YAML config file (the source of truth; CLI flags below override individual fields).
     #[arg(long)]
     config: Option<String>,
@@ -46,7 +57,10 @@ struct Cli {
     ca: Option<PathBuf>,
     /// Join token (secret — never read from the config file).
     #[arg(long, env = "PATHWARD_JOIN_TOKEN")]
-    token: String,
+    token: Option<String>,
+    /// Projected Kubernetes ServiceAccount JWT file, read only during initial bootstrap.
+    #[arg(long, env = "PATHWARD_JOIN_K8S_TOKEN_FILE", conflicts_with = "token")]
+    k8s_token_file: Option<PathBuf>,
     /// Node name to register as. Overrides config `node_name`.
     #[arg(long)]
     node_name: Option<String>,
@@ -59,7 +73,7 @@ struct Cli {
     /// Durable relay identity directory. The join token is never persisted.
     #[arg(
         long,
-        env = "PATHWARD_IDENTITY_DIR",
+        global = true, env = "PATHWARD_IDENTITY_DIR",
         default_value = "/var/lib/pathwarden/relay"
     )]
     identity_dir: PathBuf,
@@ -81,8 +95,50 @@ struct Cli {
     kube_role_groups: String,
 }
 
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Print only the current public relay leaf PEM; never starts enrollment.
+    IdentityCert,
+}
+
+fn require_agent_document(file: &RelayConfig, expected: &str) -> Result<()> {
+    if !file.versioned || file.proxy_addr.as_deref() != Some(expected) {
+        return Err(Error::bad_parameter("pathwarden.proxy_server must match the chart proxyAddr in a v2 agent document"));
+    }
+    let authority: http::uri::Authority = expected.parse()
+        .map_err(|_| Error::bad_parameter("proxyAddr must be host:port"))?;
+    if authority.port_u16().is_none_or(|port| port == 0)
+        || file.proxy_sni.as_deref() != Some(authority.host())
+        || file.node_name.as_deref().is_none_or(|name| name.trim().is_empty())
+    {
+        return Err(Error::bad_parameter("the agent document requires a nodename and proxy_sni matching the proxyAddr hostname"));
+    }
+    Ok(())
+}
+
+async fn serve_readiness(
+    addr: Option<std::net::SocketAddr>,
+    health: Arc<RelayHealthAdapter>,
+) -> Result<()> {
+    let Some(addr) = addr else { return std::future::pending().await };
+    let listener = tokio::net::TcpListener::bind(addr).await
+        .map_err(|e| Error::unavailable(format!("relay readiness listener: {e}")))?;
+    let router = axum::Router::new().route("/readyz", axum::routing::get(move || async move {
+        match health.snapshot(std::time::Instant::now()) {
+            Ok(snapshot) if snapshot.is_ready() => http::StatusCode::OK,
+            _ => http::StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }));
+    axum::serve(listener, router).await
+        .map_err(|e| Error::unavailable(format!("relay readiness service: {e}")))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -104,7 +160,19 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-
+    if let Some(Command::IdentityCert) = cli.command {
+        use std::io::Write;
+        let pem = RelayIdentityStore::new(cli.identity_dir).public_certificate()?;
+        return std::io::stdout().lock().write_all(pem.as_bytes())
+            .map_err(|e| Error::internal(format!("write public relay certificate: {e}")));
+    }
+    let token = cli.token.filter(|token| !token.trim().is_empty());
+    let k8s_token_file = cli.k8s_token_file;
+    if token.is_none() && k8s_token_file.is_none() {
+        return Err(Error::bad_parameter(
+            "a non-empty join token or --k8s-token-file is required",
+        ));
+    }
     // Capture kube settings before `cli.app_*` are moved into the overrides below.
     let kube = cli.kube_upstream.clone().map(|upstream| KubeSettings {
         upstream,
@@ -118,6 +186,9 @@ async fn run() -> Result<()> {
         Some(p) => load_relay_config(p)?,
         None => RelayConfig::default(),
     };
+    if let Some(expected) = cli.expected_proxy_addr.as_deref() {
+        require_agent_document(&file, expected)?;
+    }
     let overrides = RelayOverrides {
         proxy_addr: cli.proxy_addr,
         proxy_sni: cli.proxy_sni,
@@ -131,6 +202,18 @@ async fn run() -> Result<()> {
     } else {
         resolve_relay(file, overrides)?
     };
+    let k8s_file = match k8s_token_file {
+        Some(path) => {
+            if token.is_some() {
+                return Err(Error::bad_parameter(
+                    "join token and projected Kubernetes token are mutually exclusive",
+                ));
+            }
+            Some(path)
+        }
+        None => None,
+    };
+
 
     let ca_pem = cli
         .ca
@@ -212,6 +295,7 @@ async fn run() -> Result<()> {
                 tls: Duration::from_secs(10),
             },
             renewal_margin: Duration::from_secs(60 * 60),
+            renew_on_restore: cli.renew_on_start,
             heartbeat_lease,
         },
         RelayIdentityStore::new(cli.identity_dir),
@@ -219,7 +303,7 @@ async fn run() -> Result<()> {
         Arc::new(SystemEndpointResolver),
         dialer,
         heartbeat,
-        health,
+        health.clone(),
     )?;
     tracing::info!(
         node = %cfg.node_name,
@@ -227,11 +311,25 @@ async fn run() -> Result<()> {
         "starting relay supervisor"
     );
     let shutdown = CancellationToken::new();
-    let running = supervisor.run(&cli.token, shutdown.clone());
+    let running = async {
+        if let Some(path) = k8s_file {
+            supervisor.run_kubernetes_file(path, shutdown.clone()).await
+        } else {
+            supervisor
+                .run(token.as_deref().unwrap_or_default(), shutdown.clone())
+                .await
+        }
+    };
     tokio::pin!(running);
     let supervisor_result = tokio::select! {
         biased;
         result = &mut running => result,
+        result = serve_readiness(cli.readiness_addr, health) => {
+            shutdown.cancel();
+            (&mut running).await?;
+            result?;
+            return Err(Error::unavailable("relay readiness service stopped"));
+        }
         signal = shutdown_signal() => {
             shutdown.cancel();
             let result = (&mut running).await;
@@ -505,6 +603,30 @@ impl InventoryHeartbeat for RelayInventoryHeartbeat {
 #[cfg(test)]
 mod tests {
     use super::{parse_role_kube_groups, Error, Result};
+
+    #[test]
+    fn workload_profile_rejects_endpoint_overrides_and_incomplete_identity() -> Result<()> {
+        use clap::Parser;
+        let expected = "control.example:443";
+        let mut file = super::RelayConfig {
+            node_name: Some("workload-1".into()),
+            proxy_sni: Some("control.example".into()),
+            proxy_addr: Some(expected.into()),
+            ..Default::default()
+        };
+        assert!(super::require_agent_document(&file, expected).is_err());
+        file.versioned = true;
+        super::require_agent_document(&file, expected)?;
+        assert!(super::require_agent_document(&file, "elsewhere.example:443").is_err());
+        assert!(super::Cli::try_parse_from(["relay", "--expected-proxy-addr", expected,
+                                            "--proxy-addr", "elsewhere.example:443"]).is_err());
+        file.proxy_sni = Some("elsewhere.example".into());
+        assert!(super::require_agent_document(&file, expected).is_err());
+        file.proxy_sni = Some("control.example".into());
+        file.node_name = None;
+        assert!(super::require_agent_document(&file, expected).is_err());
+        Ok(())
+    }
 
     #[test]
     fn parses_multiple_roles_and_groups() -> Result<()> {

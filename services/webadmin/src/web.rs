@@ -1261,7 +1261,7 @@ fn callback_route_matches(uri: &str, connector: &str, headers: &HeaderMap) -> bo
     let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else {
         return false;
     };
-    let Ok(authority) = http::uri::Authority::from_maybe_shared(host.to_owned()) else {
+    let Ok(authority) = host.parse::<http::uri::Authority>() else {
         return false;
     };
     let expected_port = url.port_or_known_default();

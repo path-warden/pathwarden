@@ -25,7 +25,13 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_LIFETIME: Duration = Duration::from_secs(30);
 const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 const IO_BUDGET: Duration = Duration::from_secs(1);
+// A writer must renew this lease while it is alive. Recovery only fences an owner after the
+// lease expires, so a second process cannot interrupt a live writer that can reach the backend.
+const OWNER_LEASE: Duration = Duration::from_secs(5);
+const OWNER_RENEW: Duration = Duration::from_secs(1);
+const RECOVERY_BATCH: usize = 256;
 const OWNER_PREFIX: &str = "recordings/owners/";
+const LEASE_PREFIX: &str = "recordings/leases/";
 
 /// Durable identity/outcome receipt, retained after transcript retention. It contains no transcript
 /// or user metadata and prevents a reused session ID from acquiring an old chunk namespace.
@@ -90,6 +96,7 @@ struct SessionState {
     truncated: bool,
     terminal: bool,
     retry_at: Instant,
+    owner_renew_at: Instant,
     closing_batch: Option<(Batch, CloseReason)>,
 }
 
@@ -343,6 +350,14 @@ impl Drop for WorkerGuard {
 fn owner_key(id: &str) -> String {
     format!("{OWNER_PREFIX}{id}")
 }
+fn lease_key(id: &str) -> String {
+    format!("{LEASE_PREFIX}{id}")
+}
+
+fn lease_expiry() -> std::time::SystemTime {
+    std::time::SystemTime::now() + OWNER_LEASE
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -388,6 +403,9 @@ impl Storage {
                 key: owner_key(&st.index.session_id),
                 revision: st.owner_revision.clone(),
             },
+            Condition::Present {
+                key: lease_key(&st.index.session_id),
+            },
         ]
     }
 
@@ -407,10 +425,20 @@ impl Storage {
                 Condition::Absent {
                     key: st.owner.index_key.clone(),
                 },
+                Condition::Absent {
+                    key: lease_key(&session.meta.session_id),
+                },
             ],
             writes: vec![
                 Mutation::Put(Item::new(key.clone(), owner_bytes(&st.owner)?)),
                 Mutation::Put(Item::new(st.owner.index_key.clone(), st.index.to_bytes()?)),
+                Mutation::Put(
+                    Item::new(
+                        lease_key(&session.meta.session_id),
+                        session.meta.session_id.as_bytes().to_vec(),
+                    )
+                    .with_expiry(lease_expiry()),
+                ),
             ],
         };
         let receipt = bounded(session.io_deadline(), self.backend.conditional_batch(batch)).await?;
@@ -425,8 +453,41 @@ impl Storage {
         )
         .await;
         session.phase.send_replace(Phase::Active);
+        st.owner_renew_at = Instant::now() + OWNER_RENEW;
         Ok(())
     }
+    async fn renew_owner(&self, session: &Session, st: &mut SessionState) -> Result<()> {
+        let key = owner_key(&session.meta.session_id);
+        bounded(
+            session.io_deadline(),
+            self.backend.conditional_batch(Batch {
+                operation_id: format!(
+                    "recording:{}:renew:{}",
+                    session.meta.session_id, uuid::Uuid::new_v4()
+                ),
+                checks: vec![
+                    Condition::Revision {
+                        key,
+                        revision: st.owner_revision.clone(),
+                    },
+                    Condition::Present {
+                        key: lease_key(&session.meta.session_id),
+                    },
+                ],
+                writes: vec![Mutation::Put(
+                    Item::new(
+                        lease_key(&session.meta.session_id),
+                        session.meta.session_id.as_bytes().to_vec(),
+                    )
+                    .with_expiry(lease_expiry()),
+                )],
+            }),
+        )
+        .await?;
+        st.owner_renew_at = Instant::now() + OWNER_RENEW;
+        Ok(())
+    }
+
 
     async fn flush(&self, session: &Session, st: &mut SessionState) -> Result<()> {
         while !st.buf.is_empty() {
@@ -546,6 +607,10 @@ impl Storage {
                             owner_key(&session.meta.session_id),
                             owner_bytes(&owner)?,
                         )),
+                        Mutation::Delete {
+                            key: lease_key(&session.meta.session_id),
+                            expected_revision: None,
+                        },
                     ],
                 },
                 reason,
@@ -663,6 +728,14 @@ impl Storage {
         drop(st);
         loop {
             let mut st = session.state.lock().await;
+            if session.closing.lock().is_none()
+                && Instant::now() >= st.owner_renew_at
+                && self.renew_owner(&session, &mut st).await.is_err()
+            {
+                st.terminal = true;
+                session.fail("recording owner lease renewal failed");
+                session.request_close(CloseReason::Interrupted, Instant::now() + CLOSE_BUDGET);
+            }
             let closing = *session.closing.lock();
             if let Some(closing) = closing {
                 if Instant::now() >= closing.deadline - IO_BUDGET {
@@ -717,21 +790,19 @@ impl Storage {
             }
             let closing = *session.closing.lock();
             let due = if let Some(closing) = closing {
-                Some(st.retry_at.min(closing.deadline - IO_BUDGET))
+                st.retry_at.min(closing.deadline - IO_BUDGET)
             } else if let Some(pending) = &st.pending {
-                Some(pending.retry_at.min(pending.since + RETRY_LIFETIME))
+                pending.retry_at.min(pending.since + RETRY_LIFETIME).min(st.owner_renew_at)
             } else if st.truncated && st.index.state != RecordingState::Truncated {
-                Some(st.retry_at)
+                st.retry_at.min(st.owner_renew_at)
             } else {
-                st.tail_since.map(|since| since + FLUSH_INTERVAL)
+                st.tail_since
+                    .map_or(st.owner_renew_at, |since| (since + FLUSH_INTERVAL).min(st.owner_renew_at))
             };
             drop(st);
-            match due {
-                Some(due) => tokio::select! {
-                    _ = session.wake.notified() => {},
-                    _ = tokio::time::sleep_until(due) => {},
-                },
-                None => session.wake.notified().await,
+            tokio::select! {
+                _ = session.wake.notified() => {},
+                _ = tokio::time::sleep_until(due) => {},
             }
         }
     }
@@ -791,6 +862,7 @@ impl Recorder for BackendRecorder {
                         truncated: false,
                         terminal: false,
                         retry_at: Instant::now(),
+                        owner_renew_at: Instant::now() + OWNER_RENEW,
                         closing_batch: None,
                     }),
                     closing: SyncMutex::new(None),
@@ -986,10 +1058,35 @@ impl Recorder for BackendRecorder {
 /// Fence abandoned writers before recounting durable chunks. The intermediate Active row remains
 /// recoverable if cancellation/storage failure interrupts the recount. Run before admitting writers.
 pub async fn recover_interrupted(backend: &Arc<dyn Backend>) -> Result<usize> {
-    let (start, end) = index_range();
-    let items = backend.get_range(&start, &end, 0).await?;
+    let mut cursor = None;
+    let mut recovered = 0;
+    loop {
+        let (count, next) = recover_interrupted_page(backend, cursor.as_deref()).await?;
+        recovered += count;
+        match next {
+            Some(next) => cursor = Some(next),
+            None => return Ok(recovered),
+        }
+    }
+}
+
+/// Process one bounded recovery page. The returned key is an exclusive cursor for the next page.
+pub async fn recover_interrupted_page(
+    backend: &Arc<dyn Backend>,
+    cursor: Option<&str>,
+) -> Result<(usize, Option<String>)> {
+    let (default_start, end) = index_range();
+    let start = cursor.unwrap_or(&default_start);
+    let items = backend.get_range(start, &end, RECOVERY_BATCH).await?;
+    let next = (items.len() == RECOVERY_BATCH)
+        .then(|| items.last().map(|item| item.key.clone()))
+        .flatten()
+        .filter(|key| cursor != Some(key.as_str()));
     let mut recovered = 0;
     for item in items {
+        if cursor.is_some_and(|cursor| item.key.as_str() <= cursor) {
+            continue;
+        }
         let mut index = RecordingIndex::from_bytes(&item.value)?;
         if index.state != RecordingState::Active
             && !(index.state == RecordingState::Truncated && index.ended_ms.is_none())
@@ -997,6 +1094,12 @@ pub async fn recover_interrupted(backend: &Arc<dyn Backend>) -> Result<usize> {
             continue;
         }
         let key = owner_key(&index.session_id);
+        let lease = lease_key(&index.session_id);
+        match backend.get(&lease).await {
+            Ok(_) => continue,
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
         let (owner, owner_condition) = match backend.get(&key).await {
             Ok(item) => {
                 let mut owner = decode_owner(&item.value)?;
@@ -1027,7 +1130,7 @@ pub async fn recover_interrupted(backend: &Arc<dyn Backend>) -> Result<usize> {
         index.state = RecordingState::Active;
         index.close_reason = Some(CloseReason::Interrupted);
         index.ended_ms.get_or_insert_with(now_ms);
-        let fence = backend
+        let fence = match backend
             .conditional_batch(Batch {
                 operation_id: format!(
                     "recording:{}:recovery-fence:{}",
@@ -1039,13 +1142,21 @@ pub async fn recover_interrupted(backend: &Arc<dyn Backend>) -> Result<usize> {
                         revision: item.revision,
                     },
                     owner_condition,
+                    Condition::Absent { key: lease.clone() },
                 ],
                 writes: vec![
                     Mutation::Put(Item::new(index.key(), index.to_bytes()?)),
                     Mutation::Put(Item::new(key.clone(), owner_bytes(&owner)?)),
                 ],
             })
-            .await?;
+            .await
+        {
+            Ok(receipt) => receipt,
+            // A live writer renewed between our read and fence. Its revision won; do not
+            // convert the race into a startup failure or touch its transcript.
+            Err(Error::AlreadyExists(_)) => continue,
+            Err(error) => return Err(error),
+        };
         let index_revision = revision(&fence, &index.key())?;
         let owner_revision = revision(&fence, &key)?;
         let (cs, ce) = chunk_range(&index.session_id);
@@ -1078,7 +1189,7 @@ pub async fn recover_interrupted(backend: &Arc<dyn Backend>) -> Result<usize> {
             .await?;
         recovered += 1;
     }
-    Ok(recovered)
+    Ok((recovered, next))
 }
 
 fn output_bytes_in_chunk(payload: &[u8]) -> Result<u64> {
@@ -1315,11 +1426,13 @@ mod tests {
             rec.write(id, b"partial-output").await?;
             // No close: drop the recorder, mimicking a crash.
         }
+        // Recovery fences only after the backend lease expires. Delete the liveness key to model
+        // an abandoned process without changing the permanent owner revision.
+        backend.delete(&lease_key(id)).await?;
         // Before recovery the record is still Active with the chunk present.
         let before = load_index(&backend, id, 0).await?;
         assert_eq!(before.state, RecordingState::Active);
         assert_eq!(read_output(&backend, id).await?, b"partial-output");
-
         let n = recover_interrupted(&backend).await?;
         assert_eq!(n, 1);
         let after = load_index(&backend, id, 0).await?;
@@ -1329,6 +1442,76 @@ mod tests {
         assert!(after.chunk_count >= 1);
         // The partial transcript is still byte-exact after recovery.
         assert_eq!(read_output(&backend, id).await?, b"partial-output");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn recovery_leaves_live_writer_and_fences_abandoned_writer() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let (rec, _) = recorder(backend.clone(), 1 << 20);
+        let id = "s-live";
+        rec.start(&pty_meta(id)).await?;
+        rec.write(id, b"live").await?;
+        assert_eq!(recover_interrupted(&backend).await?, 0);
+        rec.write(id, b"-writer").await?;
+        rec.close(id).await?;
+        assert_eq!(read_output(&backend, id).await?, b"live-writer");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn stale_writer_cannot_renew_replaced_owner() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let (rec, _) = recorder(backend.clone(), 1 << 20);
+        let rec = rec.with_flush_bytes(1);
+        let id = "s-stale";
+        rec.start(&pty_meta(id)).await?;
+        rec.write(id, b"before-stale").await?;
+        let original = backend.get(&owner_key(id)).await?;
+        backend.delete(&lease_key(id)).await?;
+        assert!(matches!(
+            backend
+                .conditional_batch(Batch {
+                    operation_id: "recording:stale-heartbeat".to_string(),
+                    checks: vec![
+                        Condition::Revision {
+                            key: owner_key(id),
+                            revision: original.revision,
+                        },
+                        Condition::Present {
+                            key: lease_key(id),
+                        },
+                    ],
+                    writes: vec![Mutation::Put(
+                        Item::new(lease_key(id), id.as_bytes().to_vec())
+                            .with_expiry(lease_expiry()),
+                    )],
+                })
+                .await,
+            Err(Error::AlreadyExists(_))
+        ));
+        assert_eq!(recover_interrupted(&backend).await?, 1);
+        assert!(rec.write(id, b"after-stale").await.is_err());
+        drop(rec);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_cursor_reaches_stale_entry_after_live_page() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let (rec, _) = recorder(backend.clone(), 1 << 20);
+        for n in 0..RECOVERY_BATCH {
+            let id = format!("s-page-{n:03}");
+            rec.start(&pty_meta(&id)).await?;
+            rec.close(&id).await?;
+        }
+        let stale = "s-page-z-abandoned";
+        rec.start(&pty_meta(stale)).await?;
+        rec.write(stale, b"partial").await?;
+        backend.delete(&lease_key(stale)).await?;
+        assert_eq!(recover_interrupted(&backend).await?, 1);
+        assert_eq!(
+            load_index(&backend, stale, 0).await?.state,
+            RecordingState::Interrupted
+        );
         Ok(())
     }
 
@@ -1374,7 +1557,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), rec.failed("worker-exit")).await?;
         assert!(matches!(failure, Error::Unavailable(_)));
         assert!(rec.close("worker-exit").await.is_err());
-        recover_interrupted(&backend).await?;
+        // A local task failure is not authority to recover a still-leased writer.
+        assert_eq!(recover_interrupted(&backend).await?, 0);
+        backend.delete(&lease_key("worker-exit")).await?;
+        assert_eq!(recover_interrupted(&backend).await?, 1);
         assert_eq!(
             load_index(&backend, "worker-exit", 0).await?.state,
             RecordingState::Interrupted

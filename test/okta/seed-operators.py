@@ -4,6 +4,7 @@ import http.cookies
 import json
 import os
 import ssl
+import time
 import uuid
 
 ctx = ssl.create_default_context(cafile='/cluster-ca.pem')
@@ -40,6 +41,26 @@ role = 'okta-cli-enroll' if cli else 'okta-enrollment-scoped'
 integration = 'cli-workforce' if cli else 'workforce'
 request('POST', '/web/auth/login', {'username': 'fixture-admin', 'password': 'synthetic-password-offline'})
 request('GET', '/admin/v1/session')
+if 'SAML_PILOT_APPS' in os.environ:
+    request('POST', '/admin/v1/relays', {
+        'node_name': 'pilot-relay', 'roles': ['node'],
+        'apps': [{'name': name, 'uri': 'http://127.0.0.1:3000', 'required_roles': [role]}
+                 for name, role in [('pilot-console', 'admin'), ('pilot-restricted', 'parity-status')]],
+    })
+    raise SystemExit(0)
+if 'SAML_NAMED' in os.environ:
+    expected = os.environ['SAML_NAMED'] == '1'
+    deadline = time.monotonic() + 30
+    while True:
+        rows = json.loads(request('GET', '/web/auth/connectors'))
+        matches = [r for r in rows if r['name'] == 'test-saml']
+        if len(matches) == int(expected) and not any(r['default'] for r in matches):
+            break
+        if time.monotonic() >= deadline:
+            raise SystemExit(host + ': unexpected named SAML publication')
+        time.sleep(0.25)
+    print(host + ': independent local login; named SAML connector ' + ('published, non-default' if expected else 'withdrawn'))
+    raise SystemExit(0)
 if 'CHECK_REPLICA' in os.environ:
     rows = {r['connector']: r for r in json.loads(request('GET','/admin/v1/connectors/health'))['connectors']}
     if rows['offline-issuer']['available'] or rows['offline-issuer']['failed_stage'] != 'provider_build' or not rows['okta']['available']:

@@ -1,14 +1,6 @@
 # PathWarden vs Teleport
 
-An honest comparison for teams evaluating a move off Teleport. PathWarden targets one buyer: the
-compliance-driven SMB/mid-market team that wants SSH + Kubernetes + app access, recorded sessions it
-can replay, SSO without an enterprise gate, and an install that survives upgrades — put in front of a
-SOC 2 auditor.
-
-This page reflects **verified v1.0 state**: every capability marked ✅ is backed by shipped code, a
-route, or a CLI command in this repository (an automated test fails if this page names a `pathwardctl`
-flag that does not exist). Where PathWarden is behind, this page says so plainly — that honesty is the
-point.
+This is a component comparison, not a deployment approval. Start with the [supported profiles and exclusions](wp9-release.md) when deciding which workloads can move. In particular, the Helm workload chart enrolls **app** relays; installing it in Kubernetes does not give users access to the Kubernetes API.
 
 ## Legend
 
@@ -36,7 +28,7 @@ point.
 | Machine identity | ✅ | ✅ | Bounded "bot" identity with credential theft-lock. |
 | Delegated join (secretless) | 🟡 | ✅ (16+ methods) | Kubernetes ServiceAccount JWT join ships; AWS IAM and others are roadmap. |
 | Multi-cluster federation (root/leaf) | 🟡 | ✅ | Root administers leaves; live admin transport is still being completed. |
-| HA / multi-instance | ✅ | ✅ | Postgres-backed leader election and NOTIFY-driven fan-out. |
+| HA / multi-instance | 🟡 | ✅ | Standalone is the supported Helm deployment. Two-pod PostgreSQL [qualification](wp7-availability.md) covers new app traffic after pod loss, not node loss, uninterrupted streams or production HA. |
 | Signed agent auto-upgrade | 🟡 | ✅ | Signing + version machinery ship; the OS apply-loop is being completed. |
 | Access requests / JIT approval | ❌ | ✅ | No request-and-approve workflow in v1.0 (the RBAC model reserves the resource kind only). |
 | Ephemeral compute (Pathways) | ✅ | ❌ | Firecracker/qemu/kata-backed ephemeral targets — a PathWarden-only capability. |
@@ -64,15 +56,7 @@ point.
 
 ## Migrating
 
-PathWarden ships an importer that translates a Teleport RBAC export into PathWarden roles:
-
-```
-pathwardctl import --from-teleport teleport-export.yaml
-pathwardctl import --from-teleport teleport-export.yaml --apply
-```
-
-See [`migrating-from-teleport.md`](./migrating-from-teleport.md) for the full mapping reference and the
-manual follow-up list. Dry-run is the default and needs no cluster connection.
+Use the [fresh-destination migration guide](migrating-from-teleport.md). Keep Teleport serving until the destination demonstrates the same required allows, denials, recovery and audit behavior for the chosen cohort. A legacy import report can help inventory role names, but may omit predicates and denies; it does not establish policy parity.
 
 ## A note on trust
 

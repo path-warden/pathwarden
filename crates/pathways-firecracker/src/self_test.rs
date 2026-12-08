@@ -149,7 +149,7 @@ impl FirecrackerBackend {
         };
         let cleanup_result = terminate.await;
         cleanup_result?;
-        if !api_result.map_err(|e| fail(e))? {
+        if !api_result.map_err(fail)? {
             return Err(fail("Firecracker API returned a non-success response"));
         }
         probe_tap(&probe_id, &probe_fence).await?;

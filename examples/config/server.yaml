@@ -7,8 +7,8 @@
 #
 # Note: the loader also applies PATHWARD_<SECTION>_<KEY> environment overrides on top of this file.
 # Some operational toggles (join roles, RBAC enforcement, Pathways readiness, bootstrap-admin,
-# federation) are read directly from PATHWARD_* env at runtime and are not represented below; the
-# bundled Helm chart configures the server entirely through those environment variables.
+# federation) are read directly from PATHWARD_* env at runtime and are not represented below.
+# The integration Helm chart mounts a generated server.yaml as well as supplying environment inputs.
 
 version: v1
 cluster_name: pathwarden

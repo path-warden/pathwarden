@@ -6,10 +6,37 @@
 #![forbid(unsafe_code)]
 
 use pw_errs::{Error, Result};
+use rustls::crypto::{aws_lc_rs, ring, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// Prefer ML-KEM-1024 and support ML-DSA credentials while retaining ring's record suites.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+        use aws_lc_rs::kx_group::{MLKEM1024, X25519MLKEM768};
+        let auth = aws_lc_rs::default_provider();
+        Arc::new(CryptoProvider {
+            kx_groups: [MLKEM1024, X25519MLKEM768]
+                .into_iter()
+                .chain(ring::DEFAULT_KX_GROUPS.iter().copied())
+                .collect(),
+            cipher_suites: ring::DEFAULT_CIPHER_SUITES.to_vec(),
+            ..auth
+        })
+    });
+    Arc::clone(&PROVIDER)
+}
+
+/// Call once at executable startup, before dependencies such as reqwest build TLS clients.
+pub fn install_crypto_provider() -> Result<()> {
+    crypto_provider()
+        .as_ref()
+        .clone()
+        .install_default()
+        .map_err(|_| Error::internal("TLS crypto provider already installed before startup"))
+}
 
 /// Preserve permanent TLS identity/protocol rejection instead of retrying it as an outage.
 pub fn transport_error(error: std::io::Error) -> Error {
@@ -47,7 +74,7 @@ fn parse_client_identity(
 /// Check local certificate/key integrity only. This grants no issuer trust or live authority.
 pub fn validate_client_identity(cert_pem: &str, key_pem: &str) -> Result<()> {
     let (chain, key) = parse_client_identity(cert_pem, key_pem)?;
-    rustls::sign::CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+    rustls::sign::CertifiedKey::from_der(chain, key, &crypto_provider())
         .map(|_| ())
         .map_err(|error| Error::access_denied(format!("client identity key mismatch: {error}")))
 }
@@ -78,7 +105,7 @@ pub fn client_config(
         ));
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::internal(format!("tls versions: {e}")))?
@@ -134,7 +161,7 @@ pub fn server_config(
         ));
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|e| Error::internal(format!("client verifier: {e}")))?;
@@ -160,8 +187,8 @@ mod tests {
         cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca = cap.self_signed(&ca_key)?;
         let leaf_key = KeyPair::generate()?;
-        let leaf =
-            CertificateParams::new(vec!["leaf".to_string()])?.signed_by(&leaf_key, &ca, &ca_key)?;
+        let issuer = rcgen::Issuer::new(cap, ca_key);
+        let leaf = CertificateParams::new(vec!["leaf".to_string()])?.signed_by(&leaf_key, &issuer)?;
         Ok((ca.pem(), leaf.pem(), leaf_key.serialize_pem()))
     }
 
@@ -184,6 +211,14 @@ mod tests {
             &[b"h2", b"http/1.1"],
         )?;
         let server = server_config(&cert, &key, &[ca], &[b"http/1.1"])?;
+        assert_handshake(client, server, rustls::NamedGroup::MLKEM1024).await
+    }
+
+    async fn assert_handshake(
+        client: ClientConfig,
+        server: ServerConfig,
+        group: rustls::NamedGroup,
+    ) -> TestResult {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
@@ -191,14 +226,106 @@ mod tests {
             connector.connect(rustls::pki_types::ServerName::try_from("leaf")?, client_io),
             acceptor.accept(server_io),
         );
-        assert_eq!(
-            client?.get_ref().1.alpn_protocol(),
-            Some(b"http/1.1".as_slice())
+        let client = client?;
+        let server = server?;
+        let peers: [&rustls::CommonState; 2] = [client.get_ref().1, server.get_ref().1];
+        for peer in peers {
+            assert_eq!(peer.alpn_protocol(), Some(b"http/1.1".as_slice()));
+            if peer.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
+                assert_eq!(
+                    peer.negotiated_cipher_suite().map(|s| s.suite()),
+                    Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384),
+                );
+            }
+            assert_eq!(
+                peer.negotiated_key_exchange_group().map(|kx| kx.name()),
+                Some(group)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hybrid_only_peer_remains_compatible() -> TestResult {
+        let (ca, cert, key) = ca_and_leaf()?;
+        let mut hybrid = crypto_provider().as_ref().clone();
+        hybrid.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+        let (chain, private_key) = parse_client_identity(&cert, &key)?;
+        let alpn = &[b"http/1.1".as_slice()];
+        let mut server = ServerConfig::builder_with_provider(Arc::new(hybrid))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(chain, private_key)?;
+        server.alpn_protocols = vec![alpn[0].to_vec()];
+        let client = client_config(&[ca], None, alpn)?;
+        assert_handshake(client, server, rustls::NamedGroup::X25519MLKEM768).await
+    }
+
+    #[tokio::test]
+    async fn classical_clients_and_servers_remain_compatible() -> TestResult {
+        let (ca, cert, key) = ca_and_leaf()?;
+        let cas = std::slice::from_ref(&ca);
+        let alpn = &[b"http/1.1".as_slice()];
+        let classical = Arc::new(CryptoProvider {
+            kx_groups: vec![ring::kx_group::X25519],
+            ..aws_lc_rs::default_provider()
+        });
+        let mut roots = RootCertStore::empty();
+        for cert in parse_chain(&ca)? {
+            roots.add(cert)?;
+        }
+        let (chain, private_key) = parse_client_identity(&cert, &key)?;
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let mut client = ClientConfig::builder_with_provider(classical.clone())
+                .with_protocol_versions(&[version])?
+                .with_root_certificates(roots.clone())
+                .with_client_auth_cert(chain.clone(), private_key.clone_key())?;
+            client.alpn_protocols = vec![alpn[0].to_vec()];
+            assert_handshake(
+                client,
+                server_config(&cert, &key, cas, alpn)?,
+                rustls::NamedGroup::X25519,
+            )
+            .await?;
+        }
+
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), classical.clone())
+                .build()?;
+        let mut server = ServerConfig::builder_with_provider(classical)
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, private_key)?;
+        server.alpn_protocols = vec![alpn[0].to_vec()];
+        assert_handshake(
+            client_config(cas, Some((&cert, &key)), alpn)?,
+            server,
+            rustls::NamedGroup::X25519,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn hybrid_mtls_rejects_client_from_untrusted_ca() -> TestResult {
+        let (ca, cert, key) = ca_and_leaf()?;
+        let (_, foreign_cert, foreign_key) = ca_and_leaf()?;
+        let client = client_config(
+            std::slice::from_ref(&ca),
+            Some((&foreign_cert, &foreign_key)),
+            &[],
+        )?;
+        let server = server_config(&cert, &key, &[ca], &[])?;
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (_, server) = tokio::join!(
+            connector.connect(rustls::pki_types::ServerName::try_from("leaf")?, client_io),
+            acceptor.accept(server_io),
         );
-        assert_eq!(
-            server?.get_ref().1.alpn_protocol(),
-            Some(b"http/1.1".as_slice())
-        );
+        assert!(matches!(
+            server.map_err(transport_error),
+            Err(Error::Unauthenticated(_))
+        ));
         Ok(())
     }
 

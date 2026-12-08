@@ -71,6 +71,9 @@ on the cert's own `notAfter`, not on any stored metadata:
 - Bot renewal uses the earlier configured interval or certificate-derived renewal
   deadline. After the initial attempt, retryable failures get exactly seven delays:
   1, 2, 4, 8, 16, 32, and 60 seconds. `Retry-After` cannot alter this bot schedule.
+- If the initial bot certificate is already due for renewal, applications wait
+  for the replacement before starting issuance. Concurrent application issuances
+  share a stable bot generation through publication; retries release it during backoff.
 - Source expiry preempts scheduled renewal, stalled Auth calls, and backoff.
   The bot worker becomes terminal/unready; it does not invoke token bootstrap.
 - Trust recovery uses the same seven-delay bot retry schedule and stays unready

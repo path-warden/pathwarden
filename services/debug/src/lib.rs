@@ -52,6 +52,26 @@ pub fn router(state: Arc<DebugState>) -> axum::Router {
         .with_state(state)
 }
 
+/// Public ingress probe. Only status leaves the pod; failure reasons, metrics and controls
+/// remain on the debug listener. Missing checks must never make an unconfigured probe ready.
+pub fn readiness_router(state: Arc<DebugState>) -> axum::Router {
+    axum::Router::new()
+        .route("/readyz", get(readyz))
+        .with_state(state)
+}
+
+async fn readyz(State(state): State<Arc<DebugState>>) -> impl IntoResponse {
+    let mut ready = !state.checks.is_empty();
+    for check in &state.checks {
+        if check.check().await.is_err() {
+            ready = false;
+            break;
+        }
+    }
+    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (status, [(http::header::CACHE_CONTROL, "no-store")])
+}
+
 /// Bind `listen_addr` (localhost) and serve the debug endpoints until `shutdown` resolves.
 pub async fn serve<F>(
     state: Arc<DebugState>,
@@ -206,6 +226,31 @@ mod tests {
             status(Arc::new(s), "/healthz").await?,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingress_readiness_fails_closed_without_exposing_debug_details() -> TestResult {
+        let mut state = DebugState::new();
+        for (next, expected) in [
+            (None, StatusCode::SERVICE_UNAVAILABLE),
+            (Some(Box::new(Healthy) as Box<dyn HealthCheck>), StatusCode::OK),
+            (Some(Box::new(Unhealthy) as Box<dyn HealthCheck>), StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            if let Some(check) = next {
+                state.register(check);
+            }
+            let shared = Arc::new(state);
+            let app = readiness_router(shared.clone());
+            for (path, status) in [("/readyz", expected), ("/metrics", StatusCode::NOT_FOUND)] {
+                let response = app.clone().oneshot(http::Request::builder().uri(path)
+                    .body(axum::body::Body::empty())?).await?;
+                assert_eq!(response.status(), status);
+                assert!(axum::body::to_bytes(response.into_body(), 0).await?.is_empty());
+            }
+            drop(app);
+            state = Arc::try_unwrap(shared).map_err(|_| "test router retained state")?;
+        }
         Ok(())
     }
 

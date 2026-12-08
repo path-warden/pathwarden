@@ -76,9 +76,12 @@ pub async fn certificate_transport(
             roots.add(cert?)?;
         }
     }
-    let verifier =
-        rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone())).build()?;
-    let server_config = rustls::ServerConfig::builder()
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots.clone()),
+        pw_tls::crypto_provider(),
+    ).build()?;
+    let server_config = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(server_chain, server_key)?;
     let mut client_certs = std::io::BufReader::new(pair.cert_pem.as_bytes());
@@ -86,7 +89,8 @@ pub async fn certificate_transport(
     let mut client_key = std::io::BufReader::new(pair.key_pem.as_bytes());
     let client_key = rustls_pemfile::private_key(&mut client_key)?
         .ok_or_else(|| std::io::Error::other("client certificate key is missing"))?;
-    let client_config = rustls::ClientConfig::builder()
+    let client_config = rustls::ClientConfig::builder_with_provider(pw_tls::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_client_auth_cert(client_chain, client_key)?;
     transport_context(server_config, client_config, "pathway.test", None).await
@@ -103,14 +107,16 @@ pub async fn anonymous_transport_context(
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
     let mut roots = RootCertStore::empty();
     roots.add(cert_der.clone())?;
-    let client = ClientConfig::builder()
+    let client = ClientConfig::builder_with_provider(pw_tls::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server = ServerConfig::builder()
+    let server = ServerConfig::builder_with_provider(pw_tls::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(
             vec![cert_der],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
         )?;
     transport_context(server, client, "anonymous.test", source_ip).await
 }

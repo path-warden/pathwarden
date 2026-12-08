@@ -29,7 +29,7 @@ pub use relay::{
 use dashmap::DashMap;
 use pw_errs::{Error, Result};
 use pw_lifecycle::{wait_for_retry, FailureClass, RetryPolicy};
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::keys::{Algorithm, PrivateKey};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ use std::time::SystemTime;
 
 /// Maximum length of the length-prefixed certificate channel header (shared by the write side here,
 /// the relay read side, and the federation leaf bridge, so the framing has one definition).
-pub const MAX_CERT_LEN: usize = 4096;
+pub use pw_identity::forwarded::MAX_CERT_LEN;
 
 /// Inner-SSH keepalive cadence on the proxy server: keepalives keep an idle-but-live tunnel up, and
 /// `KEEPALIVE_MAX` consecutive misses close a dead relay so the pool can prune it within a bounded
@@ -137,7 +137,7 @@ impl russh::server::Handler for ProxyServerHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &PublicKey,
+        _public_key: russh::server::VerifiedPublicKey<'_>,
     ) -> std::result::Result<russh::server::Auth, Self::Error> {
         if let Some(tx) = self.authed.take() {
             if tx.send(()).is_err() {
@@ -900,7 +900,7 @@ mod tests {
             async fn auth_publickey(
                 &mut self,
                 _user: &str,
-                _key: &russh::keys::PublicKey,
+                _key: russh::server::VerifiedPublicKey<'_>,
             ) -> std::result::Result<Auth, Self::Error> {
                 Ok(Auth::Accept)
             }
@@ -914,9 +914,12 @@ mod tests {
             type Error = russh::Error;
             async fn check_server_key(
                 &mut self,
-                _pk: &russh::keys::PublicKey,
+                key: &russh::keys::PublicKeyOrCertificate,
             ) -> std::result::Result<bool, Self::Error> {
-                Ok(true)
+                Ok(matches!(
+                    key,
+                    russh::keys::PublicKeyOrCertificate::PublicKey { .. }
+                ))
             }
             async fn server_channel_open_session(
                 &mut self,

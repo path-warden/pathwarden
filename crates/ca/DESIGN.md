@@ -95,12 +95,10 @@ release, or a local clock behind the durable mark never becomes a successful obs
 These retries do not extend certificate, overlap, or trust-view deadlines.
 
 ### TLS CA (rcgen)
-- CA key: `KeyPair::generate()` (rcgen's default — ECDSA P-256). Self-signed with CN
+- CA key: ML-DSA-87. Self-signed with CN
   `pathwarden <cluster> TLS CA`, `IsCa::Ca(BasicConstraints::Unconstrained)` (`generate_tls_ca`).
-- Leaf issuance (`issue_tls`): the CA cert/key are reconstructed from the stored PEM
-  (`KeyPair::from_pem` + `CertificateParams::from_ca_cert_pem(...).self_signed(...)`), a fresh leaf
-  `KeyPair::generate()` is created, and the leaf is signed via `params.signed_by(&leaf_key,
-  &ca_cert, &ca_key)`.
+- Leaf issuance uses the stored issuer and a fresh ML-DSA-87 key, or the verified subject public
+  key from a caller's CSR. In both cases the issuer signs with ML-DSA-87.
 - Subject DN: CN = `username`; cluster is carried in StreetAddress (`DnType::CustomDnType(vec![2,5,
   4,9])`, i.e. OID 2.5.4.9 — rcgen has no named variant); the first role is also placed in
   `OrganizationName` best-effort. A `SanType::DnsName(username)` SAN is added.
@@ -157,9 +155,9 @@ last); the old key is never removed by this crate. Issuance always uses `.last()
 both old and new CA material and accept signatures from either during the grace window.
 
 ### Key sealing (`seal.rs`)
-`Encryptor` derives a 32-byte AES-256-GCM key from a master secret using HKDF-SHA256 (via `ring`):
-- `HKDF_SALT = b"pathwarden-static-salt"`, `HKDF_INFO = b"pathwarden ca key sealing v1"`.
-- `from_master` runs `Salt::new(HKDF_SHA256, SALT).extract(master).expand([INFO], AES_256_GCM)` and
+`Encryptor` derives a 32-byte AES-256-GCM key from a master secret using HKDF-SHA384 (via `ring`):
+- `HKDF_SALT = b"pathwarden-static-salt"`, `HKDF_INFO = b"pathwarden ca key sealing v2"`.
+- `from_master` runs `Salt::new(HKDF_SHA384, SALT).extract(master).expand([INFO], AES_256_GCM)` and
   fills 32 key bytes into a `LessSafeKey`.
 - `from_env` reads `PATHWARD_ENCRYPTION_KEY`; if unset/empty it generates a random 32-byte master
   with `SystemRandom` and sets `ephemeral = true` (caller is expected to warn — cluster state
@@ -183,8 +181,8 @@ both old and new CA material and accept signatures from either during the grace 
   prior CA, avoiding a hard cutover.
 - **Ephemeral-key trade-off is explicit.** Missing env key does not fail startup; it yields a
   random key and an `ephemeral` flag, accepting that sealed state is lost on restart.
-- **ES256 / P-256 / Ed25519 chosen per class.** TLS and JWT use ECDSA P-256 (small, widely
-  supported, fast verify); SSH uses Ed25519 (the modern OpenSSH default).
+- **Per-protocol signatures.** The private TLS and recovery authorities use ML-DSA-87. JWTs retain
+  ES256 and SSH retains Ed25519 for interoperability with their existing verifiers.
 
 ## Dependencies
 
@@ -194,7 +192,7 @@ Internal:
   certs (single source of truth shared with verifiers).
 
 External:
-- `ring` — HKDF-SHA256 key derivation, AES-256-GCM AEAD, SHA-256 for the JWT `kid`, and
+- `ring` — HKDF-SHA384 key derivation, AES-256-GCM AEAD, SHA-256 for the JWT `kid`, and
   `SystemRandom`.
 - `rcgen` (feature `x509-parser`) — TLS CA + leaf generation/signing; also the ECDSA P-256 keypair
   for the JWT CA.

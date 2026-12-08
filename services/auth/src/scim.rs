@@ -305,18 +305,14 @@ pub async fn create_user(
         return Err(Error::already_exists("SCIM user already exists").into());
     }
     let subject = subjects
-        .observe_fenced(
-            &state.cluster,
-            &tenant,
-            &id,
-            &input.external_id,
-            Some(input.user_name.trim().to_string()),
-            input.active.unwrap_or(true),
-            None,
-            &actor,
-            &op,
-            vec![enrollment, absent],
-        )
+        .observe_fenced(pw_adminops::okta::identity::Observation {
+            target: pw_adminops::okta::identity::SubjectTarget {
+                cluster: &state.cluster, tenant: &tenant, integration: &id, upstream_id: &input.external_id,
+            },
+            login_alias: Some(input.user_name.trim().to_string()),
+            active: input.active.unwrap_or(true), requester_eligible: None,
+            actor: &actor, operation_id: &op, caller_checks: vec![enrollment, absent],
+        })
         .await?;
     let rid = resource_id(&subject.upstream_id);
     let location = format!("/scim/v2/okta/{tenant}/{id}/Users/{rid}");
@@ -417,18 +413,14 @@ pub async fn replace_user(
     }
     let op = format!("scim:replace:{}", pw_adminops::random_token()?);
     let subject = subjects
-        .observe_fenced(
-            &state.cluster,
-            &tenant,
-            &id,
-            &upstream,
-            Some(input.user_name.trim().to_string()),
-            active,
-            None,
-            &actor,
-            &op,
-            vec![enrollment, fence],
-        )
+        .observe_fenced(pw_adminops::okta::identity::Observation {
+            target: pw_adminops::okta::identity::SubjectTarget {
+                cluster: &state.cluster, tenant: &tenant, integration: &id, upstream_id: &upstream,
+            },
+            login_alias: Some(input.user_name.trim().to_string()),
+            active, requester_eligible: None, actor: &actor, operation_id: &op,
+            caller_checks: vec![enrollment, fence],
+        })
         .await?;
     Ok(Json(resource(subject)))
 }
@@ -514,18 +506,13 @@ pub async fn patch_user(
     }
     let op = format!("scim:patch:{}", pw_adminops::random_token()?);
     let subject = subjects
-        .observe_fenced(
-            &state.cluster,
-            &tenant,
-            &id,
-            &upstream,
-            alias,
-            active,
-            None,
-            &actor,
-            &op,
-            vec![enrollment, fence],
-        )
+        .observe_fenced(pw_adminops::okta::identity::Observation {
+            target: pw_adminops::okta::identity::SubjectTarget {
+                cluster: &state.cluster, tenant: &tenant, integration: &id, upstream_id: &upstream,
+            },
+            login_alias: alias, active, requester_eligible: None, actor: &actor,
+            operation_id: &op, caller_checks: vec![enrollment, fence],
+        })
         .await?;
     Ok(Json(resource(subject)))
 }
@@ -547,18 +534,13 @@ pub async fn delete_user(
     }
     let op = format!("scim:delete:{}", pw_adminops::random_token()?);
     subjects
-        .observe_fenced(
-            &state.cluster,
-            &tenant,
-            &id,
-            &upstream,
-            None,
-            false,
-            None,
-            &actor,
-            &op,
-            vec![enrollment, fence],
-        )
+        .observe_fenced(pw_adminops::okta::identity::Observation {
+            target: pw_adminops::okta::identity::SubjectTarget {
+                cluster: &state.cluster, tenant: &tenant, integration: &id, upstream_id: &upstream,
+            },
+            login_alias: None, active: false, requester_eligible: None, actor: &actor,
+            operation_id: &op, caller_checks: vec![enrollment, fence],
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

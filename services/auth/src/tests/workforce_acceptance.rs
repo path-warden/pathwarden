@@ -1,13 +1,10 @@
 //! Offline workforce acceptance against the SCIM service, HTTPS reader and certificate issuer.
-#[path = "../../../../test/okta/rust_fixture.rs"]
-mod fixture;
 mod governance;
 pub(super) mod sdk;
 mod scim_profile;
 mod transport;
-mod writes;
 use super::*;
-use fixture::{control, directory};
+use super::fixture::{control, directory};
 use pw_adminops::okta::{self, identity::SubjectStore};
 use pw_audit::{AuditEvent, AuditIntent};
 use pw_backend::{Batch, Condition, Item, Mutation};

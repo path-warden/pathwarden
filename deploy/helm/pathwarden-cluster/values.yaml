@@ -1,0 +1,61 @@
+image:
+  ref: pathwarden/pathward-server:0.1.0
+  pullPolicy: IfNotPresent
+clusterName: pathwarden
+chartMode: standalone
+qualification:
+  twoPod:
+    enabled: false
+    admission:
+      enabled: false
+      a:
+        existingConfigMap: ""
+        profileKey: profile.json
+        recordKey: qualification.json
+        signatureKey: qualification.sig
+        trustedKeyKey: trusted-key.pem
+      b:
+        existingConfigMap: ""
+        profileKey: profile.json
+        recordKey: qualification.json
+        signatureKey: qualification.sig
+        trustedKeyKey: trusted-key.pem
+    peerSecrets:
+      a:
+        existingSecret: ""
+      b:
+        existingSecret: ""
+publicAddr: ""
+service:
+  type: ClusterIP
+  port: 443
+backend:
+  type: sqlite
+  existingSecret: ""
+  secretKey: url
+credentials:
+  existingSecret: ""
+  joinTokenKey: join-token
+  sealingKeyKey: sealing-key
+  adminPasswordKey: admin-password
+tls:
+  existingSecret: ""
+  certKey: tls.crt
+  keyKey: tls.key
+saml:
+  existingSecret: ""
+kubernetesJoin:
+  existingConfigMap: ""
+persistence:
+  existingClaim: ""
+  storageClass: ""
+  size: 1Gi
+  accessModes: [ReadWriteOnce]
+admin:
+  username: admin
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi

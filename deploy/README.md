@@ -1,5 +1,7 @@
 # pathwarden — containers and local Kubernetes integration
 
+Installing from scratch? Follow the [operator quickstart](../docs/quickstart.md) for the standalone control plane and separate app relay. Moving a cohort from Teleport? Use the [fresh-destination migration guide](../docs/migrating-from-teleport.md). The harness below is a separate, local integration deployment.
+
 This directory packages the three production components (`pathward-server`, `relay`, `connector`)
 plus the `pathward-mock` and `pathwardctl` test tools. The public integration harness creates an
 isolated k3d cluster by default, installs the Helm chart in staged phases, sends one correlated HTTP
@@ -17,6 +19,8 @@ deploy/
   docker/Dockerfile          multi-stage static-musl → distroless build, five runtime targets
   k3d/cluster.yaml           pinned single-node k3s configuration (default)
   kind/cluster.yaml          pinned compatibility-provider configuration
+  helm/pathwarden-cluster/   standalone combined Auth/Proxy; qualification-only two-pod profile
+  helm/pathwarden-kube-agent/ separate app relay; no server or machine connector
   helm/pathwarden/           strict chart for server, relay, connector, sidecars, and role setup
   scripts/integration.sh     public setup/run/collect/teardown/measure interface
   scripts/federation-e2e.sh  separate two-control-plane federation scenario
@@ -93,7 +97,9 @@ relay Pods; the chart neither reads external ConfigMap contents nor watches cont
 The connector also carries the integration correlation annotation, so a new baseline correlation
 rolls only that Pod. Secrets stay in the Kubernetes Secret and are injected through `PATHWARD_*`
 environment variables. The mock sidecars receive bounded, nonsecret traffic parameters as arguments.
-See [`examples/config/`](../examples/config/) for daemon configuration examples.
+See the [server and agent file contract](../examples/config/README.md). The integration chart still
+generates a v1 server file. Both the provisioning job and the relay read the same selected agent
+ConfigMap key. Set its proxy address to the reachable cluster endpoint, not the example's loopback.
 
 Everything is parameterized through Helm values (`helm/pathwarden/values.yaml`). The most useful
 knobs:
@@ -185,6 +191,31 @@ deployment. A prior signed record is intentionally unnecessary in this isolated 
 Schema checks reject non-development mock/no-tunnel deployments and missing profile
 references. Server admission independently verifies protected signed evidence and requires
 a current authenticated runtime match; chart rendering alone does not establish that match.
+
+#### WP7 recording guest: build before host enrollment
+
+The [WP7 two-pod qualification design](../canon/ha-replica-forwarding/design.md) uses an unsigned **candidate**, not a prequalified guest. Build on a clean native Linux x86-64 machine with Python 3.11+, a C compiler/static libc, GNU `readelf`, Bash, coreutils, util-linux (`setpriv`, `setsid`, `mount`), iproute2 and e2fsprogs with tar input. No root, KVM, kubeconfig, registry credential, enrollment token or signing key is needed to build. Use the actual `pathward-server` executable intended for the serving image; a matching source version is not proof of matching executable bytes.
+
+```bash
+cargo build --release --locked -p pathward-server -p pathways-host -p pathway-agent
+release_dir="${CARGO_TARGET_DIR:-target}/release"
+inputs="$(mktemp -d)"
+base=https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0
+curl -fsSL "$base/firecracker-v1.17.0-x86_64.tgz" -o "$inputs/fc.tgz"
+(cd "$inputs" && echo '06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  fc.tgz' | sha256sum -c -) &&
+  tar -xOzf "$inputs/fc.tgz" release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64 > "$inputs/firecracker"
+curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20260107-89702a77e4c2-0/x86_64/vmlinux-6.1.155 -o "$inputs/vmlinux"
+candidate="$(mktemp -d)"  # Private staging outside Cargo's target tree; retain the finished artifacts.
+args=(--release-dir "$release_dir" --kernel "$inputs/vmlinux" --firecracker "$inputs/firecracker")
+python3 deploy/scripts/build-wp7-recording-guest.py "${args[@]}" --out "$candidate/guest"
+python3 deploy/scripts/tests/wp7-recording-image.py "${args[@]}" --candidate "$candidate/guest"
+```
+
+Retain `rootfs.ext4`, `manifest.json` and the exact release binaries and kernel/VMM in restricted artifact storage. The builder checks the kernel and VMM pins, constructs a fresh guest from an allowlist (never a host home or an existing disk), and fingerprints the release binaries, guest files, recipe and final ext4 bytes. `--expect RETAINED_MANIFEST --out NEW_DIRECTORY` rejects a different input or result. The image check rebuilds from that manifest and reads the filesystem back without mounting it. Use the reported kernel and rootfs hashes/sizes for the operator-owned signed catalog; the builder neither signs nor enrolls anything.
+
+The guest has one non-root login, `wp7`; its login shell is the producer, not Bash. The release agent starts with `--record` and consumes only its finite MMDS capsule. Use a reachable numeric proxy address with verified SNI; there is no guest DNS configuration. Through the authorized guest SSH route use **non-PTY exec**, passing only a run nonce (1–32 ASCII letters, digits, `.`, `_`, `-`) as the command. Keep stdin open. Write `phase1\n` and capture numbered stdout through `WP7-PHASE1-DONE`; after B joins, write `phase2\n` and capture through `WP7-BARRIER`. Do not send `release\n` or close stdin before the crash. A local producer run tests this protocol, **not** remote admission or recovery.
+
+For the live handoff, the operator must allocate a **disposable external host**, record its identity, install the pinned VMM and host binary, and supply the dedicated systemd unit, scoped devices, private journal and protected catalog described above. Do not repurpose the build workstation just because it exposes `/dev/kvm`. Compare the actual host, both serving images and their effective configuration fingerprints before independent HA3 review. Keep signing keys off the host and pods, grant the catalog pair only to the isolated owner, and retain journal authority until authenticated cleanup proves `Absent`. No host allocation or signature is implied by this recipe.
 
 ### Isolated Pathways fault and guest probes
 
@@ -419,6 +450,12 @@ from [the acceptance manifest](../specs/immediate-security-and-resilience-harden
 
 The separate `federation-e2e.sh` uses the same private provider adapter and isolated kubeconfig for
 the two-control-plane trust/tunnel scenario. It deletes clusters it creates unless `--keep` is set.
+
+## Workload-cluster app agents
+
+Use the separate [`pathwarden-kube-agent` release](helm/pathwarden-kube-agent/README.md)
+for an outbound app relay. The workload namespace gets no control-plane Deployment,
+administrative identity, sealing key, or Kubernetes API permissions.
 
 ## Limitations (by design, for local testing)
 

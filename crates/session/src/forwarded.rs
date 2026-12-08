@@ -334,6 +334,20 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let context = channel.context().clone();
+    serve_authenticated(runtime, channel, context, run).await
+}
+
+async fn serve_authenticated<S, F, Fut>(
+    runtime: &SessionRuntime,
+    channel: S,
+    context: pw_identity::AuthContext,
+    run: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(SessionGuard, ForwardedStream, Request) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let (read, write) = tokio::io::split(channel);
     let mut frames = reader(read);
     let (kind, bytes) = unpack(
@@ -412,6 +426,20 @@ where
         .send(())
         .map_err(|_| Error::unavailable("remote admission owner exited"))?;
     run(guard, local, start.request).await
+}
+
+/// Serve the same monitored forwarding protocol over a same-cluster replica channel.
+pub async fn serve_replica<F, Fut>(
+    runtime: &SessionRuntime,
+    channel: pw_identity::replica::ReplicaChannel,
+    run: F,
+) -> Result<()>
+where
+    F: FnOnce(SessionGuard, ForwardedStream, Request) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let context = channel.context().clone();
+    serve_authenticated(runtime, channel, context, run).await
 }
 
 struct ReceiverControl {

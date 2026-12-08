@@ -1,6 +1,7 @@
 //! A workforce enrollment owns one login source, never a global username or a role definition.
 //! Restrictive changes rotate a *source-scoped* signing ancestor. This deliberately invalidates
 //! all credentials of that source, without touching another integration or trusting an IdP token.
+use jiff::Timestamp;
 use pw_audit::{AuditEvent, AuditIntent, Log, ReleaseRef};
 use pw_backend::{Backend, Batch, Condition, Item, Mutation};
 use pw_errs::{Error, Result};
@@ -516,7 +517,7 @@ impl Store {
             return Err(Error::access_denied("reader binding differs"));
         }
         r.checkpoint = checkpoint;
-        if r.enrollment.mode != Mode::Entra || fresh_until <= chrono::Utc::now().timestamp() {
+        if r.enrollment.mode != Mode::Entra || fresh_until <= Timestamp::now().as_second() {
             return Err(Error::access_denied("invalid Graph observation"));
         }
         if users
@@ -593,7 +594,7 @@ impl Store {
             || r.enrollment.connector != connector
             || r.enrollment.issuer != issuer
             || !r.snapshot.enabled
-            || r.snapshot.fresh_until <= chrono::Utc::now().timestamp()
+            || r.snapshot.fresh_until <= Timestamp::now().as_second()
             || !matches!(
                 (r.enrollment.mode, method),
                 (Mode::Scim, "saml") | (Mode::Entra, "oidc") | (Mode::Entra, "saml")

@@ -13,5 +13,6 @@ rustls-pemfile = { workspace = true }
 [dev-dependencies]
 pw-test-support = { path = "../test-support" }
 rcgen = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }

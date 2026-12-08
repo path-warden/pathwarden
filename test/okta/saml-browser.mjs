@@ -10,6 +10,7 @@ const loginUser = process.env.SAML_USERNAME ?? (post || assured ? 'assured.saml'
 const expectedPrincipal = post
   ? 'sso:78c8977b9d934fc8dce7031430d35bd5500de9771cdd718b14676641e4fcb155'
   : assured ? 'sso:1ef89a74d0b3cb383e002347639a36d1f61d56c53b7258ff288c6f5306d4fe32'
+  : connector === 'test-saml' ? 'sso:ec34bd8bda8fc24895ec36ebf4ca69464650e9c84962b4f55915dc0eff8156ac'
   : 'sso:e881893b43925569ebb1eb7d406c7f5d6937fc3e90382c599a5e84494e2cdd30';
 const beginUrl = `https://pw.test/web/sso/${encodeURIComponent(connector)}/login`;
 

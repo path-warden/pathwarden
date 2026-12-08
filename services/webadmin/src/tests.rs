@@ -35,6 +35,7 @@ use tower::ServiceExt;
 
 mod downstream;
 pub(crate) mod saml;
+mod saml_candidate;
 pub(crate) mod workforce;
 mod telemetry;
 
@@ -160,7 +161,7 @@ enum ConnectorSource {
     Backend,
     Static,
     Trusted(reqwest::Url),
-    Saml { metadata_url: String, pin: String, workforce: bool },
+    Saml { metadata_url: String, pin: String, stable_subject: bool },
 }
 
 async fn state_inner_with(
@@ -235,14 +236,14 @@ async fn state_inner_with(
         .await?;
     let providers = Arc::new(pw_sso::registry::ProviderRegistry::new());
     let mut connector_resource: pw_sso::resource::SsoConnectorResource = serde_json::from_value(
-        if let ConnectorSource::Saml { metadata_url, workforce, .. } = &connector_source {
+        if let ConnectorSource::Saml { metadata_url, stable_subject, .. } = &connector_source {
             serde_json::json!({
                 "schema_version": 1, "name": "saml", "revision": 0, "enabled": true, "kind": "saml",
                 "metadata_url": metadata_url, "issuer": saml::ISSUER, "audience": saml::AUDIENCE,
                 "assertion_consumer_url": saml::ACS, "binding": "http_post", "test_mode": true,
                 "signing_certificates": ["test-pin"], "require_signed_assertions": true,
                 "use_email_name_id": true,
-                "stable_subject_attribute": workforce.then_some("subjectId"),
+                "stable_subject_attribute": stable_subject.then_some("subjectId"),
                 "mappings": [{"claim": "groups", "value": "operators", "roles": ["admin"]}]
             })
         } else { serde_json::json!({
@@ -276,8 +277,10 @@ async fn state_inner_with(
                     .collect(),
                 &audit,
                 "fixture",
-                "fixture-connector",
-                Vec::new(),
+                pw_adminops::OperationContext {
+                    operation_id: "fixture-connector".to_owned(),
+                    checks: Vec::new(),
+                },
             )
             .await?;
             Vec::new()
@@ -2514,8 +2517,10 @@ async fn sso_login_redirects_and_callback_rejects_bad_state() -> TestResult {
                 &role_names,
                 &admin_state.audit,
                 "fixture",
-                "sso-test-connector",
-                Vec::new(),
+                pw_adminops::OperationContext {
+                    operation_id: "sso-test-connector".to_owned(),
+                    checks: Vec::new(),
+                },
             )
             .await?;
             let resolver = pw_sso::registry::SecretMapResolver::new([
@@ -2810,9 +2815,9 @@ async fn logout_revokes_local_session_before_unavailable_upstream_redirect() -> 
     let callback = format!("/web/auth/logout/return?state={state}");
     assert_eq!(send(&app,"GET",&callback,None,None).await?.status(), StatusCode::FORBIDDEN);
     let mixup = format!("/web/sso/default/logout?RelayState={state}");
-    assert_eq!(send(&app,"GET",&mixup,Some(&return_cookie),None).await?.status(), StatusCode::FORBIDDEN);
-    assert_eq!(send(&app,"GET",&callback,Some(&return_cookie),None).await?.status(), StatusCode::SEE_OTHER);
-    assert_eq!(send(&app,"GET",&callback,Some(&return_cookie),None).await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&app,"GET",&mixup,Some(return_cookie),None).await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&app,"GET",&callback,Some(return_cookie),None).await?.status(), StatusCode::SEE_OTHER);
+    assert_eq!(send(&app,"GET",&callback,Some(return_cookie),None).await?.status(), StatusCode::FORBIDDEN);
     let connection = tokio::time::timeout(
         Duration::from_millis(250),
         tokio::net::TcpStream::connect(("127.0.0.1", port)),
@@ -3258,7 +3263,7 @@ async fn create_pathway_succeeds_and_returns_dto() -> TestResult {
             &ca,
         )?))?;
     }
-    rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+    rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), pw_tls::crypto_provider())
         .build()?
         .verify_client_cert(&der, &[], rustls::pki_types::UnixTime::now())?;
     let identity = pw_identity::parse_cert_der(der.as_ref())?;

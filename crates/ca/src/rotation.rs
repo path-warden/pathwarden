@@ -416,23 +416,14 @@ impl CertAuthority {
             }
             Ok(())
         }).await?;
-        // The maximum already-issued lifetime is durable before this signature can escape.
         let pem = String::from_utf8(self.enc.open(&self.recovery.key_sealed)?)
-            .map_err(|_| Error::internal("recovery private key encoding"))?;
-        let private = rcgen::KeyPair::from_pem(&pem)
-            .map_err(|_| Error::internal("recovery private key unavailable"))?;
-        let rng = ring::rand::SystemRandom::new();
-        let signing = ring::signature::EcdsaKeyPair::from_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-            &private.serialize_der(),
-            &rng,
-        )
-        .map_err(|_| Error::internal("recovery signing key unavailable"))?;
+            .map_err(|_| Error::internal("recovery signing key encoding"))?;
+        let private = load_mldsa_key(&pem)?;
+        use rcgen::SigningKey;
         view.signature = base64::engine::general_purpose::STANDARD.encode(
-            signing
-                .sign(&rng, &view.signing_bytes()?)
-                .map_err(|_| Error::internal("trust view signing failed"))?
-                .as_ref(),
+            private
+                .sign(&view.signing_bytes()?)
+                .map_err(|_| Error::internal("trust view signing failed"))?,
         );
         let view = TrustView::new(view);
         self.state.check_trust(&view).await?;

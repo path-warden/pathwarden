@@ -91,7 +91,7 @@ solution is `tokio_rustls::LazyConfigAcceptor`:
 ### Two prebuilt `ServerConfig`s (`Ingress::new`)
 
 Both share the proxy's server cert chain/key and the cluster `RootCertStore`,
-built once with the `rustls` ring provider:
+built once with the shared hybrid crypto provider (`pw_tls::crypto_provider()`):
 
 - **`tunnel_cfg`** — `WebPkiClientVerifier::builder_with_provider(roots, provider)
   .build()` (require **and** verify a client cert), `.with_single_cert(...)`,
@@ -279,7 +279,8 @@ End-to-end (the join, then a user reaching an app):
 
 ## Dependencies
 
-- **Internal:** `pw-errs` (`Error`/`Result`), `pw-mux` (ALPN constants, `Route`,
+- **Internal:** `pw-tls` (shared hybrid rustls crypto provider and client/server config
+  primitives), `pw-errs` (`Error`/`Result`), `pw-mux` (ALPN constants, `Route`,
   `route_for`, `is_tunnel`, `tunnel_alpns`/`open_alpns`), `pw-tunnel`
   (`RelayPool`, `connect_proxy`, authenticated certificate-header channel opening),
   `pw-session` (`SessionGuard`, `SessionRuntime`, forwarded ownership protocol),
@@ -289,7 +290,7 @@ End-to-end (the join, then a user reaching an app):
   `pw-sso` dependency was **dropped**: the OIDC/SSO flow now lives in `pw-webadmin`,
   reached through the injected web router, not in the proxy.
 - **External:** `rustls` (`ServerConfig`, `RootCertStore`, `WebPkiClientVerifier`,
-  `Acceptor`, ring crypto provider, `pki_types`), `tokio-rustls`
+  `Acceptor`, `pki_types`), `tokio-rustls`
   (`LazyConfigAcceptor`, `server::TlsStream`), `tokio` (TCP, `copy_bidirectional`,
   `select!`, `spawn`), `tokio-util` (`CancellationToken`), `rustls-pemfile`
   (PEM parsing), `axum`/`http`/`tower` (the injected web `Router` and the oneshot

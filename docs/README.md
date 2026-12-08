@@ -1,16 +1,17 @@
 # PathWarden Documentation
 
-The v1.0 documentation set. Every document here that makes a concrete claim about the software — a CLI
-flag, a `PATHWARD_*` variable, or an auth API route — is guarded by an automated drift-check test, so
-these pages stay honest as the code evolves.
+Start with the installation or migration guide below. For a deployment decision, use the release boundaries and evidence for your workload, not just the presence of a CLI command.
 
 | Document | What it covers |
 |---|---|
-| [Quickstart](./quickstart.md) | Get a cluster running and reach one resource — single binary or Helm. |
+| [Install from scratch](./quickstart.md) | Install the standalone control plane, verify trust, enroll an app relay and check access. No Teleport deployment or IdP is required. |
+| [Install with Okta SAML](./wp9-fresh-install.md) | Add a new named SAML registration, verify recovery and test an allowed app and a denied app with the same identity. |
 | [Admin guide](./admin-guide.md) | Server configuration, roles, join methods, SSO, recording, session controls. |
 | [PathWarden vs Teleport](./pathwarden-vs-teleport.md) | Honest, verified capability comparison for teams evaluating a switch. |
 | [Teleport competitive evaluation](./teleport-competitive-evaluation.md) | Source-grounded architecture, capability, security, resilience, and competitive-gap analysis of the current working tree. |
-| [Migrating from Teleport](./migrating-from-teleport.md) | Import an existing Teleport RBAC config with `pathwardctl import`. |
+| [Migrate from Teleport](./migrating-from-teleport.md) | Inventory a cohort, configure a separate destination, prove its policy, cut over and reverse. The legacy importer is optional inventory tooling. |
+| [Migration release boundaries](./wp9-release.md) | Supported authoring profiles, excluded workloads, go/no-go checks and source retention. |
+| [Availability and restore](./wp7-availability.md) | What pod-loss testing proves, what it does not, and where to find the standalone restore procedure. |
 | [SAML and SSO](./saml.md) | Configure native OIDC, Okta OIDC, GitHub OAuth and SAML login. |
 | [SSO provider parity with Teleport](./teleport-sso-provider-parity.md) | Provider coverage, authorization differences, Okta workforce operations, qualification limits and migration priorities. |
 | [Cross-provider SSO implementation plan](../specs/cross-provider-sso-parity/tasks.md) | Sequenced parity work, migration and rollback, per-provider qualification and separate workforce/issuer releases. |

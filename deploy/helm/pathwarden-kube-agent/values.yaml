@@ -1,0 +1,33 @@
+image:
+  ref: pathwarden/relay:0.1.0
+  pullPolicy: IfNotPresent
+
+# This chart deliberately supports only the app relay role.
+roles: ""
+proxyAddr: ""
+
+joinParams:
+  method: token
+  existingSecret: ""
+  serviceAccountName: ""
+  audience: ""
+ca:
+  existingConfigMap: ""
+
+relay:
+  config:
+    existingConfigMap: ""
+    key: relay.yaml
+
+persistence:
+  storageClass: ""
+  size: 1Gi
+  accessModes:
+    - ReadWriteOnce
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 256Mi

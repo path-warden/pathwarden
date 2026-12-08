@@ -14,6 +14,7 @@ const DEADLINE: Duration = Duration::from_secs(2);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    pw_tls::install_crypto_provider()?;
     match std::env::args().nth(1).as_deref() {
         None => run().await,
         Some("--credential-denials") => credential_denials().await,

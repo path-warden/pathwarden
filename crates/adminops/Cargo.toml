@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 pw-errs = { path = "../errs" }
+pw-config = { path = "../config" }
 pw-backend = { path = "../backend" }
 pw-database = { path = "../database" }
 pw-join = { path = "../join" }
@@ -30,12 +31,11 @@ hex = { workspace = true }
 base64 = { workspace = true }
 regex = "1"
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build","syntax","unicode"] }
-chrono = "0.4"
+jiff = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
 pw-backend-sqlite = { path = "../backend-sqlite" }
 tempfile = { workspace = true }
-pw-config = { path = "../config" }
 pw-test-support = { path = "../test-support" }
 async-trait = { workspace = true }

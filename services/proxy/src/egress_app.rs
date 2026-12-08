@@ -145,7 +145,9 @@ where
         let key = rustls_pemfile::private_key(&mut key_reader)
             .map_err(Error::bad_parameter)?
             .ok_or_else(|| Error::bad_parameter("issued app private key is empty"))?;
-        let mut config = ClientConfig::builder()
+        let mut config = ClientConfig::builder_with_provider(pw_tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Error::internal(format!("application TLS versions: {error}")))?
             .with_root_certificates(roots)
             .with_client_auth_cert(certs, key)
             .map_err(|error| Error::internal(format!("application client TLS config: {error}")))?;

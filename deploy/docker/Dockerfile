@@ -56,7 +56,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=pathwarden-cargo-target-rust-1.96-${TARGETARCH},target=/src/target \
     TRIPLE="$(cat /triple)" \
  && export CC_"$(echo "$TRIPLE" | tr '-' '_')"=musl-gcc \
- && cargo build --release --target "$TRIPLE" \
+ && cargo build --locked --release --target "$TRIPLE" \
       -p pathward-server -p pw-relay-bin -p pw-connector-bin -p pw-mock-bin -p pathwardctl \
  && mkdir -p /out \
  && cp "target/$TRIPLE/release/pathward-server" /out/ \

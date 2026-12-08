@@ -40,32 +40,21 @@ impl IntoResponse for AdminError {
     }
 }
 
+/// Handler result alias.
+pub type AdminResult<T> = std::result::Result<T, AdminError>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::to_bytes;
 
     #[tokio::test]
-    async fn backend_details_are_not_returned_to_clients() {
+    async fn backend_details_are_not_returned_to_clients() -> Result<(), Box<dyn std::error::Error>> {
         let response = AdminError(Error::internal("database password=secret")).into_response();
-        let body = match to_bytes(response.into_body(), usize::MAX).await {
-            Ok(body) => body,
-            Err(_) => {
-                assert!(false, "response body should be readable");
-                return;
-            }
-        };
-        let text = match String::from_utf8(body.to_vec()) {
-            Ok(text) => text,
-            Err(_) => {
-                assert!(false, "JSON response is UTF-8");
-                return;
-            }
-        };
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        let text = std::str::from_utf8(&body)?;
         assert!(!text.contains("database password=secret"));
         assert!(text.contains("internal server error"));
+        Ok(())
     }
 }
-
-/// Handler result alias.
-pub type AdminResult<T> = std::result::Result<T, AdminError>;

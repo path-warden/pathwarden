@@ -81,6 +81,27 @@ pub struct Controller<'a> {
     pub actor: &'a str,
     pub name: &'a str,
 }
+pub struct FinishInput<'a> {
+    pub checks: AdmissionChecks,
+    pub expected: u64,
+    pub candidate: u64,
+    pub transactions: &'a LoginTransactionStore,
+    pub browser: &'a str,
+    pub state: &'a str,
+    pub callback: CallbackInput,
+}
+
+pub struct ActivationInput<'a> {
+    pub checks: AdmissionChecks,
+    pub expected: u64,
+    pub candidate: u64,
+    pub rollback: bool,
+    pub select: bool,
+    pub pointer_revision: Option<&'a str>,
+    pub tested_by: Option<&'a str>,
+    pub operation: &'a str,
+}
+
 impl Controller<'_> {
     fn key(&self, kind: &str, revision: u64) -> String {
         format!(
@@ -350,6 +371,16 @@ impl Controller<'_> {
             .await?;
         Ok((s.head, resource, s.policy, verifier))
     }
+
+    /// Read public SP metadata without creating a login or activating the draft.
+    pub(crate) async fn metadata(
+        &self, checks: AdmissionChecks, expected: u64, candidate: u64,
+    ) -> Result<String> {
+        let (_, _, _, verifier) = self
+            .verifier(self.snapshot(checks).await?, expected, candidate, false)
+            .await?;
+        verifier.saml_sp_metadata().await
+    }
     fn binding(
         &self,
         tx: &LoginTransactionStore,
@@ -425,25 +456,27 @@ impl Controller<'_> {
             redirect: login.redirect,
         })
     }
-    pub async fn finish(
-        &self,
-        checks: AdmissionChecks,
-        expected: u64,
-        candidate: u64,
-        tx: &LoginTransactionStore,
-        browser: &str,
-        state: &str,
-        callback: CallbackInput,
-    ) -> Result<CandidateDiagnostic> {
+    pub async fn finish(&self, input: FinishInput<'_>) -> Result<CandidateDiagnostic> {
+        let FinishInput {
+            checks,
+            expected,
+            candidate,
+            transactions: tx,
+            browser,
+            state,
+            callback,
+        } = input;
         let (_, _, policy, verifier) = self
             .verifier(self.snapshot(checks).await?, expected, candidate, false)
             .await?;
         tx.consume_candidate_test_verified(
-            state,
-            self.name,
-            candidate,
-            self.actor,
-            &self.binding(tx, browser, expected, candidate, &policy)?,
+            transaction::CandidateTestBinding {
+                raw_state: state,
+                connector: self.name,
+                revision: candidate,
+                tester: self.actor,
+                expected_source_binding: &self.binding(tx, browser, expected, candidate, &policy)?,
+            },
             callback,
             verifier,
             transaction::TestProofContext {
@@ -511,17 +544,17 @@ impl Controller<'_> {
         checks.add_conditions(vec![check]);
         Ok(())
     }
-    pub async fn activate(
-        &self,
-        checks: AdmissionChecks,
-        expected: u64,
-        candidate: u64,
-        rollback: bool,
-        select: bool,
-        pointer_revision: Option<&str>,
-        tested_by: Option<&str>,
-        op: &str,
-    ) -> Result<Status> {
+    pub async fn activate(&self, input: ActivationInput<'_>) -> Result<Status> {
+        let ActivationInput {
+            checks,
+            expected,
+            candidate,
+            rollback,
+            select,
+            pointer_revision,
+            tested_by,
+            operation: op,
+        } = input;
         let (mut head, mut resource, policy, verifier) = self
             .verifier(self.snapshot(checks).await?, expected, candidate, rollback)
             .await?;

@@ -259,7 +259,7 @@ pub async fn okta_publish(
     let operator = okta_operator(&s, &caller)?;
     let op = required_operation_id_for(&headers, &caller.identity.username, "okta.publish")?;
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
-    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, false, &op).await?))
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision }, false, &op).await?))
 }
 
 fn publish_subject(caller: &Caller) -> AdminResult<&str> {
@@ -273,8 +273,13 @@ pub async fn okta_publish_begin(
 ) -> AdminResult<impl axum::response::IntoResponse> {
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
     let started = okta::publish_step_up::begin(
-        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, target,
-        input.candidate_revision, &caller.session_id, caller.context.connector_id(), publish_subject(&caller)?,
+        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers,
+        okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision },
+        okta::publish_step_up::SessionBinding {
+            session_id: &caller.session_id,
+            session_connector: caller.context.connector_id(),
+            subject_binding: publish_subject(&caller)?,
+        },
     ).await?;
     Ok(([("cache-control", "no-store")], Json(serde_json::json!({
         "state": started.state, "redirect": started.redirect.as_str(),
@@ -298,9 +303,16 @@ pub async fn okta_publish_finish(
     let op = required_operation_id_for(&headers, &caller.identity.username, "okta.publish")?;
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
     let published = okta::publish_step_up::finish(
-        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, target,
-        input.candidate_revision, &caller.session_id, caller.context.connector_id(), publish_subject(&caller)?,
-        &input.state, &input.code, &op, &input.connector,
+        &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers,
+        okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision },
+        okta::publish_step_up::SessionBinding {
+            session_id: &caller.session_id,
+            session_connector: caller.context.connector_id(),
+            subject_binding: publish_subject(&caller)?,
+        },
+        okta::publish_step_up::Callback {
+            state: &input.state, code: &input.code, operation_id: &op, connector: &input.connector,
+        },
     ).await?;
     Ok(([("cache-control", "no-store")], Json(published)))
 }
@@ -312,7 +324,7 @@ pub async fn okta_rollback(
     let operator = okta_operator(&s, &caller)?;
     let op = required_operation_id_for(&headers, &caller.identity.username, "okta.rollback")?;
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
-    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, true, &op).await?))
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision }, true, &op).await?))
 }
 
 pub async fn okta_default(
@@ -346,7 +358,7 @@ pub async fn okta_test_begin(
     // The middleware already proved this exact session's transport/browser binding.
     let test = okta::candidate::begin_verified_test(
         &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, &store,
-        target, input.candidate_revision, &caller.session_id,
+        okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision }, &caller.session_id,
     ).await?;
     Ok(([("cache-control", "no-store")], Json(serde_json::json!({
         "redirect": test.redirect.as_str(), "state": test.state,
@@ -375,7 +387,10 @@ pub async fn okta_test_finish(
     };
     let result = okta::candidate::consume_verified_test(
         &s.backend, &s.audit, &okta_operator(&s, &caller)?, &s.providers, &store,
-        target, input.candidate_revision, &caller.session_id, &input.state, callback,
+        okta::candidate::TestCallback {
+            target, candidate_revision: input.candidate_revision, browser_binding: &caller.session_id,
+            state: &input.state, callback,
+        },
     ).await?;
     Ok(([("cache-control", "no-store")], Json(result)))
 }
@@ -392,7 +407,7 @@ pub async fn okta_test_claim(
     let operator = okta_operator(&s, &caller)?;
     let claim = okta::handoff::claim(&s.backend, &s.audit, &operator, &s.cluster, &input.ticket).await?;
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &claim.tenant, integration_id: &claim.integration_id, expected_revision: claim.expected_revision };
-    let test = okta::candidate::begin_verified_test(&s.backend, &s.audit, &operator, &s.providers, &store, target, claim.candidate_revision, &caller.session_id).await?;
+    let test = okta::candidate::begin_verified_test(&s.backend, &s.audit, &operator, &s.providers, &store, okta::candidate::CandidateTarget { target, candidate_revision: claim.candidate_revision }, &caller.session_id).await?;
     Ok(([("cache-control", "no-store")], Json(serde_json::json!({"redirect": test.redirect.as_str(), "state": test.state,
         "tenant": claim.tenant, "integration_id": claim.integration_id, "expected_revision": claim.expected_revision,
         "candidate_revision": claim.candidate_revision}))))
@@ -1930,7 +1945,7 @@ pub async fn update_webuser(
             state
                 .web_users
                 .update(
-                    &name,
+                    name,
                     req.roles,
                     req.password.as_deref(),
                     &actor,
@@ -2337,7 +2352,16 @@ pub async fn create_lock(
     checks
         .commit(|conditions| async move {
             pw_adminops::locks::create(
-                &locks, &audit, &actor, target, &reason, ttl_secs, &op, conditions,
+                &locks,
+                &audit,
+                &actor,
+                target,
+                &reason,
+                ttl_secs,
+                pw_adminops::OperationContext {
+                    operation_id: op.clone(),
+                    checks: conditions,
+                },
             )
             .await
         })

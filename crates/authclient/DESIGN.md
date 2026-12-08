@@ -46,7 +46,7 @@ trust without locking or affecting an in-flight request. Client certificate/key 
 to rebuild the configuration without changing identity.
 
 ### Building the TLS config (`build_config`)
-- Uses `rustls::crypto::ring::default_provider()` and
+- Uses the shared `pw_tls::crypto_provider()` in
   `ClientConfig::builder_with_provider(...).with_safe_default_protocol_versions()`.
 - Parses the mandatory CA PEM with `rustls_pemfile::certs` into a `RootCertStore`, rejects an empty
   store, and uses `with_root_certificates(roots)` for chain and hostname verification.
@@ -95,14 +95,14 @@ responses map to `Error::internal`.
 Internal:
 - `pw-errs` — `Error`/`Result`, including the status-mapped variants used by `into_result`.
 - `pw-lifecycle` — closed retry/terminal classification shared with process supervisors.
-- `pw-tls` — common TLS transport classification, including post-handshake alerts.
+- `pw-tls` — shared crypto-provider selection and common TLS transport classification, including
+  post-handshake alerts.
 
 External:
 - `tokio` — async TCP (`TcpStream`) and the `AsyncReadExt`/`AsyncWriteExt` I/O used to write the
   request and read the response.
 - `tokio-rustls` — `TlsConnector` driving the TLS handshake over the TCP stream.
-- `rustls` — `ClientConfig`/`RootCertStore`, the ring crypto provider, and `pki_types`
-  (`CertificateDer`, `PrivateKeyDer`, `ServerName`).
+- `rustls` — `ClientConfig`/`RootCertStore`, the shared crypto provider, and `pki_types`
 - `rustls-pemfile` — parse CA PEM into DER certs for the root store.
 - `arc-swap` — `ArcSwap<ClientConfig>` for atomic config replacement.
 - `http` — `http::Method` for the request API.

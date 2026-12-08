@@ -1,4 +1,5 @@
 use super::*;
+use jiff::{tz::TimeZone, ToSpan, Timestamp};
 use pw_identity::TransportContext;
 mod decisions;
 
@@ -116,17 +117,13 @@ async fn governance_acceptance(decisions: bool) -> TestResult {
     for upstream in [ALICE, BOB, CAROL] {
         principals.push(
             store
-                .observe(
-                    &cluster,
-                    "offline",
-                    "workforce",
-                    upstream,
-                    None,
-                    true,
-                    false,
-                    "fixture",
-                    &format!("a05-{upstream}"),
-                )
+                .observe(pw_adminops::okta::identity::Observation {
+                    target: pw_adminops::okta::identity::SubjectTarget {
+                        cluster: &cluster, tenant: "offline", integration: "workforce", upstream_id: upstream,
+                    },
+                    login_alias: None, active: true, requester_eligible: Some(false),
+                    actor: "fixture", operation_id: &format!("a05-{upstream}"), caller_checks: Vec::new(),
+                })
                 .await?
                 .subject,
         );
@@ -178,10 +175,11 @@ async fn governance_acceptance(decisions: bool) -> TestResult {
     assert_eq!(initial["version"], 0);
     let apply = |catalog: &Value, version: u64, rules: &Value| json!({"op":"apply","expected_version":version,"catalog_version":catalog,"rules":rules});
     let six_months_from_now = || {
-        chrono::Utc::now()
-            .checked_add_months(chrono::Months::new(6))
-            .map(|date| date.timestamp())
-            .ok_or("deadline")
+        Timestamp::now()
+            .to_zoned(TimeZone::UTC)
+            .checked_add(6.months())
+            .map(|date| date.timestamp().as_second())
+            .map_err(|_| "deadline")
     };
     let earliest_due = six_months_from_now()?;
     command(&state, &admin, "policy", apply(catalog, 0, &rules), ok).await?;

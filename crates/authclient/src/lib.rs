@@ -1076,8 +1076,7 @@ fn build_config(
             "auth client CA trust anchor is required",
         ));
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(pw_tls::crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::internal(format!("tls versions: {e}")))?;
     let mut roots = RootCertStore::empty();
@@ -1149,7 +1148,7 @@ mod tests {
         let cert_pem = cert.cert.pem();
         let der = CertificateDer::from(cert.cert.der().to_vec());
         let key =
-            PrivateKeyDer::try_from(cert.key_pair.serialize_der()).map_err(io::Error::other)?;
+            PrivateKeyDer::try_from(cert.signing_key.serialize_der()).map_err(io::Error::other)?;
         Ok((vec![der], key, cert_pem))
     }
 
@@ -1157,8 +1156,7 @@ mod tests {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> TestResult<(std::net::SocketAddr, JoinHandle<TestResult>)> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        let mut config = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
             .with_no_client_auth()
@@ -1253,7 +1251,7 @@ mod tests {
         let server_ca = server_cert.cert.pem();
         let config = pw_tls::server_config(
             &server_ca,
-            &server_cert.key_pair.serialize_pem(),
+            &server_cert.signing_key.serialize_pem(),
             std::slice::from_ref(&server_ca),
             &[ALPN_AUTH],
         )?;
@@ -1268,7 +1266,7 @@ mod tests {
         let client = Client::with_identity(
             format!("localhost:{}", address.port()),
             &rejected.cert.pem(),
-            &rejected.key_pair.serialize_pem(),
+            &rejected.signing_key.serialize_pem(),
             server_ca.as_bytes(),
         )?;
         assert!(matches!(
@@ -1376,7 +1374,7 @@ mod tests {
     #[test]
     fn with_identity_rejects_empty_cert() -> TestResult {
         let ck = rcgen::generate_simple_self_signed(vec!["bot".to_string()])?;
-        let key_pem = ck.key_pair.serialize_pem();
+        let key_pem = ck.signing_key.serialize_pem();
         let (_c, _k, ca_pem) = server_cert()?;
         assert!(matches!(
             Client::with_identity("localhost:443", "", &key_pem, ca_pem.as_bytes()),
@@ -1399,8 +1397,9 @@ mod tests {
         cap.distinguished_name = dn;
         cap.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca = cap.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(cap, ca_key);
         let srv_key = KeyPair::generate()?;
-        let srv = CertificateParams::new(sans)?.signed_by(&srv_key, &ca, &ca_key)?;
+        let srv = CertificateParams::new(sans)?.signed_by(&srv_key, &issuer)?;
         Ok((
             ca.pem(),
             vec![CertificateDer::from(srv.der().to_vec())],
@@ -1412,8 +1411,7 @@ mod tests {
         stall_before_tls: bool,
     ) -> TestResult<(std::net::SocketAddr, JoinHandle<TestResult>)> {
         let (chain, key, _) = server_cert()?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        let mut config = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
             .with_no_client_auth()

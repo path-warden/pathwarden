@@ -99,6 +99,7 @@ pub struct LabelSelector(pub BTreeMap<String, String>);
 
 /// A single allow/deny rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub resources: Vec<ResourceKind>,
     pub actions: Vec<Action>,
@@ -108,6 +109,7 @@ pub struct Rule {
 
 /// A named role: allow and deny rule sets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Role {
     pub name: String,
     #[serde(default)]

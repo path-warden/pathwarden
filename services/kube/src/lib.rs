@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn single_role_maps_to_groups() {
         let m = map(&[("dev", &["developers", "viewers"])]);
-        let mut g = impersonation_groups(&roles(&["dev"]), &m);
+        let mut g = impersonation_groups(roles(&["dev"]), &m);
         g.sort();
         assert_eq!(g, vec!["developers", "viewers"]);
     }
@@ -186,7 +186,7 @@ mod tests {
             ("dev", &["developers", "viewers"]),
             ("ops", &["viewers", "admins"]),
         ]);
-        let mut g = impersonation_groups(&roles(&["dev", "ops"]), &m);
+        let mut g = impersonation_groups(roles(&["dev", "ops"]), &m);
         g.sort();
         assert_eq!(g, vec!["admins", "developers", "viewers"]);
     }
@@ -194,13 +194,13 @@ mod tests {
     #[test]
     fn unmapped_role_contributes_nothing() {
         let m = map(&[("dev", &["developers"])]);
-        assert!(impersonation_groups(&roles(&["unknown"]), &m).is_empty());
+        assert!(impersonation_groups(roles(&["unknown"]), &m).is_empty());
     }
 
     #[test]
     fn headers_include_user_and_groups() {
         let m = map(&[("dev", &["developers"])]);
-        let headers = impersonation_headers("alice", &roles(&["dev"]), &m);
+        let headers = impersonation_headers("alice", roles(&["dev"]), &m);
         assert!(headers.contains(&("Impersonate-User".to_string(), "alice".to_string())));
         assert!(headers.contains(&("Impersonate-Group".to_string(), "developers".to_string())));
     }
@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn headers_with_no_groups_still_set_user() {
         let m = map(&[]);
-        let headers = impersonation_headers("bob", &roles(&["x"]), &m);
+        let headers = impersonation_headers("bob", roles(&["x"]), &m);
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].0, "Impersonate-User");
     }
@@ -276,11 +276,11 @@ mod tests {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate()?;
         let ca = ca_params.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
         let server_key = KeyPair::generate()?;
         let server = CertificateParams::new(vec!["kube.test".into()])?.signed_by(
             &server_key,
-            &ca,
-            &ca_key,
+            &issuer,
         )?;
         let client_key = KeyPair::generate()?;
         let mut client_params = CertificateParams::new(Vec::<String>::new())?;
@@ -301,25 +301,29 @@ mod tests {
                     key: pw_locks::revocation::subject_key("alice"),
                 }])?,
             ));
-        let client = client_params.signed_by(&client_key, &ca, &ca_key)?;
+        let client = client_params.signed_by(&client_key, &issuer)?;
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ca.der().to_vec()))?;
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone())).build()?;
-        let server = rustls::ServerConfig::builder()
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            pw_tls::crypto_provider(),
+        ).build()?;
+        let server = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![CertificateDer::from(server.der().to_vec())],
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
             )?;
-        let client = rustls::ClientConfig::builder()
+        let client = rustls::ClientConfig::builder_with_provider(pw_tls::crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_client_auth_cert(
                 vec![CertificateDer::from(client.der().to_vec())],
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der())),
             )?;
-        Ok(pw_test_support::transport_context(server, client, "kube.test", None).await?)
+        pw_test_support::transport_context(server, client, "kube.test", None).await
     }
 
     #[tokio::test]

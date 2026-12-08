@@ -795,16 +795,16 @@ impl<'a> CredentialDerivation<'a> {
             .commit(|conditions| async move {
                 let grant = self
                     .grants
-                    .create(
-                        self.parent,
-                        &self.state.cluster,
-                        source,
+                    .create(crate::delegation_grant::DelegationGrantRequest {
+                        parent: self.parent,
+                        cluster: &self.state.cluster,
+                        origin: source,
                         roles,
                         pathway_id,
                         ttl,
                         operation_id,
-                        conditions,
-                    )
+                        checks: conditions,
+                    })
                     .await?;
                 let pair = self
                     .sign_grant(grant, ttl, operation_id, Vec::new())

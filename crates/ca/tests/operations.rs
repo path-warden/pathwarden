@@ -606,10 +606,12 @@ async fn prepared_old_only_deadline_is_fixed_across_views_and_restart() -> Resul
 }
 #[tokio::test]
 async fn expired_preparation_can_recover_without_trusting_retired_live_roots() -> Result<()> {
+    // Keep the initial trust snapshot live while parallel package tests perform setup; the
+    // three-second rotation overlap still expires deterministically before its two-second TTL.
     let policy = RotationPolicy::new(
+        Duration::from_secs(3),
         Duration::from_secs(1),
-        Duration::from_secs(1),
-        Duration::from_millis(200),
+        Duration::from_secs(2),
     )?;
     let (ca, backend, log) = fixture_with_policy(policy).await?;
     let old_credential = phase_credential(&ca, CaType::Tls, "old-source").await?;
@@ -1159,13 +1161,11 @@ async fn ssh_serial_is_stable_in_committed_status() -> Result<()> {
 async fn tls_serial_matches_durable_credential_identity() -> Result<()> {
     let (ca, _, _) = fixture().await?;
     let pair = ca.issue_tls(tls("tls-serial", "alice")).await?;
-    let params = rcgen::CertificateParams::from_ca_cert_pem(&pair.cert_pem)
+    let der = pw_ca::pem_to_der(&pair.cert_pem)?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der)
         .map_err(|error| Error::internal(format!("TLS certificate decode: {error}")))?;
-    let serial = params
-        .serial_number
-        .ok_or_else(|| Error::internal("missing TLS certificate serial"))?;
     let status = ca.operation_status("tls-serial", "test").await?;
-    assert_eq!(status.credential_id, Some(hex::encode(serial.to_bytes())));
+    assert_eq!(status.credential_id, Some(hex::encode(cert.raw_serial())));
     Ok(())
 }
 

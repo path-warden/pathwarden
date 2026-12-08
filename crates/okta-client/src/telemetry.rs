@@ -1,5 +1,6 @@
 //! GET-only Okta telemetry. The only POST is the org service-app token exchange.
 use super::{unix_now, validate_credential, Claims, Credential, ReaderKey};
+use jiff::Timestamp;
 use reqwest::{header, redirect::Policy, Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
@@ -67,7 +68,7 @@ impl Object {
 #[serde(rename_all = "camelCase")]
 struct RawEvent {
     uuid: Uuid,
-    published: chrono::DateTime<chrono::Utc>,
+    published: Timestamp,
     event_type: String,
     actor: Option<Object>,
     target: Option<Vec<Object>>,
@@ -272,16 +273,13 @@ impl Reader {
         if let Some(c) = cursor {
             url = continuation(&url, c, true)?;
         } else {
-            let t = chrono::DateTime::from_timestamp(
+            let t = Timestamp::new(
                 since.try_into().map_err(|_| Error::Configuration)?,
                 0,
             )
-            .ok_or(Error::Configuration)?;
+            .map_err(|_| Error::Configuration)?;
             url.query_pairs_mut()
-                .append_pair(
-                    "since",
-                    &t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                )
+                .append_pair("since", &t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
                 .append_pair("sortOrder", "ASCENDING")
                 .append_pair("limit", "100");
         }
@@ -312,7 +310,7 @@ impl Reader {
                 uuid: row.uuid.to_string(),
                 published: row
                     .published
-                    .timestamp()
+                    .as_second()
                     .try_into()
                     .map_err(|_| Error::Coverage)?,
                 event_type: row.event_type,

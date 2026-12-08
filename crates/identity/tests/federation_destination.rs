@@ -13,7 +13,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct Authority {
     cert: rcgen::Certificate,
-    key: KeyPair,
+    issuer: rcgen::Issuer<'static, KeyPair>,
 }
 
 impl Authority {
@@ -24,16 +24,15 @@ impl Authority {
         params
             .distinguished_name
             .push(DnType::CommonName, "test-ca");
-        Ok(Self {
-            cert: params.self_signed(&key)?,
-            key,
-        })
+        let cert = params.self_signed(&key)?;
+        let issuer = rcgen::Issuer::new(params, key);
+        Ok(Self { cert, issuer })
     }
 
     fn sign(&self, params: CertificateParams) -> TestResult<(Vec<u8>, PrivateKeyDer<'static>)> {
         let key = KeyPair::generate()?;
         let der = params
-            .signed_by(&key, &self.cert, &self.key)?
+            .signed_by(&key, &self.issuer)?
             .der()
             .to_vec();
         Ok((der, PrivatePkcs8KeyDer::from(key.serialize_der()).into()))
@@ -115,7 +114,7 @@ fn tls_source_context(authority: &Authority, credential: &Credential) -> TestRes
     let mut roots = rustls::RootCertStore::empty();
     roots.add(authority.cert.der().clone())?;
     let roots = Arc::new(roots);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = pw_tls::crypto_provider();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         roots.clone(),
         provider.clone(),

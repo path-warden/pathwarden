@@ -70,6 +70,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -125,7 +129,7 @@ async fn run() -> Result<()> {
         }
         StartupAction::Renew(existing) => {
             tracing::info!(bot = %cfg.bot_name, "loaded existing credentials");
-            existing
+            *existing
         }
     };
 

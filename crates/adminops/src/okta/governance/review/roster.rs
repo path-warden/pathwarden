@@ -1,39 +1,19 @@
 use super::super::{effective, membership, Governance};
 use super::{book_key, denied, now, reason_ok, subject, Book, ReviewCommand, Scope, Status};
 use crate::okta::Privilege;
-use chrono::{Months, Utc};
+use jiff::{tz::TimeZone, ToSpan, Timestamp, Zoned};
 use pw_errs::{Error, Result};
 use serde_json::{json, Value};
-fn certification_horizon(now: chrono::DateTime<Utc>) -> Result<u64> {
-    now.checked_add_months(Months::new(6))
-        .ok_or_else(|| Error::unavailable("review horizon unavailable"))
-        .map(|value| value.timestamp().max(0) as u64)
+fn certification_horizon(now: Zoned) -> Result<u64> {
+    now.checked_add(6.months())
+        .map_err(|_| Error::unavailable("review horizon unavailable"))
+        .map(|value| value.timestamp().as_second().max(0) as u64)
 }
 
 fn certification_allowed(request_expires_at: Option<u64>, now: u64) -> bool {
     request_expires_at.is_none_or(|expiry| expiry > now)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{certification_allowed, certification_horizon};
-    use chrono::{TimeZone, Utc};
-
-    #[test]
-    fn a05_overdue_certification_renews_review_only() -> Result<(), Box<dyn std::error::Error>> {
-        let now = Utc
-            .with_ymd_and_hms(2026, 1, 15, 0, 0, 0)
-            .single()
-            .ok_or("invalid test time")?;
-        let now_seconds = now.timestamp() as u64;
-        let horizon = certification_horizon(now)?;
-        assert!(horizon > now_seconds);
-        assert!(certification_allowed(Some(now_seconds + 1), now_seconds));
-        assert!(!certification_allowed(Some(now_seconds), now_seconds));
-        assert!(!certification_allowed(Some(now_seconds - 1), now_seconds));
-        Ok(())
-    }
-}
 
 pub async fn handle(ctx: &Governance<'_>, cmd: ReviewCommand) -> Result<Value> {
     let (_, mut checks) = ctx.admit(Privilege::Review).await?;
@@ -301,7 +281,7 @@ pub async fn handle(ctx: &Governance<'_>, cmd: ReviewCommand) -> Result<Value> {
                     .ok_or_else(|| Error::internal("membership version exhausted"))?,
                 None => 1,
             };
-            let horizon = certification_horizon(Utc::now())?;
+            let horizon = certification_horizon(Timestamp::now().to_zoned(TimeZone::UTC))?;
             records.insert(
                 upstream_id.clone(),
                 membership::Record {
@@ -374,5 +354,22 @@ pub async fn handle(ctx: &Governance<'_>, cmd: ReviewCommand) -> Result<Value> {
                 .await?;
             Ok(response)
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{certification_allowed, certification_horizon};
+    use jiff::{civil::DateTime, tz::TimeZone};
+
+    #[test]
+    fn a05_overdue_certification_renews_review_only() -> Result<(), Box<dyn std::error::Error>> {
+        let now = DateTime::new(2026, 1, 15, 0, 0, 0, 0)?.to_zoned(TimeZone::UTC)?;
+        let now_seconds = now.timestamp().as_second() as u64;
+        let horizon = certification_horizon(now)?;
+        assert!(horizon > now_seconds);
+        assert!(certification_allowed(Some(now_seconds + 1), now_seconds));
+        assert!(!certification_allowed(Some(now_seconds), now_seconds));
+        assert!(!certification_allowed(Some(now_seconds - 1), now_seconds));
+        Ok(())
     }
 }

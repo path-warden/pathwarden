@@ -28,6 +28,7 @@ print("Device routing: matched, unmatched, withdrawn, explicit local and explici
 PY
 targets=(test-entra test-oidc test-saml test-ghes)
 if [[ ${PATHWARD_KEYCLOAK_QUALIFICATION:-} == 1 ]]; then targets=(test-oidc); fi
+if [[ ${PATHWARD_SAML_PILOT:-} == 1 ]]; then targets=(test-saml); fi
 for target in "${targets[@]}"; do
   jq --arg name "$target" '.[]|select(.name==$name)' "$root/../cross-provider/candidates.json" >"$temp/connector.json"
   "${ctl[@]}" draft "$target" --expected-revision 0 --file /input/connector.json | jq -e '.revision==1 and .candidate_revision==1 and .active_revision==null' >/dev/null
@@ -43,7 +44,11 @@ for target in "${targets[@]}"; do
     "${compose[@]}" exec -T -e TARGET="$target" -e HANDOFF="$ticket" management node --input-type=module - <"$root/candidates-browser.mjs"
   fi
   [[ $(events) == "$before" ]] || { echo 'Candidate issued a device credential' >&2; exit 1; }
-  "${ctl[@]}" publish "$target" --expected-revision 1 --candidate-revision 1 --make-default |jq -e '.revision==2 and .active_revision==2 and .default' >/dev/null
+  make_default=true
+  publish_flags=(--make-default)
+  if [[ ${PATHWARD_SAML_PILOT:-} == 1 ]]; then make_default=false; publish_flags=(); fi
+  "${ctl[@]}" publish "$target" --expected-revision 1 --candidate-revision 1 "${publish_flags[@]}" |
+    jq -e --argjson selected "$make_default" '.revision==2 and .active_revision==2 and .default==$selected' >/dev/null
   wait_published() {
     docker run --rm -i "${net[@]}" -v "$ca" -e PUBLISHED_CONNECTOR="$target" "$python_image" python -I - <<'PY'
 import http.client, json, os, ssl, time
@@ -64,6 +69,23 @@ for host in ("pw-a.test", "pw-b.test"):
 PY
   }
   if [[ $target == test-entra || $target == test-oidc ]]; then wait_published; fi
+  if [[ ${PATHWARD_SAML_PILOT:-} == 1 ]]; then
+    local_check() {
+      for replica in pw-a.test pw-b.test; do
+        docker run --rm -i "${net[@]}" -v "$ca" -e CHECK_REPLICA="$replica" -e SAML_NAMED="$1" "$python_image" python -I - <"$root/seed-operators.py"
+      done
+    }
+    local_check 1
+    docker run --rm -i "${net[@]}" -v "$ca" -e SAML_PILOT_APPS=1 "$python_image" python -I - <"$root/seed-operators.py"
+    "${compose[@]}" exec -T -e SAML_CONNECTOR_NAME=test-saml -e SAML_USERNAME=synthetic.saml.operator \
+      management node --input-type=module - <"$root/saml-browser.mjs"
+    bash "$root/rotate-realm-signer.sh"
+    PATHWARD_DEVICE_AUTH=test-saml bash "$root/device.sh"
+    "${ctl[@]}" disable "$target" --expected-revision 2 | jq -e '.revision==3 and (.enabled|not) and (.default|not)' >/dev/null
+    local_check 0
+    echo 'SAML pilot: tested revision published by name only; fresh device login after signer rollover; local recovery after withdrawal'
+    continue
+  fi
   if [[ $target == test-entra ]]; then
     PATHWARD_DEVICE_AUTH=test-entra bash "$root/device.sh"
   fi

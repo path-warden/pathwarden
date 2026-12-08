@@ -141,6 +141,8 @@ pub struct AuthState {
     /// Provider registry used by candidate browser tests and guarded activation.
     pub providers: Arc<pw_sso::registry::ProviderRegistry>,
     pub trust: Arc<pw_federation::TrustStore>,
+    /// Present when this Auth router serves a recovery TLS listener.
+    pub recovery_peers: Option<Arc<dyn ca_recovery::RecoveryPeerPublisher>>,
     /// Single-use trusted-cluster join tokens (Requirement 1).
     pub fed_tokens: Arc<pw_federation::FederationTokens>,
     /// Whether the CA is durable. Federation requires it; trust establishment is refused when false
@@ -166,12 +168,15 @@ pub fn workforce_scim_router(state: Arc<AuthState>) -> axum::Router {
     scim::router(state.clone()).merge(generic_scim::router(state))
 }
 
+
 /// Build the auth API router.
 pub fn router(state: Arc<AuthState>) -> axum::Router {
     use axum::routing::{delete, get, post, put};
     axum::Router::new()
         .route("/auth/v1/sso/health", get(handlers::sso_health))
         .route("/auth/v1/join", post(handlers::join))
+        .route("/auth/v1/hosts/enroll", post(handlers::enroll_host))
+        .route("/auth/v1/hosts/renew", post(handlers::renew_host))
         .route("/auth/v1/hosts/lease", post(handlers::renew_host_lease))
         .route("/auth/v1/join/status", post(handlers::join_status))
         .route(
@@ -392,6 +397,8 @@ pub(crate) fn token_hash(token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[path = "../../../../test/okta/rust_fixture.rs"]
+    pub(crate) mod fixture;
     use super::*;
     mod generic_workforce;
     mod workforce_acceptance;
@@ -662,6 +669,7 @@ mod tests {
             cluster: "test".into(),
             sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: None,
+            recovery_peers: None,
             credentials,
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: None,
@@ -913,6 +921,7 @@ mod tests {
             cluster: "test".into(),
             sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: None,
+            recovery_peers: None,
             credentials,
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: Some(orch),
@@ -1163,13 +1172,13 @@ mod tests {
         let server_cfg =
             pw_tls::server_config(&server.cert_pem, &server.key_pem, &roots, &[b"http/1.1"])?;
         let client_cfg = pw_tls::client_config(&roots, Some((cert_pem, key_pem)), &[b"http/1.1"])?;
-        Ok(pw_test_support::transport_context(
+        pw_test_support::transport_context(
             server_cfg,
             client_cfg,
             "proxy",
             Some("127.0.0.1".parse()?),
         )
-        .await?)
+        .await
     }
     pub(super) async fn transport_from_pair(
         ca: &CertAuthority,
@@ -1200,13 +1209,13 @@ mod tests {
             })
             .await?;
         let roots = ca.ca_certs(pw_ca::CaType::Tls).await?;
-        Ok(pw_test_support::transport_context(
+        pw_test_support::transport_context(
             pw_tls::server_config(&server.cert_pem, &server.key_pem, &roots, &[b"http/1.1"])?,
             pw_tls::client_config(&roots, Some((cert_pem, key_pem)), &[b"http/1.1"])?,
             "proxy",
             Some("127.0.0.1".parse()?),
         )
-        .await?)
+        .await
     }
 
     fn request() -> TestResult<http::request::Builder> {
@@ -1339,6 +1348,32 @@ mod tests {
         let status: pw_adminops::okta::Projection = serde_json::from_slice(&body)?;
         assert_eq!(status.candidate_revision, Some(created.revision + 1));
         assert!(status.active_revision.is_none() && !status.enabled && !status.default);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_role_restrictions_are_not_published() -> TestResult {
+        let (state, ca) = build().await?;
+        let admin = verified_cert(&ca, "admin", vec!["admin".into()], false, None).await?;
+        let valid = serde_json::json!({
+            "name": "restricted",
+            "allow": [{"resources": ["node"], "actions": ["ssh"]}]
+        });
+        let mut with_option = valid.clone();
+        with_option["options"] = serde_json::json!({"require_session_mfa": true});
+        let mut with_predicate = valid;
+        with_predicate["allow"][0]["where"] = serde_json::json!("restricted predicate");
+        for body in [with_option, with_predicate] {
+            let mut req = post("/auth/v1/roles", body)?;
+            req.extensions_mut().insert(admin.clone());
+            assert_eq!(send(&state, req).await?.0, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let list = request()?.method("GET").uri("/auth/v1/roles").extension(admin)
+            .body(axum::body::Body::empty())?;
+        let (status, body) = send(&state, list).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!serde_json::from_slice::<Vec<pw_rbac::Role>>(&body)?
+            .iter().any(|role| role.name == "restricted"));
         Ok(())
     }
 
@@ -1490,6 +1525,7 @@ mod tests {
             cluster: "test".into(),
             sso_routing: Arc::new(pw_config::SsoRoutingConfig::default()),
             app_proxy_peers: None,
+            recovery_peers: None,
             credentials,
             join_cert_ttl: Duration::from_secs(12 * 3600),
             pathways: None,
@@ -1699,11 +1735,17 @@ mod tests {
         let (k8s, signer) = k8s_token_and_signer(&["pathwarden:agent"], &["node", "app"])?;
         let (state, ca) = build_state_webauthn(true, None, Some(k8s)).await?;
         let jwt = sign_sa_jwt(&signer, "system:serviceaccount:pathwarden:agent")?;
+        // Without an explicit relay binding the JWT authorizes only its own ServiceAccount.
+        let (other, _) = send(&state, post("/auth/v1/join", serde_json::json!({
+            "token": jwt, "method": "kubernetes",
+            "target": {"kind": "kubernetes_service_account", "name": "agent-1"}
+        }))?).await?;
+        assert_eq!(other, StatusCode::FORBIDDEN);
         let (status, body) = send(
             &state,
             post(
                 "/auth/v1/join",
-                serde_json::json!({"token": jwt, "method": "kubernetes", "target": {"kind": "kubernetes_service_account", "name": "agent-1"}}),
+                serde_json::json!({"token": jwt, "method": "kubernetes", "target": {"kind": "kubernetes_service_account", "name": "pathwarden:agent"}}),
             )?,
         )
         .await?;
@@ -1877,7 +1919,7 @@ mod tests {
             })
             .await?;
         let roots = state.ca.ca_certs(pw_ca::CaType::Tls).await?;
-        Ok(pw_test_support::transport_context(
+        pw_test_support::transport_context(
             pw_tls::server_config(&server.cert_pem, &server.key_pem, &roots, &[b"http/1.1"])?,
             pw_tls::client_config(
                 &roots,
@@ -1887,7 +1929,7 @@ mod tests {
             "proxy",
             Some("127.0.0.1".parse()?),
         )
-        .await?)
+        .await
     }
 
     fn renew_req(
@@ -2083,8 +2125,10 @@ mod tests {
             "alice",
             "incident",
             0,
-            "test:lock-alice",
-            Vec::new(),
+            pw_adminops::OperationContext {
+                operation_id: "test:lock-alice".to_owned(),
+                checks: Vec::new(),
+            },
         )
         .await?;
         let auth = verified_cert(&ca, "alice", vec!["viewer".into()], true, None).await?;
@@ -2697,8 +2741,10 @@ mod tests {
             "alice",
             "test",
             0,
-            "test:lock-alice",
-            Vec::new(),
+            pw_adminops::OperationContext {
+                operation_id: "test:lock-alice".to_owned(),
+                checks: Vec::new(),
+            },
         )
         .await?;
         let orch = verified_cert(
@@ -2966,7 +3012,7 @@ mod tests {
                 attempt(
                     "/auth/v1/issue/tls/app",
                     serde_json::json!({
-                        "app_name": "grafana", "target_port": 3001, "session_id": "other-session"
+                        "app_name": "grafana", "session_id": "other-session"
                     }),
                 )?,
             )
@@ -3537,8 +3583,9 @@ mod tests {
             "name": "root1",
             "root_proxy_addr": "root:8443",
             "root_ca_pem": "configured-anchor",
+            "root_recovery_ca_pem": "configured-recovery-anchor",
             "tunnel_addr": "root:8443",
-            "token": "anything",
+            "token": "unused-dev-enrollment",
         });
         let req = request()?
             .method("POST")
@@ -3791,7 +3838,7 @@ mod tests {
                     .to_string(),
             ))?;
         let (status, _) = send(&state, req).await?;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::CONFLICT);
         pw_adminops::locks::create(
             &state.locks,
             &state.audit,
@@ -3799,8 +3846,10 @@ mod tests {
             "admin",
             "database access revoked",
             0,
-            "test:lock-admin",
-            Vec::new(),
+            pw_adminops::OperationContext {
+                operation_id: "test:lock-admin".to_owned(),
+                checks: Vec::new(),
+            },
         )
         .await?;
         let req = request()?
@@ -4058,11 +4107,7 @@ mod tests {
         let retry = send(&state, make()?).await?;
         assert_eq!(retry.0, StatusCode::CONFLICT);
         assert!(
-            retry
-                .1
-                .windows(key.len())
-                .any(|window| window == key.as_bytes())
-                == false
+            !retry.1.windows(key.len()).any(|window| window == key.as_bytes())
         );
         assert_eq!(first_route.name, "grafana");
         assert!(!first_route.session_id.is_empty());

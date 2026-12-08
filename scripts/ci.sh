@@ -15,25 +15,26 @@ mkdir -p "$(dirname "$CI_STATUS_FILE")"
 # shellcheck source=ci-status.sh
 . "$root/scripts/ci-status.sh"
 
-frontend_verify() {
+frontend_verify() (
     if ! command -v npm >/dev/null 2>&1; then
         printf 'ERROR: npm is required to build the admin console frontend (install Node 20+)\n' >&2
         return 127
     fi
-    (
-        cd "$root/services/webadmin/ui"
-        npm ci
-        npm run check
-        npm test
-        npm run build
-    )
-    if [ -n "$(git status --porcelain -- services/webadmin/ui/build)" ]; then
+    local output
+    output="$(mktemp -d)" || return
+    trap 'rm -rf -- "$output"' EXIT
+    cd "$root/services/webadmin/ui" || return
+    npm ci || return
+    npm run check || return
+    npm test || return
+    PATHWARDEN_UI_BUILD_DIR="$output/build" npm run build || return
+    if ! diff -qr -- build "$output/build"; then
         printf 'ERROR: services/webadmin/ui/build is out of sync with source.\n' >&2
         printf 'Run the frontend build and commit the generated assets.\n' >&2
-        git --no-pager status --porcelain -- services/webadmin/ui/build >&2 || true
+        printf 'The checked assets were not overwritten.\n' >&2
         return 1
     fi
-}
+)
 
 supply_chain_deny() {
     if ! command -v cargo-deny >/dev/null 2>&1; then

@@ -125,6 +125,7 @@ impl PreparedJoin {
         self.authority_checks.extend(checks);
         self
     }
+
 }
 
 impl std::ops::Deref for PreparedJoin {

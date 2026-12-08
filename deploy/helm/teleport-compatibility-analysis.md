@@ -1,5 +1,7 @@
 # Pathwarden ↔ Teleport Helm: Drop-in Compatibility Evaluation
 
+**Historical proposal, not the current chart inventory.** For the source-pinned comparison of shipped Helm services, values, config files and Okta setup, see [Configuring Teleport and Pathwarden](../../docs/teleport-configuration-comparison.md). In particular, do not infer current SAML, PVC or SSO-controller support from the gaps below.
+
 _Can pathwarden's Helm charts be near drop-in replacements for Teleport's, so an existing Teleport
 cluster admin switches with minimal `values.yaml` changes? Evaluated against Teleport's
 `teleport-cluster`, `teleport-kube-agent`, `tbot`, and `teleport-relay` charts (v19.0.0-prealpha) and

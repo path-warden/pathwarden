@@ -389,7 +389,8 @@ pub struct FederationTrustedReq {
     pub root_proxy_addr: String,
     /// Configured root trust anchor; authenticated before any join secret is sent.
     pub root_ca_pem: String,
-    /// Root tunnel address the leaf will dial.
+    /// Independently enrolled root recovery anchor; must match the root's accepted response.
+    pub root_recovery_ca_pem: String,
     pub tunnel_addr: String,
     /// Single-use join token minted by the root.
     pub token: String,

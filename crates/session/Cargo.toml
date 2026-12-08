@@ -26,3 +26,4 @@ serde_json = { workspace = true }
 pw-test-support = { path = "../test-support" }
 rcgen = { workspace = true }
 rustls = { workspace = true }
+pw-tls = { path = "../tls" }

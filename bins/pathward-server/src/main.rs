@@ -9,6 +9,7 @@
 
 mod leaf_tunnel;
 mod normal_identity;
+mod public_ca;
 mod egress;
 use pw_auth::ssh_policy;
 
@@ -26,6 +27,9 @@ use pw_debug::DebugState;
 use pw_errs::{Error, Result};
 use pw_inventory::{BackendRegistry, Registry};
 use pw_join::{AllowedToken, K8sJoinToken, RateLimiter, TokenValidator};
+use serde::de::{MapAccess, Visitor};
+use serde::Deserializer;
+use std::fmt;
 use pw_locks::{BackendLockStore, LockStore};
 use pw_pathways_remote::HostRegistry;
 use pw_pathways_svc::{
@@ -118,6 +122,20 @@ fn resolve_storage(dev: bool, ephemeral: bool, kind: BackendKind) -> Result<bool
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("pathward-server failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    if std::env::args().skip(1).any(|arg| arg == "--print-public-ca") {
+        return match public_ca::print_from_env() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("pathward-server failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -256,53 +274,46 @@ fn operator_inspection(
 struct Settings {
     cluster: String,
     proxy_listen: String,
+    /// Advertised endpoint; its port may intentionally differ from the bind port.
+    proxy_public_addr: String,
     proxy_hostname: String,
     debug_listen: String,
 }
 
-/// Load runtime settings and the effective configuration `Root`. The `Root` is returned so the admin
-/// console's configuration view/handle reflects the *actual* loaded config (Requirement 10), not a
-/// synthetic one.
-fn load_settings() -> Result<(Settings, pw_config::Root)> {
-    // Optional `--config <path>`.
+// Select storage from the bootstrap config, then derive listeners and advertised endpoints
+// from the restored config. Staged changes must not go live before restart.
+fn load_base_config() -> Result<pw_config::Root> {
     let mut args = std::env::args().skip(1);
-    let mut config_path = None;
-    while let Some(arg) = args.next() {
-        if arg == "--config" {
-            config_path = args.next();
-        }
+    if args.any(|arg| arg == "--config") {
+        let path = args.next().ok_or_else(|| Error::bad_parameter("--config needs a YAML path"))?;
+        return pw_config::Root::load(std::path::Path::new(&path));
     }
+    let mut root = pw_config::Root::load_str_with_env(
+        "version: v1\ncluster_name: pathwarden\nauth: {}\nproxy: {listen_addr: '0.0.0.0:443', public_addr: localhost}\ndebug: {listen_addr: '127.0.0.1:3434'}\npathways: {enabled: false}",
+        std::env::vars(),
+    )?;
+    root.cluster_name = env_or("PATHWARD_CLUSTER_NAME", "pathwarden");
+    root.validate()?;
+    Ok(root)
+}
 
-    if let Some(path) = config_path {
-        let cfg = pw_config::Root::load(std::path::Path::new(&path))?;
-        let settings = Settings {
-            cluster: cfg.cluster_name.clone(),
-            proxy_listen: cfg
-                .proxy
-                .as_ref()
-                .map(|p| p.listen_addr.clone())
-                .unwrap_or_else(|| "0.0.0.0:443".to_string()),
-            proxy_hostname: cfg
-                .proxy
-                .as_ref()
-                .map(|p| host_of(&p.public_addr))
-                .unwrap_or_else(|| "localhost".to_string()),
-            debug_listen: cfg
-                .debug
-                .as_ref()
-                .map(|d| d.listen_addr.clone())
-                .unwrap_or_else(|| "127.0.0.1:3434".to_string()),
-        };
-        Ok((settings, cfg))
+fn runtime_settings(root: &pw_config::Root) -> Settings {
+    let proxy = root.proxy.as_ref();
+    let listen = proxy.map_or("0.0.0.0:443", |p| p.listen_addr.as_str());
+    let public = proxy.map_or("localhost", |p| p.public_addr.as_str());
+    let hostname = host_of(public);
+    // Legacy files and env-only deployments also accept a bare public hostname.
+    let proxy_public_addr = if hostname == public {
+        format!("{public}:{}", port_of(listen))
     } else {
-        let settings = Settings {
-            cluster: env_or("PATHWARD_CLUSTER_NAME", "pathwarden"),
-            proxy_listen: env_or("PATHWARD_PROXY_LISTEN_ADDR", "0.0.0.0:443"),
-            proxy_hostname: host_of(&env_or("PATHWARD_PROXY_PUBLIC_ADDR", "localhost")),
-            debug_listen: env_or("PATHWARD_DEBUG_LISTEN_ADDR", "127.0.0.1:3434"),
-        };
-        let root = env_effective_root(&settings)?;
-        Ok((settings, root))
+        public.to_owned()
+    };
+    Settings {
+        cluster: root.cluster_name.clone(),
+        proxy_listen: listen.to_owned(),
+        proxy_public_addr,
+        proxy_hostname: hostname.trim_matches(['[', ']']).to_owned(),
+        debug_listen: root.debug.as_ref().map_or("127.0.0.1:3434", |d| &d.listen_addr).to_owned(),
     }
 }
 
@@ -351,30 +362,6 @@ fn kube_user_role() -> pw_rbac::Role {
     }
 }
 
-/// Build the effective `Root` for an env-configured (no `--config`) deployment. The required fields
-/// come from the env-derived `settings`; every other field is filled by applying the same
-/// `PATHWARD_*` env overrides the loader uses, so the console's config view reflects *all*
-/// env-derived fields, not a synthetic subset (Requirement 12). For `--config` deployments the real
-/// parsed `Root` is used instead (see [`load_settings`]).
-fn env_effective_root(settings: &Settings) -> Result<pw_config::Root> {
-    let public_addr = format!(
-        "{}:{}",
-        settings.proxy_hostname,
-        port_of(&settings.proxy_listen)
-    );
-    let base = format!(
-        "version: v1\n\
-         cluster_name: {cluster}\n\
-         auth: {{}}\n\
-         proxy:\n  listen_addr: \"{proxy_listen}\"\n  public_addr: \"{public_addr}\"\n\
-         debug:\n  listen_addr: \"{debug_listen}\"\n\
-         pathways:\n  enabled: false\n",
-        cluster = settings.cluster,
-        proxy_listen = settings.proxy_listen,
-        debug_listen = settings.debug_listen,
-    );
-    pw_config::Root::load_str_with_env(&base, std::env::vars())
-}
 fn is_loopback_addr(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
     let host = host.trim_matches(['[', ']']);
@@ -401,6 +388,15 @@ fn optional_env(key: &str) -> Result<Option<String>> {
             "environment variable {key} is not valid Unicode"
         ))),
     }
+}
+
+// A configured but empty Secret must never select another backend or bootstrap credential.
+fn configured_value(key: &str) -> Result<Option<String>> {
+    let value = optional_env(key)?;
+    if value.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(Error::bad_parameter(format!("{key} is set but empty")));
+    }
+    Ok(value)
 }
 
 /// An explicitly configured owner file is mandatory. Never fall back to disabled on a
@@ -430,6 +426,52 @@ fn owner_file<T: Default>(
     parse(&bytes, cluster)
 }
 
+fn parse_k8s_relay_bindings(raw: &str) -> pw_errs::Result<BTreeMap<String, String>> {
+    struct BindingsVisitor;
+    impl<'de> Visitor<'de> for BindingsVisitor {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object mapping ServiceAccount subjects to relay names")
+        }
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut result = BTreeMap::new();
+            while let Some((subject, target)) = map.next_entry::<String, String>()? {
+                if result.insert(subject, target).is_some() {
+                    return Err(serde::de::Error::custom("duplicate Kubernetes relay binding subject"));
+                }
+            }
+            Ok(result)
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let result = deserializer
+        .deserialize_map(BindingsVisitor)
+        .map_err(|error| Error::bad_parameter(format!("invalid Kubernetes relay bindings: {error}")))?;
+    if deserializer.end().is_err() {
+        return Err(Error::bad_parameter("invalid Kubernetes relay bindings: trailing data"));
+    }
+    let mut targets = std::collections::BTreeSet::new();
+    for (subject, target) in &result {
+        let valid_subject = subject
+            .split_once(':')
+            .is_some_and(|(namespace, name)| {
+                !namespace.is_empty() && !name.is_empty() && !name.contains(':')
+            });
+        if !valid_subject
+            || target.is_empty()
+            || target.len() > 253
+            || !target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !targets.insert(target)
+        {
+            return Err(Error::bad_parameter("invalid or duplicate Kubernetes relay binding"));
+        }
+    }
+    Ok(result)
+}
+
 /// Construct the Kubernetes ServiceAccount delegated-join token from the environment, or `None` when
 /// `PATHWARD_JOIN_K8S_JWKS` is unset (the method is simply not offered — a request that declares it is
 /// then denied). The JWKS value is treated as inline JSON when it begins with `{`, otherwise as a path
@@ -456,9 +498,33 @@ fn build_k8s_join() -> pw_errs::Result<Option<K8sJoinToken>> {
             .collect()
     };
     let issuer = env_or("PATHWARD_JOIN_K8S_ISSUER", "https://kubernetes.default.svc");
+    if issuer.trim().is_empty() {
+        return Err(Error::bad_parameter("PATHWARD_JOIN_K8S_ISSUER must not be empty"));
+    }
     let audiences = list("PATHWARD_JOIN_K8S_AUDIENCES", "");
+    if audiences.is_empty() {
+        return Err(Error::bad_parameter("PATHWARD_JOIN_K8S_AUDIENCES must not be empty"));
+    }
     let subjects = list("PATHWARD_JOIN_K8S_SUBJECTS", "");
     let roles = list("PATHWARD_JOIN_K8S_ROLES", "node");
+    let relay_bindings = match std::env::var("PATHWARD_JOIN_K8S_RELAY_BINDINGS") {
+        Ok(raw) => {
+            let bindings = parse_k8s_relay_bindings(&raw)?;
+            if bindings.is_empty() || subjects.iter().any(|s| !bindings.contains_key(s)) {
+                return Err(Error::bad_parameter("every Kubernetes relay subject needs an explicit target binding"));
+            }
+            bindings
+        }
+        Err(std::env::VarError::NotPresent) => BTreeMap::new(),
+        Err(error) => return Err(Error::bad_parameter(error)),
+    };
+    for subject in relay_bindings.keys() {
+        if !subjects.iter().any(|allowed| allowed == subject) {
+            return Err(Error::bad_parameter(format!(
+                "Kubernetes relay binding subject {subject} is not allowlisted"
+            )));
+        }
+    }
     if subjects.is_empty() {
         tracing::warn!(
             "PATHWARD_JOIN_K8S_JWKS is set but PATHWARD_JOIN_K8S_SUBJECTS is empty: every Kubernetes \
@@ -466,7 +532,8 @@ fn build_k8s_join() -> pw_errs::Result<Option<K8sJoinToken>> {
         );
     }
     let subject_count = subjects.len();
-    let token = K8sJoinToken::from_jwks_json(issuer, audiences, &jwks_json, subjects, roles)?;
+    let token = K8sJoinToken::from_jwks_json(issuer, audiences, &jwks_json, subjects, roles)?
+        .with_relay_bindings(relay_bindings);
     tracing::info!(
         "Kubernetes ServiceAccount join enabled ({subject_count} subject(s) allowlisted)"
     );
@@ -593,11 +660,7 @@ fn build_orchestrator(
     let policy = PathwayPolicy::from_config(&cfg)?;
 
     let readiness_timeout = pathways_readiness_timeout();
-    let proxy_addr = format!(
-        "{}:{}",
-        settings.proxy_hostname,
-        port_of(&settings.proxy_listen)
-    );
+    let proxy_addr = settings.proxy_public_addr.clone();
 
     let readiness: Arc<dyn ReadinessProbe> = if matches!(&admission, AdmissionPolicy::Development)
         && env_or("PATHWARD_PATHWAYS_REQUIRE_TUNNEL", "true") == "false"
@@ -641,7 +704,7 @@ async fn run() -> Result<()> {
 }
 
 async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationToken>> {
-    let (settings, config_root) = load_settings()?;
+    let config_root = load_base_config()?;
     let replace_session_policy = std::env::args()
         .skip(1)
         .collect::<Vec<_>>()
@@ -661,7 +724,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     // durable SQLite store (Requirement 14.5).
     let dev = mode.is_development();
     // Postgres is selected by providing its URL; it is the only multi-instance-capable backend.
-    let pg_url = optional_env("PATHWARD_PG_URL")?.filter(|value| !value.is_empty());
+    let pg_url = configured_value("PATHWARD_PG_URL")?;
     let kind = if dev {
         BackendKind::Memory
     } else if pg_url.is_some() {
@@ -672,9 +735,8 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
 
     // Instance-count contract (Requirement 7.6-7.7): only Postgres provides cross-instance
     // coordination; refuse a horizontally-scaled single-node deployment.
-    if env_or("PATHWARD_MULTI_INSTANCE", "false") == "true"
-        && !matches!(kind, BackendKind::Postgres)
-    {
+    let multi_instance = env_or("PATHWARD_MULTI_INSTANCE", "false") == "true";
+    if multi_instance && !matches!(kind, BackendKind::Postgres) {
         return Err(Error::bad_parameter(
             "PATHWARD_MULTI_INSTANCE requires the Postgres backend (set PATHWARD_PG_URL); \
              SQLite and in-memory are single-node only",
@@ -724,6 +786,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     );
     supervisor.register_started(Box::new(AuthoritySvc::Config(config_handle.clone())));
     let (effective_root, authority) = config_handle.authority_snapshot().await?;
+    let settings = runtime_settings(&effective_root);
     if std::env::args().any(|arg| arg == "--pathways-inspect") {
         operator_inspection(&settings, &effective_root, authority.conditions())?;
         return Ok(None);
@@ -824,7 +887,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     }
 
     // Dev join token (configure real tokens via the auth config in production).
-    let token = env_or("PATHWARD_JOIN_TOKEN", "dev-token");
+    let token = configured_value("PATHWARD_JOIN_TOKEN")?.unwrap_or_else(|| "dev-token".into());
     let roles = env_or("PATHWARD_JOIN_ROLES", "node,app,proxy,bot")
         .split(',')
         .map(|s| s.trim().to_string())
@@ -975,11 +1038,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
 
     // Proxy public coordinates baked into generated relay YAML / federation leaf config. Same shape
     // as the orchestrator's injected proxy_addr and the config's proxy.public_addr.
-    let proxy_public_addr = format!(
-        "{}:{}",
-        settings.proxy_hostname,
-        port_of(&settings.proxy_listen)
-    );
+    let proxy_public_addr = settings.proxy_public_addr.clone();
     let proxy_sni = settings.proxy_hostname.clone();
 
     // The public address a kubectl client reaches the kube access listener at, for kubeconfigs issued
@@ -1003,6 +1062,10 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     // checked by Ingress and AuthClient on every use and expires held work at its signed deadline.
     ca.reconcile_rotations().await?;
     let local_view = ca.trust_view(pw_ca::CaType::Tls).await?;
+    // Independent administrator channel for distributing the public startup trust snapshot.
+    if let Some(path) = configured_value("PATHWARD_PUBLIC_CA_FILE")? {
+        public_ca::export(&path, local_view.public_keys())?;
+    }
     let local_ca_pems = local_view.public_keys().to_vec();
     let identity_store = normal_identity::Store::new(
         backend.clone(),
@@ -1020,6 +1083,26 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         &proxy_cert.key_pem,
         &local_ca_pems,
     )?);
+    let replica_peers = pw_identity::replica::ReplicaPeers::from_env()?;
+    let browser_cert_path = configured_value("PATHWARD_WEB_TLS_CERT_FILE")?;
+    let browser_key_path = configured_value("PATHWARD_WEB_TLS_KEY_FILE")?;
+    match (browser_cert_path, browser_key_path) {
+        (None, None) => {}
+        (Some(cert_path), Some(key_path)) => {
+            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|_| {
+                Error::bad_parameter("PATHWARD_WEB_TLS_CERT_FILE could not be read")
+            })?;
+            let key_pem = std::fs::read_to_string(&key_path).map_err(|_| {
+                Error::bad_parameter("PATHWARD_WEB_TLS_KEY_FILE could not be read")
+            })?;
+            ingress.configure_browser_identity(&cert_pem, &key_pem)?;
+        }
+        _ => {
+            return Err(Error::bad_parameter(
+                "PATHWARD_WEB_TLS_CERT_FILE and PATHWARD_WEB_TLS_KEY_FILE must be set together",
+            ));
+        }
+    }
     ingress.reload_ca_trust(&local_view, local_view.authority_checks())?;
     // Recovery is an independently authenticated transport. Its certificate and peer pins are
     // refreshed on their own lease, so recovery remains usable while live CA views are expired.
@@ -1033,31 +1116,16 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             checks: Vec::new(),
         })
         .await?;
-    let local_recovery_anchor = ca.recovery_anchor().await?;
-    let mut recovery_peers = vec![local_recovery_anchor];
-    for remote in trust.list_remote().await? {
-        if remote.enabled && !remote.leaf_recovery_ca_pem.is_empty() {
-            recovery_peers.push(remote.leaf_recovery_ca_pem);
-        }
-    }
-    for trusted in trust.list_trusted().await? {
-        if trusted.enabled && !trusted.root_recovery_ca_pem.is_empty() {
-            recovery_peers.push(trusted.root_recovery_ca_pem);
-        }
-    }
-    ingress.reload_recovery(
-        &recovery_cert.cert_pem,
-        &recovery_cert.key_pem,
-        &recovery_peers,
-        Vec::new(),
-        std::time::SystemTime::now()
-            .checked_add(Duration::from_secs(90))
-            .ok_or_else(|| Error::internal("recovery lease overflow"))?,
-    )?;
-    let recovery_name = settings.proxy_hostname.clone();
+    let recovery = Arc::new(RecoveryListener {
+        ingress: ingress.clone(),
+        trust: trust.clone(),
+        ca: ca.clone(),
+        identity: tokio::sync::Mutex::new(recovery_cert),
+    });
+    recovery.publish(None, None).await?;
     supervisor.register_started(Box::new(AuthoritySvc::Task {
         name: "recovery-trust",
-        task: recovery_refresh_task(ingress.clone(), ca.clone(), trust.clone(), recovery_name),
+        task: recovery_refresh_task(recovery.clone(), settings.proxy_hostname.clone()),
     }));
     let mut app_auth_address = tokio::net::lookup_host(settings.proxy_listen.as_str())
         .await
@@ -1107,11 +1175,14 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         audit.clone(),
     )?);
     let env_admin = match (
-        std::env::var("PATHWARD_WEB_ADMIN_USER"),
-        std::env::var("PATHWARD_WEB_ADMIN_PASSWORD"),
+        configured_value("PATHWARD_WEB_ADMIN_USER")?,
+        configured_value("PATHWARD_WEB_ADMIN_PASSWORD")?,
     ) {
-        (Ok(u), Ok(p)) if !u.is_empty() && !p.is_empty() => Some((u, p)),
-        _ => None,
+        (Some(user), Some(password)) => Some((user, password)),
+        (None, None) => None,
+        _ => return Err(Error::bad_parameter(
+            "set PATHWARD_WEB_ADMIN_USER and PATHWARD_WEB_ADMIN_PASSWORD together",
+        )),
     };
     if let Some(password) = web_users.ensure_admin_bootstrap(env_admin).await? {
         tracing::warn!(
@@ -1352,6 +1423,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
         app_proxy_peers: Some(proxy_peers),
+        recovery_peers: Some(recovery),
         validator,
         rate: Arc::new(RateLimiter::default_limits()),
         locks: locks.clone(),
@@ -1472,8 +1544,8 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         downstream,
     });
     web_state.downstream.install(&web_state).await?;
-    let web = Some(pw_webadmin::web_app(web_state, console)
-        .merge(pw_auth::workforce_scim_router(auth_state.clone())));
+    let web = pw_webadmin::web_app(web_state, console)
+        .merge(pw_auth::workforce_scim_router(auth_state.clone()));
     let session_runtime = Arc::new(pw_session::guard::SessionRuntime::new(backend.clone()));
     let host_authority = match &pathways {
         Some(orchestrator) => Some(egress::authority_factory(
@@ -1503,24 +1575,9 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         trust: Some(trust.clone()),
         host_authority,
         guest_authority,
+        replica_peers,
+        replica_cluster: Some(settings.cluster.clone()),
     };
-    supervisor.register(Box::new(ProxySvc {
-        ingress: ingress.clone(),
-        pool: pool.clone(),
-        // Only register host agents into the registry when Pathways is enabled.
-        hosts: pathways.as_ref().map(|_| hosts.clone()),
-        listen: settings.proxy_listen.clone(),
-        auth_router: pw_auth::router(auth_state.clone()),
-        recovery_router: pw_auth::ca_recovery::router(pw_auth::ca_recovery::RecoveryState {
-            ca: auth_state.ca.clone(),
-            trust: auth_state.trust.clone(),
-            locks: auth_state.locks.clone(),
-            backend: auth_state.backend.clone(),
-            cluster: auth_state.cluster.clone(),
-        }),
-        web,
-        enforcement: enforcement.clone(),
-    }));
     if let Some(service) = pathways_service {
         supervisor.register(Box::new(service));
     }
@@ -1671,6 +1728,35 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             period.as_secs()
         );
     }
+    // Recovery is also swept while serving so a surviving replica fences abandoned writers after
+    // a peer loss. Each pass is bounded in the recording crate; live leases are left untouched.
+    if recording_cfg.enabled {
+        let maintenance = MaintenanceHealth::new("recording_recovery");
+        debug_state.register(Box::new(maintenance.clone()));
+        supervisor.register_started(Box::new(AuthoritySvc::Task {
+            name: "recording-recovery",
+            task: recording_recovery_task(backend.clone(), maintenance),
+        }));
+    }
+
+
+    let debug_state = Arc::new(debug_state);
+    supervisor.register(Box::new(ProxySvc {
+        ingress: ingress.clone(),
+        pool: pool.clone(),
+        hosts: pathways.as_ref().map(|_| hosts.clone()),
+        listen: settings.proxy_listen.clone(),
+        auth_router: pw_auth::router(auth_state.clone()),
+        recovery_router: pw_auth::ca_recovery::router(pw_auth::ca_recovery::RecoveryState {
+            ca: auth_state.ca.clone(),
+            trust: auth_state.trust.clone(),
+            locks: auth_state.locks.clone(),
+            backend: auth_state.backend.clone(),
+            cluster: auth_state.cluster.clone(),
+        }),
+        web: Some(web.merge(pw_debug::readiness_router(debug_state.clone()))),
+        enforcement: enforcement.clone(),
+    }));
 
     // Own both monitors for the serving lifetime. No listener starts before its trust snapshot
     // is installed and a real backend watermark establishes continuity.
@@ -1745,10 +1831,10 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
                         })?,
                     )
                     .map_err(|e| Error::not_found(format!("read federation recovery CA: {e}")))?,
-                    role_map: leaf_tunnel::parse_role_map(&env_or(
+                    role_map: pw_federation::parse_role_map(&env_or(
                         "PATHWARD_FEDERATION_ROLE_MAP",
                         "",
-                    )),
+                    ))?,
                 };
                 let ca_dyn: Arc<dyn pw_ca::Issuer> = ca.clone();
                 leaf_tunnel::bootstrap_join(&ca_dyn, &trust, &audit, &settings.cluster, join)
@@ -1787,7 +1873,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         ))));
     }
     supervisor.register(Box::new(DebugSvc {
-        state: Arc::new(debug_state),
+        state: debug_state,
         listen: settings.debug_listen.clone(),
     }));
 
@@ -2006,10 +2092,54 @@ fn leaf_tunnels_to_evict(
         .cloned()
         .collect()
 }
-fn recovery_refresh_task(
+/// Serialize complete verifier replacements with periodic identity renewal. An older
+/// snapshot must never overwrite a just-acknowledged join.
+struct RecoveryListener {
     ingress: Arc<Ingress>,
-    ca: Arc<dyn pw_ca::Issuer>,
     trust: Arc<pw_federation::TrustStore>,
+    ca: Arc<dyn Issuer>,
+    identity: tokio::sync::Mutex<pw_ca::CertPair>,
+}
+
+impl RecoveryListener {
+    async fn publish(&self, renewed: Option<pw_ca::CertPair>, joined: Option<(&str, &str)>) -> Result<()> {
+        let mut cert = self.identity.lock().await;
+        let mut peers = vec![self.ca.recovery_anchor().await?];
+        let mut found = joined.is_none();
+        for remote in self.trust.list_remote().await? {
+            if remote.enabled && !remote.leaf_recovery_ca_pem.is_empty() {
+                found |= joined == Some((remote.name.as_str(), remote.leaf_recovery_ca_pem.as_str()));
+                peers.push(remote.leaf_recovery_ca_pem);
+            }
+        }
+        if !found {
+            return Err(Error::access_denied("joined leaf has no enabled recovery authority"));
+        }
+        for trusted in self.trust.list_trusted().await? {
+            if trusted.enabled && !trusted.root_recovery_ca_pem.is_empty() {
+                peers.push(trusted.root_recovery_ca_pem);
+            }
+        }
+        let lease = SystemTime::now().checked_add(Duration::from_secs(90))
+            .ok_or_else(|| Error::internal("recovery lease overflow"))?;
+        let next = renewed.as_ref().unwrap_or(&cert);
+        self.ingress.reload_recovery(&next.cert_pem, &next.key_pem, &peers, Vec::new(), lease)?;
+        if let Some(next) = renewed {
+            *cert = next;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl pw_auth::ca_recovery::RecoveryPeerPublisher for RecoveryListener {
+    async fn publish_joined(&self, leaf: &str, recovery_pin: &str) -> Result<()> {
+        self.publish(None, Some((leaf, recovery_pin))).await
+    }
+}
+
+fn recovery_refresh_task(
+    listener: Arc<RecoveryListener>,
     name: String,
 ) -> AuthorityTask {
     AuthorityTask::spawn("recovery trust monitor", move |shutdown| async move {
@@ -2021,7 +2151,7 @@ fn recovery_refresh_task(
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = refresh.tick() => {
-                    let cert = ca.issue_recovery_tls(pw_ca::RecoveryTlsReq {
+                    let cert = listener.ca.issue_recovery_tls(pw_ca::RecoveryTlsReq {
                         operation_id: uuid::Uuid::new_v4().to_string(),
                         actor: "system".into(),
                         name: name.clone(),
@@ -2029,20 +2159,7 @@ fn recovery_refresh_task(
                         dns_names: vec![name.clone()],
                         checks: Vec::new(),
                     }).await?;
-                    let mut peers = vec![ca.recovery_anchor().await?];
-                    for remote in trust.list_remote().await? {
-                        if remote.enabled && !remote.leaf_recovery_ca_pem.is_empty() {
-                            peers.push(remote.leaf_recovery_ca_pem);
-                        }
-                    }
-                    for trusted in trust.list_trusted().await? {
-                        if trusted.enabled && !trusted.root_recovery_ca_pem.is_empty() {
-                            peers.push(trusted.root_recovery_ca_pem);
-                        }
-                    }
-                    let lease = std::time::SystemTime::now().checked_add(Duration::from_secs(90))
-                        .ok_or_else(|| Error::internal("recovery lease overflow"))?;
-                    ingress.reload_recovery(&cert.cert_pem, &cert.key_pem, &peers, Vec::new(), lease)?;
+                    listener.publish(Some(cert), None).await?;
                 }
             }
         }
@@ -2188,6 +2305,41 @@ impl pw_tunnel::ChannelHandler for RecordingTerminator {
     }
 }
 
+fn recording_recovery_task(
+    backend: Arc<dyn Backend>,
+    health: MaintenanceHealth,
+) -> AuthorityTask {
+    AuthorityTask::spawn("recording recovery", move |shutdown| async move {
+        let mut cursor = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    health.set_ready(false);
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            match pw_recording::recover_interrupted_page(&backend, cursor.as_deref()).await {
+                Ok((count, next)) => {
+                    cursor = next;
+                    health.set_ready(true);
+                    if count > 0 {
+                        tracing::warn!(count, "recovered abandoned recordings");
+                    }
+                }
+                Err(Error::Unavailable(error)) => {
+                    health.set_ready(false);
+                    tracing::warn!(%error, "recording recovery dependency unavailable");
+                }
+                Err(error) => {
+                    health.set_ready(false);
+                    return Err(error);
+                }
+            }
+        }
+    })
+}
 /// Periodically sweep recordings past their retention period (REQ-033, REQ-036). Cadence is the
 /// retention period capped to [60s, 1h]; on the Postgres backend the sweep's CAS claim keeps
 /// concurrent instances from double-deleting.
@@ -2364,6 +2516,19 @@ impl pw_proxy::TargetResolver for RelayDefResolver {
                 })
             }))
     }
+    async fn replica_owner(&self, target: &str) -> Result<Option<String>> {
+        let defs = pw_adminops::relays::list_relay_defs(&self.backend).await?;
+        let mut owner = None;
+        for definition in defs {
+            if definition.apps.iter().any(|app| app.name == target || app.cluster_hostname.as_deref() == Some(target)) {
+                if owner.is_some() {
+                    return Err(Error::access_denied("application has ambiguous replica ownership"));
+                }
+                owner = Some(definition.node_name);
+            }
+        }
+        Ok(owner)
+    }
 
     async fn http_upstream(&self, relay_cn: &str, target: &str) -> Result<Option<String>> {
         let node = relay_cn.rsplit('/').next().unwrap_or(relay_cn);
@@ -2423,7 +2588,7 @@ impl pw_proxy::TargetResolver for RelayDefResolver {
         }
         let app = definition
             .apps
-            .iter()
+            .into_iter()
             .find(|app| app.name == target || app.cluster_hostname.as_deref() == Some(target))
             .ok_or_else(|| {
                 Error::access_denied("selected relay does not serve this application")
@@ -2454,7 +2619,7 @@ impl pw_proxy::TargetResolver for RelayDefResolver {
             &caller.identity,
             pw_rbac::ResourceKind::App,
             pw_rbac::Action::Read,
-            &pw_rbac::Labels::new(),
+            &app.into_access_labels(),
         )?;
         checks.add_conditions(vec![Condition::Revision {
             key,
@@ -2764,7 +2929,12 @@ impl Service for SshAccessSvc {
                     let policy: Arc<pw_ssh::server::SshPolicyFactory> = Arc::new(move |peer, signed| source.direct(target.clone(), peer, signed));
                     connections.spawn(async move {
                         if let Err(e) = pw_ssh::server::serve_ssh_session_with_policy(
-                            tcp, host_key, &trust, recorder, node, locks, runtime, policy,
+                            tcp,
+                            host_key,
+                            &trust,
+                            pw_ssh::server::SshSessionConfig::new(recorder, node, runtime),
+                            locks,
+                            policy,
                         )
                         .await
                         {
@@ -2941,12 +3111,33 @@ mod tests {
     use super::*;
     use pw_test_support::{required, TestResult};
 
+    #[test]
+    fn configuration_advertises_external_port_not_bind_port() -> TestResult {
+        let file = include_str!("../../../examples/config/pathwarden.yaml");
+        let root = pw_config::Root::load_str_with_env(file, [
+            ("PATHWARD_PROXY_PUBLIC_ADDR".into(), "public.example:443".into()),
+        ])?;
+        let settings = runtime_settings(&root);
+        assert_eq!(settings.proxy_listen, "127.0.0.1:18443");
+        assert_eq!(settings.proxy_public_addr, "public.example:443");
+        assert_eq!(settings.proxy_hostname, "public.example");
+        let legacy = pw_config::Root::from_yaml_str(
+            "version: v1\ncluster_name: c\nproxy: {listen_addr: '127.0.0.1:8443', public_addr: public.example}",
+        )?;
+        assert_eq!(runtime_settings(&legacy).proxy_public_addr, "public.example:8443");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn relay_admission_pins_the_selected_definition() -> TestResult {
         use pw_proxy::TargetResolver;
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
-        let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), Vec::new()).await?;
+        let role = serde_json::from_value(serde_json::json!({
+            "name": "app-reader",
+            "allow": [{"resources": ["app"], "actions": ["read"], "labels": {"name": "app"}}]
+        }))?;
+        let roles = pw_rbac::BackendRoleStore::new(backend.clone(), audit.clone(), vec![role]).await?;
         let resolver = RelayDefResolver {
             backend: backend.clone(),
             ssh_policy: Arc::new(ssh_policy::ChannelPolicy::from_authorities(backend.clone(), audit, roles.clone(), Arc::new(pw_sso::registry::ProviderRegistry::new()))),
@@ -2956,7 +3147,7 @@ mod tests {
         let caller = pw_identity::CertIdentity {
             identity: pw_identity::Identity {
                 username: "alice".into(),
-                roles: vec!["admin".into()],
+                roles: vec!["app-reader".into()],
                 traits: Default::default(),
                 mfa_verified: false,
             },
@@ -2983,8 +3174,8 @@ mod tests {
                 uri: "tcp://127.0.0.1:8080".into(),
                 tcp_ports: Vec::new(),
                 tls_ca_pems: Vec::new(),
-                cluster_hostname: None,
-                required_roles: vec!["admin".into()],
+                cluster_hostname: Some("app.example".into()),
+                required_roles: vec!["app-reader".into()],
             }],
             created_at_unix: 0,
         };
@@ -3012,7 +3203,7 @@ mod tests {
             "a permissive definition on another relay must not authorize this channel"
         );
         let admission = resolver
-            .authorize_target("cluster/relay-a", "app", &caller)
+            .authorize_target("cluster/relay-a", "app.example", &caller)
             .await?;
         definition.node_name = "relay-a".into();
         backend
@@ -3124,7 +3315,14 @@ mod tests {
         // A valid inline JWKS → the token is constructed.
         std::env::set_var("PATHWARD_JOIN_K8S_JWKS", r#"{"keys":[]}"#);
         std::env::set_var("PATHWARD_JOIN_K8S_SUBJECTS", "pathwarden:agent");
+        std::env::set_var("PATHWARD_JOIN_K8S_AUDIENCES", "pathwarden");
         std::env::set_var("PATHWARD_JOIN_K8S_ROLES", "node,app");
+        assert!(build_k8s_join()?.is_some());
+        for incomplete in ["", "{}", r#"{"other:agent":"relay"}"#] {
+            std::env::set_var("PATHWARD_JOIN_K8S_RELAY_BINDINGS", incomplete);
+            assert!(build_k8s_join().is_err());
+        }
+        std::env::set_var("PATHWARD_JOIN_K8S_RELAY_BINDINGS", r#"{"pathwarden:agent":"relay"}"#);
         assert!(build_k8s_join()?.is_some());
 
         // A malformed JWKS is a fatal startup error, not a silent disable (REQ-153).
@@ -3133,8 +3331,26 @@ mod tests {
 
         std::env::remove_var("PATHWARD_JOIN_K8S_JWKS");
         std::env::remove_var("PATHWARD_JOIN_K8S_SUBJECTS");
+        std::env::remove_var("PATHWARD_JOIN_K8S_AUDIENCES");
         std::env::remove_var("PATHWARD_JOIN_K8S_ROLES");
+        std::env::remove_var("PATHWARD_JOIN_K8S_RELAY_BINDINGS");
         Ok(())
+    }
+
+    #[test]
+    fn k8s_relay_bindings_reject_duplicate_keys_and_targets() {
+        assert!(parse_k8s_relay_bindings(
+            r#"{"ns:a":"relay-a","ns:a":"relay-b"}"#
+        )
+        .is_err());
+        assert!(parse_k8s_relay_bindings(
+            r#"{"ns:a":"relay-a","ns:b":"relay-a"}"#
+        )
+        .is_err());
+        assert!(parse_k8s_relay_bindings(
+            r#"{"ns:a":"relay.a"}"#
+        )
+        .is_err());
     }
 
     #[test]

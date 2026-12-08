@@ -41,6 +41,34 @@ pub struct ExternalSubject {
     pub denial_release_ref: Option<ReleaseRef>,
 }
 
+#[derive(Clone, Copy)]
+pub struct SubjectTarget<'a> {
+    pub cluster: &'a str,
+    pub tenant: &'a str,
+    pub integration: &'a str,
+    pub upstream_id: &'a str,
+}
+
+pub struct Observation<'a> {
+    pub target: SubjectTarget<'a>,
+    pub login_alias: Option<String>,
+    pub active: bool,
+    pub requester_eligible: Option<bool>,
+    pub actor: &'a str,
+    pub operation_id: &'a str,
+    pub caller_checks: Vec<Condition>,
+}
+
+pub struct Reactivation<'a> {
+    pub target: SubjectTarget<'a>,
+    pub login_alias: Option<String>,
+    pub requester_eligible: Option<bool>,
+    pub expected_denial_generation: u64,
+    pub authority: &'a OktaAuthority,
+    pub operation_id: &'a str,
+    pub caller_checks: Vec<Condition>,
+}
+
 pub struct SubjectStore {
     backend: Arc<dyn Backend>,
     audit: Arc<dyn Log>,
@@ -289,36 +317,38 @@ impl SubjectStore {
     ///
     /// Inactive observations install the account denial through AccountLifecycle only after the
     /// accepted binding snapshot has been validated.
-    pub async fn observe(
-        &self,
-        cluster: &str,
-        tenant: &str,
-        integration: &str,
-        upstream_id: &str,
-        login_alias: Option<String>,
-        active: bool,
-        requester_eligible: bool,
-        actor: &str,
-        operation_id: &str,
-    ) -> Result<ExternalSubject> {
-        self.observe_fenced(cluster, tenant, integration, upstream_id, login_alias, active,
-            Some(requester_eligible), actor, operation_id, Vec::new()).await
+    pub async fn observe(&self, request: Observation<'_>) -> Result<ExternalSubject> {
+        let Observation {
+            target: SubjectTarget { cluster, tenant, integration, upstream_id },
+            login_alias,
+            active,
+            requester_eligible,
+            actor,
+            operation_id,
+            caller_checks,
+        } = request;
+        self.observe_fenced(Observation {
+            target: SubjectTarget { cluster, tenant, integration, upstream_id },
+            login_alias,
+            active,
+            requester_eligible,
+            actor,
+            operation_id,
+            caller_checks,
+        }).await
     }
 
     /// Apply an observation only while all caller-owned predicates remain true.
-    pub async fn observe_fenced(
-        &self,
-        cluster: &str,
-        tenant: &str,
-        integration: &str,
-        upstream_id: &str,
-        login_alias: Option<String>,
-        active: bool,
-        requester_eligible: Option<bool>,
-        actor: &str,
-        operation_id: &str,
-        mut caller_checks: Vec<Condition>,
-    ) -> Result<ExternalSubject> {
+    pub async fn observe_fenced(&self, request: Observation<'_>) -> Result<ExternalSubject> {
+        let Observation {
+            target: SubjectTarget { cluster, tenant, integration, upstream_id },
+            login_alias,
+            active,
+            requester_eligible,
+            actor,
+            operation_id,
+            mut caller_checks,
+        } = request;
         if actor.is_empty() || operation_id.is_empty() {
             return Err(Error::bad_parameter("subject observation identity is required"));
         }
@@ -410,36 +440,36 @@ impl SubjectStore {
     /// Reactivate only the exact denied immutable binding after an authorized,
     /// generation-matched decision. Clearing the account tombstone is performed
     /// by AccountLifecycle in the same batch as the new observation.
-    pub async fn reactivate(
-        &self,
-        cluster: &str,
-        tenant: &str,
-        integration: &str,
-        upstream_id: &str,
-        login_alias: Option<String>,
-        requester_eligible: bool,
-        expected_denial_generation: u64,
-        authority: &OktaAuthority,
-        operation_id: &str,
-    ) -> Result<ExternalSubject> {
-        self.reactivate_fenced(cluster, tenant, integration, upstream_id, login_alias,
-            Some(requester_eligible), expected_denial_generation, authority, operation_id, Vec::new()).await
+    pub async fn reactivate(&self, request: Reactivation<'_>) -> Result<ExternalSubject> {
+        let Reactivation {
+            target,
+            login_alias,
+            requester_eligible,
+            expected_denial_generation,
+            authority,
+            operation_id,
+            caller_checks,
+        } = request;
+        self.reactivate_fenced(Reactivation {
+            target,
+            login_alias,
+            requester_eligible,
+            expected_denial_generation,
+            authority,
+            operation_id,
+            caller_checks,
+        }).await
     }
-
-    /// Authorized reactivation with caller-supplied enrollment/publication fences.
-    pub async fn reactivate_fenced(
-        &self,
-        cluster: &str,
-        tenant: &str,
-        integration: &str,
-        upstream_id: &str,
-        login_alias: Option<String>,
-        requester_eligible: Option<bool>,
-        expected_denial_generation: u64,
-        authority: &OktaAuthority,
-        operation_id: &str,
-        caller_checks: Vec<Condition>,
-    ) -> Result<ExternalSubject> {
+    pub async fn reactivate_fenced(&self, request: Reactivation<'_>) -> Result<ExternalSubject> {
+        let Reactivation {
+            target: SubjectTarget { cluster, tenant, integration, upstream_id },
+            login_alias,
+            requester_eligible,
+            expected_denial_generation,
+            authority,
+            operation_id,
+            caller_checks,
+        } = request;
         if operation_id.is_empty() {
             return Err(Error::bad_parameter("subject reactivation identity is required"));
         }
@@ -608,31 +638,16 @@ mod tests {
         )
         .await?;
         let store = SubjectStore::new(backend.clone(), audit.clone())?;
-        let first = store.observe(
-            "c",
-            "t",
-                "i",
-                "00u-a",
-                Some("old@example.test".into()),
-                true,
-                false,
-                "sync",
-                "op-1",
-            )
-            .await?;
-        let second = store
-            .observe(
-                "c",
-                "t",
-                "i",
-                "00u-a",
-                Some("new@example.test".into()),
-                true,
-                false,
-                "sync",
-                "op-2",
-            )
-            .await?;
+        let first = store.observe(Observation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: Some("old@example.test".into()), active: true, requester_eligible: Some(false),
+            actor: "sync", operation_id: "op-1", caller_checks: Vec::new(),
+        }).await?;
+        let second = store.observe(Observation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: Some("new@example.test".into()), active: true, requester_eligible: Some(false),
+            actor: "sync", operation_id: "op-2", caller_checks: Vec::new(),
+        }).await?;
         assert_eq!(first.subject, second.subject);
         assert!(first.subject.starts_with("okta:"));
         assert_eq!(second.login_alias.as_deref(), Some("new@example.test"));
@@ -642,9 +657,11 @@ mod tests {
         use pw_locks::revocation::{enroll_guard, subject_conditions};
         let before_denial = subject_conditions(&backend, &first.subject).await?;
         let guard = enroll_guard(&backend, &first.subject, before_denial.clone()).await?;
-        assert!(store
-            .observe("c", "t", "i", "00u-a", None, false, true, "sync", "op-3")
-            .await.is_err());
+        assert!(store.observe(Observation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, active: false, requester_eligible: Some(true),
+            actor: "sync", operation_id: "op-3", caller_checks: Vec::new(),
+        }).await.is_err());
         let store = SubjectStore::new(backend.clone(), audit.clone())?;
         let denied = store.get("c", "t", "i", "00u-a").await?
             .ok_or_else(|| Error::internal("missing restrictive observation"))?;
@@ -660,42 +677,52 @@ mod tests {
         );
         assert!(store.login_binding(owner, "00u-a").await.is_err());
         // A duplicate cannot acknowledge a serving owner that the first request failed to drain.
-        assert!(store.observe(
-            "c", "t", "i", "00u-a", None, false, true, "sync", "op-repeat",
-        ).await.is_err());
-        assert!(store
-            .observe("c", "t", "i", "00u-a", None, true, true, "sync", "op-4")
-            .await
-            .is_err());
+        assert!(store.observe(Observation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, active: false, requester_eligible: Some(true),
+            actor: "sync", operation_id: "op-repeat", caller_checks: Vec::new(),
+        }).await.is_err());
+        assert!(store.observe(Observation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, active: true, requester_eligible: Some(true),
+            actor: "sync", operation_id: "op-4", caller_checks: Vec::new(),
+        }).await.is_err());
         let operator = super::super::tests::operator(
             backend.clone(), audit.clone(), vec![pw_rbac::Action::OktaReview], vec!["okta-operator".into()]
         ).await?;
-        assert!(store.reactivate("c", "t", "i", "00u-a", None, true, denied.denial_generation,
-            &operator, "no-recovery-privilege").await.is_err());
+        assert!(store.reactivate(Reactivation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, requester_eligible: Some(true), expected_denial_generation: denied.denial_generation,
+            authority: &operator, operation_id: "no-recovery-privilege", caller_checks: Vec::new(),
+        }).await.is_err());
         let operator = super::super::tests::operator(
             backend.clone(), audit.clone(), vec![pw_rbac::Action::OktaReactivate], vec!["okta-operator".into()]
         ).await?;
-        assert!(store.reactivate("c", "t", "i", "00u-a", None, true, 0, &operator, "stale-generation").await.is_err());
-        assert!(store.reactivate("c", "t", "i", "00u-a", None, true, denied.denial_generation,
-            &operator, "serving-owner-not-stopped").await.is_err());
+        assert!(store.reactivate(Reactivation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, requester_eligible: Some(true), expected_denial_generation: 0,
+            authority: &operator, operation_id: "stale-generation", caller_checks: Vec::new(),
+        }).await.is_err());
+        assert!(store.reactivate(Reactivation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, requester_eligible: Some(true), expected_denial_generation: denied.denial_generation,
+            authority: &operator, operation_id: "serving-owner-not-stopped", caller_checks: Vec::new(),
+        }).await.is_err());
         guard.acknowledge_stopped(&backend).await?;
-        let repeated = store.observe(
-            "c", "t", "i", "00u-a", None, false, true, "sync", "op-repeat-after-stop",
-        ).await?;
+        let repeated = store.observe(Observation {
+            target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+            login_alias: None, active: false, requester_eligible: Some(true),
+            actor: "sync", operation_id: "op-repeat-after-stop", caller_checks: Vec::new(),
+        }).await?;
         assert_eq!(repeated.denial_generation, denied.denial_generation);
         assert_eq!(repeated.login_alias, denied.login_alias);
         let active = store
-            .reactivate(
-                "c",
-                "t",
-                "i",
-                "00u-a",
-                Some("restored@example.test".into()),
-                true,
-                denied.denial_generation,
-                &operator,
-                "op-5",
-            )
+            .reactivate(Reactivation {
+                target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+                login_alias: Some("restored@example.test".into()), requester_eligible: Some(true),
+                expected_denial_generation: denied.denial_generation, authority: &operator,
+                operation_id: "op-5", caller_checks: Vec::new(),
+            })
             .await?;
         assert_eq!(active.subject, denied.subject);
         assert_eq!(active.disposition, SubjectDisposition::Active);
@@ -704,17 +731,12 @@ mod tests {
         let fresh = enroll_guard(&backend, &active.subject, vec![]).await?;
         fresh.acknowledge_stopped(&backend).await?;
         assert!(store
-            .reactivate(
-                "c",
-                "t",
-                "i",
-                "00u-a",
-                None,
-                false,
-                denied.denial_generation,
-                &operator,
-                "op-6",
-            )
+            .reactivate(Reactivation {
+                target: SubjectTarget { cluster: "c", tenant: "t", integration: "i", upstream_id: "00u-a" },
+                login_alias: None, requester_eligible: Some(false),
+                expected_denial_generation: denied.denial_generation, authority: &operator,
+                operation_id: "op-6", caller_checks: Vec::new(),
+            })
             .await
             .is_err());
         Ok(())

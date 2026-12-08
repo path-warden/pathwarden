@@ -11,6 +11,7 @@ pw-pathways = { path = "../pathways" }
 pw-session = { path = "../session" }
 pw-backend = { path = "../backend" }
 async-trait = { workspace = true }
+async-io = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tokio-util = { workspace = true }
@@ -21,8 +22,8 @@ sha2 = { workspace = true }
 rand = { workspace = true }
 url = "2"
 ipnet = "2"
-hickory-proto = { version = "0.25", default-features = false, features = ["std"] }
-hickory-resolver = { version = "0.25", default-features = false, features = ["system-config", "tokio"] }
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
 
 # Guest Ethernet termination and isolated namespace ownership are Linux-only.
 [target.'cfg(target_os = "linux")'.dependencies]

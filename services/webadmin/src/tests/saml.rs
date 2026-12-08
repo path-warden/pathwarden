@@ -57,15 +57,18 @@ pub(crate) fn keypair(dir: &Path, name: &str) -> TestResult<(String, String)> {
 
 #[tokio::test]
 async fn signed_saml_callback_grants_only_the_first_delivery() -> TestResult {
-    exercise_signed_callback(false).await
+    exercise_signed_callback(false, false).await
 }
-
+#[tokio::test]
+async fn signed_saml_group_change_rejects_unmapped_fresh_login_for_same_subject() -> TestResult {
+    exercise_signed_callback(false, true).await
+}
 #[tokio::test]
 async fn workforce_signed_saml_cookie_loses_resource_access_on_list_removal() -> TestResult {
-    exercise_signed_callback(true).await
+    exercise_signed_callback(true, false).await
 }
 
-async fn exercise_signed_callback(workforce:bool) -> TestResult {
+async fn exercise_signed_callback(workforce: bool, stable_subject: bool) -> TestResult {
     let dir = tempfile::tempdir()?;
     let (key, cert) = keypair(dir.path(), "idp")?;
     let idp = Saml::idp(
@@ -110,7 +113,7 @@ async fn exercise_signed_callback(workforce:bool) -> TestResult {
         ConnectorSource::Saml {
             metadata_url,
             pin: cert,
-            workforce,
+            stable_subject: workforce || stable_subject,
         },
     )
     .await;
@@ -218,16 +221,71 @@ async fn exercise_signed_callback(workforce:bool) -> TestResult {
     assert_eq!(who.status(), StatusCode::OK);
     let identity: serde_json::Value =
         serde_json::from_slice(&axum::body::to_bytes(who.into_body(), 8192).await?)?;
+    if !workforce {
+        assert_eq!(identity["roles"], serde_json::json!(["admin"]));
+    }
     if workforce {
         assert!(identity["username"].as_str().is_some_and(|s|s.starts_with("workforce:")));
         assert_eq!(identity["roles"],serde_json::json!(["viewer"]));
         let denied_admin=send(&b,"GET","/admin/v1/federated-aliases",Some(&cookies),None).await?;
         assert_eq!(denied_admin.status(),StatusCode::FORBIDDEN);
-        let revision=store.snapshot(&scope).await?.revision;
-        store.change(&scope,revision,Change::DeleteGroup("g1".into()),"fixture").await?;
-        let denied=send(&b,"GET",session_path,Some(&cookies),None).await?;
-        assert!(!denied.status().is_success(),"removed member retained resource access");
+    }
+    if workforce {
+        let revision = store.snapshot(&scope).await?.revision;
+        store.change(&scope, revision, Change::DeleteGroup("g1".into()), "fixture").await?;
+        let denied = send(&b, "GET", session_path, Some(&cookies), None).await?;
+        assert!(!denied.status().is_success(), "removed member retained resource access");
         return Ok(());
+    }
+    if !workforce && stable_subject {
+        // A second signed assertion for the same immutable subjectId must be
+        // evaluated as a new login. Removing the mapped group changes the
+        // effective role; the first browser session is not reused.
+        let begin = send(&a, "GET", "/web/sso/saml/login", None, None).await?;
+        assert_eq!(begin.status(), StatusCode::FOUND);
+        let redirect = reqwest::Url::parse(begin.headers()[header::LOCATION].to_str()?)?;
+        let request = idp.receive_sso(
+            &peer,
+            BrowserInput::<AuthnRequest>::redirect(redirect.query().ok_or("missing request")?),
+            SamlValidationContext::new(SystemTime::now(), ReplayPolicy::DisabledForCompatibility),
+        )?;
+        let reply = idp.respond_sso(
+            &peer,
+            &request,
+            Subject::new(
+                NameId::new("operator@example.test", Some(NameIdFormat::EmailAddress)),
+                vec![],
+            ),
+            RespondSso::post().apply_web_browser_sso_generation_rules().attributes(
+                Attributes::new(vec![
+                    Attribute::new(
+                        "groups",
+                        None,
+                        vec![AttributeValue::new("unmapped")],
+                    ),
+                    Attribute::new(
+                        "subjectId",
+                        None,
+                        vec![AttributeValue::new("saml-object-1")],
+                    ),
+                ]),
+            ),
+        )?;
+        let form = reply.post_form()?;
+        let mut encoded = reqwest::Url::parse(ACS)?;
+        encoded.query_pairs_mut().extend_pairs(form.fields().iter().map(|f| (f.name(), f.value())));
+        let callback = send_form(
+            &b,
+            CALLBACK,
+            "",
+            FIXTURE_BROWSER_NONCE,
+            encoded.query().ok_or("missing signed response")?,
+        )
+        .await?;
+        assert_eq!(callback.status(), StatusCode::FORBIDDEN);
+        assert!(!callback.headers().contains_key(header::SET_COOKIE));
+        let denied = axum::body::to_bytes(callback.into_body(), 8192).await?;
+        assert!(!std::str::from_utf8(&denied)?.contains("/landing?handle="));
     }
     let inventory = send(&b, "GET", "/admin/v1/federated-aliases", Some(&cookies), None).await?;
     assert_eq!(inventory.status(), StatusCode::OK);
@@ -235,7 +293,7 @@ async fn exercise_signed_callback(workforce:bool) -> TestResult {
         serde_json::from_slice(&axum::body::to_bytes(inventory.into_body(), 8192).await?)?;
     let binding = aliases.first().ok_or("missing accepted alias")?;
     assert_eq!(binding.alias, "operator@example.test");
-    assert!(binding.alias_only);
+    assert_eq!(binding.alias_only, !stable_subject);
     assert_eq!(identity["username"], binding.principal);
     assert_ne!(identity["username"], binding.alias);
     Ok(())

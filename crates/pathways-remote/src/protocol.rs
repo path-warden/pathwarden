@@ -339,10 +339,10 @@ impl HostCommand {
 pub enum HostValue {
     Ok,
     Caps(Capabilities),
-    Inventory(InventoryPage),
+    Inventory(Box<InventoryPage>),
     /// No absence/inventory claim: adapters without restart recovery remain explicit.
     RecoveryUnsupported { recovery_required: bool },
-    AbsenceProof(AbsenceProof),
+    AbsenceProof(Box<AbsenceProof>),
     Handle(VmHandle),
     Info(ConnectInfo),
     Status(ComputeStatus),

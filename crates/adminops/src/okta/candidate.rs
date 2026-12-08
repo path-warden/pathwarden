@@ -121,6 +121,11 @@ fn validate_provider_binding(
             if spec.directory.is_some() {
                 return Err(Error::bad_parameter("managed Okta SAML cannot select a directory reader"));
             }
+            if spec.metadata_xml.is_some() {
+                return Err(Error::bad_parameter(
+                    "managed Okta enrollment requires metadata fetched from the enrolled org",
+                ));
+            }
             let metadata = reqwest::Url::parse(&spec.metadata_url)
                 .map_err(|_| Error::bad_parameter("invalid SAML metadata URL"))?;
             if metadata.scheme() != "https"
@@ -155,6 +160,9 @@ struct CandidateSecretGrant {
     workforce_app_id: String,
     issuer: String,
     relying_party: String,
+    /// Legacy grants authorize the relying party as both the audience and SP entity ID.
+    #[serde(default)]
+    service_provider_issuer: Option<String>,
     callback: String,
     #[serde(default)]
     client_secret: Option<String>,
@@ -164,6 +172,10 @@ struct CandidateSecretGrant {
     signing_key: Option<String>,
     #[serde(default)]
     signing_certificate: Option<String>,
+    #[serde(default)]
+    signing_key_next: Option<String>,
+    #[serde(default)]
+    signing_certificate_next: Option<String>,
     #[serde(default)]
     decryption_key: Option<String>,
 }
@@ -187,9 +199,12 @@ impl CandidateSecretGrant {
             SsoConnectorSpec::Saml(spec) => self.issuer == spec.issuer
                 && spec.directory.is_none()
                 && self.relying_party == spec.audience && self.callback == spec.assertion_consumer_url
+                && self.service_provider_issuer.as_deref().unwrap_or(&self.relying_party) == spec.sp_entity_id()
                 && spec.signing_certificates.iter().all(|r| self.metadata_pins.iter().any(|p| p == r.expose_ref()))
                 && allowed(&spec.signing_key, &self.signing_key)
                 && allowed(&spec.signing_certificate, &self.signing_certificate)
+                && allowed(&spec.signing_key_next, &self.signing_key_next)
+                && allowed(&spec.signing_certificate_next, &self.signing_certificate_next)
                 && allowed(&spec.decryption_key, &self.decryption_key),
             _ => false,
         }
@@ -225,16 +240,41 @@ pub struct TestInitiation {
     pub redirect: reqwest::Url,
 }
 
-fn test_binding(
-    cluster: &str,
-    tenant: &str,
-    integration: &str,
+
+pub struct CandidateTarget<'a> {
+    pub target: RevisionTarget<'a>,
+    pub candidate_revision: u64,
+}
+
+pub struct TestCallback<'a> {
+    pub target: RevisionTarget<'a>,
+    pub candidate_revision: u64,
+    pub browser_binding: &'a str,
+    pub state: &'a str,
+    pub callback: pw_sso::registry::CallbackInput,
+}
+
+struct TestBinding<'a> {
+    cluster: &'a str,
+    tenant: &'a str,
+    integration: &'a str,
     integration_revision: u64,
     candidate_revision: u64,
-    tester: &str,
-    browser: &str,
-    role_policy: &[u8; 32],
-) -> String {
+    tester: &'a str,
+    browser: &'a str,
+    role_policy: &'a [u8; 32],
+}
+fn test_binding(input: TestBinding<'_>) -> String {
+    let TestBinding {
+        cluster,
+        tenant,
+        integration,
+        integration_revision,
+        candidate_revision,
+        tester,
+        browser,
+        role_policy,
+    } = input;
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     digest.update(b"pathwarden/okta/candidate-test/v2");
     digest.update(role_policy);
@@ -349,10 +389,10 @@ pub async fn begin_verified_test(
     authority: &OktaAuthority,
     providers: &pw_sso::registry::ProviderRegistry,
     transactions: &pw_sso::transaction::LoginTransactionStore,
-    target: RevisionTarget<'_>,
-    candidate_revision: u64,
+    candidate: CandidateTarget<'_>,
     browser_binding: &str,
 ) -> Result<TestInitiation> {
+    let CandidateTarget { target, candidate_revision } = candidate;
     if browser_binding.is_empty() {
         return Err(Error::bad_parameter("test browser binding is empty"));
     }
@@ -386,16 +426,16 @@ pub async fn begin_verified_test(
         _ => return Err(Error::bad_parameter("candidate protocol is not supported")),
     };
     let tester = authority.actor().to_owned();
-    let source_binding = test_binding(
+    let source_binding = test_binding(TestBinding {
         cluster,
         tenant,
-        integration_id,
-        expected_revision,
+        integration: integration_id,
+        integration_revision: expected_revision,
         candidate_revision,
-        &tester,
-        browser_binding,
-        &candidate.role_policy,
-    );
+        tester: &tester,
+        browser: browser_binding,
+        role_policy: &candidate.role_policy,
+    });
     let provider_authority = providers
         .candidate_provider_authority(backend, &candidate.resource, candidate.admission)
         .await?;
@@ -441,12 +481,9 @@ pub async fn consume_verified_test(
     authority: &OktaAuthority,
     providers: &pw_sso::registry::ProviderRegistry,
     transactions: &pw_sso::transaction::LoginTransactionStore,
-    target: RevisionTarget<'_>,
-    candidate_revision: u64,
-    browser_binding: &str,
-    state: &str,
-    callback: pw_sso::registry::CallbackInput,
+    request: TestCallback<'_>,
 ) -> Result<pw_sso::transaction::CandidateDiagnostic> {
+    let TestCallback { target, candidate_revision, browser_binding, state, callback } = request;
     if !transactions.bound_to(backend) {
         return Err(Error::access_denied("candidate transaction backend mismatch"));
     }
@@ -472,26 +509,28 @@ pub async fn consume_verified_test(
     )
     .await?;
     let tester = authority.actor();
-    let binding = test_binding(
+    let binding = test_binding(TestBinding {
         cluster,
         tenant,
-        integration_id,
-        expected_revision,
+        integration: integration_id,
+        integration_revision: expected_revision,
         candidate_revision,
         tester,
-        browser_binding,
-        &candidate.role_policy,
-    );
+        browser: browser_binding,
+        role_policy: &candidate.role_policy,
+    });
     let provider_authority = providers
         .candidate_provider_authority(backend, &candidate.resource, candidate.admission)
         .await?;
     transactions
         .consume_candidate_test_verified(
-            state,
-            integration_id,
-            candidate_revision,
-            tester,
-            &binding,
+            pw_sso::transaction::CandidateTestBinding {
+                raw_state: state,
+                connector: integration_id,
+                revision: candidate_revision,
+                tester,
+                expected_source_binding: &binding,
+            },
             callback,
             provider_authority,
             pw_sso::transaction::TestProofContext {
@@ -603,34 +642,44 @@ pub(crate) struct VerifiedStepUp {
     pub(crate) witness: Condition,
 }
 
+struct ActivationMode<'a> {
+    rollback: bool,
+    operation_id: &'a str,
+    step_up: Option<VerifiedStepUp>,
+}
+
 pub(crate) async fn activate_with_step_up(
     backend: &Arc<dyn Backend>, audit: &Arc<dyn Log>, authority: &OktaAuthority,
-    providers: &pw_sso::registry::ProviderRegistry, target: RevisionTarget<'_>,
-    candidate_revision: u64, proof: VerifiedStepUp, operation_id: &str,
+    providers: &pw_sso::registry::ProviderRegistry, candidate: CandidateTarget<'_>,
+    proof: VerifiedStepUp, operation_id: &str,
 ) -> Result<Projection> {
+    let CandidateTarget { target, candidate_revision } = candidate;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::internal("clock before epoch"))?.as_secs();
     if now >= proof.expires_at_unix {
         return Err(Error::access_denied("step-up proof expired"));
     }
-    activate_inner(backend, audit, authority, providers, target, candidate_revision, false, operation_id, Some(proof)).await
+    activate_inner(backend, audit, authority, providers, target, candidate_revision,
+        ActivationMode { rollback: false, operation_id, step_up: Some(proof) }).await
 }
 
-/// Atomically activate a tested candidate in the managed SSO registry.
 pub async fn activate(
     backend: &Arc<dyn Backend>, audit: &Arc<dyn Log>, authority: &OktaAuthority,
-    providers: &pw_sso::registry::ProviderRegistry, target: RevisionTarget<'_>,
-    candidate_revision: u64, rollback: bool, operation_id: &str,
+    providers: &pw_sso::registry::ProviderRegistry, candidate: CandidateTarget<'_>,
+    rollback: bool, operation_id: &str,
 ) -> Result<Projection> {
-    activate_inner(backend, audit, authority, providers, target, candidate_revision, rollback, operation_id, None).await
+    let CandidateTarget { target, candidate_revision } = candidate;
+    activate_inner(backend, audit, authority, providers, target, candidate_revision,
+        ActivationMode { rollback, operation_id, step_up: None }).await
 }
 
 /// Atomically activate a tested candidate in the managed SSO registry.
 async fn activate_inner(
     backend: &Arc<dyn Backend>, audit: &Arc<dyn Log>, authority: &OktaAuthority,
     providers: &pw_sso::registry::ProviderRegistry, target: RevisionTarget<'_>,
-    candidate_revision: u64, rollback: bool, operation_id: &str, step_up: Option<VerifiedStepUp>,
+    candidate_revision: u64, mode: ActivationMode<'_>,
 ) -> Result<Projection> {
+    let ActivationMode { rollback, operation_id, step_up } = mode;
     let RevisionTarget { cluster, tenant, integration_id, expected_revision } = target;
     // get_candidate authorizes this exact publish target before reading its draft.
     let candidate = get_candidate(backend, audit, authority,
@@ -804,6 +853,33 @@ mod tests {
     use pw_rbac::{LabelSelector, Role, Rule};
 
     #[test]
+    fn saml_app_grant_requires_the_registered_sp_and_next_signer() -> pw_test_support::TestResult {
+        let enrolled = super::super::tests::integration();
+        let mut grant: CandidateSecretGrant = serde_json::from_value(serde_json::json!({
+            "cluster": enrolled.cluster, "tenant": enrolled.tenant, "integration": enrolled.integration_id,
+            "org_origin": enrolled.org_origin, "workforce_app_id": enrolled.workforce_app_id,
+            "issuer": "urn:idp", "relying_party": "urn:audience",
+            "callback": "https://proxy.test/web/sso/int-1/callback", "metadata_pins": ["env:PIN"]
+        }))?;
+        let resource: SsoConnectorResource = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "name": enrolled.integration_id, "revision": 0, "kind": "saml",
+            "issuer": grant.issuer, "audience": grant.relying_party, "service_provider_issuer": "urn:sp",
+            "assertion_consumer_url": grant.callback, "binding": "http_post",
+            "signing_certificates": ["env:PIN"], "signing_key_next": "env:NEXT_KEY",
+            "signing_certificate_next": "env:NEXT_CERT"
+        }))?;
+        grant.signing_certificate_next = Some("env:NEXT_CERT".into());
+        assert!(!grant.allows(&enrolled, &resource.spec));
+        grant.signing_key_next = Some("env:NEXT_KEY".into());
+        assert!(!grant.allows(&enrolled, &resource.spec));
+        grant.service_provider_issuer = Some("urn:sp".into());
+        assert!(grant.allows(&enrolled, &resource.spec));
+        grant.signing_certificate_next = None;
+        assert!(!grant.allows(&enrolled, &resource.spec));
+        Ok(())
+    }
+
+    #[test]
     fn credential_delegation_is_app_callback_and_field_specific() -> pw_test_support::TestResult {
         let mut enrolled = super::super::tests::integration();
         let grant: CandidateSecretGrant = serde_json::from_value(serde_json::json!({
@@ -880,8 +956,10 @@ mod tests {
             &allowed,
             &audit,
             "existing-operator",
-            "seed-live",
-            vec![],
+            crate::OperationContext {
+                operation_id: "seed-live".to_owned(),
+                checks: vec![],
+            },
         )
         .await?;
         let mut draft = payload;

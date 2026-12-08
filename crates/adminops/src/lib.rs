@@ -28,8 +28,14 @@ pub mod telemetry;
 mod sso_secret_policy;
 pub mod upgrades;
 
+use pw_backend::Condition;
 use pw_errs::{Error, Result};
 
+/// Audit operation metadata shared by mutating admin operations.
+pub struct OperationContext {
+    pub operation_id: String,
+    pub checks: Vec<Condition>,
+}
 /// Generate a random 256-bit token secret as hex. The single definition shared by every minting flow
 /// (Requirement 9.4), replacing the copies previously duplicated in both services.
 pub fn random_token() -> Result<String> {
@@ -120,8 +126,10 @@ mod tests {
             "user-a",
             "",
             0,
-            "lock-create-a",
-            Vec::new(),
+            OperationContext {
+                operation_id: "lock-create-a".to_owned(),
+                checks: Vec::new(),
+            },
         )
         .await?;
         // With TTL (the converged behavior available from both doors now).
@@ -132,8 +140,10 @@ mod tests {
             "user-b",
             "abuse",
             60,
-            "lock-create-b",
-            Vec::new(),
+            OperationContext {
+                operation_id: "lock-create-b".to_owned(),
+                checks: Vec::new(),
+            },
         )
         .await?;
         let all = locks::list(&locks).await?;
@@ -147,8 +157,10 @@ mod tests {
                 "  ",
                 "",
                 0,
-                "lock-invalid",
-                Vec::new()
+                OperationContext {
+                    operation_id: "lock-invalid".to_owned(),
+                    checks: Vec::new(),
+                }
             )
             .await,
             Err(Error::BadParameter(_))

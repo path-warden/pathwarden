@@ -8,13 +8,14 @@ auth API route it names in code is verified to exist in the source.
 
 PathWarden's effective configuration has three layers:
 
-1. **A config file** (TOML), organized into sections (`auth`, `proxy`, `ssh`, `kube`, `app`,
-   `recording`, `pathways`, `sso`, `connector`, `debug`).
+1. **A YAML file.** The [fresh-install examples and field reference](../examples/config/README.md)
+   show the `v2` service sections. Existing `v1` files retain `auth`, `proxy`, `ssh`, `kube`, `app`,
+   `recording`, `pathways`, `sso`, `connector` and `debug`. Do not mix document versions.
 2. **Environment variables**, which override the file. Two forms exist:
    - **Direct-read** operational variables, listed below (e.g. `PATHWARD_PG_URL`).
    - **Section overrides** of the form `PATHWARD_<SECTION>_<KEY>` — e.g. the `recording` section's
-     `enabled` key is overridden by the environment variable of that section/key. Unknown section
-     keys are rejected at startup (fail-closed), so a typo never silently no-ops.
+     `enabled` key is overridden by `PATHWARD_RECORDING_ENABLED`. Unknown keys in recognized
+     sections fail at startup. Not every `PATHWARD_*` name is a section override.
 3. **Accepted backend policy changes.** Audited runtime-mutable patches override bootstrap values
    across replicas and survive restart. Changing a config file does not discard these overrides;
    submit another audited patch to change them. Non-runtime-mutable patches remain staged until
@@ -36,8 +37,8 @@ three seconds of cached authorization.
 | `PATHWARD_PROXY_PUBLIC_ADDR` | Publicly reachable proxy address advertised to clients. |
 | `PATHWARD_DEBUG_LISTEN_ADDR` | Debug/metrics listener (bind to localhost). |
 | `PATHWARD_ENCRYPTION_KEY` | Persistent key that seals CA material at rest. **Required** for durable runs. |
-| `PATHWARD_PG_URL` | Postgres backend URL (durable, HA-capable). |
-| `PATHWARD_MULTI_INSTANCE` | Enable leader election + NOTIFY fan-out (requires Postgres). |
+| `PATHWARD_PG_URL` | Shared durable PostgreSQL backend. Shared data alone does not provide HA. |
+| `PATHWARD_MULTI_INSTANCE` | Explicit multi-instance laboratory mode; rejects non-Postgres backends. Not a production scaling switch. |
 | `PATHWARD_DEV` | Dev mode: in-memory store, ephemeral CA. Never in production. |
 | `PATHWARD_PROXY_ADMIN_UI_ENABLED` | Overrides YAML `proxy.admin_ui_enabled` in the startup base configuration. The admin API defaults off. Accepted staged configuration patches are restored over that base before the API is assembled. |
 | `PATHWARD_WEB_ADMIN_USER` / `PATHWARD_WEB_ADMIN_PASSWORD` | Local web-admin bootstrap credentials. |
@@ -102,17 +103,14 @@ A role is the `pw_rbac::Role` model: a `name`, `allow` and `deny` rule lists, an
 optional label selector. Access is **deny-by-default**: nothing is permitted unless an allow rule
 grants it, and any matching deny rule wins.
 
-Create a role from the CLI:
+For label selectors, explicit denies, MFA, or a role TTL, submit **one native JSON role**. The named shorthand is for allow-only rules and cannot be combined with `--file`.
 
 ```bash
-pathwardctl --cert admin-cert.pem --key admin-key.pem \
-  role create developer --allow app:read --allow node,kube_cluster:list
+pathwardctl --proxy-addr "$DEST_PROXY" --cert admin-cert.pem --key admin-key.pem \
+  --trust trust.json role create --file "$ROLE_JSON"
 ```
 
-Under the hood this is `POST /auth/v1/roles` with the role as JSON; the console uses the same
-endpoint. List with `GET /auth/v1/roles`; delete an editable role via `DELETE /auth/v1/roles/:name`.
-Roles are also created in bulk by the Teleport importer — see
-[migrating-from-teleport.md](./migrating-from-teleport.md).
+`role create` sends `POST /auth/v1/roles`; it does not replace an existing role. Read back the accepted roles with `role ls`. Unknown fields on a role or rule are rejected, not treated as restrictions. See the [worked role pairs](wp6-roles.md) and [fresh client procedures](wp6-clients.md); the [legacy importer](migrating-from-teleport.md) is not part of this installation path.
 
 ## 3. Joining the cluster
 
@@ -191,10 +189,7 @@ issuers and consumers before reopening ingress.
 
 ## 7. Backend and HA
 
-Use Postgres (`PATHWARD_PG_URL`) for durable, multi-instance operation and set
-`PATHWARD_MULTI_INSTANCE=true` to enable leader election and NOTIFY-driven fan-out across replicas. A
-stable `PATHWARD_ENCRYPTION_KEY` is mandatory so sealed CA state stays decryptable across restarts and
-replicas.
+The standalone cluster chart supports one writer. Keep `PATHWARD_ENCRYPTION_KEY` stable and back it up separately from the database. PostgreSQL supports cross-process state coordination, but an accepted write does not move a live relay connection or prove that a second server can safely recover recordings. See the [WP7 profile gates](../TELEPORT-MIGRATION-PLAN.md#wp7--qualify-ha-enrollment-and-recovery-profiles-independently) before changing the topology.
 
 ## See also
 

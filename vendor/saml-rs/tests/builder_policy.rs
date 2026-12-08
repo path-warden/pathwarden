@@ -101,6 +101,7 @@ fn sp_builder_and_struct_literal_reach_same_config() -> Result<(), Box<dyn std::
         .build()?;
     let literal = SpConfig {
         entity_id,
+        expected_audience: None,
         metadata: SpMetadataConfig {
             name_id_format: vec![saml_rs::NameIdFormat::EmailAddress],
             single_logout_service: vec![slo],

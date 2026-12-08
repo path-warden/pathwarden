@@ -5,13 +5,11 @@ use pw_backend_sqlite::SqliteBackend;
 use pw_test_support::TestResult;
 use serde_json::{json, Value};
 
-#[path = "../../../../test/okta/rust_fixture.rs"]
-mod fixture;
 
 #[tokio::test]
 async fn telemetry_worker_preserves_complete_snapshot_rbac_and_assignment_state() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let (_provider, m) = fixture::directory_with_args(dir.path(), &["--telemetry"])?;
+    let (_provider, m) = crate::tests::fixture::directory_with_args(dir.path(), &["--telemetry"])?;
     let manifest = json!([{"cluster":"cluster","tenant":"north","integration":"secops","org_id":"00o-synthetic","org_origin":m["origin"],"app_ids":[m["app"]],"client_id":"telemetry","private_key_env":"PATHWARD_TELEMETRY_KEY_FIXTURE","public_jwk":m["replacement_jwk"],"ca_cert_pem":m["ca"]}]);
     let mut regs = Registrations::parse_with(&serde_json::to_vec(&manifest)?, "cluster", |_| {
         m["replacement_key"].as_str().map(str::to_owned)
@@ -41,7 +39,7 @@ async fn telemetry_worker_preserves_complete_snapshot_rbac_and_assignment_state(
         Ok::<_, Error>(rows)
     };
     let before = authority().await?;
-    let upstream = || fixture::control(dir.path(), "GET", "/state", &Value::Null);
+    let upstream = || crate::tests::fixture::control(dir.path(), "GET", "/state", &Value::Null);
     let assignments = upstream()?;
     regs.enroll(&store).await?;
     let entry =
@@ -55,7 +53,7 @@ async fn telemetry_worker_preserves_complete_snapshot_rbac_and_assignment_state(
         .paths
         .iter()
         .any(|p| p.via == "user:00u-token-only"));
-    fixture::control(
+    crate::tests::fixture::control(
         dir.path(),
         "POST",
         "/faults",

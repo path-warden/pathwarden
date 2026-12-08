@@ -1,6 +1,6 @@
 use super::{catalog, hierarchy, Governance};
 use crate::okta::Privilege;
-use chrono::{Months, Utc};
+use jiff::{tz::TimeZone, ToSpan, Timestamp};
 use pw_backend::Condition;
 use pw_errs::{Error, Result};
 use regex::RegexBuilder;
@@ -377,10 +377,14 @@ fn materialize(
             ));
         }
     }
-    let due = Utc::now()
-        .checked_add_months(Months::new(6))
-        .ok_or_else(|| Error::internal("review deadline overflow"))?
-        .timestamp() as u64;
+    let due = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
+        .checked_add(6.months())
+        .map_err(|_| Error::internal("review deadline overflow"))?
+        .timestamp()
+        .as_second()
+        .try_into()
+        .map_err(|_| Error::internal("review deadline before epoch"))?;
     let mut previous: BTreeMap<_, _> = old
         .iter()
         .map(|l| ((kind_order(&l.kind), l.id.as_str()), l))

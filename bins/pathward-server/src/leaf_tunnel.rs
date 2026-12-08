@@ -58,29 +58,6 @@ pub struct BootstrapJoin {
     pub role_map: pw_federation::RoleMap,
 }
 
-/// Parse a role map of the form `remote=local1,local2;remote2=local3` into a [`RoleMap`].
-pub fn parse_role_map(s: &str) -> pw_federation::RoleMap {
-    let entries = s
-        .split(';')
-        .filter_map(|pair| {
-            let (remote, locals) = pair.split_once('=')?;
-            let remote = remote.trim();
-            if remote.is_empty() {
-                return None;
-            }
-            let local: Vec<String> = locals
-                .split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect();
-            Some(pw_federation::RoleMapEntry {
-                remote: remote.to_string(),
-                local,
-            })
-        })
-        .collect();
-    pw_federation::RoleMap(entries)
-}
 
 /// Perform the leaf-side handshake at startup. Existing trust is reused only when it remains
 /// enabled and matches the declared root endpoint and role mapping; it is never overwritten.
@@ -91,6 +68,7 @@ pub async fn bootstrap_join(
     leaf_cluster: &str,
     join: BootstrapJoin,
 ) -> Result<()> {
+    pw_federation::validate_role_map(&join.role_map)?;
     if let Some(existing) = trust.get_trusted(&join.name).await? {
         if !existing.enabled
             || existing.root_proxy_addr != join.root_proxy_addr
@@ -1111,6 +1089,7 @@ fn split_host_port(addr: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pw_federation::parse_role_map;
     use pw_audit::BackendLog;
     use pw_backend::MemoryBackend;
     use pw_ca::{CertAuthority, Encryptor};
@@ -1798,7 +1777,7 @@ mod tests {
         let key = format!("{TRUSTED_PREFIX}{}", trusted.name);
         let item = backend.get(&key).await?;
         trusted = serde_json::from_slice(&item.value)?;
-        trusted.role_map = parse_role_map("*=viewer");
+        trusted.role_map = parse_role_map("*=viewer")?;
         audit
             .commit(
                 AuditIntent::new(
@@ -1856,8 +1835,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_role_map_handles_multiple_entries() {
-        let rm = parse_role_map("admin=readonly,auditor;dev=viewer");
+    fn parse_role_map_handles_multiple_entries() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let rm = parse_role_map("admin=readonly,auditor;dev=viewer")?;
         assert_eq!(rm.0.len(), 2);
         assert_eq!(rm.0[0].remote, "admin");
         assert_eq!(
@@ -1866,9 +1845,10 @@ mod tests {
         );
         assert_eq!(rm.0[1].remote, "dev");
         assert_eq!(rm.0[1].local, vec!["viewer".to_string()]);
-        // Empty input yields an empty map; malformed entries are skipped.
-        assert!(parse_role_map("").0.is_empty());
-        assert!(parse_role_map("noequals").0.is_empty());
+        assert!(parse_role_map("")?.0.is_empty());
+        assert!(parse_role_map("noequals").is_err());
+        assert!(parse_role_map("admin=").is_err());
+        Ok(())
     }
 
     #[test]

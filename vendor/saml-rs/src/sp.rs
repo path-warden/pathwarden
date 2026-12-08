@@ -617,7 +617,12 @@ impl ServiceProvider {
         } else {
             None
         };
-        let audience = self.entity_id();
+        let entity_id = self.entity_id();
+        let audience = self
+            .setting
+            .expected_audience
+            .as_deref()
+            .unwrap_or(entity_id.as_str());
         let expected_in_response_to = match correlation {
             LoginResponseCorrelation::MessageId(request_id) => Some(request_id),
             LoginResponseCorrelation::Unsolicited(_) => None,
@@ -654,7 +659,7 @@ impl ServiceProvider {
                 now: options.now,
                 redirect_inflate_max_bytes: self.setting.redirect_inflate_max_bytes,
                 xml_limits: self.setting.xml_limits,
-                expected_audience: self.setting.validate_audience.then_some(audience.as_str()),
+                expected_audience: self.setting.validate_audience.then_some(audience),
                 expected_in_response_to,
             },
             request,

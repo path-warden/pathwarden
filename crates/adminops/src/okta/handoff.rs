@@ -212,7 +212,7 @@ mod tests {
             }],
         )
         .await?;
-        Ok(OktaAuthority::new(
+        OktaAuthority::new(
             backend,
             Identity {
                 username: actor.into(),
@@ -221,7 +221,7 @@ mod tests {
                 mfa_verified: false,
             },
             roles,
-        )?)
+        )
     }
 
     async fn seeded() -> Result<(Arc<dyn Backend>, Arc<dyn Log>, OktaAuthority)> {

@@ -470,6 +470,18 @@ pub struct Granted {
     /// its own token kind (Requirement 1.2).
     pub kind: TokenKind,
 }
+impl Granted {
+    pub fn is_safe_relay_grant(&self) -> bool {
+        self.kind == TokenKind::Node
+            && self.bot_name.is_none()
+            && !self.roles.is_empty()
+            && self.impersonate_roles.is_empty()
+            && self
+                .roles
+                .iter()
+                .all(|role| role == "node" || role == "app")
+    }
+}
 
 /// Pure join-token validation.  Validation never claims a single-use source.
 #[async_trait]

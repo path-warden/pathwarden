@@ -19,7 +19,9 @@ pw-upgrade = { path = "../../crates/upgrade" }
 pw-rbac = { path = "../../crates/rbac" }
 pw-database = { path = "../../crates/database" }
 pw-adminops = { path = "../../crates/adminops" }
+pw-federation = { path = "../../crates/federation" }
 pw-sso = { path = "../../crates/sso" }
+pw-tls = { path = "../../crates/tls" }
 tokio = { workspace = true }
 http = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }

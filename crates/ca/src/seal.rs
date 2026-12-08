@@ -1,6 +1,6 @@
 //! AES-256-GCM sealing of CA private keys at rest (design.md §3.3; Requirement 3.1-2).
 //!
-//! The data-encryption key is derived from `PATHWARD_ENCRYPTION_KEY` via HKDF-SHA256. If the env
+//! The data-encryption key is derived from `PATHWARD_ENCRYPTION_KEY` via HKDF-SHA384. If the env
 //! var is unset, construction **fails closed** ([`Encryptor::from_env_strict`]) unless the caller
 //! passes an explicit insecure/development opt-in, in which case an ephemeral random key is generated
 //! — cluster state sealed under an ephemeral key is unreadable after restart, so the default (no key,
@@ -8,10 +8,10 @@
 
 use pw_errs::{Error, Result};
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use ring::hkdf::{self, HKDF_SHA256};
+use ring::hkdf::{self, HKDF_SHA384};
 use ring::rand::{SecureRandom, SystemRandom};
 
-const HKDF_INFO: &[u8] = b"pathwarden ca key sealing v1";
+const HKDF_INFO: &[u8] = b"pathwarden ca key sealing v2";
 const HKDF_SALT: &[u8] = b"pathwarden-static-salt";
 
 /// Seals and opens secrets with a derived AES-256-GCM key.
@@ -25,7 +25,7 @@ pub struct Encryptor {
 impl Encryptor {
     /// Build an encryptor from raw master-key bytes (any length; HKDF stretches/derives 32 bytes).
     pub fn from_master(master: &[u8]) -> Result<Self> {
-        let salt = hkdf::Salt::new(HKDF_SHA256, HKDF_SALT);
+        let salt = hkdf::Salt::new(HKDF_SHA384, HKDF_SALT);
         let prk = salt.extract(master);
         let okm = prk
             .expand(&[HKDF_INFO], &AES_256_GCM)
@@ -122,6 +122,17 @@ impl Encryptor {
 mod tests {
     use super::*;
     use pw_test_support::TestResult;
+
+    #[test]
+    fn fresh_seal_format_opens_sha384_vector_but_not_legacy_ciphertext() -> TestResult {
+        // Independent HKDF + AES-GCM vectors, same master, salt, nonce and message.
+        let enc = Encryptor::from_master(b"test-master")?;
+        let current = hex::decode("000102030405060708090a0babcaa2f44caffa4ffa8fcecd1f181b47064dbc7aa2f1f98afc27878ba38553")?;
+        let legacy = hex::decode("000102030405060708090a0b670c5b5b7e6b779547455d910e58400c22486afe7d6ce9f8764ba5f08df93f")?;
+        assert_eq!(enc.open(&current)?, b"test CA payload");
+        assert!(matches!(enc.open(&legacy), Err(Error::AccessDenied(_))));
+        Ok(())
+    }
 
     #[test]
     fn seal_open_roundtrip() -> TestResult {

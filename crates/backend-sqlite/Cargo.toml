@@ -14,9 +14,16 @@ futures = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx-core = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+pw-audit = { path = "../audit" }
+pw-ca = { path = "../ca" }
+pw-recording = { path = "../recording" }
+pw-session = { path = "../session" }
+pw-identity = { path = "../identity" }
+tempfile = { workspace = true }

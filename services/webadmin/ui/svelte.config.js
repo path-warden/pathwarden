@@ -1,12 +1,21 @@
 import adapter from '@sveltejs/adapter-static';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { uiVersion } from './ui-version.js';
+
+const appVersion = uiVersion();
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
 	preprocess: vitePreprocess(),
 	kit: {
+		version: { name: appVersion },
 		// SPA: a single fallback document; client-side routing handles every path under /web.
-		adapter: adapter({ fallback: 'index.html', precompress: false, strict: false }),
+		adapter: adapter({
+			fallback: 'index.html',
+			pages: process.env.PATHWARDEN_UI_BUILD_DIR ?? 'build',
+			precompress: false,
+			strict: false
+		}),
 		// The console is served by rust-embed under /web on the proxy ingress. Absolute (non-relative)
 		// asset URLs so deep links like /web/admin/relays still resolve /web/_app/* correctly.
 		paths: { base: '/web', relative: false },

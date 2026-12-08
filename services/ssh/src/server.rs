@@ -17,7 +17,7 @@
 
 use crate::{validate_user_cert, OsIdentityResolver, PreparedCommand};
 // Only the test-module `Recorder` stand-ins need `#[async_trait]` now that the russh Handler impls
-// use native async fn (russh 0.62).
+// use native async fn (russh 0.65).
 #[cfg(test)]
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
@@ -28,7 +28,7 @@ use pw_session::guard::{SessionGuard, SessionRuntime};
 use pw_session::NoopRecorder;
 use pw_session::execution::{SshChannelAction, SshChannelAuthorizer, SshChannelProof};
 use pw_session::{CloseReason, ExecutionAudit, Recorder, SessionKind, SessionMeta};
-use russh::server::{Auth, Config, Handler, Msg, Session};
+use russh::server::{Auth, Config, Handler, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use ssh_key::{Certificate, PrivateKey, PublicKey};
 use std::collections::HashMap;
@@ -570,7 +570,7 @@ impl Handler for SshAccessHandler {
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        _key: &PublicKey,
+        _key: PublicKeyOffer<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
@@ -579,7 +579,7 @@ impl Handler for SshAccessHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: &PublicKey,
+        _key: VerifiedPublicKey<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
         Ok(reject())
     }
@@ -740,7 +740,9 @@ impl Handler for SshAccessHandler {
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
         // No subsystem is implemented; never translate an arbitrary name into a command.
+        // Terminate after the failure reply because this channel has no valid execution state.
         session.channel_failure(channel)?;
+        session.close(channel)?;
         Ok(())
     }
 
@@ -787,13 +789,15 @@ impl Handler for SshAccessHandler {
     async fn channel_close(
         &mut self,
         channel: ChannelId,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
         // The channel token stops the owned group; Resources joins process and recording cleanup.
         self.shells.remove(&channel);
         self.channel_proofs.remove(&channel);
         self.ptys.remove(&channel);
         self.session_ids.remove(&channel);
+        // Complete the bidirectional close handshake for russh 0.65 clients.
+        session.close(channel)?;
         Ok(())
     }
 }
@@ -804,17 +808,32 @@ pub type SshPolicyFactory =
         + Sync;
 enum Admission {
     Local(Arc<dyn LockStore>, Option<Arc<SshPolicyFactory>>),
-    Forwarded(SessionGuard),
+    Forwarded(Box<SessionGuard>),
 }
+/// Shared resources for one SSH session.
+pub struct SshSessionConfig {
+    pub recorder: Arc<dyn Recorder>,
+    pub target: String,
+    pub runtime: Arc<SessionRuntime>,
+}
+
+impl SshSessionConfig {
+    pub fn new(recorder: Arc<dyn Recorder>, target: impl Into<String>, runtime: Arc<SessionRuntime>) -> Self {
+        Self {
+            recorder,
+            target: target.into(),
+            runtime,
+        }
+    }
+}
+
 /// Serve SSH using an explicitly finite live trust view.
 pub async fn serve_ssh_session<R>(
     stream: R,
     host_key: PrivateKey,
     trust: &pw_ca::TrustView,
-    recorder: Arc<dyn Recorder>,
-    target: impl Into<String>,
+    session: SshSessionConfig,
     lock_store: Arc<dyn LockStore>,
-    runtime: Arc<SessionRuntime>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -825,9 +844,7 @@ where
         stream,
         host_key,
         keys,
-        recorder,
-        target.into(),
-        runtime,
+        session,
         Admission::Local(lock_store, None),
         trust.valid_until(),
         OsIdentityResolver::default(),
@@ -840,10 +857,8 @@ pub async fn serve_ssh_session_with_parent<R>(
     stream: R,
     host_key: PrivateKey,
     trust: &pw_ca::TrustView,
-    recorder: Arc<dyn Recorder>,
-    target: impl Into<String>,
+    session: SshSessionConfig,
     parent: SessionGuard,
-    runtime: Arc<SessionRuntime>,
     resolver: OsIdentityResolver,
 ) -> Result<()>
 where
@@ -855,10 +870,8 @@ where
         stream,
         host_key,
         keys,
-        recorder,
-        target.into(),
-        runtime,
-        Admission::Forwarded(parent),
+        session,
+        Admission::Forwarded(Box::new(parent)),
         trust.valid_until(),
         resolver,
     )
@@ -868,10 +881,8 @@ pub async fn serve_ssh_session_with_policy<R>(
     stream: R,
     host_key: PrivateKey,
     trust: &pw_ca::TrustView,
-    recorder: Arc<dyn Recorder>,
-    target: impl Into<String>,
+    session: SshSessionConfig,
     lock_store: Arc<dyn LockStore>,
-    runtime: Arc<SessionRuntime>,
     factory: Arc<SshPolicyFactory>,
 ) -> Result<()>
 where
@@ -883,9 +894,7 @@ where
         stream,
         host_key,
         keys,
-        recorder,
-        target.into(),
-        runtime,
+        session,
         Admission::Local(lock_store, Some(factory)),
         trust.valid_until(),
         OsIdentityResolver::default(),
@@ -898,9 +907,7 @@ async fn serve_connection<R>(
     stream: R,
     host_key: PrivateKey,
     ca_pubkeys: Vec<PublicKey>,
-    recorder: Arc<dyn Recorder>,
-    target: String,
-    runtime: Arc<SessionRuntime>,
+    session: SshSessionConfig,
     admission: Admission,
     trust_deadline: std::time::SystemTime,
     resolver: OsIdentityResolver,
@@ -908,6 +915,11 @@ async fn serve_connection<R>(
 where
     R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let SshSessionConfig {
+        recorder,
+        target,
+        runtime,
+    } = session;
     let resources = Arc::new(Resources {
         cancel: CancellationToken::new(),
         owned: Mutex::new(OwnedTasks {
@@ -970,7 +982,7 @@ where
     // forwarded guard acknowledge while russh's independently driven connection is still alive.
     let (admission, owner) = match admission {
         Admission::Forwarded(parent) => (
-            Admission::Forwarded(parent.with_cleanup(owner.close())),
+            Admission::Forwarded(Box::new(parent.with_cleanup(owner.close()))),
             None,
         ),
         local => (local, Some(owner)),
@@ -1040,10 +1052,8 @@ where
         stream,
         host_key,
         &trust,
-        Arc::new(NoopRecorder),
-        "test",
+        SshSessionConfig::new(Arc::new(NoopRecorder), "test", runtime.clone()),
         locks,
-        runtime.clone(),
     )
     .await;
     runtime.shutdown().await?;
@@ -1080,7 +1090,7 @@ mod tests {
         type Error = russh::Error;
         async fn check_server_key(
             &mut self,
-            _key: &PublicKey,
+            _key: &russh::keys::PublicKeyOrCertificate,
         ) -> std::result::Result<bool, Self::Error> {
             Ok(true)
         }
@@ -1088,7 +1098,7 @@ mod tests {
 
     /// In-process equivalent of an SSH agent for russh's external-signer certificate flow.
     ///
-    /// russh 0.62's inline `authenticate_openssh_cert` path does not produce a signature that its
+    /// russh 0.65's inline `authenticate_openssh_cert` path does not produce a signature that its
     /// server accepts. Its `FutureCertificate` path is the supported compatibility route and is
     /// also what a real OpenSSH agent-backed client exercises.
     struct PrivateKeySigner {
@@ -1405,10 +1415,8 @@ mod tests {
                     server_io,
                     host_key,
                     &server_trust,
-                    recorder,
-                    "fixture",
+                    SshSessionConfig::new(recorder, "fixture", owner),
                     locks,
-                    owner,
                 )
                 .await
             });
@@ -1890,10 +1898,8 @@ exit
                 server_io,
                 host_key,
                 &trust,
-                Arc::new(NoopRecorder),
-                "fixture",
+                SshSessionConfig::new(Arc::new(NoopRecorder), "fixture", owner),
                 locks,
-                owner,
             )
             .await
         });
@@ -2121,10 +2127,8 @@ exit
                             server_io,
                             host_key,
                             &trust,
-                            Arc::new(NoopRecorder),
-                            "node",
+                            SshSessionConfig::new(Arc::new(NoopRecorder), "node", runtime.clone()),
                             parent,
-                            runtime,
                             OsIdentityResolver::default(),
                         )
                         .await
@@ -2134,10 +2138,8 @@ exit
                             server_io,
                             host_key,
                             &trust,
-                            Arc::new(NoopRecorder),
-                            "node",
+                            SshSessionConfig::new(Arc::new(NoopRecorder), "node", runtime.clone()),
                             locks,
-                            runtime,
                         )
                         .await
                     }

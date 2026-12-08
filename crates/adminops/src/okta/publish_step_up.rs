@@ -73,6 +73,7 @@ fn validate_state(state: &str) -> Result<()> {
     Ok(())
 }
 
+
 async fn integration(
     backend: &Arc<dyn Backend>,
     audit: &Arc<dyn Log>,
@@ -94,12 +95,11 @@ pub async fn begin(
     audit: &Arc<dyn Log>,
     operator: &OktaAuthority,
     providers: &ProviderRegistry,
-    target: RevisionTarget<'_>,
-    candidate_revision: u64,
-    session_id: &str,
-    session_connector: &str,
-    subject_binding: &str,
+    candidate: candidate::CandidateTarget<'_>,
+    binding: SessionBinding<'_>,
 ) -> Result<Initiation> {
+    let candidate::CandidateTarget { target, candidate_revision } = candidate;
+    let SessionBinding { session_id, session_connector, subject_binding } = binding;
     if session_id.is_empty() || subject_binding.is_empty() {
         return Err(Error::bad_parameter("step-up session binding is required"));
     }
@@ -214,28 +214,36 @@ pub async fn begin(
     })
 }
 
+pub struct SessionBinding<'a> {
+    pub session_id: &'a str,
+    pub session_connector: &'a str,
+    pub subject_binding: &'a str,
+}
+
+pub struct Callback<'a> {
+    pub state: &'a str,
+    pub code: &'a str,
+    pub operation_id: &'a str,
+    pub connector: &'a str,
+}
+
 pub async fn finish(
     backend: &Arc<dyn Backend>,
     audit: &Arc<dyn Log>,
     operator: &OktaAuthority,
     providers: &ProviderRegistry,
-    target: RevisionTarget<'_>,
-    candidate_revision: u64,
-    session_id: &str,
-    session_connector: &str,
-    subject_binding: &str,
-    state: &str,
-    code: &str,
-    operation_id: &str,
-    callback_connector: &str,
+    candidate: candidate::CandidateTarget<'_>,
+    binding: SessionBinding<'_>,
+    callback: Callback<'_>,
 ) -> Result<Projection> {
+    let candidate::CandidateTarget { target, candidate_revision } = candidate;
+    let SessionBinding { session_id, session_connector, subject_binding } = binding;
+    let Callback { state, code, operation_id, connector: callback_connector } = callback;
     let (record, witness) = consume(
         backend,
         &target,
         candidate_revision,
-        session_id,
-        session_connector,
-        subject_binding,
+        SessionBinding { session_id, session_connector, subject_binding },
         state,
         operator.actor(),
         callback_connector,
@@ -285,8 +293,7 @@ pub async fn finish(
         audit,
         operator,
         providers,
-        target,
-        candidate_revision,
+        candidate::CandidateTarget { target, candidate_revision },
         proof,
         operation_id,
     )
@@ -299,13 +306,12 @@ async fn consume(
     backend: &Arc<dyn Backend>,
     target: &RevisionTarget<'_>,
     candidate_revision: u64,
-    session_id: &str,
-    session_connector: &str,
-    subject_binding: &str,
+    binding: SessionBinding<'_>,
     state: &str,
     actor: &str,
     callback_connector: &str,
 ) -> Result<(Stored, Condition)> {
+    let SessionBinding { session_id, session_connector, subject_binding } = binding;
     validate_state(state)?;
     let storage_key = key(state);
     let item = backend.get(&storage_key).await?;
@@ -396,14 +402,19 @@ mod tests {
             ("operator", "session", 3, "subject", "other"),
         ] {
             assert!(matches!(
-                consume(&backend, &target, rev, session, "oidc", subject, &state, actor, connector)
-                    .await,
+                consume(
+                    &backend, &target, rev,
+                    SessionBinding { session_id: session, session_connector: "oidc", subject_binding: subject },
+                    &state, actor, connector,
+                ).await,
                 Err(Error::AccessDenied(_))
             ));
         }
         let complete = || {
             consume(
-                &backend, &target, 3, "session", "oidc", "subject", &state, "operator", "oidc",
+                &backend, &target, 3,
+                SessionBinding { session_id: "session", session_connector: "oidc", subject_binding: "subject" },
+                &state, "operator", "oidc",
             )
         };
         let (left, right) = tokio::join!(complete(), complete());

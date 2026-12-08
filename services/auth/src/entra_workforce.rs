@@ -1,7 +1,7 @@
 //! Independent Microsoft public-cloud application reader. No URL from login, directory
 //! attributes or a caller selects a credential destination. Only Graph GET and token POST.
 use crate::AuthState;
-use pw_adminops::workforce::{Enrollment, List, Mode, Scope, Store};
+use pw_adminops::workforce::{Enrollment, List, Mode, Scope};
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

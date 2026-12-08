@@ -52,11 +52,13 @@ pub struct EntitySetting {
     pub relay_state: String,
     /// SP: signs its AuthnRequests.
     pub authn_requests_signed: bool,
-    /// SP: requires signed assertions.
+    /// SP: require a verified signature on the assertion itself.
     pub want_assertions_signed: bool,
+    /// SP: reject a `<Response>` whose `<Audience>` is not this configured
+    /// value. When absent, the local SP entity ID is used.
+    pub expected_audience: Option<String>,
     /// SP: reject a `<Response>` whose `<Audience>` is not this entity (default `true`).
     pub validate_audience: bool,
-    /// SP: reject a bearer assertion that omits `<AudienceRestriction>`.
     ///
     /// Applies only when `validate_audience` is set. Default `true` preserves
     /// raw audience checking. Typed Web Browser SSO acceptance can evaluate
@@ -169,6 +171,7 @@ impl fmt::Debug for EntitySetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EntitySetting")
             .field("entity_id", &self.entity_id)
+            .field("expected_audience", &self.expected_audience)
             .field(
                 "request_signature_algorithm",
                 &self.request_signature_algorithm,
@@ -325,6 +328,7 @@ impl Default for EntitySetting {
             relay_state: String::new(),
             authn_requests_signed: false,
             want_assertions_signed: false,
+            expected_audience: None,
             validate_audience: true,
             require_audience_restriction: true,
             want_message_signed: false,

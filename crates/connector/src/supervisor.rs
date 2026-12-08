@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use x509_parser::prelude::{FromDer, X509Certificate};
 
 /// Bot-renewal scheduling policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,19 +120,24 @@ impl RenewalFailure {
 #[derive(Clone)]
 pub struct CredentialPublisher {
     current: Arc<ArcSwap<Credentials>>,
-    writer: Arc<tokio::sync::Mutex<()>>,
+    generation: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl CredentialPublisher {
     pub fn new(initial: Credentials) -> Self {
         Self {
             current: Arc::new(ArcSwap::from_pointee(initial)),
-            writer: Arc::new(tokio::sync::Mutex::new(())),
+            generation: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
 
     pub fn load(&self) -> Arc<Credentials> {
         self.current.load_full()
+    }
+
+    /// Pin the published source through an application's issuance and durable publication.
+    pub(super) async fn pin_generation(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.generation.read().await
     }
 
     fn publish(&self, replacement: Credentials) {
@@ -146,7 +150,7 @@ impl CredentialPublisher {
         proxy_addr: &str,
         store: &CredentialStore,
     ) -> Result<(pw_ca::TrustView, SystemTime)> {
-        let _writer = self.writer.lock().await;
+        let _writer = self.generation.write().await;
         let current = self.load();
         let identity = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&current.cert_pem)?)?;
         let started = SystemTime::now();
@@ -182,7 +186,7 @@ impl CredentialPublisher {
                 token_hash: current.token_hash.clone(),
             };
             check_source()?;
-            verify_credential_issuer(&replacement.cert_pem, &view)?;
+            verify_credential_issuer(&replacement.cert_pem, &view, SystemTime::now())?;
             recovery.acknowledge(&view).await?;
             check_source()?;
             view.check(SystemTime::now())?;
@@ -462,7 +466,20 @@ impl CredentialSupervisor {
             .map(ApplicationSlot::subscribe)
             .collect::<Vec<_>>();
         let resilient_sessions = config.resilient_sessions;
+        let mut startup_bot_status = bot_status.clone();
         let task = workers.spawn(async move {
+            // A fresh join may already be inside its renewal window. Do not start an
+            // application journal on that generation while its replacement is pending.
+            tokio::select! {
+                biased;
+                _ = application_shutdown.cancelled() => return Ok(SupervisorExit::Shutdown),
+                ready = startup_bot_status.wait_for(|status| status.is_ready()) => {
+                    if ready.is_err() {
+                        // The bot worker owns the terminal result.
+                        return Ok(SupervisorExit::Shutdown);
+                    }
+                }
+            }
             match run_application_slots(
                 slots,
                 application_credentials,
@@ -656,15 +673,17 @@ impl CredentialSupervisor {
                 .config
                 .renewal
                 .next_renewal(current_time, current_identity.not_after);
-            self.health.publish(status_for(
-                ConnectionState::Connected,
-                CredentialState::Valid,
-                ReadinessReason::Ready,
-                failures,
-                None,
-                Some(current_time),
-                Some(current_identity.not_after),
-            ));
+            if renewal_at > current_time {
+                self.health.publish(status_for(
+                    ConnectionState::Connected,
+                    CredentialState::Valid,
+                    ReadinessReason::Ready,
+                    failures,
+                    None,
+                    Some(current_time),
+                    Some(current_identity.not_after),
+                ));
+            }
             let renewal_wait = renewal_at.duration_since(current_time).unwrap_or_default();
             let expiry_wait = current_identity
                 .not_after
@@ -703,7 +722,7 @@ impl CredentialSupervisor {
                     _ = tokio::time::sleep_until(expires_at) => {
                         return Ok(expired_supervisor_exit(&self.health));
                     }
-                    writer = self.credentials.writer.lock() => writer,
+                    writer = self.credentials.generation.write() => writer,
                 };
                 // Refresh and source renewal share one persistence/publication order.
                 // Reload after the wait so renewal never reuses an expired cached trust view.
@@ -935,7 +954,7 @@ fn validate_credential_material(credentials: &Credentials) -> Result<()> {
     let leaf_der = pw_ca::pem_to_der(&credentials.cert_pem)?;
     let identity = pw_identity::parse_cert_der(&leaf_der)?;
     let view = credentials.trust_view(&identity.cluster, SystemTime::now())?;
-    verify_credential_issuer(&credentials.cert_pem, &view)?;
+    verify_credential_issuer(&credentials.cert_pem, &view, SystemTime::now())?;
     pw_tls::client_config(
         view.public_keys(),
         Some((&credentials.cert_pem, &credentials.key_pem)),
@@ -944,24 +963,13 @@ fn validate_credential_material(credentials: &Credentials) -> Result<()> {
     Ok(())
 }
 
-fn verify_credential_issuer(cert_pem: &str, view: &pw_ca::TrustView) -> Result<()> {
+fn verify_credential_issuer(
+    cert_pem: &str,
+    view: &pw_ca::TrustView,
+    now: SystemTime,
+) -> Result<()> {
     let leaf_der = pw_ca::pem_to_der(cert_pem)?;
-    let (_, leaf) = X509Certificate::from_der(&leaf_der)
-        .map_err(|_| Error::access_denied("invalid bot certificate"))?;
-    let signed = view.public_keys().iter().any(|pem| {
-        let Ok(der) = pw_ca::pem_to_der(pem) else {
-            return false;
-        };
-        let Ok((_, ca)) = X509Certificate::from_der(&der) else {
-            return false;
-        };
-        leaf.verify_signature(Some(ca.public_key())).is_ok()
-    });
-    if !signed {
-        return Err(Error::access_denied(
-            "bot certificate is not signed by configured finite CA",
-        ));
-    }
+    pw_identity::verify_certificate_der_at(&leaf_der, view.public_keys(), now)?;
     Ok(())
 }
 
@@ -1111,6 +1119,122 @@ mod tests {
                 .next_renewal(now, expiry),
             now + Duration::from_secs(70)
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_does_not_admit_apps_on_a_due_generation() -> TestResult {
+        let ca = test_ca().await?;
+        let initial = bot_credentials(&ca, 1, Duration::from_secs(300)).await?;
+        let now = initial.not_after()? - Duration::from_secs(299);
+        let replacement = bot_credentials(&ca, 2, Duration::from_secs(3_600)).await?;
+        let dir = temp_dir("startup-generation")?;
+        let (owner, published, mut health) = supervisor(
+            &dir,
+            initial,
+            RenewalPolicy::new(Duration::from_secs(1800), Duration::from_secs(300))?,
+        );
+        let shutdown = CancellationToken::new();
+        let renewed = tokio::sync::Notify::new();
+        let worker = owner.run_with_clock(
+            shutdown.clone(),
+            |_| {
+                let replacement = replacement.clone();
+                let renewed = &renewed;
+                async move {
+                    renewed.notified().await;
+                    Ok(replacement)
+                }
+            },
+            || now,
+        );
+        tokio::pin!(worker);
+        tokio::select! {
+            biased;
+            result = &mut worker => panic!("early renewal exit: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(
+            !health.borrow().is_ready(),
+            "generation 1 was advertised before renewal"
+        );
+        renewed.notify_one();
+        tokio::select! {
+            result = &mut worker => panic!("early renewal exit: {result:?}"),
+            result = health.wait_for(|status| status.is_ready()) => { result?; }
+        }
+        assert_eq!(
+            validated_bot_identity(&published.load(), "bot", now)?.generation,
+            Some(2)
+        );
+        shutdown.cancel();
+        assert_eq!(worker.await?, SupervisorExit::Shutdown);
+        cleanup(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_renewal_waits_for_app_issuance_but_not_its_backoff() -> TestResult {
+        let ca = test_ca().await?;
+        let initial = bot_credentials(&ca, 1, Duration::from_secs(3_600)).await?;
+        let dir = temp_dir("concurrent-generation")?;
+        let (owner, credentials, _) = supervisor(
+            &dir,
+            initial,
+            RenewalPolicy::new(Duration::from_secs(1), Duration::from_secs(300))?,
+        );
+        let slot = ApplicationSlot::new(ApplicationTarget {
+            name: "app".into(),
+            roles: vec!["app".into()],
+            output_dir: dir.join("app"),
+        });
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let shutdown = CancellationToken::new();
+        let apps = tokio::spawn(run_application_slots(
+            vec![slot],
+            credentials,
+            true,
+            shutdown.clone(),
+            {
+                let started = started.clone();
+                let finish = finish.clone();
+                move |_, _| {
+                    let finish = finish.clone();
+                    started.notify_one();
+                    async move {
+                        finish.notified().await;
+                        Err(RenewalFailure::new(FailureClass::Transient))
+                    }
+                }
+            },
+        ));
+        started.notified().await;
+        let (renewing, mut attempts) = mpsc::unbounded_channel();
+        let bot = tokio::spawn(owner.run_with_clock(
+            shutdown.clone(),
+            move |_| {
+                let _ = renewing.send(());
+                std::future::pending()
+            },
+            SystemTime::now,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(attempts.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "renewal overlapped the application's source generation"
+        );
+        finish.notify_one();
+        required(
+            tokio::time::timeout(Duration::from_secs(1), attempts.recv()).await?,
+            "renewal during two-second application backoff",
+        )?;
+        shutdown.cancel();
+        assert_eq!(bot.await??, SupervisorExit::Shutdown);
+        assert_eq!(apps.await??, ApplicationSupervisorExit::Shutdown);
+        cleanup(&dir)?;
         Ok(())
     }
 

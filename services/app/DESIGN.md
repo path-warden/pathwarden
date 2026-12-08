@@ -141,9 +141,9 @@ cleanup because a subsequent audited lock cannot obtain stopped proof.
   backoff (cap 60s) survives proxy restarts without hammering it, and a clean close reconnects fast.
 
 ## Dependencies
-- **Internal:** `pw-errs`, `pw-identity` (authenticated forwarding and route facts),
+- **Internal:** `pw-tls` (shared hybrid rustls provider/config builder), `pw-errs`,
+  `pw-identity` (authenticated forwarding and route facts),
   `pw-session` (guarded ownership protocol), `pw-tunnel` (relay dialer/session contracts),
-  `pw-backend` and `pw-locks` (session metadata and authority dependencies).
   Dev: `pw-ca`.
 - **External:** `tokio` / `tokio-util` (`CancellationToken`) / `tokio-rustls`, `rustls` +
   `rustls-pemfile`, `x509-parser` (with `verify`), `parking_lot`, `async-trait`, `serde` /

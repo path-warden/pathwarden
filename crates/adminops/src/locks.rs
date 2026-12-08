@@ -15,8 +15,7 @@ pub async fn create(
     target: &str,
     reason: &str,
     ttl_secs: u64,
-    operation_id: &str,
-    checks: Vec<pw_backend::Condition>,
+    context: crate::OperationContext,
 ) -> Result<()> {
     if target.trim().is_empty() {
         return Err(Error::bad_parameter("lock target is required"));
@@ -34,9 +33,9 @@ pub async fn create(
     let event = AuditEvent::new(events::LOCK_CREATED)
         .with("target", target)
         .with("actor", actor)
-        .for_operation(operation_id, "commit");
+        .for_operation(&context.operation_id, "commit");
     locks
-        .create_audited(lock, audit.clone(), AuditIntent::new(event, checks, None))
+        .create_audited(lock, audit.clone(), AuditIntent::new(event, context.checks, None))
         .await?;
     Ok(())
 }
