@@ -128,7 +128,7 @@ pub(crate) async fn content(mut response: Response) -> Response {
         response
             .headers_mut()
             .insert(CONTENT_TYPE, http::HeaderValue::from_static(MEDIA));
-    } else if !status.is_success() && !media.is_some_and(|v| v == MEDIA) {
+    } else if !status.is_success() && media.is_none_or(|v| v != MEDIA) {
         let allow = response.headers().get(ALLOW).cloned();
         let status = if status == StatusCode::UNPROCESSABLE_ENTITY {
             StatusCode::BAD_REQUEST

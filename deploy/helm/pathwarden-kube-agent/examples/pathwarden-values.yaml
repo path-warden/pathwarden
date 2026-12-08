@@ -1,5 +1,5 @@
 image:
-  ref: pathwarden/relay:0.1.0
+  ref: pathwarden/relay:0.1.1
   pullPolicy: IfNotPresent
 roles: app
 proxyAddr: pathwarden.example.com:443

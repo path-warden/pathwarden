@@ -812,9 +812,9 @@ impl Backend for PgBackend {
                 ..
             } = mutation
             {
-                if !state
+                if state
                     .as_ref()
-                    .is_some_and(|(revision, _)| revision == expected)
+                    .is_none_or(|(revision, _)| revision != expected)
                 {
                     return Err(Error::already_exists(format!(
                         "conditional delete revision mismatch: {key}"

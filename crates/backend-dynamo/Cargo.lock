@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "pw-audit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "pw-backend"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2677,11 +2677,11 @@ dependencies = [
 
 [[package]]
 name = "pw-backend-sql"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "pw-ca"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "pw-errs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "http 1.4.2",
  "thiserror 2.0.18",
@@ -2717,7 +2717,7 @@ dependencies = [
 
 [[package]]
 name = "pw-identity"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "pw-locks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "pw-audit",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "pw-metrics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "pw-errs",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "pw-sso"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "pw-test-support"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "pw-audit",
@@ -2817,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "pw-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pw-errs",
  "rustls 0.23.48",
