@@ -133,8 +133,8 @@ cleanup because a subsequent audited lock cannot obtain stopped proof.
 - **Two-tier connection limiting.** Per-IP caps pre-auth blunt unauthenticated floods; per-username
   caps post-auth bound an authenticated principal's concurrency. `0 = unlimited` lets either tier be
   disabled independently.
-- **Per-request JWT injection.** Injecting on every request (not per connection) keeps keep-alive
-  HTTP requests authenticated and matches Teleport's `Teleport-Jwt-Assertion` contract.
+- **Per-request JWT injection.** The relay sets `pathward-jwt-assertion` on each request to
+  the upstream application, including subsequent requests on a keep-alive connection.
 - **Locks stop owned work before success.** Guard cleanup and remote acknowledgements,
   not session-tracker persistence alone, establish completed live revocation.
 - **Reconnect with bounded backoff.** A relay is a long-lived dialer to the proxy; bounded exponential

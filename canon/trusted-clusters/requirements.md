@@ -12,7 +12,7 @@ Pathwarden today is a single-cluster access proxy: one `pathward-server` is the 
 authority, the RBAC arbiter, and the single ALPN ingress that fronts a pool of relays and
 connectors. There is no way for an organization to run multiple independently-administered
 Pathwarden clusters while letting users who authenticate to one cluster reach resources hosted
-by another, equivalent to Teleport's Trusted Clusters.
+by another.
 
 This feature adds a **root–leaf cluster topology** — a federated, deliberately asymmetric and
 leaf-initiated trust relationship. **Root** is the identity hub: users authenticate only to root

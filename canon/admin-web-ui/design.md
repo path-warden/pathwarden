@@ -8,7 +8,7 @@ type: design
 
 ## Context
 
-The Admin Web UI is a Teleport-style single-page console for cluster
+The Admin Web UI is a single-page console for cluster
 administrators, delivered **inside the existing `pathward-server` binary**
 with no separate web server. It surfaces live cluster state (relays, host
 agents, Pathways VMs, SSO connectors), lets admins view/create/edit
@@ -418,7 +418,7 @@ UI implying success.
 ## Constraints
 
 - One self-contained binary; the browser reaches the console at the proxy
-  public address, exactly like Teleport serves its UI on the proxy.
+  public address.
 - Server-side `admin`-role enforcement on every endpoint; the SPA is never
   the security boundary.
 - Additive: reuse existing stores, traits, and endpoints (SCIM, audit,
@@ -449,8 +449,8 @@ UI implying success.
 ## Rationale
 
 1. **Serve the console on the proxy public ingress (not the internal auth
-   addr).** Matches Teleport's model and the browser's only reachable TLS
-   endpoint; avoids exposing the internal auth listener. Cost: a bounded
+   addr).** The proxy is the browser's reachable TLS endpoint; the internal
+   auth listener stays private. Cost: a bounded
    refactor of the proxy's bespoke responder to axum — flagged and isolated
    behind a flag.
 2. **Single `AdminState` assembled in `main.rs`.** The admin API spans

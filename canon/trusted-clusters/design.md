@@ -8,7 +8,7 @@ type: design
 
 ## Context
 
-This feature adds a Teleport-style **root–leaf** trust topology to Pathwarden, which today is a
+This feature adds a **root–leaf** trust topology to Pathwarden, which today is a
 single-cluster access proxy: one `pathward-server` is the CA, the join authority, the RBAC
 arbiter, and the single ALPN ingress fronting a pool of relays and connectors. A **leaf**
 cluster establishes a one-directional trust relationship with a **root** cluster so that users
