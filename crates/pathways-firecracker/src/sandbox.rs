@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::process::{Child, Command};
-use tokio::io::unix::AsyncFd;
+use async_io::Async;
 
 pub const API_SOCKET_PATH: &str = "/runtime/api.sock";
 pub const KERNEL_PATH: &str = "/kernel";
@@ -383,7 +383,7 @@ pub(crate) async fn launch(
     let identities = [identity(&config.namespaces.0)?, identity(&config.namespaces.1)?];
     let (read, write) = net::socketpair(AddressFamily::UNIX, SocketType::SEQPACKET,
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None).map_err(Error::unavailable)?;
-    let control = AsyncFd::new(write).map_err(Error::unavailable)?;
+    let control = Async::new(write).map_err(Error::unavailable)?;
     if cgroup.path != cgroup_path(&config.cgroup_root, &config.layer_id)? {
         return Err(Error::access_denied("sandbox does not own its prepared cgroup"));
     }
@@ -406,16 +406,13 @@ pub(crate) async fn launch(
     };
     let attached = async {
         tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
-            loop {
-                let mut ready = control.readable().await.map_err(Error::unavailable)?;
-                let mut packet = [0u8; 2];
-                match ready.try_io(|fd| rustix::io::read(fd.get_ref(), &mut packet)
-                    .map_err(std::io::Error::from)) {
-                    Err(_) => continue,
-                    Ok(Ok(1)) if packet[0] == b'A' => return Ok(()),
-                    Ok(Ok(_)) => return Err(Error::access_denied("sandbox did not acknowledge cgroup attachment")),
-                    Ok(Err(error)) => return Err(Error::unavailable(error)),
-                }
+            let mut packet = [0u8; 2];
+            let count = control.read_with(|fd| {
+                rustix::io::read(fd, &mut packet).map_err(std::io::Error::from)
+            }).await.map_err(Error::unavailable)?;
+            match count {
+                1 if packet[0] == b'A' => Ok(()),
+                _ => Err(Error::access_denied("sandbox did not acknowledge cgroup attachment")),
             }
         }).await.map_err(|_| Error::unavailable("sandbox attachment acknowledgment expired"))??;
         let pid = child.id().ok_or_else(|| Error::unavailable("sandbox helper has no process id"))?;
@@ -442,7 +439,7 @@ pub(crate) async fn launch(
     };
     Ok(LiveSandbox {
         owner: SandboxOwner { child, cgroup, receipt },
-        startup_gate: StartupGate { control: control.into_inner(), namespaces: config.namespaces },
+        startup_gate: StartupGate { control: control.into_inner().map_err(Error::unavailable)?, namespaces: config.namespaces },
     })
 }
 

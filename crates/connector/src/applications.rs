@@ -281,7 +281,6 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use x509_parser::prelude::{FromDer, X509Certificate};
 
 const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(30);
 
@@ -729,6 +728,18 @@ where
                 return exit;
             }
         }
+        let generation = match await_application_work(
+            &slot,
+            &shutdown,
+            now.as_ref(),
+            failures,
+            bot_credentials.pin_generation(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(exit) => return exit,
+        };
         let bot = bot_credentials.load();
         let bot_expiry = match bot.not_after() {
             Ok(expiry) if expiry > now() => expiry,
@@ -881,6 +892,7 @@ where
                 };
             }
             Err(error) => {
+                drop(generation);
                 failures = failures.saturating_add(1);
                 let delay = retry
                     .next_delay(error.class(), 0)
@@ -1038,7 +1050,20 @@ fn validate_issued_material_with_expiry(
         &[],
     )?;
     let der = pw_ca::pem_to_der(&credentials.cert_pem)?;
-    let identity = pw_identity::parse_cert_der(&der)?;
+    let verification_now = if allow_expired_application {
+        let parsed = pw_identity::parse_cert_der(&der)?;
+        if parsed.is_expired(now) {
+            parsed
+                .not_after
+                .checked_sub(Duration::from_secs(1))
+                .ok_or_else(|| Error::bad_parameter("invalid application certificate expiry"))?
+        } else {
+            now
+        }
+    } else {
+        now
+    };
+    let identity = pw_identity::verify_certificate_der_at(&der, view.public_keys(), verification_now)?;
     if source.is_expired(now) || (!allow_expired_application && identity.is_expired(now)) {
         return Err(Error::access_denied(
             "issuance source or credential is expired",
@@ -1049,22 +1074,7 @@ fn validate_issued_material_with_expiry(
             "issued credential belongs to a different source",
         ));
     }
-    let (_, leaf) = X509Certificate::from_der(&der)
-        .map_err(|error| Error::bad_parameter(format!("issued certificate parse: {error}")))?;
-    for ca_pem in view.public_keys() {
-        let ca_der = pw_ca::pem_to_der(ca_pem)?;
-        let (_, ca) = X509Certificate::from_der(&ca_der)
-            .map_err(|error| Error::bad_parameter(format!("CA certificate parse: {error}")))?;
-        if ca.is_ca()
-            && leaf.issuer() == ca.subject()
-            && leaf.verify_signature(Some(ca.public_key())).is_ok()
-        {
-            return Ok(identity);
-        }
-    }
-    Err(Error::access_denied(
-        "issued credential is not signed by the configured cluster CA",
-    ))
+    Ok(identity)
 }
 
 fn validate_application_credentials(

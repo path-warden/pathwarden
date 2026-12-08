@@ -9,6 +9,6 @@ args = [
 # >>> pyra managed MCP >>>
 [mcp_servers.pyra]
 command = "pyra"
-args = ["serve", '/home/mjolnirmkii/repo/pathwarden', "--mcp"]
+args = ["serve", ".", "--mcp"]
 required = true
 # <<< pyra managed MCP <<<

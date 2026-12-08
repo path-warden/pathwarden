@@ -53,6 +53,7 @@ separately in Phase 3 release engineering); physical/host compromise of the serv
 | Coerced/absent second factor on sensitive access | Per-session MFA: a role can require a fresh WebAuthn step-up whose verified factor is stamped into the cert; access is denied without it. |
 | Inbound exposure of protected network | Relays make outbound-only connections; the server never dials into your network. One open port, ALPN-demultiplexed. |
 | CA key exposure at rest | CA signing material is sealed with a separate encryption key; the backend alone does not yield usable keys. |
+| Capture now, decrypt later | PathWarden TLS 1.3 clients offer ML-KEM-1024 first, then X25519MLKEM768 and classical groups. Listeners respect the client's group order. A classical exchange gives no post-quantum confidentiality. SSH prefers `mlkem768x25519-sha256`. |
 | Algorithm-confusion / token forgery on delegated join | The Kubernetes ServiceAccount join pins the accepted signature algorithm to the JWK key **type** (structural), never the token header, and verifies offline against a static JWKS; the subject allowlist is fail-closed (empty denies all). |
 | Join abuse / brute force | Per-IP join rate limiting; single-use tokens for relay provisioning and federation joins. |
 | Memory-safety / panic-based DoS in the proxy | Written in Rust with `#![forbid(unsafe_code)]`; no `unwrap`/`expect`/`panic!` in production paths, enforced by a clippy deny-set and a CI no-panic gate. |
@@ -62,6 +63,8 @@ separately in Phase 3 release engineering); physical/host compromise of the serv
 
 - **No external audit yet.** The security posture is self-assessed; treat accordingly for
   high-assurance environments.
+- **Private PKI versus external protocols.** Fresh cluster and recovery CAs use ML-DSA-87. Cluster-generated TLS credentials require an ML-DSA-capable TLS 1.3 peer; a caller-supplied CSR retains its subject key. JWTs and release JWS use ES256, SSH certificates use Ed25519, and operator-mounted external credentials follow their own PKI. TLS prefers AES-256-GCM/SHA-384 but permits compatible alternatives. These defaults are not a strict CNSA profile or a FIPS validation claim.
+- **Fresh deployments only.** CA seals use HKDF-SHA-384 and AES-256-GCM. A key from the old HKDF-SHA-256 format cannot open old state using the new derivation. Do not upgrade an existing cluster in place without a separate migration.
 - **Delegated join is one method.** Only the Kubernetes ServiceAccount join is offered; environments
   needing IAM/TPM/CI-OIDC joins still rely on shared-secret tokens, whose handling is the operator's
   responsibility.

@@ -9,6 +9,7 @@ use axum::Json;
 use base64::Engine;
 use http::{HeaderMap, StatusCode};
 use pw_adminops::accounts::{AccountDeactivation, AccountLifecycle};
+use pw_adminops::relays::{RelayDef, RELAY_DEF_PREFIX};
 use pw_adminops::okta;
 use pw_audit::{events, AuditEvent, AuditIntent};
 use pw_backend::{authority::AdmissionChecks, Batch, Condition, Item, Mutation};
@@ -389,14 +390,12 @@ async fn effective_ttl(
 
 // --- join ------------------------------------------------------------------------------------
 
-// Axum's concrete response is the handler error contract; boxing it would add an allocation to
-// every rejected join solely to reduce the Result enum's stack size.
-#[allow(clippy::result_large_err)]
+/// Bootstrap host enrollment, authenticated by a single-use host token.
 pub async fn enroll_host(
     State(state): State<Arc<AuthState>>,
     headers: AuthRequest,
     Json(req): Json<HostEnrollReq>,
-) -> Result<Json<JoinResp>, Response> {
+) -> Result<Json<JoinResp>, JoinRejection> {
     let ip = client_ip(&headers);
     if !state.rate.check(&ip) {
         emit(
@@ -404,10 +403,12 @@ pub async fn enroll_host(
             AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", "rate_limited"),
         )
         .await;
-        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
+        return Err(JoinRejection::RateLimited);
     }
     if req.host_id.is_empty() || req.backend.is_empty() {
-        return Err(ApiError(Error::bad_parameter("invalid host enrollment")).into_response());
+        return Err(JoinRejection::Api(Box::new(ApiError(Error::bad_parameter(
+            "invalid host enrollment",
+        )))));
     }
     let binding = pw_identity::HostBinding {
         host_id: req.host_id.clone(),
@@ -415,24 +416,25 @@ pub async fn enroll_host(
         labels: req.labels,
         profile_sha256: req.profile_sha256,
         generation: 1,
-        lease_id: pw_adminops::random_token().map_err(|e| ApiError(e).into_response())?,
+        lease_id: pw_adminops::random_token().map_err(|e| JoinRejection::Api(Box::new(ApiError(e))))?,
     };
     binding
         .validate(&req.host_id)
-        .map_err(|e| ApiError(e).into_response())?;
+        .map_err(|e| JoinRejection::Api(Box::new(ApiError(e))))?;
     let ctx = join_context(JoinCtx {
         token: req.token,
         method: JoinMethod::Token,
         target: JoinTarget::Node(req.host_id.clone()),
     })
-    .map_err(|e| ApiError(e).into_response())?;
+    .map_err(|e| JoinRejection::Api(Box::new(ApiError(e))))?;
     let operation_id = required_operation_id(&headers, &req.host_id, "host-enroll")
-        .map_err(|e| ApiError(e).into_response())?;
+        .map_err(|e| JoinRejection::Api(Box::new(ApiError(e))))?;
     join_with_operation(&state, &ctx, &operation_id, &ip, Some(binding))
         .await
         .map(Json)
-        .map_err(|e| ApiError(e).into_response())
+        .map_err(|e| JoinRejection::Api(Box::new(ApiError(e))))
 }
+
 
 async fn current_host(
     state: &AuthState,
@@ -455,6 +457,101 @@ async fn current_host(
         return Err(Error::access_denied("host generation is no longer current"));
     }
     Ok((current, binding_item, lease, lease_item))
+}
+pub async fn renew_host(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<HostRenewReq>,
+) -> ApiResult<CertResp> {
+    let id = authed_identity(&state, &headers).await?;
+    let (mut binding, binding_item, previous, lease_item) = current_host(&state, id).await?;
+    let now = SystemTime::now();
+    if !req.advance_generation && now >= previous.expires_at {
+        return Err(ApiError(Error::access_denied(
+            "expired host lease cannot be revived",
+        )));
+    }
+    if req.advance_generation {
+        binding.generation = binding
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::access_denied("host generation exhausted"))?;
+        binding.lease_id = pw_adminops::random_token()?;
+    }
+    let operation_id = issuance_operation_id(&headers, &id.identity.username, "host-renew")?;
+    let ttl = state.credentials.caps().renewal.min(state.join_cert_ttl);
+    let expires = now
+        .checked_add(ttl)
+        .ok_or_else(|| Error::internal("host certificate clock range"))?;
+    let mut checks = certificate_checks(&state, id).await?;
+    checks.add_conditions(vec![
+        Condition::Revision { key: binding_item.key.clone(), revision: binding_item.revision },
+        Condition::Revision { key: lease_item.key.clone(), revision: lease_item.revision },
+    ]);
+    let pair = checks.commit(|conditions| async {
+        let pair = state.ca.issue_tls(TlsCertReq {
+            operation_id: operation_id.clone(),
+            actor: id.identity.username.clone(),
+            username: id.identity.username.clone(),
+            roles: vec!["pathways-host".to_string()],
+            traits: id.identity.traits.clone(),
+            cluster: state.cluster.clone(),
+            ttl,
+            expires: Some(expires),
+            renewable: true,
+            bot_name: None,
+            pinned_ip: None,
+            route_to_app: None,
+            route_to_cluster: None,
+            bot_instance: None,
+            generation: Some(binding.generation),
+            mfa_verified: false,
+            host_binding: Some(binding.clone()),
+            route_to_database: None,
+            checks: conditions.clone(),
+        }).await?;
+        state.audit.check_release(&pair.release_ref).await?;
+        let lease = pw_identity::HostLease {
+            binding: binding.clone(),
+            expires_at: (SystemTime::now() + Duration::from_secs(15)).min(expires),
+        };
+        let mut writes = vec![
+            Mutation::Put(
+                Item::new(
+                    pw_identity::host_lease_live_key(&lease.binding.host_id, &lease.binding.lease_id),
+                    Vec::new(),
+                ).with_expiry(lease.expires_at),
+            ),
+            Mutation::Put(Item::new(
+                lease_item.key,
+                serde_json::to_vec(&lease).map_err(|_| Error::internal("host lease encode"))?,
+            )),
+        ];
+        if req.advance_generation {
+            writes.push(Mutation::Put(Item::new(
+                binding_item.key,
+                serde_json::to_vec(&binding).map_err(|_| Error::internal("host binding encode"))?,
+            )));
+        }
+        let event = AuditEvent::new("pathways.host.renew")
+            .for_operation(&operation_id, "host-commit")
+            .with("host", &id.identity.username)
+            .with("generation", binding.generation.to_string());
+        state.audit.commit(
+            AuditIntent::new(
+                event,
+                conditions,
+                Some(if req.advance_generation { id.not_after } else { id.not_after.min(previous.expires_at) }),
+            ),
+            Batch {
+                operation_id: format!("{operation_id}:host-commit"),
+                checks: Vec::new(),
+                writes,
+            },
+        ).await?;
+        Ok::<_, Error>(pair)
+    }).await?;
+    certificate_response(&state, pair).await
 }
 
 pub async fn renew_host_lease(
@@ -524,130 +621,25 @@ pub async fn renew_host_lease(
     Ok(Json(pw_authclient::HostLeaseResponse { lease }))
 }
 
-pub async fn renew_host(
-    State(state): State<Arc<AuthState>>,
-    headers: AuthRequest,
-    Json(req): Json<HostRenewReq>,
-) -> ApiResult<CertResp> {
-    let id = authed_identity(&state, &headers).await?;
-    let (mut binding, binding_item, previous, lease_item) = current_host(&state, id).await?;
-    let now = SystemTime::now();
-    if !req.advance_generation && now >= previous.expires_at {
-        return Err(ApiError(Error::access_denied(
-            "expired host lease cannot be revived",
-        )));
+pub(super) enum JoinRejection {
+    RateLimited,
+    Api(Box<ApiError>),
+}
+
+impl IntoResponse for JoinRejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response(),
+            Self::Api(error) => error.into_response(),
+        }
     }
-    if req.advance_generation {
-        binding.generation = binding
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Error::access_denied("host generation exhausted"))?;
-        binding.lease_id = pw_adminops::random_token()?;
-    }
-    let operation_id = issuance_operation_id(&headers, &id.identity.username, "host-renew")?;
-    let ttl = state.credentials.caps().renewal.min(state.join_cert_ttl);
-    let expires = now
-        .checked_add(ttl)
-        .ok_or_else(|| Error::internal("host certificate clock range"))?;
-    let mut checks = certificate_checks(&state, id).await?;
-    checks.add_conditions(vec![
-        Condition::Revision {
-            key: binding_item.key.clone(),
-            revision: binding_item.revision,
-        },
-        Condition::Revision {
-            key: lease_item.key.clone(),
-            revision: lease_item.revision,
-        },
-    ]);
-    let pair = checks
-        .commit(|conditions| async {
-            let pair = state
-                .ca
-                .issue_tls(TlsCertReq {
-                    operation_id: operation_id.clone(),
-                    actor: id.identity.username.clone(),
-                    username: id.identity.username.clone(),
-                    roles: vec!["pathways-host".to_string()],
-                    traits: id.identity.traits.clone(),
-                    cluster: state.cluster.clone(),
-                    ttl,
-                    expires: Some(expires),
-                    renewable: true,
-                    bot_name: None,
-                    pinned_ip: None,
-                    route_to_app: None,
-                    route_to_cluster: None,
-                    bot_instance: None,
-                    generation: Some(binding.generation),
-                    mfa_verified: false,
-                    host_binding: Some(binding.clone()),
-                    route_to_database: None,
-                    checks: conditions.clone(),
-                    })
-                .await?;
-            state.audit.check_release(&pair.release_ref).await?;
-            let lease = pw_identity::HostLease {
-                binding: binding.clone(),
-                expires_at: (SystemTime::now() + Duration::from_secs(15)).min(expires),
-            };
-            let mut writes = vec![
-                Mutation::Put(
-                    Item::new(
-                        pw_identity::host_lease_live_key(
-                            &lease.binding.host_id,
-                            &lease.binding.lease_id,
-                        ),
-                        Vec::new(),
-                    )
-                    .with_expiry(lease.expires_at),
-                ),
-                Mutation::Put(Item::new(
-                    lease_item.key,
-                    serde_json::to_vec(&lease).map_err(|_| Error::internal("host lease encode"))?,
-                )),
-            ];
-            if req.advance_generation {
-                writes.push(Mutation::Put(Item::new(
-                    binding_item.key,
-                    serde_json::to_vec(&binding)
-                        .map_err(|_| Error::internal("host binding encode"))?,
-                )));
-            }
-            let event = AuditEvent::new("pathways.host.renew")
-                .for_operation(&operation_id, "host-commit")
-                .with("host", &id.identity.username)
-                .with("generation", binding.generation.to_string());
-            state
-                .audit
-                .commit(
-                    AuditIntent::new(
-                        event,
-                        conditions,
-                        Some(if req.advance_generation {
-                            id.not_after
-                        } else {
-                            id.not_after.min(previous.expires_at)
-                        }),
-                    ),
-                    Batch {
-                        operation_id: format!("{operation_id}:host-commit"),
-                        checks: Vec::new(),
-                        writes,
-                    },
-                )
-                .await?;
-            Ok::<_, Error>(pair)
-        })
-        .await?;
-    certificate_response(&state, pair).await
 }
 
 pub async fn join(
     State(state): State<Arc<AuthState>>,
     headers: AuthRequest,
     Json(req): Json<JoinCtx>,
-) -> Result<Json<JoinResp>, Response> {
+) -> Result<Json<JoinResp>, JoinRejection> {
     let ip = client_ip(&headers);
     if !state.rate.check(&ip) {
         emit(
@@ -655,17 +647,18 @@ pub async fn join(
             AuditEvent::new(events::BOT_JOIN_FAILURE).with("reason", "rate_limited"),
         )
         .await;
-        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response());
+        return Err(JoinRejection::RateLimited);
     }
 
-    let ctx = join_context(req).map_err(|error| ApiError(error).into_response())?;
+    let ctx = join_context(req)
+        .map_err(|error| JoinRejection::Api(Box::new(ApiError(error))))?;
     let actor = ctx.actor();
     let operation_id = required_operation_id(&headers, &actor, "join")
-        .map_err(|error| ApiError(error).into_response())?;
+        .map_err(|error| JoinRejection::Api(Box::new(ApiError(error))))?;
     join_with_operation(&state, &ctx, &operation_id, &ip, None)
         .await
         .map(Json)
-        .map_err(|error| ApiError(error).into_response())
+        .map_err(|error| JoinRejection::Api(Box::new(ApiError(error))))
 }
 async fn join_with_operation(
     state: &AuthState,
@@ -702,8 +695,7 @@ async fn join_with_operation(
                     return Err(error);
                 }
             };
-            let authority =
-                join_account_authority(state, ctx, prepared.delegated_subject()).await?;
+            let authority = join_account_authority(state, ctx, prepared.delegated_subject(), prepared.granted()).await?;
             authority
                 .commit(|checks| {
                     operations.begin(
@@ -970,11 +962,34 @@ async fn join_account_authority(
     state: &AuthState,
     ctx: &JoinCtx,
     delegated_subject: Option<&str>,
+    grant: &pw_join::Granted,
 ) -> Result<AdmissionChecks, Error> {
     let scim = scim_store(state)?;
     let target = ctx.target.name();
     let mut checks = state.locks.check_guarded(target).await?;
     checks.add_conditions(scim.check_active(target).await?);
+    if delegated_subject.is_some_and(|s| state.k8s_join.as_ref().is_some_and(|k| k.is_relay_bound_subject(s))) {
+        if !grant.is_safe_relay_grant() {
+            return Err(Error::access_denied("Kubernetes relay grant is not approved"));
+        }
+        let key = format!("{RELAY_DEF_PREFIX}{target}");
+        let item = match state.backend.get(&key).await {
+            Err(Error::NotFound(_)) => return Err(Error::access_denied("Kubernetes relay is not registered")),
+            other => other?,
+        };
+        let def: RelayDef = serde_json::from_slice(&item.value)
+            .map_err(|_| Error::access_denied("invalid Kubernetes relay definition"))?;
+        if def.node_name != target
+            || def.roles.iter().any(|role| role != "node" && role != "app")
+            || grant.roles.iter().any(|role| !def.roles.contains(role))
+        {
+            return Err(Error::access_denied("Kubernetes relay definition is not approved"));
+        }
+        checks.add_conditions(vec![Condition::Revision {
+            key,
+            revision: item.revision,
+        }]);
+    }
     if let Some(subject) = delegated_subject {
         if subject != target {
             checks.extend(state.locks.check_guarded(subject).await?);
@@ -1000,8 +1015,13 @@ async fn authorize_join_recovery(
                 .await
         }
     }?;
-    join_account_authority(state, ctx, operation.delegated_subject())
-        .await?
+    join_account_authority(
+        state,
+        ctx,
+        operation.delegated_subject(),
+        operation.granted(),
+    )
+    .await?
         .commit(|conditions| async move { state.backend.watermark(&conditions).await.map(|_| ()) })
         .await
 }
@@ -1234,7 +1254,7 @@ pub async fn issue_tls(
     .await?;
     checks.extend(role_checks);
     let (generation, expires) = if id.renewable {
-        let renewal = advance_generation(&state, &headers, &id, &req, ttl, &operation_id).await?;
+        let renewal = advance_generation(&state, &headers, id, &req, ttl, &operation_id).await?;
         (Some(renewal.generation), renewal.expires)
     } else {
         (None, id.not_after)
@@ -1275,7 +1295,7 @@ pub async fn issue_tls(
                 .await
         })
         .await?;
-    certificate_response(&state, pair).await
+    certificate_response(state, pair).await
 }
 
 /// Step-up MFA issuance request: a single-use WebAuthn assertion plus the desired TTL.
@@ -1408,7 +1428,7 @@ pub async fn issue_tls_mfa(
             .with("user", &id.identity.username),
     )
     .await;
-    certificate_response(&state, pair).await
+    certificate_response(state, pair).await
 }
 
 /// Immutable renewal authorization, retained so a response-loss retry cannot advance twice or
@@ -1450,7 +1470,7 @@ async fn advance_generation(
         .source_binding();
     let mut hash = Sha256::new();
     hash.update(b"auth-renewal-request-v1\0");
-    hash.update((source.as_bytes().len() as u64).to_be_bytes());
+    hash.update(source.len().to_be_bytes());
     hash.update(source.as_bytes());
     hash.update([u8::from(req.renew)]);
     hash.update(req.ttl_secs.to_be_bytes());
@@ -1737,13 +1757,13 @@ pub async fn kube_kubeconfig(
 ) -> ApiResult<KubeconfigResp> {
     let state = state.as_ref();
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let id = authed_identity(&state, &headers).await?;
+    let id = authed_identity(state, &headers).await?;
     let endpoint = state.kube_endpoint.as_ref().ok_or_else(|| {
         ApiError(Error::unavailable(
             "kube access is not configured on this cluster",
         ))
     })?;
-    let mut checks = certificate_checks(&state, id).await?;
+    let mut checks = certificate_checks(state, id).await?;
     let (ttl, role_checks) = effective_ttl(
         state,
         &id.identity.roles,
@@ -2087,7 +2107,7 @@ pub async fn issue_tls_impersonate(
                 .await
         })
         .await?;
-    certificate_response(&state, pair).await
+    certificate_response(state, pair).await
 }
 
 /// Issue one ephemeral, app-scoped credential for a trusted egress connector.
@@ -2324,7 +2344,7 @@ pub async fn issue_tls_app(
             }
         })
         .await?;
-    certificate_response(&state, pair).await
+    certificate_response(state, pair).await
 }
 
 /// Issue a database-scoped certificate from the current reviewed resource policy.
@@ -2542,7 +2562,7 @@ pub async fn issue_database(
             }
         })
         .await?;
-    certificate_response(&state, pair).await
+    certificate_response(state, pair).await
 }
 
 /// Issue only the identity captured by an accepted, still-live Pathway delegation grant.
@@ -2947,15 +2967,19 @@ pub async fn upgrade_register_artifact(
         .checks
         .commit(|checks| async move {
             pw_adminops::upgrades::register_artifact(
-                &state.backend,
-                &state.audit,
-                &admin.identity.username,
-                &signer,
-                &req.kind,
-                &req.version,
-                &bytes,
-                &operation_id,
-                checks,
+                pw_adminops::upgrades::ArtifactRegistration {
+                    backend: &state.backend,
+                    audit: &state.audit,
+                    actor: &admin.identity.username,
+                    signer: &signer,
+                    kind: &req.kind,
+                    version: &req.version,
+                    artifact: &bytes,
+                    context: pw_adminops::OperationContext {
+                        operation_id: operation_id.clone(),
+                        checks,
+                    },
+                },
             )
             .await
         })
@@ -3084,7 +3108,7 @@ pub async fn okta_publish(
     let operator = okta_operator(&s, &headers).await?;
     let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.publish")?;
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
-    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, false, &op).await?))
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision }, false, &op).await?))
 }
 
 pub async fn okta_rollback(
@@ -3094,7 +3118,7 @@ pub async fn okta_rollback(
     let operator = okta_operator(&s, &headers).await?;
     let op = required_operation_id(&headers, &headers.context()?.identity().username, "okta.rollback")?;
     let target = okta::RevisionTarget { cluster: &s.cluster, tenant: &tenant, integration_id: &id, expected_revision: input.expected_revision };
-    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, target, input.candidate_revision, true, &op).await?))
+    Ok(Json(okta::candidate::activate(&s.backend, &s.audit, &operator, &s.providers, okta::candidate::CandidateTarget { target, candidate_revision: input.candidate_revision }, true, &op).await?))
 }
 
 pub async fn okta_default(
@@ -3146,7 +3170,7 @@ async fn require_admin_for<'a>(
         .checker
         .check_access(&id.identity, kind, action, &pw_rbac::Labels::new())
         .await?;
-    checks.extend(certificate_checks(&state, id).await?);
+    checks.extend(certificate_checks(state, id).await?);
     Ok(AdminProof {
         identity: &id.identity,
         checks,
@@ -3240,8 +3264,10 @@ pub async fn create_lock(
                 &req.target,
                 &req.reason,
                 req.ttl_secs,
-                &operation_id,
-                checks,
+                pw_adminops::OperationContext {
+                    operation_id: operation_id.clone(),
+                    checks,
+                },
             )
             .await
         })
@@ -3499,8 +3525,10 @@ pub async fn update_database_resource(
                 &name,
                 &request.revision,
                 request.resource,
-                &operation_id,
-                checks,
+                pw_adminops::OperationContext {
+                    operation_id: operation_id.clone(),
+                    checks,
+                },
             )
             .await
         })
@@ -3712,7 +3740,7 @@ pub async fn federation_mint_token(
 ) -> ApiResult<FederationTokenResp> {
     let state = state.as_ref();
     let admin = require_admin_for(
-        &state,
+        state,
         &headers,
         pw_rbac::ResourceKind::Cluster,
         pw_rbac::Action::Create,
@@ -3792,6 +3820,7 @@ pub async fn federation_join(
         .await
         .map_err(|e| ApiError(e).into_response())?;
     let leaf_name = req.leaf_name.clone();
+    let listener = state.recovery_peers.as_ref().map(|peers| (peers, req.leaf_recovery_ca_pem.clone()));
     let accepted = match state
         .fed_tokens
         .consume_and_accept_leaf(
@@ -3817,6 +3846,9 @@ pub async fn federation_join(
             return Err(ApiError(e).into_response());
         }
     };
+    if let Some((peers, pin)) = listener {
+        peers.publish_joined(&leaf_name, &pin).await.map_err(|e| ApiError(e).into_response())?;
+    }
     Ok(Json(accepted))
 }
 
@@ -3871,7 +3903,7 @@ pub async fn issue_tls_cluster(
                 .await
         })
         .await?;
-    certificate_response(&state, pair).await
+    certificate_response(state, pair).await
 }
 
 /// `POST /auth/v1/federation/trusted` — leaf admin establishes trust with a root (the leaf side of
@@ -3883,6 +3915,10 @@ pub async fn federation_create_trusted(
     Json(req): Json<FederationTrustedReq>,
 ) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
+    pw_federation::validate_role_map(&req.role_map)?;
+    if req.root_recovery_ca_pem.trim().is_empty() {
+        return Err(ApiError(Error::bad_parameter("independent root recovery CA is required")));
+    }
     if !state.persistent_ca {
         return Err(ApiError(Error::bad_parameter(
             "trusted clusters require a persistent CA: start without --dev and with a stable \
@@ -3942,7 +3978,7 @@ pub async fn federation_create_trusted(
                     root_proxy_addr: req.root_proxy_addr,
                     tunnel_addr: req.tunnel_addr,
                     role_map: req.role_map,
-                    root_recovery_ca_pem: accepted.root_recovery_ca_pem.clone(),
+                    root_recovery_ca_pem: req.root_recovery_ca_pem,
                 },
                 accepted,
                 SystemTime::now(),
@@ -4226,10 +4262,7 @@ pub async fn wa_verify(
 // --- SCIM user groups + users ----------------------------------------------------------------
 
 fn scim_store(state: &AuthState) -> Result<pw_scim::ScimStore, Error> {
-    Ok(pw_scim::ScimStore::new(
-        state.backend.clone(),
-        state.audit.clone(),
-    )?)
+    pw_scim::ScimStore::new(state.backend.clone(), state.audit.clone())
 }
 
 pub async fn scim_create_user(

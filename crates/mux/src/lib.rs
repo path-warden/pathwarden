@@ -58,6 +58,7 @@ pub fn route_for(alpn: &[u8]) -> Option<Route> {
         ALPN_PROXY_SSH_DEVICE => Some(Route::ProxySshDevice),
         ALPN_PROXY_SSH => Some(Route::ProxySsh),
         ALPN_PROXY_KUBE => Some(Route::ProxyKube),
+        ALPN_PROXY_APP => Some(Route::ProxyApp),
         ALPN_PROXY_DB => Some(Route::ProxyDatabase),
         ALPN_H2 | ALPN_HTTP11 => Some(Route::Web),
         _ => None,

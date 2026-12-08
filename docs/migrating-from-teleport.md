@@ -1,213 +1,219 @@
 # Migrating from Teleport
 
-PathWarden ships a one-shot importer that translates an existing Teleport RBAC configuration into
-PathWarden objects, so you do not re-author roles by hand. It is deliberately **honest**: it applies
-what maps cleanly and prints exactly what it could not map and why, so you get a precise migration
-to-do list instead of a silently-wrong configuration.
+This is a **fresh, destination-authored migration procedure**. It does not convert a
+Teleport installation, copy Teleport credentials, or make a successful login prove
+access parity. Keep the Teleport deployment serving its existing users until the
+destination has passed the checks for the specific cohort and workload being moved.
 
-The importer works on an **exported file** (offline) — it never connects to your Teleport cluster.
+The supported starting point is the [non-SSO quickstart](quickstart.md), [example tree](../examples/config/README.md),
+the [WP6 role and client examples](wp6-roles.md), and the [WP9 fresh-install record](wp9-fresh-install.md).
+Use the [file-by-file configuration assessment](../TELEPORT-MIGRATION-ASSESSMENT.md) for source/destination
+differences and the [WP9 release matrix](wp9-release.md) for what this release can qualify. Start with a
+standalone cluster and a static HTTP app. SSH and Kubernetes require their own acceptance lane; database
+and file-transfer migration are currently unavailable, not merely untested, and must remain on Teleport.
+No external pilot or licensed Okta tenant is qualified by this document.
 
-## 1. Export from Teleport
+## 1. Inventory the source without treating it as destination policy
 
-Use `tctl` to dump the resources you want to migrate into one file:
+Before changing a route or identity, record the source owner, destination owner, IdP
+owner, security reviewer, rollback authority, cohort, exact routes, assignments, locks,
+recording/retention obligations, and decision deadline. Use redacted identifiers.
+Preserve the source default, locks, credentials, audit history, and replay tooling.
+Inventory at least:
+
+- humans, local/SCIM accounts, explicit SSH logins, locks, groups, and role assignments;
+- nodes, apps, Kubernetes clusters, databases, desktops, labels, and upstream ownership;
+- client types and machine consumers, including `tbot` output, bot scopes, renewal and
+  local credential directories;
+- SSO issuer, connector name, immutable subject/NameID choice, claims released by the
+  IdP, callback, MFA expectations, and any account-linking assumptions;
+- denies, predicates, regex/glob selectors, `readnosecrets`, session/recording controls,
+  access requests, plugins, governance, federation, and other source-only behavior.
+
+Map each item to an explicit PathWarden destination object or mark it **not supported**.
+Do not infer equivalence from names, email addresses, labels, or a green health check.
+An unsupported dependency blocks that cohort; it is not repaired by a broader role.
+
+## 2. Author an isolated destination
+
+Create a new destination trust domain: DNS/ingress, cluster name, IdP application and
+callback, sealing and recovery keys, database/PVC, audit store, client profiles, and
+credentials must be independent of Teleport. Never load `.tsh`, Teleport roots, cookies,
+recordings, sealing keys, or relay tokens into PathWarden.
+
+For Helm, follow [WP9 fresh install](wp9-fresh-install.md) from an empty namespace. Use
+the example tree for the directly authored server, agent, and SAML shapes; use the chart
+examples and WP9's operator-owned copies for Helm values and the external relay ConfigMap:
+
+1. Copy and edit the operator-owned inputs from
+   [`examples/config/pathwarden.yaml`](../examples/config/pathwarden.yaml),
+   [`examples/config/agent.yaml`](../examples/config/agent.yaml), and
+   [`examples/config/resources/okta-saml.yaml`](../examples/config/resources/okta-saml.yaml)
+   when running the binaries directly. For Helm, use the standalone cluster values,
+   agent values, relay ConfigMap, and SAML resource commands in [WP9](wp9-fresh-install.md).
+   These are PathWarden inputs, not Teleport files or converter inputs.
+2. Install the [standalone `pathwarden-cluster` chart](../deploy/helm/pathwarden-cluster/README.md) from the destination checkout in `chartMode: standalone` with
+   persistent storage, stable encryption material, public address, browser TLS, and
+   native CA trust. Render and inspect before installing. Verify native ALPN, hostname,
+   browser HTTPS, retained state after restart, and a fresh local recovery login.
+3. Create roles with `pathwardctl role create --file` from the
+   [directly authored role examples](wp6-roles.md). Roles live in the shared authority;
+   do not copy role files to replicas or use Teleport YAML as a request.
+4. Configure SSO only after local recovery works. For Okta, use a new Custom SAML
+   application and the [Okta worksheet](okta-saml-worksheet.md), not the Teleport OIN
+   tile or old ACS. Draft, export actual SP metadata, browser-test the named connector,
+   and publish exactly the tested revision without making it default.
+5. Register the app agent from the same bytes it will mount. Use the
+   [`pathwarden-kube-agent` chart](../deploy/helm/pathwarden-kube-agent/README.md) with
+   `roles: app`, an immutable external ConfigMap, a scoped join token, the public CA,
+   and a private durable identity volume. The cluster chart owns the authority; the
+   agent chart owns only the relay workload.
+
+The two charts are not HA. PostgreSQL, a second pod, or a healthy TCP listener does not
+qualify failover or session migration; consult the [WP7 availability boundary](wp7-availability.md)
+before claiming HA.
+
+## 3. Re-author roles and denies
+
+Use explicit destination resources/actions/labels and deny-by-default semantics. A role
+mapping alone does not release arbitrary SSO claims, and a successful SSO login does not
+establish app, SSH, or Kubernetes authorization. Confirm both allowed and denied
+operations for every moved permission.
+
+The [paired role examples](wp6-roles.md) demonstrate exact labels, finite multivalue
+expansion, deny precedence, OS logins, Kubernetes role-to-group mapping, MFA, and TTL.
+Important non-mappings are deliberate:
+
+| Teleport construct | Destination treatment |
+| --- | --- |
+| `node_labels`, `app_labels`, `kubernetes_labels` | Author an explicit destination rule with the resource, action, and exact labels. Do not paste source fields as destination keys. |
+| `*` resource, regex/glob, `where`/predicates | Do not broaden. Author finite exact rules and negative tests; otherwise leave the capability on Teleport. |
+| `readnosecrets` | No secret-filtered equivalent; never replace it with broad `read`. |
+| `kubernetes_groups`/`kubernetes_users` | Configure the server-side role→group map and test upstream namespace, verb, exec, and port-forward denials. Never trust caller-supplied headers. |
+| dynamic logins, session/agent forwarding, recording restrictions, non-boolean MFA | Unsupported without a separately qualified destination contract. |
+
+Create only roles that can be enforced. Assign a least-privilege role such as the
+[`web-client` example](../examples/wp6/clients/web-client.json) to the pilot subject;
+do not assign `admin` to make a test pass. A second role vetoes access only when its
+matching explicit deny applies.
+
+## 4. Register and stage a new Okta relying-party application
+
+Registering a dedicated Okta Custom SAML application only establishes the destination
+service provider (SP): its callback, metadata, audience, and signing relationship. It
+does not create or operate an IdP/issuer, create a PathWarden connector, or grant a user access.
+Separately stage and publish the named PathWarden connector, whose issuer remains the
+configured Okta IdP.
+
+Use the named callback `https://<public-host>/web/sso/<name>/callback`. Match the actual
+destination SP metadata: issuer/entity ID, audience, ACS, signing policy, metadata signer
+pin, request-signing material, and immutable subject attribute. Release only the claims
+needed by the reviewed mappings and map literal groups to existing destination roles.
+An existing Teleport ACS, OIN assignment, connector secret, or default cannot be reused.
+
+Test three identities in fresh sessions: assigned and mapped, unassigned, and assigned
+but unmapped. The mapped identity must obtain only its reviewed role; the unassigned
+identity must be rejected by Okta and the assigned-but-unmapped identity by PathWarden.
+Verify the destination principal uses connector/issuer/verified subject, not email equality.
+Keep an independent local administrator and recovery browser profile. A fixture or
+offline SAML result is not live Okta qualification; record tenant evidence separately
+using the [WP9 operator record](wp9-fresh-install.md#operator-record--blank-until-observed).
+
+For an existing ordinary SSO estate, inventory subject stability, aliases, locks and
+username rules before enabling the new connector. A different connector is a different
+namespace. If a reviewed alias reservation must move, authenticate the replacement
+subject first and use the revision-fenced federated-alias rebind API; rebinding moves a
+label, not roles, credentials, or locks. Establish the new denial and revoke the old
+principal before admission. Never edit reservations directly.
+
+## 5. Move agents, clients, and bots independently
+
+Exercise each client workflow, not merely `whoami`:
+
+- **Browser/device:** use `/web/login` and `pathward login --browser --auth <name>` with
+  the destination native CA. Keep separate homes and browser profiles. Do not import
+  Teleport cookies or roots.
+- **SSH:** provision a real destination SSH listener, OS account, host-key trust, and
+  explicit `logins` policy. Verify an OpenSSH command reaches the intended host/user;
+  test wrong host, wrong principal, root, expired credential, and SFTP negatives.
+- **Kubernetes:** use the separately qualified local `pathward kube` bridge and the
+  upstream's own TLS/RBAC. Test identity, groups, namespace/verb, exec and port-forward
+  denials. The app agent chart does not qualify Kubernetes access.
+- **Machine/bot:** use a separately scoped bot authority and a real consumer. The
+  [`connector` example](../examples/wp6/clients/connector.yaml) is not a `tbot`
+  output; `pathwardctl relay create` emits a node/relay token, not a bot token.
+  Give every instance a private durable destination directory, native CA, scoped app
+  role, and renewal test. Without scoped bot authority, leave the machine on Teleport.
+
+For the supported static app path, register both reviewed upstreams and prove the
+allowed response body, not just JWT issuance or readiness. Use
+[`check-app-access.py`](../examples/config/check-app-access.py) or the equivalent
+WP9 probe with one user credential: allowed app returns the expected nonsecret marker;
+restricted app issuance returns HTTP 403.
+
+## 6. Verify, stage, cut over, and roll back
+
+Before admission, record rendered ownership, versions/digests, trust fingerprints,
+role and connector revisions, expected TTLs, assignments, locks, and audit references.
+Run the [WP9 evidence cases](wp9-fresh-install.md#operator-record--blank-until-observed)
+and [WP6 client checks](wp6-clients.md#revocation-and-evidence). Require:
+
+1. fresh local recovery and protected admin operation;
+2. named mapped login and separate unassigned/unmapped denials;
+3. allowed and restricted app decisions with the actual upstream marker;
+4. every moved client's positive and negative operation;
+5. revocation of a live stream and denial of a new request using the still-unexpired
+   credential; local file deletion is not revocation.
+
+Stage one named cohort by changing only its destination assignment/bookmark. Do not
+change a global default or DNS for unrelated users. Keep source defaults, locks,
+recordings, and recovery access intact. Compare source and destination allow/deny
+outcomes and stop on drift; never relax a deny to complete a pilot.
+
+To roll back, follow the [WP9 reversal and retention procedure](wp9-release.md#reversal-and-retention)
+using an independent destination recovery profile: stop new destination admission and
+issuance, withdraw the named assignment/connector, revoke each destination principal,
+and observe an existing stream stop plus a fresh denial. Restore only the approved source
+route/default and verify source access and expected locks. A disabled connector, changed
+bookmark, or Helm rollback alone does not revoke issued credentials. Re-read current
+pointers before fenced changes and never overwrite a concurrent owner’s update.
+Retain both audit histories, recordings, backups, keys, and source trust until owners
+verify no active human, bot, federated, or recovery consumer and sign off on retention.
+Retirement is a separate change.
+
+## Optional legacy export inventory (actual migrations only)
+
+If an existing Teleport estate needs an offline inventory, the legacy importer can parse
+`tctl get roles,users,nodes --format=yaml` (or JSON/stdin) without cluster access:
 
 ```bash
 tctl get roles,users,nodes --format=yaml > teleport-export.yaml
-```
-
-Both YAML (default) and `--format=json` exports are accepted. A top-level list and a
-`---`-separated document stream both work.
-
-## 2. Preview the translation (dry run)
-
-The importer is **dry-run by default** and needs no cluster connection or admin credentials to
-preview:
-
-```bash
 pathwardctl import --from-teleport teleport-export.yaml
 ```
 
-Example output:
+This report is **inventory only**, not the installation path and not proof of equivalent
+policy. It reports users as role assignments (never creates identities), nodes as join
+label hints (never creates static nodes), and skips unsupported resources/fields. Review
+every `skipped`, `needs-review`, and `unsupported` item. Do not use `--apply` for a
+fresh install or a cohort cutover, and do not apply a partial role merely because it is
+listed as importable. Re-author accepted policy in destination role files, then run the
+positive and negative checks above.
 
-```
-== roles (importable) ==
-  dev (2 allow, 0 deny, session_ttl=14400s, require_mfa)
-== users (configure via SSO / role bindings; not created) ==
-  alice -> [dev, auditor]
-== nodes (labels applied at join; not created) ==
-  web1 [env=prod]
-== skipped (manual follow-up) ==
-  role "dev" / allow rule: unsupported resource "session"
--- summary: 1 role(s), 1 user(s), 1 node(s), 1 field(s) skipped --
-```
+The importer intentionally leaves unsafe mappings visible, but its report is not a safe
+policy delta: wildcard resources are skipped; `readnosecrets` is translated to ordinary
+`read` (it does not preserve secret filtering); and an unsupported or skipped **deny**
+can silently broaden access because the destination role loses that veto. List-valued
+label matchers, predicates, regex/globs, unsupported verbs/options, session/recording
+controls, and source-only resource kinds require manual review or remain unsupported.
+Connector reports never enable SSO and never retain client secrets. Treat every apparently
+equivalent translation as a candidate inventory row until destination enforcement and
+denial evidence are recorded.
 
-Read the `skipped` section closely — it is your manual to-do list (§5). You can also pipe an export
-in on stdin with `--from-teleport -`.
+## Boundaries
 
-## 3. Apply the roles
-
-When the preview looks right, create the mapped roles via the admin API:
-
-```bash
-pathwardctl --cert admin.pem --key admin-key.pem \
-  import --from-teleport teleport-export.yaml --apply
-```
-
-`--apply` creates each importable **role**. If one role fails (for example the name already exists),
-it is reported and the rest still apply; the command exits non-zero if any role failed. Users and
-nodes are never created (§4).
-
-## 4. What the importer does with each kind
-
-| Teleport kind | Action |
-|---|---|
-| `role` | Translated to a PathWarden role; created with `--apply`. |
-| `user` | **Reported only.** A Teleport user export is a role assignment with no password; PathWarden identities come from SSO or join. Configure the reported role assignment in your SSO connector or web-admin, or as a group→role binding. |
-| `node` | **Reported only.** PathWarden nodes self-register via a join token and acquire their labels at join time; there is no static node record to create. Use the reported labels when configuring the node's join. |
-| anything else | Skipped and listed (e.g. connectors, provision tokens, apps, databases, desktops). |
-
-## 5. Role mapping reference
-
-The tables below match the importer exactly (`bins/pathwardctl/src/teleport_import.rs`).
-
-### Rule resources
-
-| Teleport resource | PathWarden |
-|---|---|
-| `node` | `node` |
-| `app` | `app` |
-| `kube_cluster` | `kube_cluster` |
-| `role` | `role` |
-| `user` | `user` |
-| `token` | `token` |
-| `lock` | `lock` |
-| `access_request` | `access_request` |
-| `cert_authority` | `cert_authority` |
-| `trusted_cluster` | `cluster` |
-| everything else (incl. `*`, `session`, `event`, `db`, `windows_desktop`) | **skipped** |
-
-The `*` wildcard resource is skipped deliberately — silently granting all resources would be unsafe.
-Recreate a broad role with explicit PathWarden rules.
-
-### Rule verbs
-
-| Teleport verb | PathWarden action(s) |
-|---|---|
-| `read`, `readnosecrets` | `read` |
-| `list` | `list` |
-| `create` | `create` |
-| `update` | `write` |
-| `delete` | `delete` |
-| `*` | `read`, `write`, `list`, `create`, `delete` |
-| everything else | **skipped** |
-
-### Options
-
-| Teleport option | PathWarden |
-|---|---|
-| `max_session_ttl: 8h` | `session_ttl` in seconds (`28800`). |
-| `max_session_ttl: 0` (unlimited) | **skipped** — PathWarden has no unlimited sentinel; the role is left uncapped (the global cap still applies). |
-| `require_session_mfa: true` | `require_mfa: true` |
-
-### Label-based access
-
-Teleport's `node_labels` / `app_labels` / `kubernetes_labels` become a rule on the matching resource
-with a conventional action, **for single-valued matchers only**:
-
-| Teleport field | PathWarden rule |
-|---|---|
-| `node_labels: {env: prod}` | resource `node`, action `ssh`, label `env=prod` |
-| `app_labels: {env: prod}` | resource `app`, action `read`, label `env=prod` |
-| `kubernetes_labels: {env: prod}` | resource `kube_cluster`, action `exec`, label `env=prod` |
-
-A **multi-valued or glob-list** matcher (e.g. `env: ['dev','staging']`) cannot be represented by a
-single label selector and is skipped — split it into one role per value, or use a `*` matcher if any
-value is acceptable.
-
-## 6. SSO connectors and login/routing rules (review only)
-
-The importer also accepts Teleport `oidc`, `saml`, and `github` connector resources and
-`login_rule`/`routing_rule` resources. It prints an `equivalent`, `needs-review`, or `unsupported`
-classification with reasons, but **never creates or enables imported SSO**. Client secrets,
-private keys, and other credentials are never printed or retained; provision replacement
-credentials separately. Role mappings and login/routing precedence always require review, and
-the importer never broadens a partially translated role.
-
-For example, this is a real offline dry run (no `--cert`, `--key`, or cluster access):
-
-```bash
-cat > teleport-sso.yaml <<'YAML'
-kind: oidc
-metadata: {name: workforce}
-spec:
-  issuer_url: https://idp.example/issuer
-  client_id: teleport-client
-  client_secret: DO_NOT_PRINT_THIS
-  claims_to_roles: [{claim: groups, value: engineering, roles: [dev]}]
----
-kind: github
-metadata: {name: github}
-spec: {client_id: gh-client, client_secret: DO_NOT_PRINT_THIS}
-YAML
-pathwardctl import --from-teleport teleport-sso.yaml
-```
-
-The output contains connector names and review reasons, never `DO_NOT_PRINT_THIS`. Use the report
-to configure PathWarden's SSO connector APIs manually after reviewing role mappings.
-
-## 7. Not translated (recreate manually)
-
-### Ordinary SSO identity cutover
-
-New ordinary SSO logins use a principal of the form `sso:<sha256>`, **not the IdP login name**.
-The digest binds the connector, verified issuer, identifier kind and identifier. OIDC defaults to
-the signed `sub`; GitHub uses the numeric account ID. Configure `stable_subject_attribute` for
-SAML when an immutable attribute is available. An explicitly selected SAML username/NameID
-without an immutable ID is an **alias-only** profile: changing that input does not prove
-continuity. A different connector name is a different namespace. Managed Okta workforce
-bindings and password accounts retain their existing principal conventions.
-
-Before bringing up the new issuer, inventory local/SCIM users, locks, username-based rules,
-explicit SSH logins and existing resource ownership. Disable ordinary SSO admission across all
-old replicas during cutover; do not run mixed identity writers. Exercise a separate local
-administrator first. Existing credentials are not renamed; revoke them explicitly if required.
-Recreate reviewed permissions for the new principal: do **not** copy privileges merely because
-an email or display name matches. If an old account or lock needs to remain denied, do not
-enable the connector until the upstream subject and its new denial have been identified.
-
-`GET /admin/v1/federated-aliases` lists accepted reservations (requires an admin session and
-User/List). Match `principal`, `connector`, `issuer` and `alias_only`; several old/new aliases
-can belong to one principal. It does not invent history for pre-upgrade logins or list rejected
-attempts. A reserved alias cannot be reassigned automatically, even if the IdP recycles it.
-Local-account collisions fail closed in either creation order.
-
-To transfer a reserved label, first authenticate the replacement immutable subject under a
-distinct label. Verify both reservations and their issuers in the inventory. An admin with
-User/Write can `POST /admin/v1/federated-aliases/rebind` with the usual CSRF protection:
-
-| Field | Value from the reviewed inventory |
-|---|---|
-| `alias`, `expected_principal`, `expected_revision` | The label to move and its current principal and opaque revision |
-| `proof_alias`, `expected_new_principal` | The independently authenticated replacement label and its principal |
-
-A stale review or alias-only replacement cannot authorize the transfer. The `sso.alias.rebound`
-event records the actor and both principals. Rebinding moves the label, not privileges, issued
-credentials or locks. Revoke the old principal and establish any required denial on the new
-principal **before** enabling the connector. Never edit reservations directly.
-
-For OIDC, `trait_allowlist: [department]` releases the signed department claim; referring to
-it in a role mapping alone does not release it. The protected `username` trait is the local
-principal. Review both an allowed and a denied resource operation before rollout.
-`credential_ttl_secs` is an explicit per-connector opt-in. Omit it to retain the original
-transaction-bound expiry. `cap_by_evidence_expiry` defaults to `true`; set it to `false` only
-with a reviewed `credential_ttl_secs` when OIDC ID-token or SAML assertion evidence expiry
-should not cap local credentials. `GET /web/auth/connectors` previews both configured values;
-it does not predict an individual user's expiry. A SAML authn-session `SessionNotOnOrAfter`,
-local session policy and role limits still cap the credential. A larger value neither reopens
-an old transaction nor extends a previously issued credential.
-
-## 7. Deployment (Helm) migration
-
-This guide covers RBAC resources. For moving the **deployment** (Helm charts, `values.yaml`, topology)
-from Teleport, see the compatibility analysis at
-[`deploy/helm/teleport-compatibility-analysis.md`](../deploy/helm/teleport-compatibility-analysis.md).
+PathWarden is not a drop-in Teleport catalogue replacement. This guide does not claim
+Teleport archive/key import, app-body recording parity, database or desktop access,
+SFTP/file-transfer enforcement, dynamic discovery, generic Teleport governance/plugins,
+SPIFFE/HSM/KMS custody, SCIM synchronization, unsolicited Okta login, or qualified HA.
+Keep each excluded dependency on Teleport or obtain its own implementation, owner, and
+acceptance evidence before moving that cohort.

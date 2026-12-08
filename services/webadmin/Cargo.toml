@@ -28,6 +28,7 @@ pw-ca = { path = "../../crates/ca" }
 pw-auth = { path = "../auth" }
 pw-federation = { path = "../../crates/federation" }
 pw-sso = { path = "../../crates/sso" }
+pw-tls = { path = "../../crates/tls" }
 pw-join = { path = "../../crates/join" }
 ring = { workspace = true }
 hex = { workspace = true }

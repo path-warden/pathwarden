@@ -655,17 +655,16 @@ impl Backend for PgBackend {
 
     async fn get_range(&self, start: &str, end: &str, limit: usize) -> Result<Vec<Item>> {
         let now = now_ms();
-        let base = "SELECT key, value, revision, expires FROM kv \
-             WHERE key >= $1 AND key < $2 AND (expires IS NULL OR expires > $3) ORDER BY key";
-        let sql = if limit == 0 {
-            base.to_string()
-        } else {
-            format!("{base} LIMIT {limit}")
-        };
-        let rows = sqlx::query(&sql)
+        // PostgreSQL treats LIMIT NULL as unbounded; zero is the backend's unbounded sentinel.
+        let limit = if limit == 0 { None } else { Some(i64::try_from(limit).map_err(Error::bad_parameter)?) };
+        let rows = sqlx::query(
+            "SELECT key, value, revision, expires FROM kv \
+             WHERE key >= $1 AND key < $2 AND (expires IS NULL OR expires > $3) ORDER BY key LIMIT $4",
+        )
             .bind(start)
             .bind(end)
             .bind(now)
+            .bind(limit)
             .fetch_all(&self.pool)
             .await
             .map_err(map_db)?;
@@ -1114,6 +1113,7 @@ impl Watcher for PgWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::AssertSqlSafe;
     use pw_test_support::{required, TestResult};
 
     // Owned by the PostgreSQL integration job, e.g.
@@ -1234,7 +1234,7 @@ mod tests {
             .connect(&base)
             .await?;
         let schema = format!("pw_t02_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
         let separator = if base.contains('?') { '&' } else { '?' };
@@ -1285,7 +1285,7 @@ mod tests {
         assert!(matches!(reopened.get("/reconnect/cancelled").await, Err(Error::NotFound(_))));
         reopened.close().await?;
         backend.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await?;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&admin).await?;
         admin.close().await;
         Ok(())
     }
@@ -1396,7 +1396,7 @@ mod tests {
         ));
         assert!(closing.events.next().await.is_none());
         a.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         admin.close().await;
@@ -1527,7 +1527,7 @@ mod tests {
             Err(Error::HistoryUnavailable(_))
         ));
         reopened.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         admin.close().await;
@@ -1593,7 +1593,7 @@ mod tests {
             .await?
             .is_empty());
         backend.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         admin.close().await;
@@ -1642,7 +1642,7 @@ mod tests {
             0
         );
         backend.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         admin.close().await;
@@ -1692,7 +1692,7 @@ mod tests {
         assert_eq!(after.revision, before.revision);
         assert_eq!(after.cursor, before.cursor);
         backend.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         admin.close().await;
@@ -1776,7 +1776,7 @@ mod tests {
             .connect(&base_url)
             .await?;
         let schema = format!("pw_t01_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
         let separator = if base_url.contains('?') { '&' } else { '?' };
@@ -2018,7 +2018,7 @@ mod tests {
             "renewal must prevent both deletion and phantom change rows"
         );
         reopened.close().await?;
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
         admin.close().await;

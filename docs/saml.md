@@ -4,6 +4,10 @@ Pathwarden supports generic OIDC, Okta OIDC, GitHub OAuth, and SAML 2.0 connecto
 resources are versioned, validated before publication, and activated atomically. A callback for a
 superseded connector revision is rejected; restart the login after a connector update.
 
+Migrating an Okta Custom SAML app? Use the [printable operator worksheet](okta-saml-worksheet.md)
+and the [qualification record](okta-saml-qualification.md) before changing the default.
+For the combined chart and SAML install, use the [fresh-install exercise](wp9-fresh-install.md) and [supported profile matrix](wp9-release.md); fixture results do not qualify a licensed tenant.
+
 ## Shared security rules
 
 - Store only a secret reference in connector resources. The referenced client secret or certificate
@@ -26,6 +30,10 @@ an update. Published revisions advance on write. `logout_policy` defaults to `lo
 For file-owned connectors, place typed resources under `sso.resources` with revision `0` and
 `env:VARIABLE_NAME` references instead of the backend secret references shown below. Configure
 the variables on every replica. Connector names must be unique across both static lists.
+
+For a managed candidate, `pathwardctl sso plan` and `sso draft` accept native v1 JSON/YAML
+or a [v2 SAML YAML resource](#stage-a-v2-saml-resource). Neither planning nor saving a draft
+activates it, changes the cluster default, or grants it access to a referenced secret.
 
 ## Generic OIDC
 
@@ -129,11 +137,12 @@ reference to one client and callback; it contains no secret value:
 }]
 ```
 
-For SAML, `issuer` is the IdP entity ID, `relying_party` is the SP audience, and `callback` is
-the ACS. Use `metadata_pins` (an array of `env:` references) and, when configured, `signing_key`,
-`signing_certificate`, and `decryption_key` instead of `client_secret`. Only grant references
-intended for that field and app. An absent or malformed policy denies all managed draft tests;
-static login and draft editing do not require a grant.
+For the Okta-specific enrollment policy, `issuer` is the IdP entity ID, `relying_party`
+is the expected assertion audience, `service_provider_issuer` is the SP entity ID (defaults to
+`relying_party`), and `callback` is the ACS. Use `metadata_pins` and, when configured, the exact
+`signing_key`, `signing_certificate`, `signing_key_next`, `signing_certificate_next`, and
+`decryption_key` references instead of `client_secret`. The Okta enrollment flow uses metadata
+from the registered org, not inline metadata. An absent or malformed grant denies secret use.
 
 In `/web/admin/okta`, choose **Test saved candidate** and complete the IdP login in the same
 browser session, as the same operator who initiated the test. A pass shows the mapped local
@@ -246,6 +255,60 @@ flow cookie. The callback verifies the response against the original SAML reques
 stages a single-use result. A same-site landing request must present the initiating
 browser's flow cookie before Pathwarden issues a session or device credential.
 This does not constitute qualification against an Okta tenant.
+
+### Stage a v2 SAML resource
+
+Start with [the resource](../examples/config/resources/okta-saml.yaml) and its matching
+[deployment grant](../examples/config/grants/okta-saml.json). Edit both for the destination.
+Create the target roles (including `viewer` in this example) first. Do not declare this name in
+static connector configuration as well. Keep a working local recovery login until cutover.
+
+| Resource field | What the IdP administrator must configure or verify |
+|---|---|
+| `spec.issuer` | Exact IdP entity ID in the trusted descriptor and response. |
+| `spec.entity_descriptor_url` **or** `spec.entity_descriptor` | HTTPS metadata URL or the exact signed XML, never both. `pathwarden.signing_certificates` pins independently obtained metadata signer certificates; downloading the descriptor does not establish trust. |
+| `spec.service_provider_issuer` | Entity ID published in SP metadata and sent as the AuthnRequest issuer. |
+| `spec.audience` | Expected assertion AudienceRestriction. Okta commonly uses the SP entity ID here; if the IdP issues a different audience, specify it explicitly. |
+| `spec.acs` | Exact destination `https://HOST/web/sso/NAME/callback`, used for the POST destination and recipient. Do not keep the Teleport ACS as an alias. |
+| `spec.attributes_to_roles` | Each literal `name`/`value` match selects its existing local `roles`. Any matching value in a multi-valued signed attribute counts; missing or unmatched values grant nothing. Templates, regexes and wildcard rewrites are unsupported. |
+
+Destination settings live under `spec.pathwarden`. Select a `username_attribute` **or**
+`use_email_name_id` (email-format NameID), and separately require a unique, immutable signed
+`stable_subject_attribute`. A display name or matching email does not establish ownership of an
+existing principal. `trait_allowlist` restricts which mapped traits are released; an empty list
+preserves native mapped-trait behavior. Releasing verified email requires `verified_email_attribute`
+and `allow_verified_email`, not just a username called `email`. `required_authn_context` constrains
+the authentication context. `logout_policy` defaults to `local_only`.
+
+The example signs Redirect AuthnRequests (`sign_requests`, `signing_key`, `signing_certificate`)
+and requires signed assertions over POST. For rotation, authorize both `signing_key_next` and
+`signing_certificate_next` before selecting the next `signing_key_slot`. `decryption_key` is
+optional. Put the referenced material on every serving replica, never in the connector file.
+Authorize the matching cluster/name, metadata source, identities, callback and secret slots in
+`PATHWARD_CANDIDATE_SECRET_POLICY` (the JSON array in the deployment grant). For inline metadata
+set `registration.metadata_xml` to the exact XML instead of `metadata_url`. This grant is distinct
+from the app-scoped `PATHWARD_OKTA_CANDIDATE_SECRET_POLICY` for `/web/admin/okta`.
+
+For a **new** connector, as an authorized operator:
+
+```sh
+resource=examples/config/resources/okta-saml.yaml
+pathwardctl sso plan okta --file "$resource"
+pathwardctl sso draft okta --expected-revision 0 --file "$resource"
+pathwardctl sso metadata okta --expected-revision 1 --candidate-revision 1 > okta-sp.xml
+# Register the public SP metadata with the IdP before testing.
+pathwardctl sso test okta --expected-revision 1 --candidate-revision 1 --web-url https://pathwarden.example.com
+# Complete that one-use handoff in the initiating operator's browser, then:
+pathwardctl sso publish okta --expected-revision 1 --candidate-revision 1
+```
+
+For updates, use `sso status` to obtain the actual revisions; do not substitute a newer
+candidate for the tested one. Metadata export uses the same scoped verifier as testing. A test
+produces a diagnostic, not a login or device credential. Publishing does not make this connector
+the default unless requested. Configure an Okta **bookmark** to `/web/sso/NAME/login` for a tile;
+an unsolicited assertion POST is rejected even when its signature is valid.
+
+### Native v1 SAML example
 
 ```yaml
 schema_version: 1

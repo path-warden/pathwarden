@@ -7,11 +7,11 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 
-use tokio::io::unix::AsyncFd;
+use async_io::Async;
 
 /// A single TAP queue.  Each read and write is one complete Ethernet frame.
 pub struct Tap {
-    io: AsyncFd<File>,
+    io: Async<File>,
 }
 
 impl std::fmt::Debug for Tap {
@@ -28,12 +28,15 @@ impl Tap {
         let file = File::from(fd);
         let flags = rustix::fs::fcntl_getfl(&file)?;
         rustix::fs::fcntl_setfl(&file, flags | rustix::fs::OFlags::NONBLOCK)?;
-        AsyncFd::new(file).map(|io| Self { io })
+        Async::new(file).map(|io| Self { io })
     }
 
     /// Read one frame, clearing readiness only after the kernel reports WouldBlock.
     pub async fn read_frame(&self, frame: &mut [u8]) -> io::Result<usize> {
-        self.io.async_io(tokio::io::Interest::READABLE, |mut file| file.read(frame)).await
+        self.io.read_with(|file| {
+            let mut file = file;
+            file.read(&mut *frame)
+        }).await
     }
 
     /// Write one complete frame. Partial writes are treated as an error: TAP
@@ -49,8 +52,9 @@ impl Tap {
         if frame.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty TAP frame"));
         }
-        self.io.async_io(tokio::io::Interest::WRITABLE, |mut file| {
+        self.io.write_with(|file| {
             let _ownership = acquire()?;
+            let mut file = file;
             match file.write(frame) {
                 Ok(n) if n == frame.len() => Ok(()),
                 Ok(n) => Err(io::Error::new(

@@ -19,6 +19,7 @@ use pw_errs::{Error, Result};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SA_PREFIX: &str = "system:serviceaccount:";
@@ -34,6 +35,9 @@ pub struct K8sJoinToken {
     allowed_subjects: Vec<String>,
     roles: Vec<String>,
     impersonate_roles: Vec<String>,
+    /// Explicit one-to-one binding for relay node names. Targets absent here
+    /// are bound to their canonical `namespace:serviceaccount` subject.
+    relay_bindings: BTreeMap<String, String>,
     binding: Option<K8sBinding>,
     authority: Option<(Arc<dyn Backend>, Arc<dyn Log>)>,
 }
@@ -50,12 +54,12 @@ struct AuthorityRecord {
     fingerprint: String,
     release: ReleaseRef,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct K8sGrant {
     granted: Granted,
     subject: String,
     expires: SystemTime,
     token_digest: String,
+    target: String,
     binding: Option<K8sBinding>,
 }
 
@@ -68,12 +72,18 @@ impl K8sGrant {
     }
     pub fn into_prepared(self, ctx: &crate::JoinCtx) -> Result<crate::PreparedJoin> {
         ctx.validate()?;
-        if ctx.method != crate::JoinMethod::Kubernetes
-            || !matches!(ctx.target, crate::JoinTarget::KubernetesServiceAccount(_))
-        {
+        if ctx.method != crate::JoinMethod::Kubernetes {
             return Err(Error::access_denied(
                 "k8s proof requires service account target",
             ));
+        }
+        let target = if let crate::JoinTarget::KubernetesServiceAccount(name) = &ctx.target {
+            name
+        } else {
+            return Err(Error::access_denied("k8s proof requires service account target"));
+        };
+        if target != &self.target {
+            return Err(Error::access_denied("k8s target binding mismatch"));
         }
         let binding = self
             .binding
@@ -109,6 +119,7 @@ impl K8sJoinToken {
             allowed_subjects,
             roles,
             impersonate_roles: Vec::new(),
+            relay_bindings: BTreeMap::new(),
             binding: None,
             authority: None,
         }
@@ -125,6 +136,14 @@ impl K8sJoinToken {
             .map_err(|e| Error::bad_parameter(format!("k8s join JWKS: {e}")))?;
         Ok(Self::new(issuer, audiences, jwks, allowed_subjects, roles))
     }
+    /// Bind canonical ServiceAccount subjects to reviewed registered relay names.
+    pub fn with_relay_bindings(mut self, bindings: BTreeMap<String, String>) -> Self {
+        self.relay_bindings = bindings;
+        self
+    }
+    pub fn is_relay_bound_subject(&self, subject: &str) -> bool {
+        self.relay_bindings.contains_key(subject)
+    }
 
     pub fn with_impersonate(mut self, roles: Vec<String>) -> Self {
         self.impersonate_roles = roles;
@@ -132,6 +151,12 @@ impl K8sJoinToken {
     }
 
     fn fingerprint(&self) -> Result<String> {
+        let mut targets = BTreeSet::new();
+        for target in self.relay_bindings.values() {
+            if !targets.insert(target) {
+                return Err(Error::bad_parameter("duplicate Kubernetes relay target binding"));
+            }
+        }
         let bytes = serde_json::to_vec(&(
             &self.issuer,
             &self.audiences,
@@ -139,6 +164,7 @@ impl K8sJoinToken {
             &self.allowed_subjects,
             &self.roles,
             &self.impersonate_roles,
+            &self.relay_bindings,
         ))
         .map_err(|_| Error::internal("k8s authority fingerprint"))?;
         Ok(hex::encode(ring::digest::digest(&SHA256, &bytes).as_ref()))
@@ -209,6 +235,13 @@ impl K8sJoinToken {
             ));
         }
         let grant = self.validate(&ctx.token, SystemTime::now())?;
+        let requested_target = match &ctx.target {
+            crate::JoinTarget::KubernetesServiceAccount(target) => target,
+            _ => return Err(Error::access_denied("k8s recovery requires service account target")),
+        };
+        if grant.target.as_str() != requested_target.as_str() {
+            return Err(Error::access_denied("k8s target binding mismatch"));
+        }
         let binding = grant
             .binding
             .as_ref()
@@ -343,18 +376,44 @@ impl K8sJoinToken {
         let alg = algorithm_for_jwk(jwk)?;
         let key = DecodingKey::from_jwk(jwk)
             .map_err(|e| Error::internal(format!("k8s jwk decoding key: {e}")))?;
+        if self.issuer.trim().is_empty() || self.audiences.is_empty() {
+            return Err(Error::access_denied("k8s_jwt_invalid"));
+        }
         let mut validation = Validation::new(alg);
         validation.algorithms = vec![alg];
         // Enrollment uses the caller's authoritative clock and never extends JWT expiry by leeway.
         validation.validate_exp = false;
+        validation.validate_nbf = false;
         validation.set_issuer(&[self.issuer.as_str()]);
-        if self.audiences.is_empty() {
-            validation.validate_aud = false;
-        } else {
-            validation.set_audience(&self.audiences);
-        }
+        validation.set_audience(&self.audiences);
         let data = decode::<serde_json::Value>(jwt, &key, &validation)
             .map_err(|_| Error::access_denied("k8s_jwt_invalid"))?;
+        let claims = &data.claims;
+        if claims.get("iss").and_then(|v| v.as_str()) != Some(self.issuer.as_str()) {
+            return Err(Error::access_denied("k8s_jwt_invalid"));
+        }
+        let has_audience = match claims.get("aud") {
+            Some(serde_json::Value::String(aud)) => self.audiences.iter().any(|expected| expected == aud),
+            Some(serde_json::Value::Array(auds)) => auds.iter().any(|aud| {
+                aud.as_str().is_some_and(|aud| self.audiences.iter().any(|expected| expected == aud))
+            }),
+            _ => false,
+        };
+        if !has_audience {
+            return Err(Error::access_denied("k8s_jwt_invalid"));
+        }
+        if let Some(nbf) = claims.get("nbf") {
+            let nbf = nbf
+                .as_u64()
+                .ok_or_else(|| Error::access_denied("k8s_jwt_invalid"))?;
+            let now_secs = now
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::access_denied("k8s_jwt_invalid"))?
+                .as_secs();
+            if now_secs < nbf {
+                return Err(Error::access_denied("k8s_jwt_invalid"));
+            }
+        }
         let exp = data
             .claims
             .get("exp")
@@ -376,6 +435,11 @@ impl K8sJoinToken {
         if !self.allowed_subjects.iter().any(|s| s == &subject) {
             return Err(Error::access_denied("k8s_subject_not_allowed"));
         }
+        let target = self
+            .relay_bindings
+            .get(&subject)
+            .cloned()
+            .unwrap_or_else(|| subject.clone());
         Ok(K8sGrant {
             granted: Granted {
                 roles: self.roles.clone(),
@@ -386,6 +450,7 @@ impl K8sJoinToken {
             subject,
             expires,
             token_digest: digest(jwt),
+            target,
             binding: self.binding.clone(),
         })
     }
@@ -486,6 +551,7 @@ mod tests {
         serde_json::json!({
             "iss": iss,
             "aud": [aud],
+            "nbf": exp - 3600,
             "exp": exp,
             "sub": "system:serviceaccount:pathwarden:agent",
         })
@@ -719,6 +785,7 @@ mod tests {
         let claims = serde_json::json!({
             "iss": "https://kubernetes.default.svc",
             "aud": ["pathwarden"],
+            "nbf": now_plus(-1)?,
             "exp": now_plus(3600)?,
             "sub": "alice",
         });
@@ -889,7 +956,7 @@ mod tests {
         let ctx = crate::JoinCtx {
             token: jwt,
             method: crate::JoinMethod::Kubernetes,
-            target: crate::JoinTarget::KubernetesServiceAccount("node".into()),
+            target: crate::JoinTarget::KubernetesServiceAccount("pathwarden:agent".into()),
         };
         let prepared = bound
             .validate(&ctx.token, SystemTime::now())?
@@ -904,8 +971,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn authorized_service_account_reuse_keeps_distinct_node_targets_and_expiry() -> TestResult
-    {
+    async fn authorized_service_account_reuse_keeps_canonical_target_and_expiry() -> TestResult {
         let backend = MemoryBackend::new();
         let audit = Arc::new(BackendLog::new(backend.clone()));
         let (verifier, jwt) = token(&["pathwarden:agent"])?;
@@ -915,35 +981,30 @@ mod tests {
         let operations = crate::JoinOperationStore::new(backend, audit)?;
         let wrong = crate::JoinCtx {
             token: jwt.clone(),
-            method: crate::JoinMethod::Token,
-            target: crate::JoinTarget::Node("node-a".into()),
+            method: crate::JoinMethod::Kubernetes,
+            target: crate::JoinTarget::KubernetesServiceAccount("node-a".into()),
         };
         assert!(verifier
             .validate(&jwt, SystemTime::now())?
             .into_prepared(&wrong)
             .is_err());
-        let mut instances = Vec::new();
-        for name in ["node-a", "node-b"] {
-            let ctx = crate::JoinCtx {
-                token: jwt.clone(),
-                method: crate::JoinMethod::Kubernetes,
-                target: crate::JoinTarget::KubernetesServiceAccount(name.into()),
-            };
-            let grant = verifier.validate(&jwt, SystemTime::now())?;
-            let expires = grant.expires();
-            let prepared = grant.into_prepared(&ctx)?;
-            let operation = operations
-                .begin(name, &ctx, prepared, Duration::from_secs(7200))
-                .await?;
-            let consumed = operations.consume(&operation).await?;
-            assert_eq!(consumed.granted().kind, TokenKind::Node);
-            assert_eq!(consumed.granted().roles, vec!["node", "app"]);
-            assert!(consumed.expires() <= expires);
-            instances.push(consumed.instance_id().map(str::to_owned));
-            assert!(verifier.validate(&jwt, expires).is_err());
-        }
-        assert!(instances.iter().all(Option::is_some));
-        assert_ne!(instances[0], instances[1]);
+        let ctx = crate::JoinCtx {
+            token: jwt.clone(),
+            method: crate::JoinMethod::Kubernetes,
+            target: crate::JoinTarget::KubernetesServiceAccount("pathwarden:agent".into()),
+        };
+        let grant = verifier.validate(&jwt, SystemTime::now())?;
+        let expires = grant.expires();
+        let prepared = grant.into_prepared(&ctx)?;
+        let operation = operations
+            .begin("pathwarden-agent", &ctx, prepared, Duration::from_secs(7200))
+            .await?;
+        let consumed = operations.consume(&operation).await?;
+        assert_eq!(consumed.granted().kind, TokenKind::Node);
+        assert_eq!(consumed.granted().roles, vec!["node", "app"]);
+        assert!(consumed.expires() <= expires);
+        assert!(consumed.instance_id().is_some());
+        assert!(verifier.validate(&jwt, expires).is_err());
         Ok(())
     }
 }

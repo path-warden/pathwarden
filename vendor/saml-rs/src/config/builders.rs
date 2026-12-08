@@ -46,8 +46,12 @@ use super::policies::{
 /// ```
 #[derive(Debug, Clone)]
 pub struct SpConfig {
-    /// Local SP entity ID.
+    /// Local SP entity ID used as the issuer of outbound protocol messages.
     pub entity_id: EntityId,
+    /// Expected `<Audience>` value for accepted assertions.
+    ///
+    /// When absent, the local entity ID is used.
+    pub expected_audience: Option<String>,
     /// Local SP metadata inputs.
     pub metadata: SpMetadataConfig,
     /// Local credentials.
@@ -72,6 +76,7 @@ impl SpConfig {
     pub fn new(entity_id: EntityId, metadata: SpMetadataConfig) -> Self {
         Self {
             entity_id,
+            expected_audience: None,
             metadata,
             credentials: Credentials::default(),
             validation: SpValidationPolicy::default(),
@@ -113,6 +118,9 @@ impl SpConfig {
     /// provider.
     pub fn validate(&self) -> Result<(), SamlError> {
         validate_entity_id_syntax(self.entity_id.as_str())?;
+        if let Some(audience) = self.expected_audience.as_deref() {
+            validate_entity_id_syntax(audience)?;
+        }
         self.metadata.validate()?;
         validate_sp_policy(self)
     }
@@ -122,6 +130,7 @@ impl SpConfig {
 #[derive(Debug, Clone)]
 pub struct SpConfigBuilder {
     entity_id: EntityId,
+    expected_audience: Option<String>,
     metadata: SpMetadataConfig,
     credentials: Credentials,
     validation: SpValidationPolicy,
@@ -134,6 +143,7 @@ impl SpConfigBuilder {
     fn new(entity_id: EntityId) -> Self {
         Self {
             entity_id,
+            expected_audience: None,
             metadata: SpMetadataConfig::new(Vec::new()),
             credentials: Credentials::default(),
             validation: SpValidationPolicy::recommended(),
@@ -146,6 +156,12 @@ impl SpConfigBuilder {
     /// Add an ACS endpoint.
     pub fn acs_endpoint(mut self, endpoint: AcsEndpoint) -> Self {
         self.metadata.assertion_consumer_service.push(endpoint);
+        self
+    }
+
+    /// Set the expected audience used when accepting assertions.
+    pub fn expected_audience(mut self, audience: impl Into<String>) -> Self {
+        self.expected_audience = Some(audience.into());
         self
     }
 
@@ -240,6 +256,7 @@ impl SpConfigBuilder {
     pub fn build(self) -> Result<SpConfig, SamlError> {
         let config = SpConfig {
             entity_id: self.entity_id,
+            expected_audience: self.expected_audience,
             metadata: self.metadata,
             credentials: self.credentials,
             validation: self.validation,
@@ -735,6 +752,7 @@ impl TryFrom<&SpConfig> for EntitySetting {
             &config.templates,
             &mut setting,
         );
+        setting.expected_audience = config.expected_audience.clone();
         setting.allow_create = name_id_creation_allowed(config.validation.name_id_creation);
         setting.authn_requests_signed =
             authn_request_signing_enabled(config.validation.authn_requests);

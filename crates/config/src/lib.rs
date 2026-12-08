@@ -5,8 +5,9 @@
 //!   field placed on the wrong service (e.g. `auth_addr` under `ssh`) is a hard error.
 //! - **Env overrides**: `PATHWARD_<SECTION>_<KEY>=value` overrides `section.key`. The value is
 //!   parsed as a YAML scalar, so numeric/bool overrides work.
-//! - **Structural rule**: only [`ProxyConfig`] has the proxy's networking fields; auth policy is
-//!   configured in [`AuthConfig`].
+//! - **Structural rule**: v1 uses [`ProxyConfig`] for proxy networking fields; v2 uses a strict
+//!   private service wire schema and is normalized into the same effective model. Auth policy
+//!   remains in [`AuthConfig`].
 //! - **Validation**: required scalar fields are non-`Option`, so serde rejects their absence;
 //!   [`Root::validate`] adds cross-field checks.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -43,6 +44,7 @@ pub fn load_yaml_file<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) ->
 #[serde(deny_unknown_fields)]
 pub struct Root {
     pub version: String,
+    /// Legacy v1 cluster name. In v2 this is supplied by `auth_service.cluster_name`.
     pub cluster_name: String,
     #[serde(default)]
     pub auth: Option<AuthConfig>,
@@ -64,6 +66,32 @@ pub struct Root {
     pub sso: Option<SsoConfig>,
     #[serde(default)]
     pub recording: Option<RecordingConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2Document {
+    #[serde(rename = "version")]
+    _version: serde::de::IgnoredAny,
+    auth_service: V2AuthService,
+    proxy_service: V2ProxyService,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2AuthService {
+    cluster_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2ProxyService {
+    web_listen_addr: String,
+    public_addr: String,
+    #[serde(default)]
+    data_dir: Option<String>,
+    #[serde(default)]
+    admin_ui_enabled: bool,
 }
 
 /// What happens when a session recording write fails mid-session
@@ -610,7 +638,7 @@ pub struct PathwayLimitsConfig {
 impl Root {
     /// Parse a YAML document with strict (`deny_unknown_fields`) semantics. No env overrides applied.
     pub fn from_yaml_str(s: &str) -> Result<Root> {
-        serde_yaml::from_str(s).map_err(|e| Error::bad_parameter(format!("config parse: {e}")))
+        Self::load_str_with_env(s, std::iter::empty())
     }
 
     /// Cross-field validation beyond what serde enforces structurally.
@@ -634,6 +662,7 @@ impl Root {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| Error::not_found(format!("config read {}: {e}", path.display())))?;
         Self::load_str_with_env(&raw, std::env::vars())
+            .map_err(|error| Error::bad_parameter(format!("{}: {error}", path.display())))
     }
 
     /// Testable core: parse `raw`, apply overrides from `env`, deserialize strictly, validate.
@@ -643,12 +672,88 @@ impl Root {
     {
         let mut doc: Value = serde_yaml::from_str(raw)
             .map_err(|e| Error::bad_parameter(format!("config parse: {e}")))?;
+        let v2 = match doc.get("version").and_then(Value::as_str) {
+            Some("v2") => true,
+            Some("v1") => false,
+            _ => return Err(Error::bad_parameter("config: version must be v1 or v2")),
+        };
+        if v2 {
+            // Validate the file's hierarchy before applying any overrides; an env var must
+            // never make a mixed or unrecognized file valid.
+            check_v2_resource_sections(&doc, "config")?;
+            let wire: V2Document = decode_yaml_value(doc, "config")?;
+            if wire.auth_service.cluster_name.trim().is_empty() {
+                return Err(Error::bad_parameter("auth_service.cluster_name must not be empty"));
+            }
+            let proxy = ProxyConfig {
+                listen_addr: wire.proxy_service.web_listen_addr,
+                public_addr: wire.proxy_service.public_addr,
+                admin_ui_enabled: wire.proxy_service.admin_ui_enabled,
+                data_dir: wire.proxy_service.data_dir,
+                join_token: None,
+            };
+            check_proxy_endpoints(&proxy)?;
+            let mut canonical = serde_yaml::Mapping::new();
+            canonical.insert("version".into(), "v1".into());
+            canonical.insert("cluster_name".into(), wire.auth_service.cluster_name.into());
+            canonical.insert("proxy".into(), serde_yaml::to_value(proxy)
+                .map_err(|_| Error::internal("encode proxy configuration"))?);
+            doc = Value::Mapping(canonical);
+        }
         apply_env_overrides(&mut doc, env)?;
-        let root: Root = serde_yaml::from_value(doc)
-            .map_err(|e| Error::bad_parameter(format!("config decode: {e}")))?;
+        let root: Root = decode_yaml_value(doc, "config")?;
+        if let (true, Some(proxy)) = (v2, &root.proxy) {
+            check_proxy_endpoints(proxy)?;
+        }
         root.validate()?;
         Ok(root)
     }
+}
+
+fn check_proxy_endpoints(proxy: &ProxyConfig) -> Result<()> {
+    for (field, value) in [("web_listen_addr", &proxy.listen_addr), ("public_addr", &proxy.public_addr)] {
+        if !value.parse::<http::uri::Authority>().is_ok_and(|addr| {
+            !addr.host().is_empty() && !addr.as_str().contains('@') && addr.port_u16().is_some_and(|port| port != 0)
+        }) {
+            return Err(Error::bad_parameter(format!("proxy_service.{field}: expected host:port")));
+        }
+    }
+    Ok(())
+}
+
+// These are service declarations, not aliases for a static HTTP/TCP application. Reject even
+// disabled sections instead of silently dropping their selectors or implying a supported mode.
+fn check_v2_resource_sections(doc: &Value, source: &str) -> Result<()> {
+    for (key, reason) in [
+        ("kubernetes_service", "no qualified Kubernetes API-server profile"),
+        ("db_service", "native database access requires a database coordinator"),
+        ("discovery_service", "dynamic resource reconciliation is not implemented"),
+        ("ssh_service", "no v2 SSH service profile; the native SSH service does not serve SFTP"),
+    ] {
+        if doc.get(key).is_some() {
+            return Err(Error::bad_parameter(format!("{source}: {key}: {reason}")));
+        }
+    }
+    if doc.get("app_service").and_then(|app| app.get("resources")).is_some() {
+        return Err(Error::bad_parameter(format!(
+            "{source}: app_service.resources: dynamic selectors are unsupported; use app_service.apps only for explicitly named applications"
+        )));
+    }
+    Ok(())
+}
+
+/// Preserve the nested field path without echoing accidentally supplied secret values.
+fn decode_yaml_value<T: serde::de::DeserializeOwned>(doc: Value, source: &str) -> Result<T> {
+    serde_path_to_error::deserialize(doc).map_err(|error| {
+        let path = error.path();
+        let detail = error.inner().to_string();
+        let reason = if detail.starts_with("unknown field") || detail.starts_with("missing field") {
+            detail.as_str()
+        } else {
+            "invalid value for field"
+        };
+        Error::bad_parameter(format!("{source}: {path}: {reason}"))
+    })
 }
 
 /// Top-level `Root` sections that a `PATHWARD_<SECTION>_<KEY>` variable may override. Any other
@@ -671,12 +776,7 @@ const OVERRIDABLE_SECTIONS: &[&str] = &[
     "recording",
 ];
 
-/// Apply `PATHWARD_<SECTION>_<KEY>` overrides onto a YAML mapping. `SECTION` is the first
-/// underscore-delimited token after the prefix; the remainder is the (snake_case) key. The value is
-/// re-parsed as a YAML scalar so numbers and booleans keep their type. Variables whose `SECTION` is
-/// not a recognized `Root` section are ignored — they are consumed directly from the environment.
-/// Overrides targeting a real section but an unknown key are applied so `deny_unknown_fields` catches
-/// the typo on decode.
+/// Apply canonical `PATHWARD_<SECTION>_<KEY>` overrides after file-version dispatch.
 fn apply_env_overrides<I>(doc: &mut Value, env: I) -> Result<()>
 where
     I: IntoIterator<Item = (String, String)>,
@@ -694,9 +794,7 @@ where
         let Some(rest) = name.strip_prefix(PREFIX) else {
             continue;
         };
-        let Some((section, key)) = rest.split_once('_') else {
-            continue;
-        };
+        let Some((section, key)) = rest.split_once('_') else { continue };
         let section = section.to_ascii_lowercase();
         if !OVERRIDABLE_SECTIONS.contains(&section.as_str()) {
             continue;
@@ -762,6 +860,64 @@ ssh:
             required(root.ssh.as_ref(), "SSH section missing")?.proxy_addr,
             "proxy:443"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v2_service_config_maps_to_effective_runtime_model() -> TestResult {
+        let yaml = r#"
+version: v2
+auth_service:
+  cluster_name: destination
+proxy_service:
+  web_listen_addr: "127.0.0.1:8443"
+  public_addr: "public.example:443"
+  data_dir: /var/lib/pathwarden
+"#;
+        let root = Root::load_str_with_env(yaml, no_env())?;
+        assert_eq!(root.cluster_name, "destination");
+        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.listen_addr, "127.0.0.1:8443");
+        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.public_addr, "public.example:443");
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy missing")?.data_dir.as_deref(),
+            Some("/var/lib/pathwarden")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v2_service_environment_overrides_have_field_paths() -> TestResult {
+        let yaml = r#"
+version: v2
+auth_service: { cluster_name: file-cluster }
+proxy_service:
+  web_listen_addr: "127.0.0.1:8443"
+  public_addr: "file.example:443"
+"#;
+        let root = Root::load_str_with_env(
+            yaml,
+            vec![
+                ("PATHWARD_PROXY_PUBLIC_ADDR".into(), "env.example:443".into()),
+                ("PATHWARD_PROXY_LISTEN_ADDR".into(), "0.0.0.0:9443".into()),
+            ],
+        )?;
+        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.public_addr, "env.example:443");
+        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.listen_addr, "0.0.0.0:9443");
+        Ok(())
+    }
+
+    #[test]
+    fn v2_rejections_name_the_ambiguous_or_unsupported_field() -> TestResult {
+        let file = include_str!("../../../examples/config/pathwarden.yaml");
+        for (invalid, field) in [
+            (format!("{file}\ncluster_name: ''"), "cluster_name"),
+            (format!("{file}\nkube: null"), "kube"),
+            (format!("{file}\nauth_service: {{}}"), "auth_service"),
+            (file.replace("cluster_name:", "enabled: false\n  cluster_name:"), "enabled"),
+            (file.replace("localhost:18443", "https://example.org"), "proxy_service.public_addr"),
+        ] {
+            assert!(rejected(&invalid, no_env())?.to_string().contains(field), "{field}");
+        }
         Ok(())
     }
     #[test]

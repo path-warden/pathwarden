@@ -15,6 +15,7 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
+pw-tls = { path = "../tls" }
 async-trait = { workspace = true }
 pw-errs = { path = "../errs" }
 rustls-pemfile = { workspace = true }

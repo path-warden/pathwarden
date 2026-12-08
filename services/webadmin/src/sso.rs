@@ -96,13 +96,8 @@ impl OidcConnector {
 
     async fn handle_callback_with_claims(
         &self,
-        code: &str,
         expected_nonce: &str,
-        pkce_verifier: Option<&str>,
-        redirect_uri: &str,
-        client_id: &str,
-        client_secret: &str,
-        client_authentication: oidc::ClientAuthentication,
+        request: oidc::TokenExchangeRequest<'_>,
     ) -> Result<(
         String,
         Vec<String>,
@@ -111,20 +106,15 @@ impl OidcConnector {
         pw_identity::Traits,
         Option<pw_sso::transaction::MappingExplanation>,
     )> {
-        if pkce_verifier.is_none_or(str::is_empty) || !(redirect_uri == self.redirect_uri || self.callback_uris.contains(redirect_uri)) {
+        let client_id = request.client_id;
+        if request.pkce_verifier.is_none_or(str::is_empty)
+            || !(request.redirect_uri == self.redirect_uri || self.callback_uris.contains(request.redirect_uri))
+        {
             return Err(Error::access_denied("oidc: missing PKCE or unregistered callback"));
         }
         let token_response = self
             .client
-            .exchange_code_with_access_token(oidc::TokenExchangeRequest {
-                endpoint: &self.endpoints.token_endpoint,
-                authentication: client_authentication,
-                client_id,
-                client_secret,
-                code,
-                redirect_uri,
-                pkce_verifier,
-            })
+            .exchange_code_with_access_token(request)
             .await
             .inspect_err(|_| tracing::debug!("OIDC callback rejected: token exchange"))?;
         let id_token = token_response.id_token;
@@ -710,13 +700,16 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
         let redirect_uri = callback.redirect_uri.as_deref().unwrap_or(&self.redirect_uri);
         let (username, roles, auth_context, _, traits, mapping_explanation) = self
             .handle_callback_with_claims(
-                code,
                 nonce,
-                callback.pkce_verifier.as_deref(),
-                redirect_uri,
-                &self.client_id,
-                &self.client_secret,
-                self.client_authentication,
+                oidc::TokenExchangeRequest {
+                    endpoint: &self.endpoints.token_endpoint,
+                    authentication: self.client_authentication,
+                    client_id: &self.client_id,
+                    client_secret: &self.client_secret,
+                    code,
+                    redirect_uri,
+                    pkce_verifier: callback.pkce_verifier.as_deref(),
+                },
             )
             .await
             .map_err(|error| {
@@ -800,13 +793,16 @@ impl pw_sso::registry::SsoProvider for OidcConnector {
         };
         let (username, roles, auth_context, claims, _, _) = self
             .handle_callback_with_claims(
-                code,
                 nonce,
-                callback.pkce_verifier.as_deref(),
-                callback.redirect_uri.as_deref().unwrap_or(&self.redirect_uri),
-                client_id,
-                client_secret,
-                client_authentication,
+                oidc::TokenExchangeRequest {
+                    endpoint: &self.endpoints.token_endpoint,
+                    authentication: client_authentication,
+                    client_id,
+                    client_secret,
+                    code,
+                    redirect_uri: callback.redirect_uri.as_deref().unwrap_or(&self.redirect_uri),
+                    pkce_verifier: callback.pkce_verifier.as_deref(),
+                },
             )
             .await
             .map_err(|_| pw_sso::registry::ProviderError {
@@ -1447,6 +1443,9 @@ impl pw_sso::registry::SsoProvider for SamlConnector {
             category: None,
         }
     }
+    fn saml_sp_metadata(&self) -> Option<&str> {
+        Some(self.sp.metadata_xml())
+    }
     async fn trust_expiry(&self) -> Option<pw_sso::registry::TrustExpiry> {
         Some(self.trust_expiry)
     }
@@ -1885,7 +1884,7 @@ pub(crate) fn validate_saml_signing_identity(certificate: &str, key: &str) -> Re
     rustls::sign::CertifiedKey::from_der(
         chain,
         private_key,
-        &rustls::crypto::ring::default_provider(),
+        pw_tls::crypto_provider().as_ref(),
     )
     .map(|_| ())
     .map_err(|_| Error::access_denied("SAML signing key does not match its certificate"))
@@ -1998,8 +1997,9 @@ impl pw_sso::registry::ProviderFactory for OidcProviderFactory {
                 validation.authn_requests = opensaml::AuthnRequestSigningPolicy::Sign;
             }
             let sp_config = opensaml::SpConfig::builder(
-                opensaml::EntityId::try_new(&spec.audience).map_err(saml_configuration_error)?,
+                opensaml::EntityId::try_new(spec.sp_entity_id()).map_err(saml_configuration_error)?,
             )
+            .expected_audience(spec.audience.clone())
             .acs_endpoint(
                 opensaml::AcsEndpoint::post(&spec.assertion_consumer_url)
                     .map_err(saml_configuration_error)?,

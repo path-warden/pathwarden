@@ -51,6 +51,71 @@ pub struct RoleMapEntry {
 #[serde(transparent)]
 pub struct RoleMap(pub Vec<RoleMapEntry>);
 
+/// Parse the operator role-map syntax `remote=local1,local2;remote2=local3`.
+///
+/// Empty or malformed chunks are errors rather than being discarded. This keeps
+/// environment and CLI callers from silently persisting a partial policy.
+pub fn parse_role_map(text: &str) -> Result<RoleMap> {
+    if text.trim().is_empty() {
+        return Ok(RoleMap::default());
+    }
+    let mut entries = Vec::new();
+    for (index, chunk) in text.split(';').enumerate() {
+        let (remote, locals) = chunk.split_once('=').ok_or_else(|| {
+            Error::bad_parameter(format!("role_map[{index}]: expected remote=local1,local2"))
+        })?;
+        let remote = remote.trim().to_string();
+        let local: Vec<String> = locals
+            .split(',')
+            .map(str::trim)
+            .map(str::to_owned)
+            .collect();
+        let entry = RoleMapEntry { remote, local };
+        validate_role_map_entry(&entry)?;
+        entries.push(entry);
+    }
+    Ok(RoleMap(entries))
+}
+
+/// Validate the role-map grammar at the trust publication boundary.
+///
+/// A remote pattern is either the literal `*` or one RBAC role name. Local names are
+/// RBAC role names. Typed API callers must meet the same grammar as CLI and startup input.
+pub fn validate_role_map(role_map: &RoleMap) -> Result<()> {
+    for entry in &role_map.0 {
+        validate_role_map_entry(entry)?;
+    }
+    Ok(())
+}
+
+fn validate_role_map_entry(entry: &RoleMapEntry) -> Result<()> {
+    if entry.remote != "*" {
+        validate_role_name(&entry.remote, "remote role pattern")?;
+    }
+    if entry.local.is_empty() {
+        return Err(Error::bad_parameter(
+            "role-map entry must map to at least one local role",
+        ));
+    }
+    for local in &entry.local {
+        validate_role_name(local, "local role")?;
+    }
+    Ok(())
+}
+
+fn validate_role_name(name: &str, kind: &str) -> Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::bad_parameter(format!(
+            "role_map: invalid {kind} (expected [A-Za-z0-9_-]+; only a remote role may be literal *)"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether a role-map `pattern` matches a concrete root `role`. Deterministic: `*` matches any
 /// role; otherwise an exact string match. Keeping this total and side-effect-free is what makes
 /// [`map_roles`] order-independent and predictable for two administrators reading the map.
@@ -268,6 +333,7 @@ impl TrustStore {
         intent: AuditIntent,
     ) -> Result<AuditReceipt> {
         validate_cluster_name(&tc.name)?;
+        validate_role_map(&tc.role_map)?;
         if !audit.is_bound_to(self.backend.as_ref()) {
             return Err(Error::bad_parameter(
                 "audit log is not bound to trust backend",

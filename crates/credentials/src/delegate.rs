@@ -119,10 +119,7 @@ mod tests {
 
     async fn owner(ca: &dyn Issuer, parent: &pw_ca::CertPair) -> TestResult<AuthContext> {
         let transport = certificate_transport(ca, parent).await?;
-        Ok(required(
-            transport.auth_context().cloned(),
-            "parent auth context",
-        )?)
+        required(transport.auth_context().cloned(), "parent auth context")
     }
 
     #[tokio::test]
@@ -203,8 +200,10 @@ mod tests {
 
     #[tokio::test]
     async fn delegate_clamps_ttl_to_configured_cap() -> TestResult {
-        let mut caps = TtlCaps::default();
-        caps.pathway = Duration::from_secs(60);
+        let caps = TtlCaps {
+            pathway: Duration::from_secs(60),
+            ..TtlCaps::default()
+        };
         let (authority, ca, _locks, _audit, parent) =
             fixture(&["viewer"], Duration::from_secs(3600), caps).await?;
         let auth = owner(ca.as_ref(), &parent).await?;

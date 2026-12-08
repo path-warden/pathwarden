@@ -8,16 +8,16 @@ usage() {
     # Offline acceptance (all A01-A07 fixture lanes):
     #   bash scripts/run-okta-integration.sh acceptance IMAGE PATHWARD PATHWARDCTL
     echo 'Declarative lifecycle: declarative IMAGE PATHWARD PATHWARDCTL [LOCAL_ACCEPTANCE_DRIVER]' >&2
-    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance|saml-interop} IMAGE | {device|issuers} IMAGE PATHWARD | {candidates|keycloak-oidc|cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
+    echo 'Usage: run-okta-integration.sh {workforce|scim-profile|scheduled|faults|governance|writes|drain} | {prestage|smoke|candidate|assurance|saml-assurance|saml-interop} IMAGE | {device|issuers} IMAGE PATHWARD | {candidates|keycloak-oidc|saml-pilot|cross-provider|operator|acceptance} IMAGE PATHWARD PATHWARDCTL' >&2
     exit 2
 }
-case "${1-}:$#" in declarative:4|declarative:5|workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|candidates:4|keycloak-oidc:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|saml-interop:2|issuers:3|device:3|operator:4|acceptance:4) ;;
+case "${1-}:$#" in declarative:4|declarative:5|workforce:1|scim-profile:1|scheduled:1|faults:1|governance:1|writes:1|drain:1|cross-provider:4|candidates:4|keycloak-oidc:4|saml-pilot:4|prestage:2|smoke:2|candidate:2|assurance:2|saml-assurance:2|saml-interop:2|issuers:3|device:3|operator:4|acceptance:4) ;;
     *) usage ;;
 esac
 [[ ${2-} != -* ]] || usage
 mode=$1
 # Reuse the candidate deployment; only the provider under qualification is selected.
-if [[ $mode == keycloak-oidc || $mode == declarative ]]; then mode=candidates; fi
+if [[ $mode == keycloak-oidc || $mode == saml-pilot || $mode == declarative ]]; then mode=candidates; fi
 image=${2-}
 device_cli=${3-}
 operator_cli=${4-}
@@ -100,6 +100,7 @@ clean=(env -i "PATH=$PATH" "HOME=$work/home" "DOCKER_CONFIG=$work/docker" "DOCKE
 clean+=("FIXTURE_DIR=$work/fixture" "COMPOSE_PROJECT_NAME=$project" "PATHWARD_OKTA_SCENARIO=$mode")
 if [[ $mode == candidates ]]; then clean+=(COMPOSE_PROFILES=entra); fi
 if [[ $1 == keycloak-oidc ]]; then clean+=(PATHWARD_KEYCLOAK_QUALIFICATION=1); fi
+if [[ $1 == saml-pilot ]]; then clean+=(PATHWARD_SAML_PILOT=1); fi
 if [[ $1 == declarative ]]; then
     clean+=(PATHWARD_DECLARATIVE=1)
     if [[ -n ${5:-} ]]; then
@@ -149,6 +150,16 @@ cleanup() {
     if [[ -n ${role_seed:-} ]] && ((started)); then "${clean[@]}" docker rm -f "$role_seed" >/dev/null 2>&1 || :; fi
     if ((started)); then
         compose --profile '*' down --remove-orphans -v || rc=1
+        # Native clients are docker run helpers, not Compose services. Own their
+        # disposable homes here as well, after all users of the volumes have exited.
+        local homes home
+        if homes=$("${clean[@]}" docker volume ls -q --filter "label=pathwarden.fixture.device-home=$project"); then
+            while IFS= read -r home; do
+                [[ -z $home ]] || "${clean[@]}" docker volume rm "$home" >/dev/null || rc=1
+            done <<<"$homes"
+        else
+            rc=1
+        fi
         # Include the CLI home volumes and one-off containers outside Compose.
         local owned resource
         local -a options

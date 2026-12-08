@@ -3,7 +3,7 @@ use pw_adminops::relays::{AppEntryDto, RelayDef, RELAY_CATALOG_GENERATION_KEY, R
 use pw_backend::{authority::AdmissionChecks, Backend, Condition, Item};
 use pw_errs::{Error, Result};
 use pw_identity::AuthContext;
-use pw_rbac::{Action, ActionAdmission, Labels, ResourceKind};
+use pw_rbac::{Action, ActionAdmission, ResourceKind};
 use std::sync::Arc;
 
 fn valid_node_name(name: &str) -> bool {
@@ -119,10 +119,7 @@ pub(crate) async fn connect_admission(
             {
                 return Err(Error::access_denied("parent lacks the app's required role"));
             }
-            let mut labels = Labels::from([("name".into(), app.name)]);
-            if let Some(host) = app.cluster_hostname {
-                labels.insert("cluster_hostname".into(), host);
-            }
+            let labels = app.into_access_labels();
             if authority.requires_step_up(identity, ResourceKind::App, Action::Read, &labels)? {
                 return Err(Error::mfa_required(
                     "application read requires separate approval",

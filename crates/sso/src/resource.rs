@@ -162,17 +162,12 @@ pub struct OidcMfaSpec {
 }
 
 #[derive(schemars::JsonSchema)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OidcClientAuthentication {
+    #[default]
     ClientSecretPost,
     ClientSecretBasic,
-}
-
-impl Default for OidcClientAuthentication {
-    fn default() -> Self {
-        Self::ClientSecretPost
-    }
 }
 
 #[derive(schemars::JsonSchema)]
@@ -262,48 +257,33 @@ pub struct GithubSpec {
 }
 
 #[derive(schemars::JsonSchema)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamlBinding {
     HttpPost,
+    #[default]
     HttpRedirect,
 }
 
-impl Default for SamlBinding {
-    fn default() -> Self {
-        Self::HttpRedirect
-    }
-}
-
 #[derive(schemars::JsonSchema)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamlAuthnContextComparison {
+    #[default]
     Exact,
     Minimum,
     Maximum,
     Better,
 }
 
-impl Default for SamlAuthnContextComparison {
-    fn default() -> Self {
-        Self::Exact
-    }
-}
-
 
 #[derive(schemars::JsonSchema)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SamlSigningKeySlot {
+    #[default]
     Current,
     Next,
-}
-
-impl Default for SamlSigningKeySlot {
-    fn default() -> Self {
-        Self::Current
-    }
 }
 
 #[derive(schemars::JsonSchema)]
@@ -319,6 +299,12 @@ pub struct SamlSpec {
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_metadata_other_canonicalization: bool,
     pub issuer: String,
+    /// Service-provider entity ID used in protocol messages and metadata.
+    ///
+    /// Legacy resources omitted this field and used `audience` for both the
+    /// local SP identity and the assertion audience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_provider_issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<crate::directory::DirectorySpec>,
     pub audience: String,
@@ -375,6 +361,18 @@ pub struct SamlSpec {
     pub authn_context_comparison: SamlAuthnContextComparison,
     #[serde(default)]
     pub test_mode: bool,
+}
+
+impl SamlSpec {
+    /// Effective local service-provider entity ID.
+    ///
+    /// Resources written before `service_provider_issuer` was introduced
+    /// intentionally retain their historical identity semantics.
+    pub fn sp_entity_id(&self) -> &str {
+        self.service_provider_issuer
+            .as_deref()
+            .unwrap_or(&self.audience)
+    }
 }
 
 fn default_subject_claim() -> String {
@@ -875,6 +873,9 @@ fn validate_saml(
     }
     require_nonempty("SAML issuer", &spec.issuer)?;
     require_nonempty("SAML audience", &spec.audience)?;
+    if let Some(issuer) = &spec.service_provider_issuer {
+        require_nonempty("SAML service provider issuer", issuer)?;
+    }
     if spec.username_attribute.is_some() == spec.use_email_name_id {
         return Err(Error::bad_parameter(
             "select exactly one SAML username attribute or email-format NameID",

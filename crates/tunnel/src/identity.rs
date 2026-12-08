@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
-use x509_parser::pem::Pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 const ACTIVE_FILE: &str = "active";
@@ -79,6 +78,11 @@ impl RelayIdentityPublisher {
     /// Load one snapshot for the complete lifetime of a dial attempt.
     pub fn load(&self) -> Arc<RelayIdentity> {
         self.current.load_full()
+    }
+
+    /// The supervisor calls this before spawning workers, never from a second credential writer.
+    pub(crate) fn renew_after_restore(&self) {
+        self.renewal_requested.store(true, Ordering::Release);
     }
 
     fn publish(
@@ -150,7 +154,7 @@ impl RelayIdentityStore {
         Self { dir: dir.into() }
     }
 
-    pub fn load(&self) -> Result<Option<RelayIdentity>> {
+    fn active_directory(&self) -> Result<Option<PathBuf>> {
         let active = self.dir.join(ACTIVE_FILE);
         let generation = match std::fs::read_to_string(&active) {
             Ok(value) => value,
@@ -163,12 +167,34 @@ impl RelayIdentityStore {
             }
         };
         let generation = generation.trim();
-        if generation.is_empty() || generation.contains('/') {
+        if !generation.starts_with("identity-") || generation.contains('/') {
             return Err(Error::bad_parameter(
                 "invalid relay identity generation pointer",
             ));
         }
-        let dir = self.dir.join(generation);
+        Ok(Some(self.dir.join(generation)))
+    }
+
+    /// Read only the active leaf certificate, never the private key or recovery enrollment.
+    pub fn public_certificate(&self) -> Result<String> {
+        let dir = self.active_directory()?.ok_or_else(|| Error::not_found("no relay identity"))?;
+        let cert = read_file(&dir.join(CERT_FILE))?;
+        let (rest, pem) = x509_parser::pem::parse_x509_pem(cert.as_bytes())
+            .map_err(|_| Error::bad_parameter("invalid relay leaf PEM"))?;
+        if !cert.starts_with("-----BEGIN CERTIFICATE-----") || pem.label != "CERTIFICATE"
+            || !rest.iter().all(u8::is_ascii_whitespace) {
+            return Err(Error::bad_parameter("expected one relay leaf certificate"));
+        }
+        let (trailing, _) = X509Certificate::from_der(&pem.contents)
+            .map_err(|_| Error::bad_parameter("invalid relay leaf certificate"))?;
+        if !trailing.is_empty() {
+            return Err(Error::bad_parameter("unexpected data after relay certificate"));
+        }
+        Ok(cert)
+    }
+
+    pub fn load(&self) -> Result<Option<RelayIdentity>> {
+        let Some(dir) = self.active_directory()? else { return Ok(None) };
         Ok(Some(RelayIdentity {
             cert_pem: read_file(&dir.join(CERT_FILE))?,
             key_pem: read_file(&dir.join(KEY_FILE))?,
@@ -273,24 +299,22 @@ impl RelayIdentityClient {
             ca_pem: ca_pem.into(),
         }
     }
-    /// Bootstrap using the configured root anchor and join a typed relay target.
-    pub async fn bootstrap(
+    /// Bootstrap using the configured root anchor and a typed join request.
+    ///
+    /// The bearer is consumed only for this request; it is never retained in the
+    /// durable identity or renewal state.
+    pub async fn bootstrap_with_join(
         &self,
-        token: &str,
+        ctx: &pw_join::JoinCtx,
         node_name: &str,
         timeouts: ClientTimeouts,
     ) -> std::result::Result<RelayIdentity, FailureClass> {
         let client =
             Client::new_with_timeouts(&self.proxy_addr, None, self.ca_pem.as_bytes(), timeouts)
                 .map_err(|_| FailureClass::PermanentConfiguration)?;
-        let ctx = pw_join::JoinCtx {
-            token: token.to_string(),
-            method: pw_join::JoinMethod::Token,
-            target: pw_join::JoinTarget::Relay(node_name.to_string()),
-        };
         ctx.validate()
             .map_err(|_| FailureClass::PermanentConfiguration)?;
-        let joined = client.join_relay(&ctx).await?;
+        let joined = client.join_relay(ctx).await?;
         let identity = RelayIdentity {
             cert_pem: joined.cert_pem,
             key_pem: joined.key_pem,
@@ -301,6 +325,42 @@ impl RelayIdentityClient {
             FailureClass::PermanentIdentity(pw_lifecycle::IdentityFailure::InvalidIdentity)
         })?;
         Ok(identity)
+    }
+
+    /// Bootstrap with the legacy static token target.
+    pub async fn bootstrap(
+        &self,
+        token: &str,
+        node_name: &str,
+        timeouts: ClientTimeouts,
+    ) -> std::result::Result<RelayIdentity, FailureClass> {
+        let ctx = pw_join::JoinCtx {
+            token: token.to_string(),
+            method: pw_join::JoinMethod::Token,
+            target: pw_join::JoinTarget::Relay(node_name.to_string()),
+        };
+        self.bootstrap_with_join(&ctx, node_name, timeouts).await
+    }
+    /// Bootstrap from a projected ServiceAccount token file. The file is read
+    /// only when an actual bootstrap attempt is made.
+    pub async fn bootstrap_kubernetes_file(
+        &self,
+        path: &Path,
+        node_name: &str,
+        timeouts: ClientTimeouts,
+    ) -> std::result::Result<RelayIdentity, FailureClass> {
+        let token = std::fs::read_to_string(path)
+            .map_err(|_| FailureClass::PermanentConfiguration)?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(FailureClass::PermanentConfiguration);
+        }
+        let ctx = pw_join::JoinCtx {
+            token: token.to_owned(),
+            method: pw_join::JoinMethod::Kubernetes,
+            target: pw_join::JoinTarget::KubernetesServiceAccount(node_name.to_owned()),
+        };
+        self.bootstrap_with_join(&ctx, node_name, timeouts).await
     }
 
     /// Renew using a current signed trust view obtained through independent recovery transport.
@@ -454,6 +514,38 @@ impl RelayBootstrapSupervisor {
             store,
             shutdown,
             || identity.bootstrap(token, &self.config.node_name, self.config.timeouts),
+            rand::random::<u64>,
+        )
+        .await
+    }
+    /// Bootstrap with a typed join request. The bearer remains in memory only
+    /// for this bootstrap/retry loop and is never persisted.
+    pub async fn run_join(
+        &self,
+        identity: RelayIdentityClient,
+        store: &RelayIdentityStore,
+        ctx: pw_join::JoinCtx,
+        shutdown: CancellationToken,
+    ) -> Result<RelayBootstrapExit> {
+        self.run_with(
+            store,
+            shutdown,
+            || identity.bootstrap_with_join(&ctx, &self.config.node_name, self.config.timeouts),
+            rand::random::<u64>,
+        )
+        .await
+    }
+    pub async fn run_kubernetes_file(
+        &self,
+        identity: RelayIdentityClient,
+        store: &RelayIdentityStore,
+        path: PathBuf,
+        shutdown: CancellationToken,
+    ) -> Result<RelayBootstrapExit> {
+        self.run_with(
+            store,
+            shutdown,
+            || identity.bootstrap_kubernetes_file(&path, &self.config.node_name, self.config.timeouts),
             rand::random::<u64>,
         )
         .await
@@ -646,10 +738,10 @@ impl RelayIdentitySupervisor {
         let mut schedule = RetryPolicy::relay().schedule();
         loop {
             let current = self.published.load();
-            let current_identity = validate_source_identity(&current, &self.node_name, clock())?;
+            let (current_identity, validity) = validated_lifetime(&current, &self.node_name, clock())?;
             let expiry = current_identity.not_after;
             let renewal_at = expiry
-                .checked_sub(self.renewal_margin)
+                .checked_sub(self.renewal_margin.min(validity / 2))
                 .unwrap_or(UNIX_EPOCH);
             let wait = if self.published.renewal_requested.load(Ordering::Acquire) {
                 Duration::ZERO
@@ -748,12 +840,27 @@ fn validate_source_identity(
     node_name: &str,
     now: SystemTime,
 ) -> Result<pw_identity::CertIdentity> {
+    validated_lifetime(identity, node_name, now).map(|(cert, _)| cert)
+}
+
+// The first leaf cannot outlive its projected ServiceAccount token. A fixed one-hour
+// margin on a ten-minute leaf races the very first authenticated relay connection.
+fn validated_lifetime(
+    identity: &RelayIdentity,
+    node_name: &str,
+    now: SystemTime,
+) -> Result<(pw_identity::CertIdentity, Duration)> {
     pw_tls::client_config(
         std::slice::from_ref(&identity.ca_cert_pem),
         Some((&identity.cert_pem, &identity.key_pem)),
         &[],
     )?;
-    let parsed = pw_identity::parse_cert_der(&pw_ca::pem_to_der(&identity.cert_pem)?)?;
+    let leaf_der = pw_ca::pem_to_der(&identity.cert_pem)?;
+    let parsed = pw_identity::verify_certificate_der_at(
+        &leaf_der,
+        std::slice::from_ref(&identity.ca_cert_pem),
+        now,
+    )?;
     if parsed.is_expired(now) {
         return Err(Error::access_denied("relay identity is expired"));
     }
@@ -767,26 +874,10 @@ fn validate_source_identity(
             "relay identity lacks generation binding",
         ));
     }
-    let leaf_der = pw_ca::pem_to_der(&identity.cert_pem)?;
     let (_, leaf) = X509Certificate::from_der(&leaf_der)
         .map_err(|error| Error::bad_parameter(format!("relay certificate parse: {error}")))?;
-    let mut signed = false;
-    for pem in Pem::iter_from_buffer(identity.ca_cert_pem.as_bytes()) {
-        let pem = pem.map_err(|error| Error::bad_parameter(format!("relay CA parse: {error}")))?;
-        let (_, ca) = X509Certificate::from_der(&pem.contents).map_err(|error| {
-            Error::bad_parameter(format!("relay CA certificate parse: {error}"))
-        })?;
-        if leaf.verify_signature(Some(ca.public_key())).is_ok() {
-            signed = true;
-            break;
-        }
-    }
-    if !signed {
-        return Err(Error::access_denied(
-            "relay certificate chain is not trusted",
-        ));
-    }
-    Ok(parsed)
+    let lifetime = leaf.validity().not_after.timestamp() - leaf.validity().not_before.timestamp();
+    Ok((parsed, Duration::from_secs(u64::try_from(lifetime).map_err(Error::bad_parameter)?)))
 }
 
 fn publication_suffix() -> Result<String> {
@@ -1184,6 +1275,7 @@ mod tests {
                     ssh: Duration::from_secs(1),
                 },
                 renewal_margin: Duration::from_secs(30),
+                renew_on_restore: false,
                 heartbeat_lease: Duration::from_secs(30),
             },
             store,
@@ -1409,6 +1501,11 @@ mod tests {
             pw_identity::parse_cert_der(&pw_ca::pem_to_der(&loaded.cert_pem)?)?.generation,
             Some(3)
         );
+        let active = required(store.active_directory()?, "active generation")?;
+        std::fs::remove_file(active.join(super::KEY_FILE))?;
+        assert_eq!(store.public_certificate()?, loaded.cert_pem);
+        std::fs::write(active.join(super::CERT_FILE), loaded.cert_pem + &loaded.key_pem)?;
+        assert!(store.public_certificate().is_err(), "never print a bundled private key");
         cleanup(&dir)?;
         Ok(())
     }

@@ -11,6 +11,7 @@ pub mod directory;
 pub mod oidc;
 pub mod registry;
 pub mod resource;
+pub mod saml_document;
 
 use pw_identity::Traits;
 use serde::{Deserialize, Serialize};

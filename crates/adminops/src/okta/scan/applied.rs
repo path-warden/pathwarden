@@ -1,5 +1,5 @@
 use super::*;
-use crate::okta::identity::{SubjectDisposition, SubjectStore};
+use crate::okta::identity::{Observation, SubjectDisposition, SubjectStore, SubjectTarget};
 use pw_audit::ReleaseRef;
 
 fn applied_key(scope: &ScanScope) -> String {
@@ -140,18 +140,15 @@ pub(super) async fn apply_inventory(
                 .commit(|mut checks| async {
                     checks.extend([enrollment.clone(), pointer.clone(), marker.clone()]);
                     subjects
-                        .observe_fenced(
-                            &scope.cluster,
-                            &scope.tenant,
-                            &scope.integration_id,
-                            &row.id,
-                            None,
-                            row.status == InventoryStatus::Active,
-                            None,
-                            actor,
-                            &subject_op,
-                            checks,
-                        )
+                        .observe_fenced(Observation {
+                            target: SubjectTarget {
+                                cluster: &scope.cluster, tenant: &scope.tenant,
+                                integration: &scope.integration_id, upstream_id: &row.id,
+                            },
+                            login_alias: None, active: row.status == InventoryStatus::Active,
+                            requester_eligible: None, actor, operation_id: &subject_op,
+                            caller_checks: checks,
+                        })
                         .await
                         .map(|_| ())
                 })

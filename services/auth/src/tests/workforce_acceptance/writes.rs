@@ -184,17 +184,13 @@ async fn approved_fixture(meta: &Value, policy: Option<(u64, u64)>) -> TestResul
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let store = SubjectStore::new(state.backend.clone(), state.audit.clone())?;
     let principal = store
-        .observe(
-            &cluster,
-            "offline",
-            "workforce",
-            user,
-            None,
-            true,
-            false,
-            "fixture",
-            "a06-carol",
-        )
+        .observe(pw_adminops::okta::identity::Observation {
+            target: pw_adminops::okta::identity::SubjectTarget {
+                cluster: &cluster, tenant: "offline", integration: "workforce", upstream_id: user,
+            },
+            login_alias: None, active: true, requester_eligible: Some(false),
+            actor: "fixture", operation_id: "a06-carol", caller_checks: Vec::new(),
+        })
         .await?.subject;
     let prior_subjects = store
         .list(&cluster, "offline", "workforce")

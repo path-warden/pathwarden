@@ -67,8 +67,8 @@ enum TokenState {
     Pending,
     Fulfilled {
         release: ReleaseRef,
-        material: CredentialMaterial,
-    },
+        material: Box<CredentialMaterial>,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,7 +93,7 @@ enum CredentialState {
     // Different contenders propose different values; accepted audit retries cannot give two
     // invocations ownership of the same effect. A recovered claim never authorizes signing.
     EffectClaimed { owner: String },
-    Committed { material: CredentialMaterial },
+    Committed { material: Box<CredentialMaterial> },
 }
 
 impl CredentialState {
@@ -483,7 +483,9 @@ impl DeviceLoginStore {
             release_checks: status.release_checks,
         };
         self.verify_material(&material, SystemTime::now).await?;
-        journal.state = CredentialState::Committed { material };
+        journal.state = CredentialState::Committed {
+            material: Box::new(material),
+        };
         journal.release_ref.phase = OUTCOME.into();
         let result = self
             .commit_journal(

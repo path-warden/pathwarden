@@ -129,7 +129,7 @@ impl HostRpcHandler {
                 self.session.journal().join_inventory(&mut page)?;
                 page.validate()?;
                 self.session.observe_inventory(cursor.as_deref(), &mut page)?;
-                return Ok(HostValue::Inventory(page));
+                return Ok(HostValue::Inventory(Box::new(page)));
             }
             HostCommand::Recover { request: recovery_request } => {
                 self.session.journal().authorize_recovery(recovery_request)?;
@@ -139,7 +139,7 @@ impl HostRpcHandler {
                 let proof = recovery.recover(recovery_request).await?;
                 proof.validate_for(recovery_request)?;
                 self.session.journal().reconcile(recovery_request, &proof)?;
-                return Ok(HostValue::AbsenceProof(proof));
+                return Ok(HostValue::AbsenceProof(Box::new(proof)));
             }
             _ => {}
         }

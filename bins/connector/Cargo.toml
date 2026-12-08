@@ -16,6 +16,7 @@ pw-connector = { path = "../../crates/connector" }
 pw-lifecycle = { path = "../../crates/lifecycle" }
 pw-ca = { path = "../../crates/ca" }
 pw-config = { path = "../../crates/config" }
+pw-tls = { path = "../../crates/tls" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }

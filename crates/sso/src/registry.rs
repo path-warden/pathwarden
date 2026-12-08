@@ -367,6 +367,11 @@ pub trait SsoProvider: Send + Sync {
         None
     }
 
+    /// Generated public SAML SP metadata, when this provider is SAML.
+    fn saml_sp_metadata(&self) -> Option<&str> {
+        None
+    }
+
     fn finish_saml_logout(&self, _pending: PendingLogout, _state: String, _query: String) -> Result<()> {
         Err(Error::access_denied("connector does not verify SAML logout"))
     }
@@ -608,6 +613,19 @@ pub struct CandidateVerifier {
 impl CandidateVerifier {
     pub fn select_callback_uri(&self, requested: Option<&str>) -> std::result::Result<Option<String>, ProviderError> {
         self.authority.provider.select_callback_uri(requested)
+    }
+
+    pub async fn saml_sp_metadata(self) -> Result<String> {
+        let ProviderAuthority { provider, checks, .. } = self.authority;
+        let backend = self.backend;
+        checks.commit(|conditions| async move {
+            let metadata = provider
+                .saml_sp_metadata()
+                .ok_or_else(|| Error::bad_parameter("connector does not provide SAML metadata"))?
+                .to_owned();
+            backend.watermark(&conditions).await?;
+            Ok(metadata)
+        }).await
     }
     pub fn binding(&self, actor_binding: &str) -> String {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);

@@ -5,9 +5,8 @@ use pw_backend::Condition;
 use pw_database::{
     DatabaseResource, DatabaseResourceStore, DatabaseResourceUpdateRequest, StoredDatabaseResource,
 };
-use pw_errs::Result;
 use std::sync::Arc;
-
+use pw_errs::Result;
 pub async fn create(
     store: &DatabaseResourceStore,
     audit: &Arc<dyn Log>,
@@ -28,8 +27,7 @@ pub async fn update(
     name: &str,
     revision: &str,
     resource: DatabaseResource,
-    operation_id: &str,
-    checks: Vec<Condition>,
+    context: crate::OperationContext,
 ) -> Result<StoredDatabaseResource> {
     store
         .update_audited(DatabaseResourceUpdateRequest {
@@ -38,8 +36,8 @@ pub async fn update(
             replacement: resource,
             audit: audit.clone(),
             actor,
-            operation_id,
-            checks,
+            operation_id: &context.operation_id,
+            checks: context.checks,
         })
         .await
 }

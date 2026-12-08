@@ -23,6 +23,8 @@ pub struct RelaySupervisorConfig {
     pub bootstrap_timeouts: ClientTimeouts,
     pub dial_deadlines: RelayDialDeadlines,
     pub renewal_margin: Duration,
+    /// On a requested maintenance rollout, renew the restored identity using its own credential.
+    pub renew_on_restore: bool,
     pub heartbeat_lease: Duration,
 }
 
@@ -32,6 +34,11 @@ pub enum RelaySupervisorExit {
     Terminal(FailureClass),
 }
 
+enum RelayBootstrapSource {
+    Token(String),
+    Context(pw_join::JoinCtx),
+    KubernetesFile(std::path::PathBuf),
+}
 pub struct RelaySupervisor {
     config: RelaySupervisorConfig,
     store: RelayIdentityStore,
@@ -82,7 +89,36 @@ impl RelaySupervisor {
         join_token: &str,
         shutdown: CancellationToken,
     ) -> Result<RelaySupervisorExit> {
-        let result = self.run_inner(join_token, shutdown).await;
+        let result = self
+            .run_inner(RelayBootstrapSource::Token(join_token.to_owned()), shutdown)
+            .await;
+        if result.is_err() {
+            self.health.transition(RelayState::Terminal)?;
+        }
+        result
+    }
+
+    /// Run with a typed bootstrap join request. The request is not retained
+    /// after bootstrap and is never written to the identity store.
+    pub async fn run_join(
+        &self,
+        ctx: pw_join::JoinCtx,
+        shutdown: CancellationToken,
+    ) -> Result<RelaySupervisorExit> {
+        let result = self.run_inner(RelayBootstrapSource::Context(ctx), shutdown).await;
+        if result.is_err() {
+            self.health.transition(RelayState::Terminal)?;
+        }
+        result
+    }
+    pub async fn run_kubernetes_file(
+        &self,
+        path: std::path::PathBuf,
+        shutdown: CancellationToken,
+    ) -> Result<RelaySupervisorExit> {
+        let result = self
+            .run_inner(RelayBootstrapSource::KubernetesFile(path), shutdown)
+            .await;
         if result.is_err() {
             self.health.transition(RelayState::Terminal)?;
         }
@@ -91,11 +127,13 @@ impl RelaySupervisor {
 
     async fn run_inner(
         &self,
-        join_token: &str,
+        source: RelayBootstrapSource,
         shutdown: CancellationToken,
     ) -> Result<RelaySupervisorExit> {
+
         self.health.transition(RelayState::Bootstrapping)?;
         let stored = self.store.load()?;
+        let renew_on_restore = stored.is_some() && self.config.renew_on_restore;
         let initial = match stored {
             Some(identity) => {
                 match self
@@ -123,15 +161,39 @@ impl RelaySupervisor {
                     node_name: self.config.node_name.clone(),
                     timeouts: self.config.bootstrap_timeouts,
                 })?;
-                match bootstrap
-                    .run(
-                        self.identity_client.clone(),
-                        &self.store,
-                        join_token,
-                        shutdown.child_token(),
-                    )
-                    .await?
-                {
+                let result = match &source {
+                    RelayBootstrapSource::Context(ctx) => {
+                        bootstrap
+                            .run_join(
+                                self.identity_client.clone(),
+                                &self.store,
+                                ctx.clone(),
+                                shutdown.child_token(),
+                            )
+                            .await?
+                    }
+                    RelayBootstrapSource::KubernetesFile(path) => {
+                        bootstrap
+                            .run_kubernetes_file(
+                                self.identity_client.clone(),
+                                &self.store,
+                                path.clone(),
+                                shutdown.child_token(),
+                            )
+                            .await?
+                    }
+                    RelayBootstrapSource::Token(token) => {
+                        bootstrap
+                            .run(
+                                self.identity_client.clone(),
+                                &self.store,
+                                token,
+                                shutdown.child_token(),
+                            )
+                            .await?
+                    }
+                };
+                match result {
                     RelayBootstrapExit::Ready(identity) => identity,
                     RelayBootstrapExit::Shutdown => {
                         self.health.transition(RelayState::Stopping)?;
@@ -146,6 +208,9 @@ impl RelaySupervisor {
         };
 
         let identities = Arc::new(RelayIdentityPublisher::new(initial));
+        if renew_on_restore {
+            identities.renew_after_restore();
+        }
         let renewal = RelayIdentitySupervisor::new(
             self.config.node_name.clone(),
             self.config.renewal_margin,

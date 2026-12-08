@@ -120,7 +120,7 @@ where R: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 > ChannelHandler> }` (generic over the per-channel handler); the former
 > `RelayHandler` is subsumed by `CertRoutedHandler` + `StreamRelayHandler`.
 
-`MAX_CERT_LEN = 4096` is defined (identically) in both `lib.rs` and `relay.rs`.
+The shared forwarded-certificate limit is 16 KiB DER, including the leaf's signature.
 Crate lints: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`
 and `#![forbid(unsafe_code)]`.
 
@@ -219,7 +219,7 @@ caller (the user's or connector's app-scoped certificate, supplied by the proxy)
 - **Read** (`relay.rs::read_cert_header`): `read_exact` 4 bytes →
   `u32::from_be_bytes`; reject `len == 0 || len > MAX_CERT_LEN` with
   `Error::bad_parameter`; `read_exact` the DER. Both sides enforce
-  `MAX_CERT_LEN = 4096`, bounding allocation against a hostile length prefix.
+  the same 16 KiB limit, bounding allocation against a hostile length prefix.
 
 ### Relay channel lifecycle (the channel-stream model)
 

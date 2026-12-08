@@ -247,18 +247,14 @@ pub(crate) async fn reactivate(
         return Err(Error::access_denied("push-only enrollment is no longer registered").into());
     }
     store
-        .reactivate_fenced(
-            &s.cluster,
-            &tenant,
-            &id,
-            &denied.upstream_id,
-            None,
-            None,
-            input.denial_generation,
-            &operator,
-            &op,
-            vec![fence],
-        )
+        .reactivate_fenced(pw_adminops::okta::identity::Reactivation {
+            target: pw_adminops::okta::identity::SubjectTarget {
+                cluster: &s.cluster, tenant: &tenant, integration: &id, upstream_id: &denied.upstream_id,
+            },
+            login_alias: None, requester_eligible: None,
+            expected_denial_generation: input.denial_generation,
+            authority: &operator, operation_id: &op, caller_checks: vec![fence],
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

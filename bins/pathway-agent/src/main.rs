@@ -31,6 +31,10 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("pathway-agent failed: {error}");
+        return ExitCode::FAILURE;
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -166,7 +170,11 @@ impl ForwardedHandler for PathwaySshHandler {
                     ));
                 }
                 serve_ssh_session_with_parent(
-                    stream, host_key, &trust, recorder, target, parent, runtime,
+                    stream,
+                    host_key,
+                    &trust,
+                    pw_ssh::server::SshSessionConfig::new(recorder, target, runtime.clone()),
+                    parent,
                     pw_ssh::OsIdentityResolver::isolated_guest(),
                 )
                 .await

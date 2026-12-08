@@ -381,15 +381,22 @@ impl SignedTrustView {
                 "enrolled recovery anchor is not currently valid",
             ));
         }
-        let public = certificate.public_key().subject_public_key.data.as_ref();
-        let key = ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ECDSA_P256_SHA256_ASN1,
-            public,
-        );
+        let spki = certificate.public_key();
+        if !is_mldsa87(&spki.algorithm)
+            || !is_mldsa87(&certificate.signature_algorithm)
+            || !is_mldsa87(&certificate.tbs_certificate.signature)
+            || spki.subject_public_key.unused_bits != 0
+        {
+            return Err(Error::access_denied(
+                "recovery anchor algorithm is not ML-DSA-87",
+            ));
+        }
         let signature = base64::engine::general_purpose::STANDARD
             .decode(&self.signature)
             .map_err(|_| Error::access_denied("invalid trust view signature"))?;
-        key.verify(&self.signing_bytes()?, &signature)
+        use aws_lc_rs::signature::VerificationAlgorithm;
+        aws_lc_rs::signature::ML_DSA_87
+            .verify_sig(spki.subject_public_key.as_ref(), &self.signing_bytes()?, &signature)
             .map_err(|_| Error::access_denied("trust view signature mismatch"))?;
         for public in self.public_keys.iter().chain(&self.prepared_public_keys) {
             match class {
@@ -484,7 +491,6 @@ fn origin_key(fingerprint: &str) -> String {
 }
 
 /// Resolve accepted provenance for a verified TLS leaf fingerprint.
-
 pub async fn credential_origin(
     backend: &dyn Backend,
     audit: &dyn Log,
@@ -1071,14 +1077,10 @@ impl CertAuthority {
             .await?;
         let ca_key_pem = String::from_utf8(self.enc.open(&self.recovery.key_sealed)?)
             .map_err(|e| Error::internal(format!("recovery key utf8: {e}")))?;
-        let ca_key = rcgen::KeyPair::from_pem(&ca_key_pem)
-            .map_err(|e| Error::internal(format!("recovery key load: {e}")))?;
-        let ca_params = rcgen::CertificateParams::from_ca_cert_pem(&self.recovery.cert_pem)
-            .map_err(|e| Error::internal(format!("recovery cert load: {e}")))?;
-        let ca_cert = ca_params
-            .self_signed(&ca_key)
-            .map_err(|e| Error::internal(format!("recovery cert reconstruct: {e}")))?;
-        let leaf_key = rcgen::KeyPair::generate()
+        let ca_key = load_mldsa_key(&ca_key_pem)?;
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&self.recovery.cert_pem, &ca_key)
+            .map_err(|e| Error::internal(format!("recovery cert issuer: {e}")))?;
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
             .map_err(|e| Error::internal(format!("recovery leaf keygen: {e}")))?;
         let mut params = rcgen::CertificateParams::new(req.dns_names)
             .map_err(|e| Error::bad_parameter(format!("recovery certificate names: {e}")))?;
@@ -1114,7 +1116,7 @@ impl CertAuthority {
             rcgen::ExtendedKeyUsagePurpose::ServerAuth,
         ];
         let cert = params
-            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .signed_by(&leaf_key, &issuer)
             .map_err(|e| Error::internal(format!("recovery leaf sign: {e}")))?;
         let cert_pem = cert.pem();
         self.state
@@ -2068,6 +2070,119 @@ fn expiry_secs(expires: SystemTime) -> Result<u64> {
         .map_err(|_| Error::internal("issuance deadline precedes epoch"))
 }
 
+// RFC 9881: id-ml-dsa-87 (2.16.840.1.101.3.4.3.19), with absent parameters.
+const ML_DSA_87_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x03\x13";
+
+fn is_mldsa87(id: &x509_parser::x509::AlgorithmIdentifier<'_>) -> bool {
+    id.algorithm.as_bytes() == ML_DSA_87_OID && id.parameters.is_none()
+}
+
+enum VerifiedPublicKey {
+    Classical(rcgen::PublicKey),
+    Mldsa(Vec<u8>),
+}
+
+impl rcgen::PublicKeyData for VerifiedPublicKey {
+    fn der_bytes(&self) -> &[u8] {
+        match self {
+            Self::Classical(key) => key.der_bytes(),
+            Self::Mldsa(key) => key,
+        }
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        match self {
+            Self::Classical(key) => rcgen::PublicKeyData::algorithm(key),
+            Self::Mldsa(_) => &rcgen::PKCS_ML_DSA_87,
+        }
+    }
+}
+
+/// rcgen's CSR parser verifies classical signatures but does not recognize ML-DSA.
+/// Only the proven public key is retained; identity and extensions belong to the issuer.
+fn verified_csr_key(pem: &str) -> Result<VerifiedPublicKey> {
+    use x509_parser::prelude::FromDer;
+    let (remaining, envelope) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
+        .map_err(|_| Error::bad_parameter("invalid TLS signing CSR"))?;
+    if envelope.label != "CERTIFICATE REQUEST"
+        || !remaining.iter().all(u8::is_ascii_whitespace)
+    {
+        return Err(Error::bad_parameter("invalid TLS signing CSR"));
+    }
+    let (remaining, csr) = x509_parser::certification_request::X509CertificationRequest::from_der(
+        &envelope.contents,
+    )
+    .map_err(|_| Error::bad_parameter("invalid TLS signing CSR"))?;
+    if !remaining.is_empty() {
+        return Err(Error::bad_parameter("invalid TLS signing CSR trailing data"));
+    }
+    if csr.signature_algorithm.algorithm.as_bytes() != ML_DSA_87_OID {
+        let request = rcgen::CertificateSigningRequestParams::from_der(&envelope.contents.into())
+            .map_err(|e| Error::bad_parameter(format!("invalid TLS signing CSR: {e}")))?;
+        return Ok(VerifiedPublicKey::Classical(request.public_key));
+    }
+    let spki = &csr.certification_request_info.subject_pki;
+    if !is_mldsa87(&spki.algorithm)
+        || !is_mldsa87(&csr.signature_algorithm)
+        || spki.subject_public_key.unused_bits != 0
+        || csr.signature_value.unused_bits != 0
+    {
+        return Err(Error::bad_parameter("CSR algorithm parameters mismatch"));
+    }
+    use aws_lc_rs::signature::VerificationAlgorithm;
+    aws_lc_rs::signature::ML_DSA_87
+        .verify_sig(
+            spki.subject_public_key.data.as_ref(),
+            csr.certification_request_info.raw,
+            csr.signature_value.data.as_ref(),
+        )
+        .map_err(|_| Error::access_denied("invalid ML-DSA CSR signature"))?;
+    Ok(VerifiedPublicKey::Mldsa(spki.subject_public_key.data.to_vec()))
+}
+
+// rcgen generates ML-DSA PKCS#8 keys but cannot reload them. Delegate both parsing
+// and signing to AWS-LC when issuing from a sealed authority.
+struct MldsaSigningKey {
+    inner: aws_lc_rs::signature::PqdsaKeyPair,
+}
+
+impl rcgen::PublicKeyData for MldsaSigningKey {
+    fn der_bytes(&self) -> &[u8] {
+        use aws_lc_rs::signature::KeyPair as _;
+        self.inner.public_key().as_ref()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_87
+    }
+}
+
+impl rcgen::SigningKey for MldsaSigningKey {
+    fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
+        let mut signature = vec![0; aws_lc_rs::signature::ML_DSA_87_SIGNING.signature_len()];
+        let size = self
+            .inner
+            .sign(msg, &mut signature)
+            .map_err(|_| rcgen::Error::RingUnspecified)?;
+        signature.truncate(size);
+        Ok(signature)
+    }
+}
+
+fn load_mldsa_key(pem: &str) -> Result<MldsaSigningKey> {
+    let (_, envelope) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
+        .map_err(|_| Error::internal("invalid ML-DSA key PEM"))?;
+    if envelope.label != "PRIVATE KEY" {
+        return Err(Error::internal("invalid ML-DSA private key label"));
+    }
+    let inner = aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
+        &aws_lc_rs::signature::ML_DSA_87_SIGNING,
+        &envelope.contents,
+    )
+    .map_err(|_| Error::internal("invalid ML-DSA private key"))?;
+    Ok(MldsaSigningKey { inner })
+}
+
 fn oid_vec(s: &str) -> Result<Vec<u64>> {
     s.split('.')
         .map(|part| {
@@ -2078,14 +2193,19 @@ fn oid_vec(s: &str) -> Result<Vec<u64>> {
 }
 
 fn generate_tls_ca(cluster: &str, enc: &Encryptor) -> Result<TlsCa> {
-    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
-    let key = KeyPair::generate().map_err(|e| Error::internal(format!("ca keygen: {e}")))?;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        PKCS_ML_DSA_87,
+    };
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87)
+        .map_err(|e| Error::internal(format!("ca keygen: {e}")))?;
     let mut params = CertificateParams::new(Vec::new())
         .map_err(|e| Error::internal(format!("ca params: {e}")))?;
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, format!("pathwarden {cluster} TLS CA"));
     params.distinguished_name = dn;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
     let cert = params
         .self_signed(&key)
         .map_err(|e| Error::internal(format!("ca self-sign: {e}")))?;
@@ -2114,9 +2234,9 @@ fn generate_jwt_ca(enc: &Encryptor) -> Result<JwtCa> {
 }
 
 fn generate_ssh_ca(enc: &Encryptor) -> Result<SshCa> {
-    use rand_core::OsRng;
     use ssh_key::{Algorithm, PrivateKey};
-    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+    let mut rng = rand::rng();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
         .map_err(|e| Error::internal(format!("ssh ca keygen: {e}")))?;
     let public_openssh = key
         .public_key()
@@ -2131,8 +2251,9 @@ fn generate_ssh_ca(enc: &Encryptor) -> Result<SshCa> {
     })
 }
 fn generate_recovery_ca(enc: &Encryptor, release_ref: ReleaseRef) -> Result<RecoveryCa> {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-    let key = KeyPair::generate().map_err(|e| Error::internal(format!("recovery keygen: {e}")))?;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ML_DSA_87};
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87)
+        .map_err(|e| Error::internal(format!("recovery keygen: {e}")))?;
     let mut params = CertificateParams::new(Vec::new())
         .map_err(|e| Error::internal(format!("recovery params: {e}")))?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -2203,19 +2324,11 @@ impl CertAuthority {
         spend: Vec<Mutation>,
         kube_connect: Option<KubeConnectScope>,
     ) -> Result<CertPair> {
-        use rcgen::{CertificateSigningRequestParams, CertificateParams};
         req.checks.extend(
             pw_locks::revocation::subject_conditions(&self.state.backend, &req.username).await?,
         );
         let deadline = issuance_deadline(req.ttl, req.expires)?;
-        let csr_public_key = match csr_pem {
-            Some(pem) => {
-                let csr = CertificateSigningRequestParams::from_pem(pem)
-                    .map_err(|e| Error::bad_parameter(format!("invalid TLS signing CSR: {e}")))?;
-                Some(csr.public_key)
-            }
-            None => None,
-        };
+        let csr_public_key = csr_pem.map(verified_csr_key).transpose()?;
         let snapshot = self.state.pin(CA_TLS_KEY, &self.tls).await?;
         self.state.check_signing(&snapshot).await?;
         let serial = credential_serial_bytes(&req.operation_id);
@@ -2250,17 +2363,15 @@ impl CertAuthority {
         let ca = snapshot.newest()?;
         let ca_key_pem = String::from_utf8(self.enc.open(&ca.key_sealed)?)
             .map_err(|e| Error::internal(format!("ca key utf8: {e}")))?;
-        use rcgen::{CustomExtension, DistinguishedName, DnType, KeyPair, SanType};
-        let ca_key = KeyPair::from_pem(&ca_key_pem)
-            .map_err(|e| Error::internal(format!("load ca key: {e}")))?;
-        let ca_params = CertificateParams::from_ca_cert_pem(&ca.cert_pem)
-            .map_err(|e| Error::internal(format!("load ca cert: {e}")))?;
-        let ca_cert = ca_params
-            .self_signed(&ca_key)
-            .map_err(|e| Error::internal(format!("reconstruct ca: {e}")))?;
+        use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair, SanType};
+        let ca_key = load_mldsa_key(&ca_key_pem)?;
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.cert_pem, &ca_key)
+            .map_err(|e| Error::internal(format!("load ca issuer: {e}")))?;
 
         let mut params = CertificateParams::new(Vec::new())
             .map_err(|e| Error::internal(format!("leaf params: {e}")))?;
+        // Bind the leaf to its issuer's subject key identifier (RFC 5280 §4.2.1.1).
+        params.use_authority_key_identifier_extension = true;
 
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, req.username.clone());
@@ -2411,14 +2522,16 @@ impl CertAuthority {
         params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
         let (cert_pem, leaf_key) = match csr_public_key {
             Some(public_key) => {
-                let certificate = params.signed_by(&public_key, &ca_cert, &ca_key)
+                let certificate = params
+                    .signed_by(&public_key, &issuer)
                     .map_err(|e| Error::internal(format!("sign CSR leaf: {e}")))?;
                 (certificate.pem(), None)
             }
             None => {
-                let key = KeyPair::generate()
+                let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
                     .map_err(|e| Error::internal(format!("leaf keygen: {e}")))?;
-                let certificate = params.signed_by(&key, &ca_cert, &ca_key)
+                let certificate = params
+                    .signed_by(&key, &issuer)
                     .map_err(|e| Error::internal(format!("sign leaf: {e}")))?;
                 (certificate.pem(), Some(key))
             }
@@ -2761,7 +2874,6 @@ impl CertAuthority {
         serial: u64,
         authority: Option<&[Condition]>,
     ) -> Result<(String, String)> {
-        use rand_core::OsRng;
         use ssh_key::certificate::Builder;
         use ssh_key::{Algorithm, PrivateKey};
 
@@ -2775,10 +2887,11 @@ impl CertAuthority {
         if valid_before <= valid_after {
             return Err(Error::access_denied("SSH issuance deadline elapsed"));
         }
-        let subject_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+        let mut rng = rand::rng();
+        let subject_key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
             .map_err(|e| Error::internal(format!("ssh subject keygen: {e}")))?;
         let mut builder = Builder::new_with_random_nonce(
-            &mut OsRng,
+            &mut rng,
             subject_key.public_key(),
             valid_after,
             valid_before,
@@ -3135,7 +3248,44 @@ mod tests {
         assert!(!names.iter().any(|name| {
             matches!(name, x509_parser::extensions::GeneralName::DNSName(value) if *value == "attacker.example")
         }));
-        assert_eq!(certificate.tbs_certificate.subject_pki.raw, key.public_key_der().as_slice());
+        assert_eq!(
+            certificate.tbs_certificate.subject_pki.raw,
+            rcgen::PublicKeyData::subject_public_key_info(&key).as_slice()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mldsa_enrollment_proves_possession_before_issuance() -> TestResult {
+        let authority = ca().await?;
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
+        let request = rcgen::CertificateParams::default().serialize_request(&key)?;
+        let pair = authority.issue_tls_csr(tls_req("enrolled"), &request.pem()?).await?;
+        let der = pem_to_der(&pair.cert_pem)?;
+        let (_, leaf) = x509_parser::parse_x509_certificate(&der)?;
+        assert_eq!(leaf.public_key().raw, rcgen::PublicKeyData::subject_public_key_info(&key));
+        assert!(is_mldsa87(&leaf.signature_algorithm));
+        assert!(pair.key_pem.is_empty());
+
+        let mut forged = request.der().to_vec();
+        *forged.last_mut().ok_or("empty CSR")? ^= 1;
+        let forged = format!("-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n",
+            base64::engine::general_purpose::STANDARD.encode(forged));
+        assert!(matches!(authority.issue_tls_csr(tls_req("forged"), &forged).await, Err(Error::AccessDenied(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_signature_binds_view_and_enrolled_anchor() -> TestResult {
+        let authority = ca().await?;
+        let anchor = authority.recovery_anchor().await?;
+        let other = ca().await?.recovery_anchor().await?;
+        let mut view = authority.trust_view(CaType::Tls).await?.into_signed();
+        let now = SystemTime::now();
+        view.clone().verify(&anchor, "test-cluster", CaType::Tls, now)?;
+        assert!(view.clone().verify(&other, "test-cluster", CaType::Tls, now).is_err());
+        view.operation_id.push('x');
+        assert!(view.verify(&anchor, "test-cluster", CaType::Tls, now).is_err());
         Ok(())
     }
 

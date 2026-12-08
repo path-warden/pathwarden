@@ -14,7 +14,8 @@ truth); CLI flags override individual fields, and built-in defaults fill the res
 always comes from `--token` / `PATHWARD_JOIN_TOKEN` so it can stay in a Kubernetes Secret rather than
 a mounted ConfigMap.
 
-Config file schema (`pw_config::relay::RelayConfig`, `#[serde(deny_unknown_fields)]`):
+The [versioned app-agent](../../examples/config/agent.yaml) and the older unversioned file below
+share one resolver. See the [field contract](../../examples/config/README.md) for differences.
 
 ```yaml
 proxy_addr: "pathwarden.example.com:443"   # default 127.0.0.1:443

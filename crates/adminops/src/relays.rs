@@ -48,6 +48,17 @@ pub struct AppEntryDto {
     pub required_roles: Vec<String>,
 }
 
+impl AppEntryDto {
+    /// RBAC labels come from the reviewed catalog entry, never the client-supplied route.
+    pub fn into_access_labels(self) -> pw_rbac::Labels {
+        let mut labels = pw_rbac::Labels::from([("name".into(), self.name)]);
+        if let Some(host) = self.cluster_hostname {
+            labels.insert("cluster_hostname".into(), host);
+        }
+        labels
+    }
+}
+
 /// The stored "this relay exists in the cluster" record (Requirement 4.5). Persisted under
 /// `/relay_defs/<node_name>`; read back to reconcile with the live tunnel pool and regenerate YAML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,12 +126,12 @@ fn validate_apps(apps: &[AppEntryDto]) -> Result<()> {
             "relay needs at least one app (name + uri)",
         ));
     }
-    for a in apps {
-        if a.name.trim().is_empty() || a.uri.trim().is_empty() {
-            return Err(Error::bad_parameter(
-                "each relay app needs a non-empty name and uri",
-            ));
+    for (index, app) in apps.iter().enumerate() {
+        if app.name.trim().is_empty() {
+            return Err(Error::bad_parameter(format!("apps[{index}].name must not be empty")));
         }
+        pw_config::relay::validate_app_uri(&app.uri)
+            .map_err(|reason| Error::bad_parameter(format!("apps[{index}].uri: {reason}")))?;
     }
     Ok(())
 }
@@ -494,6 +505,22 @@ mod tests {
         )
         .await?;
         assert_eq!(consumed.granted().roles, vec!["node", "app", "proxy"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_protocol_in_mixed_app_list_leaves_catalog_and_tokens_untouched() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let log = backend_log(&backend);
+        provision_relay(&backend, &log, "admin", req("existing"), &proxy(), "create-valid", Vec::new()).await?;
+        let mut candidate = req("candidate");
+        candidate.apps.push(app("ledger", "postgres://operator:private-marker@database:5432"));
+        let rejected = provision_relay(&backend, &log, "admin", candidate, &proxy(), "reject-protocol", Vec::new()).await;
+        assert!(matches!(rejected, Err(Error::BadParameter(msg))
+            if msg.contains("apps[1].uri") && !msg.contains("private-marker")));
+        let defs = list_relay_defs(&backend).await?;
+        assert_eq!(defs.iter().map(|d| d.node_name.as_str()).collect::<Vec<_>>(), ["existing"]);
+        assert_eq!(backend.get_range("/node_join_tokens/", "/node_join_tokens0", 0).await?.len(), 1);
         Ok(())
     }
 

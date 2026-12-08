@@ -1,0 +1,123 @@
+{{- $configMap := required "relay.config.existingConfigMap is required" .Values.relay.config.existingConfigMap -}}
+{{- $configKey := required "relay.config.key is required" .Values.relay.config.key -}}
+{{- $caConfigMap := required "ca.existingConfigMap is required" .Values.ca.existingConfigMap -}}
+{{- $tokenSecret := .Values.joinParams.existingSecret -}}
+{{- if eq .Values.joinParams.method "token" }}
+{{- $tokenSecret = required "joinParams.existingSecret is required for token method" .Values.joinParams.existingSecret -}}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden-kube-agent.fullname" . }}
+  labels:
+    {{- include "pathwarden-kube-agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: relay
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "pathwarden-kube-agent.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "pathwarden-kube-agent.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: relay
+    spec:
+      automountServiceAccountToken: false
+      {{- if eq .Values.joinParams.method "kubernetes" }}
+      serviceAccountName: {{ .Values.joinParams.serviceAccountName | quote }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: {{ .Values.image.ref | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config"
+            - "/etc/pathwarden/relay.yaml"
+            - "--ca"
+            - "/etc/pathwarden/trust/ca.pem"
+            - "--expected-proxy-addr"
+            - {{ .Values.proxyAddr | quote }}
+            - "--readiness-addr"
+            - "0.0.0.0:3000"
+          env:
+            {{- if eq .Values.joinParams.method "token" }}
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecret | quote }}
+                  key: token
+            {{- else }}
+            - name: PATHWARD_JOIN_K8S_TOKEN_FILE
+              value: /var/run/pathwarden/k8s/token
+            {{- end }}
+          ports:
+            - name: readiness
+              containerPort: 3000
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: readiness
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          volumeMounts:
+            - name: relay-config
+              mountPath: /etc/pathwarden/relay.yaml
+              subPath: relay.yaml
+              readOnly: true
+            - name: trust
+              mountPath: /etc/pathwarden/trust/ca.pem
+              subPath: ca.pem
+              readOnly: true
+            {{- if eq .Values.joinParams.method "kubernetes" }}
+            - name: k8s-token
+              mountPath: /var/run/pathwarden/k8s
+              readOnly: true
+            {{- end }}
+            - name: identity
+              mountPath: /var/lib/pathwarden/relay
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: relay-config
+          configMap:
+            name: {{ $configMap | quote }}
+            items:
+              - key: {{ $configKey | quote }}
+                path: relay.yaml
+        - name: trust
+          configMap:
+            name: {{ $caConfigMap | quote }}
+            items:
+              - key: ca.pem
+                path: ca.pem
+        {{- if eq .Values.joinParams.method "kubernetes" }}
+        - name: k8s-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+                  audience: {{ .Values.joinParams.audience | quote }}
+        {{- end }}
+        - name: identity
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden-kube-agent.fullname" . }}-identity

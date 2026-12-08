@@ -34,7 +34,7 @@ impl SystemResolver {
         // The policy cache owns bounded bindings. A second cache must not hide rebinding
         // from the post-admission DNS refresh.
         options.cache_size = 0;
-        Ok(Self(builder.build()))
+        builder.build().map(Self).map_err(Error::unavailable)
     }
 }
 
@@ -220,51 +220,51 @@ impl DnsResolver {
             return Err(Error::bad_parameter("invalid or oversized DNS question"));
         }
         let mut request = Message::from_vec(wire).map_err(Error::bad_parameter)?;
-        if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
+        if request.metadata.message_type != MessageType::Query || request.metadata.op_code != OpCode::Query {
             return Err(Error::access_denied("unsupported DNS operation"));
         }
-        let mut response = Message::new();
-        response.set_id(request.id()).set_message_type(MessageType::Response)
-            .set_recursion_desired(request.recursion_desired()).set_recursion_available(true);
-        let query = request.take_queries().pop().ok_or_else(|| Error::bad_parameter("missing DNS question"))?;
-        if query.query_class() != DNSClass::IN || !matches!(query.query_type(), RecordType::A | RecordType::AAAA) {
-            response.set_response_code(ResponseCode::NotImp);
+        let mut response = Message::response(request.metadata.id, OpCode::Query);
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.metadata.recursion_available = true;
+        let query = request.queries.pop().ok_or_else(|| Error::bad_parameter("missing DNS question"))?;
+        if query.query_class != DNSClass::IN || !matches!(query.query_type, RecordType::A | RecordType::AAAA) {
+            response.metadata.response_code = ResponseCode::NotImp;
         } else {
-            let host = CanonicalHost::parse(&query.name().to_ascii());
+            let host = CanonicalHost::parse(&query.name.to_ascii());
             let addresses = match host {
-                Err(_) => { response.set_response_code(ResponseCode::FormErr); None }
+                Err(_) => { response.metadata.response_code = ResponseCode::FormErr; None }
                 Ok(host) => match self.policy.classify(&host) {
-                    EgressDecision::Drop => { response.set_response_code(ResponseCode::Refused); None }
-                    EgressDecision::InternalApp(name) => self.app_addresses.get(&name).map(|v| v.iter().copied().filter(|address| match query.query_type() {
+                    EgressDecision::Drop => { response.metadata.response_code = ResponseCode::Refused; None }
+                    EgressDecision::InternalApp(name) => self.app_addresses.get(&name).map(|v| v.iter().copied().filter(|address| match query.query_type {
                         RecordType::A => address.is_ipv4(), RecordType::AAAA => address.is_ipv6(), _ => false,
                     }).collect()),
                     EgressDecision::ForwardExternal => match host {
                         CanonicalHost::Ip(address) => Some(vec![address]),
                         CanonicalHost::Name(name) => match self.lookup(&name).await {
                             Ok(addresses) => {
-                                let offered: Vec<IpAddr> = addresses.iter().copied().filter(|address| match query.query_type() {
+                                let offered: Vec<IpAddr> = addresses.iter().copied().filter(|address| match query.query_type {
                                     RecordType::A => address.is_ipv4(), RecordType::AAAA => address.is_ipv6(), _ => false,
                                 }).collect();
                                 if offered.is_empty() { None } else {
                                     match self.cache(name, addresses) {
                                         Ok(()) => Some(offered),
-                                        Err(_) => { response.set_response_code(ResponseCode::ServFail); None }
+                                        Err(_) => { response.metadata.response_code = ResponseCode::ServFail; None }
                                     }
                                 }
                             }
-                            Err(_) => { response.set_response_code(ResponseCode::ServFail); None }
+                            Err(_) => { response.metadata.response_code = ResponseCode::ServFail; None }
                         }
                     },
                 },
             };
             if let Some(addresses) = addresses {
                 for address in addresses {
-                    let data = match (query.query_type(), address) {
+                    let data = match (query.query_type, address) {
                         (RecordType::A, IpAddr::V4(address)) => RData::A(hickory_proto::rr::rdata::A(address)),
                         (RecordType::AAAA, IpAddr::V6(address)) => RData::AAAA(hickory_proto::rr::rdata::AAAA(address)),
                         _ => continue,
                     };
-                    response.add_answer(Record::from_rdata(query.name().clone(), CACHE_TTL.as_secs() as u32, data));
+                    response.add_answer(Record::from_rdata(query.name.clone(), CACHE_TTL.as_secs() as u32, data));
                 }
             }
         }
@@ -307,7 +307,7 @@ mod tests {
         for order in [[RecordType::A, RecordType::AAAA], [RecordType::AAAA, RecordType::A]] {
             let (mut dns, _) = resolver(addresses.to_vec())?;
             for record_type in order {
-                let query = Message::new().add_query(hickory_proto::op::Query::query(
+                let query = Message::query().add_query(hickory_proto::op::Query::query(
                     hickory_proto::rr::Name::from_ascii("example.com.").map_err(Error::bad_parameter)?,
                     record_type)).to_vec().map_err(Error::bad_parameter)?;
                 let mut wire = Vec::new();
@@ -317,9 +317,8 @@ mod tests {
                     RecordType::A => RData::A(hickory_proto::rr::rdata::A(ipv4)),
                     _ => RData::AAAA(hickory_proto::rr::rdata::AAAA(ipv6)),
                 };
-                assert_eq!(response.response_code(), ResponseCode::NoError);
-                assert_eq!(response.answers().iter().map(|record| record.data().clone()).collect::<Vec<_>>(),
-                    vec![expected]);
+                assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                assert_eq!(response.answers.iter().map(|record| &record.data).collect::<Vec<_>>(), [&expected]);
             }
             // Check both before refreshing either: refresh itself replaces the complete binding.
             for address in addresses {
@@ -359,8 +358,8 @@ mod tests {
     async fn dns_alias_preserves_app_identity_and_cannot_retarget_cached_addresses() -> Result<()> {
         fn address(wire: &[u8]) -> Result<SocketAddr> {
             let response = Message::from_vec(wire).map_err(Error::bad_parameter)?;
-            let answer = response.answers().first().ok_or_else(|| Error::unavailable("missing app DNS answer"))?;
-            match answer.data() {
+            let answer = response.answers.first().ok_or_else(|| Error::unavailable("missing app DNS answer"))?;
+            match &answer.data {
                 RData::A(address) => Ok(SocketAddr::new(IpAddr::V4(address.0), 8443)),
                 _ => Err(Error::unavailable("unexpected app DNS answer")),
             }
@@ -369,7 +368,7 @@ mod tests {
             &BTreeMap::from([("UI.BÜCHER.example".into(), "Grafana Dashboard".into())]))?);
         let trusted = Arc::new(FixedResolver { answers: Mutex::new(Vec::new()) });
         let mut dns = DnsResolver::new(policy, trusted)?;
-        let query = Message::new().add_query(hickory_proto::op::Query::query(
+        let query = Message::query().add_query(hickory_proto::op::Query::query(
             hickory_proto::rr::Name::from_ascii("UI.XN--BCHER-KVA.EXAMPLE.").map_err(Error::bad_parameter)?,
             RecordType::A)).to_vec().map_err(Error::bad_parameter)?;
         let mut answer = Vec::new();

@@ -246,14 +246,14 @@ enum DatabaseAction {
 /// Parse `--app name=uri` entries into the relay-provisioning `apps` JSON array.
 fn parse_app(apps: &[String]) -> Result<serde_json::Value> {
     let mut out = Vec::new();
-    for a in apps {
-        let (name, uri) = a
-            .split_once('=')
-            .ok_or_else(|| Error::bad_parameter(format!("invalid --app '{a}' (want name=uri)")))?;
+    for (index, a) in apps.iter().enumerate() {
+        let (name, uri) = a.split_once('=').ok_or_else(|| {
+            Error::bad_parameter(format!("--app[{index}]: expected name=uri"))
+        })?;
         let (name, uri) = (name.trim(), uri.trim());
         if name.is_empty() || uri.is_empty() {
             return Err(Error::bad_parameter(format!(
-                "invalid --app '{a}' (need a non-empty name and uri)"
+                "--app[{index}]: need a non-empty name and URI"
             )));
         }
         out.push(serde_json::json!({ "name": name, "uri": uri, "tcp_ports": [] }));
@@ -300,12 +300,15 @@ fn parse_database_resource_file(path: &PathBuf) -> Result<pw_database::DatabaseR
 
 #[derive(Subcommand)]
 enum RoleAction {
-    /// Create an editable role. Each `--allow` is `resource[,resource]:action[,action]`
-    /// (e.g. `--allow app:read`), repeatable.
+    /// Create an editable role from a complete native JSON file, or a name and simple allow rules.
     Create {
-        /// Role name.
-        name: String,
-        #[arg(long = "allow")]
+        /// Role name for the allow-only shorthand.
+        #[arg(required_unless_present = "file")]
+        name: Option<String>,
+        /// One native role object (allow, deny, selectors and session policy). Not a Teleport export.
+        #[arg(long, conflicts_with_all = ["name", "allow"])]
+        file: Option<PathBuf>,
+        #[arg(long = "allow", required_unless_present = "file")]
         allow: Vec<String>,
     },
     /// List roles.
@@ -374,6 +377,12 @@ enum FederationAction {
         /// Root tunnel address (host:port).
         #[arg(long)]
         tunnel_addr: String,
+        /// PEM file containing the root's normal TLS CA.
+        #[arg(long, value_name = "FILE")]
+        root_ca_file: PathBuf,
+        /// PEM file containing the root's independent recovery CA.
+        #[arg(long, value_name = "FILE")]
+        root_recovery_ca_file: PathBuf,
         /// Single-use join token minted by the root.
         #[arg(long)]
         token: String,
@@ -389,19 +398,9 @@ enum FederationAction {
 
 /// Parse `remote=local1,local2` entries into a role-map JSON array.
 fn parse_role_map(maps: &[String]) -> Result<serde_json::Value> {
-    let mut entries = Vec::new();
-    for m in maps {
-        let (remote, locals) = m.split_once('=').ok_or_else(|| {
-            Error::bad_parameter(format!("invalid --map '{m}' (want remote=local1,local2)"))
-        })?;
-        let local: Vec<String> = locals
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        entries.push(serde_json::json!({ "remote": remote, "local": local }));
-    }
-    Ok(serde_json::Value::Array(entries))
+    let role_map = pw_federation::parse_role_map(&maps.join(";"))?;
+    serde_json::to_value(role_map)
+        .map_err(|error| Error::internal(format!("encode role map: {error}")))
 }
 
 #[derive(Subcommand)]
@@ -444,6 +443,10 @@ enum CaAction {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     match run().await {
         Ok(msg) => {
             println!("{msg}");
@@ -582,10 +585,16 @@ async fn run() -> Result<String> {
                 name,
                 root_addr,
                 tunnel_addr,
+                root_ca_file,
+                root_recovery_ca_file,
                 token,
                 maps,
             } => {
                 let role_map = parse_role_map(&maps)?;
+                let root_ca_pem = std::fs::read_to_string(&root_ca_file)
+                    .map_err(|e| Error::not_found(format!("read root CA: {e}")))?;
+                let root_recovery_ca_pem = std::fs::read_to_string(&root_recovery_ca_file)
+                    .map_err(|e| Error::not_found(format!("read root recovery CA: {e}")))?;
                 call(
                     &client,
                     Method::POST,
@@ -593,6 +602,8 @@ async fn run() -> Result<String> {
                     Some(serde_json::json!({
                         "name": name,
                         "root_proxy_addr": root_addr,
+                        "root_ca_pem": root_ca_pem,
+                        "root_recovery_ca_pem": root_recovery_ca_pem,
                         "tunnel_addr": tunnel_addr,
                         "token": token,
                         "role_map": role_map,
@@ -616,15 +627,27 @@ async fn run() -> Result<String> {
             }
         },
         Command::Role { action } => match action {
-            RoleAction::Create { name, allow } => {
-                let rules = parse_allow_rules(&allow)?;
-                call(
-                    &client,
-                    Method::POST,
-                    "/auth/v1/roles",
-                    Some(serde_json::json!({ "name": name, "allow": rules })),
+            RoleAction::Create { name, allow, file } => {
+                let (name, body) = if let Some(file) = file {
+                    let body = std::fs::read(&file).map_err(|e| {
+                        Error::bad_parameter(format!("read role {}: {e}", file.display()))
+                    })?;
+                    let role: pw_rbac::Role = serde_json::from_slice(&body).map_err(|e| {
+                        Error::bad_parameter(format!("parse role {}: {e}", file.display()))
+                    })?;
+                    role.validate()?;
+                    (role.name, body)
+                } else {
+                    let name = name.ok_or_else(|| Error::bad_parameter("missing role name"))?;
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "name": name, "allow": parse_allow_rules(&allow)?,
+                    })).map_err(|e| Error::internal(format!("encode role: {e}")))?;
+                    (name, body)
+                };
+                client.do_with_headers(
+                    Method::POST, "/auth/v1/roles", &body, &[("content-type", "application/json")],
                 )
-                .await?;
+                .await?.into_result()?;
                 Ok(format!("created role {name}"))
             }
             RoleAction::Ls => call(&client, Method::GET, "/auth/v1/roles", None).await,
@@ -1125,6 +1148,25 @@ async fn call_operation(
 mod tests {
     use super::*;
     use pw_test_support::TestResult;
+
+    #[test]
+    fn role_file_cannot_mix_policy_sources() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["pathwardctl", "role", "create"].into_iter().chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--file", "policy.json"]).is_ok());
+        assert!(parse(&["pilot", "--allow", "app:read"]).is_ok());
+        for bad in [
+            &["pilot", "--file", "policy.json"][..],
+            &["--file", "policy.json", "--allow", "app:read"][..],
+            &["pilot"][..],
+            &["--allow", "app:read"][..],
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
 
     #[test]
     fn migration_guide_references_only_real_cli_flags() {

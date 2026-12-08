@@ -277,6 +277,14 @@ pub struct LoginTransactionStore {
     ttl: Duration,
 }
 
+/// Parameters binding a candidate callback to its draft transaction.
+pub struct CandidateTestBinding<'a> {
+    pub raw_state: &'a str,
+    pub connector: &'a str,
+    pub revision: u64,
+    pub tester: &'a str,
+    pub expected_source_binding: &'a str,
+}
 impl LoginTransactionStore {
     pub fn new(backend: Arc<dyn Backend>, ttl: Duration) -> Self {
         Self { backend, ttl }
@@ -643,20 +651,24 @@ impl LoginTransactionStore {
         })
     }
 
+
     /// Verify a draft callback with the provider before the one-use commit.
     /// Only non-credential evidence is persisted; the provider's authentication
     /// result never leaves this method.
     pub async fn consume_candidate_test_verified(
         &self,
-        raw_state: &str,
-        connector: &str,
-        revision: u64,
-        tester: &str,
-        expected_source_binding: &str,
+        binding: CandidateTestBinding<'_>,
         callback: CallbackInput,
         verifier: CandidateVerifier,
         context: TestProofContext<'_>,
     ) -> Result<CandidateDiagnostic> {
+        let CandidateTestBinding {
+            raw_state,
+            connector,
+            revision,
+            tester,
+            expected_source_binding,
+        } = binding;
         if !context.audit.is_bound_to(self.backend.as_ref()) {
             return Err(Error::access_denied("candidate audit authority mismatch"));
         }

@@ -1,0 +1,4 @@
+{
+  "name": "web-client",
+  "allow": [{"resources": ["app"], "actions": ["read", "connect"], "labels": {"name": "web"}}]
+}

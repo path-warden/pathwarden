@@ -12,6 +12,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// Enrollment must not release its receipt before the co-located recovery listener can
+/// authenticate the new leaf. Implementations read the committed pins, not the join payload.
+#[async_trait::async_trait]
+pub trait RecoveryPeerPublisher: Send + Sync {
+    async fn publish_joined(&self, leaf: &str, recovery_pin: &str) -> Result<()>;
+}
+
 /// Recovery has no session, user-issuance, or general Auth dependencies.
 pub struct RecoveryState {
     pub ca: Arc<dyn pw_ca::Issuer>,

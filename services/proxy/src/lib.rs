@@ -226,11 +226,30 @@ fn build_open_cfg(
     Ok(cfg)
 }
 
+fn build_browser_cfg(
+    provider: &Arc<CryptoProvider>,
+    server_chain: &[CertificateDer<'static>],
+    server_key: &PrivateKeyDer<'static>,
+    ca_ders: &[CertificateDer<'static>],
+) -> Result<ServerConfig> {
+    let mut cfg = build_open_cfg(provider, server_chain, server_key, ca_ders)?;
+    cfg.alpn_protocols = vec![pw_mux::ALPN_HTTP11.to_vec()];
+    Ok(cfg)
+}
+
+struct BrowserIdentity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    expires: std::time::SystemTime,
+    current: ArcSwap<TlsSnapshot>,
+}
+
 /// The proxy's port-443 ingress. Each config is published together with the exact predicates
 /// captured while building it, so a handshake can never pair a verifier with another snapshot.
 pub struct Ingress {
     tunnel: ArcSwap<TlsSnapshot>,
     open: ArcSwap<TlsSnapshot>,
+    browser: OnceLock<BrowserIdentity>,
     device: ArcSwap<TlsSnapshot>,
     recovery: ArcSwap<TlsSnapshot>,
     server_chain: Mutex<Vec<CertificateDer<'static>>>,
@@ -385,7 +404,7 @@ impl Ingress {
                 "proxy: cluster CA certs required for tunnel mTLS; refusing to serve unverified",
             ));
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = pw_tls::crypto_provider();
         let source = pw_identity::parse_cert_der(
             server_chain
                 .first()
@@ -407,6 +426,7 @@ impl Ingress {
             open: ArcSwap::from_pointee(snapshot(
                 open_cfg, None, Vec::new(), expired, server_deadline, Vec::new(),
             )),
+            browser: OnceLock::new(),
             device: ArcSwap::from_pointee(snapshot(
                 device_cfg,
                 Some(inner_cfg),
@@ -432,6 +452,28 @@ impl Ingress {
             }),
             backend: OnceLock::new(),
         })
+    }
+
+    /// Install the optional browser-only certificate used for HTTP/1.1 handshakes.
+    pub fn configure_browser_identity(&self, cert_pem: &str, key_pem: &str) -> Result<()> {
+        let (chain, key) = parse_server_identity(cert_pem, key_pem)?;
+        let roots = self
+            .roots
+            .lock()
+            .map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
+        let config = build_browser_cfg(&self.provider, &chain, &key, &roots.base)?;
+        let expires = external_server_expiry(&chain)?;
+        self.browser.set(BrowserIdentity {
+            chain, key, expires,
+            current: ArcSwap::from_pointee(snapshot(config, None, Vec::new(),
+                Some(std::time::SystemTime::UNIX_EPOCH), expires, Vec::new())),
+        }).map_err(|_| Error::already_exists("proxy browser identity already configured"))
+    }
+
+    fn browser_config(&self, local: &[CertificateDer<'static>]) -> Result<Option<(&BrowserIdentity, ServerConfig)>> {
+        self.browser.get().map(|identity| Ok((identity,
+            build_browser_cfg(&self.provider, &identity.chain, &identity.key, local)?
+        ))).transpose()
     }
 
     /// Build an [`Ingress`] from PEM strings: the proxy server certificate chain, its private key,
@@ -513,6 +555,7 @@ impl Ingress {
         let open_cfg = build_open_cfg(&self.provider, &chain, &key, &local)?;
         let tunnel_cfg = build_tunnel_cfg(&self.provider, &chain, &key, &all)?;
         let (device_cfg, inner_cfg) = device_configs(&self.provider, &chain, &key, &local)?;
+        let browser = self.browser_config(&local)?;
         let local_checks = checks.clone();
         let foreign_deadline = roots
             .foreign_views
@@ -538,6 +581,10 @@ impl Ingress {
             device_cfg, Some(inner_cfg), open_conditions.clone(),
             Some(view.valid_until()), server_deadline, vec![view.clone()],
         )));
+        if let Some((identity, config)) = browser {
+            identity.current.store(Arc::new(snapshot(config, None, open_conditions.clone(),
+                Some(view.valid_until()), identity.expires.min(server_deadline), vec![view.clone()])));
+        }
         self.open.store(Arc::new(snapshot(
             open_cfg,
             None,
@@ -557,8 +604,13 @@ impl Ingress {
         Ok(())
     }
 
-    /// Install a finite, verified local authority view as one coherent snapshot; the foreign view
-    /// is retained across local rotation.
+    /// Capture the current signed local user trust atomically for replica admission.
+    pub fn current_user_snapshot(&self) -> Result<(Vec<String>, Vec<Condition>, std::time::SystemTime)> {
+        let roots = self.roots.lock().map_err(|_| Error::unavailable("proxy roots lock poisoned"))?;
+        let view = roots.local_view.as_ref().ok_or_else(|| Error::unavailable("proxy local trust unavailable"))?;
+        view.check(std::time::SystemTime::now())?;
+        Ok((view.public_keys().to_vec(), view.authority_checks(), view.valid_until()))
+    }
     pub fn reload_ca_trust(
         &self,
         view: &pw_ca::TrustView,
@@ -593,6 +645,7 @@ impl Ingress {
             .map_err(|_| Error::unavailable("proxy server identity lock poisoned"))?;
         verify_server_chain(&self.provider, &server_chain, &local, now)?;
         let open_cfg = build_open_cfg(&self.provider, &server_chain, &server_key, &local)?;
+        let browser = self.browser_config(&local)?;
         let tunnel_cfg = build_tunnel_cfg(&self.provider, &server_chain, &server_key, &all)?;
         let (device_cfg, inner_cfg) = device_configs(&self.provider, &server_chain, &server_key, &local)?;
         let foreign_deadline = roots
@@ -616,6 +669,10 @@ impl Ingress {
             device_cfg, Some(inner_cfg), open_conditions.clone(),
             Some(view.valid_until()), server_deadline, vec![view.clone()],
         )));
+        if let Some((identity, config)) = browser {
+            identity.current.store(Arc::new(snapshot(config, None, open_conditions.clone(),
+                Some(view.valid_until()), identity.expires.min(server_deadline), vec![view.clone()])));
+        }
         self.open.store(Arc::new(snapshot(
             open_cfg,
             None,
@@ -845,6 +902,11 @@ impl Ingress {
                 self.device.load_full()
             } else if offers_tunnel {
                 self.tunnel.load_full()
+            } else if let Some(identity) = self.browser.get().filter(|_| {
+                start.client_hello().alpn().is_none_or(|mut offers| offers.all(|alpn|
+                    alpn == pw_mux::ALPN_HTTP11 || alpn == pw_mux::ALPN_H2))
+            }) {
+                identity.current.load_full()
             } else {
                 self.open.load_full()
             }
@@ -937,6 +999,23 @@ fn server_expiry(chain: &[CertificateDer<'static>]) -> Result<std::time::SystemT
     Ok(pw_identity::parse_cert_der(leaf.as_ref())?.not_after)
 }
 
+fn external_server_expiry(chain: &[CertificateDer<'static>]) -> Result<std::time::SystemTime> {
+    let leaf = chain
+        .first()
+        .ok_or_else(|| Error::bad_parameter("browser certificate required"))?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(leaf.as_ref())
+        .map_err(|_| Error::bad_parameter("browser certificate is invalid"))?;
+    let validity = certificate.validity();
+    if !validity.is_valid() {
+        return Err(Error::bad_parameter("browser certificate is outside its validity period"));
+    }
+    let seconds = u64::try_from(validity.not_after.timestamp())
+        .map_err(|_| Error::bad_parameter("invalid browser certificate expiration"))?;
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(seconds))
+        .ok_or_else(|| Error::bad_parameter("browser certificate validity is invalid"))
+}
+
 #[async_trait]
 pub trait TargetResolver: Send + Sync {
     async fn targets_for(&self, relay_cn: &str) -> Vec<String>;
@@ -948,6 +1027,10 @@ pub trait TargetResolver: Send + Sync {
         target: &str,
         caller: &pw_identity::CertIdentity,
     ) -> Result<AdmissionChecks>;
+    /// Resolve the unique durable owner of an application, when replica routing is configured.
+    async fn replica_owner(&self, _target: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn ssh_channel_authorizer(
         &self,
         _target: &str,
@@ -979,6 +1062,10 @@ pub struct Enforcement {
     pub trust: Option<Arc<pw_federation::TrustStore>>,
     pub host_authority: Option<Arc<dyn pw_pathways_remote::HostAuthorityFactory>>,
     pub guest_authority: Option<Arc<dyn GuestTunnelAuthority>>,
+    /// Optional checked same-cluster replica transport.
+    pub replica_peers: Option<Arc<pw_identity::replica::ReplicaPeers>>,
+    /// Cluster identity required for source certificates arriving over replica transport.
+    pub replica_cluster: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -994,16 +1081,22 @@ pub async fn serve(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let listener = bind_listener(listen_addr).await?;
+    let replica_listener = if let Some(peers) = enforcement.replica_peers.as_ref() {
+        Some(tokio::net::TcpListener::bind(peers.listen_addr()).await
+            .map_err(|error| Error::unavailable(format!("replica listener bind: {error}")))?)
+    } else { None };
+    let mut replica_tasks = tokio::task::JoinSet::new();
+    const MAX_PEER_CONNECTIONS: usize = 128;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
+            result = replica_tasks.join_next(), if !replica_tasks.is_empty() => {
+                if let Some(Err(error)) = result { tracing::warn!("replica task exited: {error}"); }
+            }
             accepted = listener.accept() => {
                 let (tcp, _) = match accepted {
                     Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!("proxy accept error: {e}");
-                        continue;
-                    }
+                    Err(e) => { tracing::warn!("proxy accept error: {e}"); continue; }
                 };
                 let auth_router = auth_router.clone();
                 let recovery_router = recovery_router.clone();
@@ -1014,20 +1107,99 @@ pub async fn serve(
                 let ingress = ingress.clone();
                 tokio::spawn(async move {
                     match ingress.accept(tcp).await {
-                        Ok(accepted) => {
-                            dispatch(accepted, auth_router, recovery_router, &pool, hosts.as_ref(), web, &enforcement)
-                                .await
-                        }
+                        Ok(accepted) => dispatch(accepted, auth_router, recovery_router, &pool, hosts.as_ref(), web, &enforcement).await,
                         Err(e) => tracing::debug!("proxy tls accept: {e}"),
+                    }
+                });
+            }
+            accepted = async {
+                match &replica_listener {
+                    Some(listener) => Some(listener.accept().await),
+                    None => std::future::pending().await,
+                }
+            }, if replica_tasks.len() < MAX_PEER_CONNECTIONS => {
+                let Some(Ok((tcp, _))) = accepted else {
+                    tracing::warn!("replica accept error");
+                    continue;
+                };
+                let Some(peers) = enforcement.replica_peers.clone() else { continue };
+                let (roots, trust_checks, trust_expiry) = match ingress.current_user_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => { tracing::debug!("replica trust unavailable: {error}"); continue; }
+                };
+                let pool = pool.clone();
+                let enforcement = enforcement.clone();
+                replica_tasks.spawn(async move {
+                    match peers.accept(tcp, &roots).await {
+                        Ok((relay_id, channel)) => {
+                            if let Err(error) = serve_replica_application(
+                                pool, relay_id, channel, enforcement, trust_checks, trust_expiry,
+                            ).await {
+                                tracing::debug!("replica application rejected: {error}");
+                            }
+                        }
+                        Err(error) => tracing::debug!("replica handshake rejected: {error}"),
                     }
                 });
             }
         }
     }
-    if let Some(runtime) = &enforcement.session_runtime {
-        runtime.shutdown().await?;
+    if let Some(runtime) = &enforcement.session_runtime { runtime.shutdown().await?; }
+    while let Some(result) = replica_tasks.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!("replica task exited: {error}");
+        }
     }
     Ok(())
+}
+
+async fn serve_replica_application(
+    pool: Arc<pw_tunnel::RelayPool>,
+    relay_id: String,
+    channel: pw_identity::replica::ReplicaChannel,
+    enforcement: Enforcement,
+    trust_checks: Vec<Condition>,
+    trust_expiry: std::time::SystemTime,
+) -> Result<()> {
+    let runtime = enforcement.session_runtime.as_ref()
+        .ok_or_else(|| Error::unavailable("replica session runtime unavailable"))?.clone();
+    pw_session::forwarded::serve_replica(&runtime, channel, {
+        let runtime = runtime.clone();
+        move |source_guard, stream, request| {
+            let runtime = runtime.clone();
+            async move {
+                if request.protocol != pw_session::forwarded::Protocol::App || request.app_assertion.is_some() {
+                    return Err(Error::access_denied("replica supports application forwarding only"));
+                }
+                let cert = source_guard.context().certificate()
+                    .ok_or_else(|| Error::access_denied("replica source certificate unavailable"))?;
+                if enforcement.replica_cluster.as_deref() != Some(cert.cluster.as_str()) {
+                    return Err(Error::access_denied("replica source belongs to another cluster"));
+                }
+                let route = cert.route_to_app.as_ref()
+                    .ok_or_else(|| Error::access_denied("replica source has no signed application route"))?;
+                let resolver = enforcement.resolver.as_ref()
+                    .ok_or_else(|| Error::unavailable("application target resolver unavailable"))?;
+                if resolver.replica_owner(&route.name).await?.as_deref() != Some(relay_id.as_str())
+                    || !pool.contains(&relay_id)
+                {
+                    return Err(Error::access_denied("replica route owner is not this live relay"));
+                }
+                let mut admission = enforce_access(&enforcement, cert, &relay_id, &route.name).await?;
+                admission.add_conditions(trust_checks);
+                let local_guard = SessionGuard::admit(
+                    &runtime,
+                    source_guard.context().clone(),
+                    admission.clone(),
+                    source_guard.expires_at().min(trust_expiry),
+                ).await?;
+                // The local guard owns the relay STOPPED proof. Its dependent peer guard
+                // cannot acknowledge B if physical cleanup failed or was merely requested.
+                let guard = local_guard.require_authority(source_guard)?;
+                serve_application(pool, relay_id, guard, stream, admission, &enforcement).await
+            }
+        }
+    }).await
 }
 
 
@@ -1088,13 +1260,10 @@ async fn dispatch(
         Some(pw_mux::Route::Tunnel) => {
             if let Err(error) = register_tunnel(
                 accepted,
-                transport.clone(),
+                transport,
                 pool,
                 hosts,
-                enforcement.resolver.as_ref(),
-                enforcement.recording_terminator.as_ref(),
-                enforcement.host_authority.as_ref(),
-                enforcement.guest_authority.as_ref(),
+                enforcement,
             )
             .await
             {
@@ -1160,11 +1329,12 @@ async fn register_tunnel(
     transport: pw_identity::TransportContext,
     pool: &Arc<pw_tunnel::RelayPool>,
     hosts: Option<&Arc<pw_pathways_remote::HostRegistry>>,
-    resolver: Option<&Arc<dyn TargetResolver>>,
-    recording: Option<&Arc<dyn pw_tunnel::ChannelHandler>>,
-    host_authority: Option<&Arc<dyn pw_pathways_remote::HostAuthorityFactory>>,
-    guest_authority: Option<&Arc<dyn GuestTunnelAuthority>>,
+    enforcement: &Enforcement,
 ) -> Result<()> {
+    let resolver = enforcement.resolver.as_ref();
+    let recording = enforcement.recording_terminator.as_ref();
+    let host_authority = enforcement.host_authority.as_ref();
+    let guest_authority = enforcement.guest_authority.as_ref();
     let auth = transport
         .auth_context()
         .ok_or_else(|| Error::access_denied("tunnel requires a client certificate"))?;
@@ -1446,6 +1616,14 @@ async fn route_relay(
         let cert_route = cert.route_to_app.as_ref().map(|r| r.name.as_str());
         resolve_app_target(&enforcement.resolver, cert_route, sni.as_deref()).await?
     };
+    let reviewed_owner = if cross_cluster.is_none() && enforcement.replica_peers.is_some()
+        && route == pw_mux::Route::ProxyApp {
+        if let Some(target) = app_target.as_deref() {
+            enforcement.resolver.as_ref()
+                .ok_or_else(|| Error::unavailable("application target resolver unavailable"))?
+                .replica_owner(target).await?
+        } else { None }
+    } else { None };
     let (relay_id, mut admission) = if let Some(cluster) = cross_cluster {
         let checker = enforcement
             .checker
@@ -1478,8 +1656,7 @@ async fn route_relay(
                 name.clone()
             }
             None => match &app_target {
-                Some(app) => pool
-                    .relay_for_target(app)
+                Some(app) => reviewed_owner.clone().or_else(|| pool.relay_for_target(app))
                     .ok_or_else(|| Error::not_found(format!("no relay serves target '{app}'")))?,
                 None if route == pw_mux::Route::ProxyKube => pool
                     .any_kube()
@@ -1576,7 +1753,15 @@ async fn route_relay(
         }
     }
     let pool = pool.clone();
-    if route == pw_mux::Route::ProxyApp && cross_cluster.is_none() {
+    // Select the transport once. Rechecking on either side of the HTTP branch could
+    // send a newly reconnected HTTP target down the generic byte-stream path.
+    let replica = enforcement.replica_peers.as_ref().filter(|_| {
+        reviewed_owner.as_ref().is_some_and(|owner| !pool.contains(owner))
+    });
+    if route == pw_mux::Route::ProxyApp
+        && cross_cluster.is_none()
+        && replica.is_none()
+    {
         return serve_application(
             pool,
             relay_id,
@@ -1597,6 +1782,15 @@ async fn route_relay(
         protocol,
         app_assertion: None,
     };
+    if let Some(peers) = replica.cloned() {
+        return pw_session::forwarded::relay(guard, stream, request, async move {
+            let der = context
+                .certificate_der()
+                .ok_or_else(|| Error::access_denied("forwarding requires certificate provenance"))?;
+            peers.open(peers.remote_id(), &relay_id, der).await
+        })
+        .await;
+    }
     pw_session::forwarded::relay(guard, stream, request, async move {
         let der = context
             .certificate_der()
@@ -1850,6 +2044,8 @@ mod enforcement_tests {
             trust: None,
             host_authority: None,
             guest_authority: None,
+            replica_peers: None,
+            replica_cluster: None,
         })
     }
 
@@ -2201,7 +2397,7 @@ mod tests {
         alpn: &[u8],
         client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     ) -> TestResult<rustls::ClientConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = pw_tls::crypto_provider();
         let roots = cluster_roots(ca)?;
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
@@ -2377,6 +2573,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_http11_uses_external_certificate() -> TestResult {
+        let pki = make_pki().await?;
+        let browser = rcgen::generate_simple_self_signed(vec!["browser.test".into()])?;
+        let ingress = Arc::new(pki.ingress()?);
+        ingress.configure_browser_identity(&browser.cert.pem(), &browser.signing_key.serialize_pem())?;
+        ingress.reload_ca_trust(&pki.view, Vec::new())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = {
+            let ingress = ingress.clone();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await?;
+                let mut accepted = ingress.accept(tcp).await?;
+                accepted.stream.write_all(&[1]).await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            })
+        };
+        let client = connect_named(
+            addr,
+            client_config(browser.cert.der(), pw_mux::ALPN_HTTP11, None)?,
+            "browser.test",
+        )
+        .await?;
+        let peer = client
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or("browser peer certificate missing")?;
+        assert_eq!(peer, browser.cert.der());
+        server.await??;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let native_server = {
+            let ingress = ingress.clone();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await?;
+                let mut accepted = ingress.accept(tcp).await?;
+                accepted.stream.write_all(&[1]).await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            })
+        };
+        let mut mixed_config = client_config(&pki.ca_der, pw_mux::ALPN_HTTP11, None)?;
+        mixed_config.alpn_protocols.push(pw_mux::ALPN_AUTH.to_vec());
+        let client = connect_named(addr, mixed_config, "localhost").await?;
+        let peer = client
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or("native peer certificate missing")?;
+        assert_eq!(peer.as_ref(), pki.server_chain[0].as_ref());
+        native_server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn local_listener_cannot_select_federated_trust_with_alpn() -> TestResult {
         let local = make_pki().await?;
         let remote = make_pki().await?;
@@ -2455,15 +2708,23 @@ mod tests {
         Ok(())
     }
 
+    async fn connect_named(
+        addr: std::net::SocketAddr,
+        config: rustls::ClientConfig,
+        hostname: &str,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let connector = TlsConnector::from(Arc::new(config));
+        let tcp = TcpStream::connect(addr).await?;
+        let name = ServerName::try_from(hostname.to_owned())
+            .map_err(|e| std::io::Error::other(format!("server name: {e}")))?;
+        connector.connect(name, tcp).await
+    }
+
     async fn connect(
         addr: std::net::SocketAddr,
         config: rustls::ClientConfig,
     ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-        let connector = TlsConnector::from(Arc::new(config));
-        let tcp = TcpStream::connect(addr).await?;
-        let name = ServerName::try_from("localhost")
-            .map_err(|e| std::io::Error::other(format!("server name: {e}")))?;
-        connector.connect(name, tcp).await
+        connect_named(addr, config, "localhost").await
     }
 
     #[tokio::test]

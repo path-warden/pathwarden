@@ -8,14 +8,15 @@ describe('buildFederationArtifacts', () => {
 			rootName: 'root-prod',
 			rootAddr: 'root.example.com:443',
 			tunnelAddr: 'root.example.com:443',
-			roleMap: 'remote=local',
-			token: 'join-secret'
+			roleMap: 'remote=local;ops=reader'
 		});
 
-		expect(artifacts.helmValues).toContain('Intended leaf cluster: leaf-east');
+		expect(artifacts.helmValues).toContain('"leaf-east"');
 		expect(artifacts.helmValues).toContain('name: "root-prod"');
-		expect(artifacts.helmValues).not.toContain('join-secret');
-		expect(artifacts.joinCommand).toContain('Run on leaf cluster "leaf-east"');
-		expect(artifacts.joinCommand).toContain('--token join-secret');
+		expect(artifacts.helmValues).not.toContain('FEDERATION_TOKEN');
+		expect(artifacts.joinCommand).toContain('--root-ca-file "${PATHWARD_FEDERATION_ROOT_CA:?');
+		expect(artifacts.joinCommand).toContain('--root-recovery-ca-file "${PATHWARD_FEDERATION_ROOT_RECOVERY_CA:?');
+		expect(artifacts.joinCommand).toContain('--token "${FEDERATION_TOKEN:?');
+		expect(artifacts.joinCommand).toContain("--map 'remote=local;ops=reader'");
 	});
 });

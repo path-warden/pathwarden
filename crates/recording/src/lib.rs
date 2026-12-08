@@ -23,6 +23,6 @@ mod store;
 
 pub use frames::{replay_frames, ForwardingRecorder, RecordingFrame};
 pub use policy::{FailurePolicy, PolicyRecorder, TeardownHook};
-pub use recorder::{recover_interrupted, BackendRecorder};
+pub use recorder::{recover_interrupted, recover_interrupted_page, BackendRecorder};
 pub use retention::run_retention_sweep;
 pub use store::{Page, RecordingStore};

@@ -111,10 +111,13 @@ impl ClientHandler for RelayClientHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        // The outer TLS mTLS already authenticated the proxy; accept the inner SSH host key.
-        Ok(true)
+        // The outer TLS mTLS authenticates the proxy; reject SSH certificates we do not validate.
+        Ok(matches!(
+            server_key,
+            russh::keys::PublicKeyOrCertificate::PublicKey { .. }
+        ))
     }
 
     async fn server_channel_open_session(

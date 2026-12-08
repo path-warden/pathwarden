@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: upstream
+  labels:
+    fixture: __RUN_ID__
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: upstream
+  template:
+    metadata:
+      labels:
+        app: upstream
+        fixture: __RUN_ID__
+    spec:
+      containers:
+        - name: python
+          image: __PYTHON_IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: [python3, -c]
+          args:
+            - |
+              from http.server import BaseHTTPRequestHandler, HTTPServer
+              import threading
+              class H(BaseHTTPRequestHandler):
+                def do_GET(self):
+                  body = f"upstream:{self.server.server_port}\n".encode()
+                  self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                def log_message(self, *_): pass
+              for port in (8080, 8081): threading.Thread(target=HTTPServer(("0.0.0.0", port), H).serve_forever, daemon=True).start()
+              threading.Event().wait()
+          ports:
+            - {name: web, containerPort: 8080}
+            - {name: metrics, containerPort: 8081}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: upstream
+  labels:
+    fixture: __RUN_ID__
+spec:
+  selector:
+    app: upstream
+  ports:
+    - {name: web, port: 8080, targetPort: 8080}
+    - {name: metrics, port: 8081, targetPort: 8081}

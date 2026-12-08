@@ -538,7 +538,7 @@ async fn accepted_device_login_fulfills_once_and_returns_ca_credentials() -> Tes
     let cert_der = pw_ca::pem_to_der(&cert)?;
     let certificate = pw_identity::parse_cert_der(&cert_der)?;
     let (_, parsed) = x509_parser::parse_x509_certificate(&cert_der)?;
-    assert_eq!(parsed.tbs_certificate.subject_pki.raw, client_key.public_key_der().as_slice());
+    assert_eq!(parsed.tbs_certificate.subject_pki.raw, rcgen::PublicKeyData::subject_public_key_info(&client_key));
     assert!(
         certificate.not_after
             > std::time::UNIX_EPOCH + Duration::from_secs(pending.expires_at),
@@ -809,7 +809,7 @@ async fn concurrent_device_polls_have_one_secret_winner() -> TestResult {
         .filter(|result| result.is_ok())
         .count();
     assert_eq!(successes, 1);
-    let fulfilled = left.or(right).map_err(|error| error)?;
+    let fulfilled = left.or(right)?;
     assert_eq!(fulfilled.status, "fulfilled");
     assert!(fulfilled
         .key_pem

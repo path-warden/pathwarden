@@ -88,8 +88,10 @@ pub(super) async fn native_fixture() -> TestResult<(
         &roles,
         &state.audit,
         "fixture",
-        "install-work",
-        vec![],
+        pw_adminops::OperationContext {
+            operation_id: "install-work".to_owned(),
+            checks: vec![],
+        },
     )
     .await?;
     state

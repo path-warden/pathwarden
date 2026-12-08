@@ -9,7 +9,7 @@
 
 use crate::{locks, roles, sso};
 use pw_audit::Log;
-use pw_backend::{Backend, Condition};
+use pw_backend::Backend;
 use pw_errs::{Error, Result};
 use pw_federation::admin::{authorize_root_admin, LeafAdminOp, LeafAdminRequest};
 use pw_federation::TrustedCluster;
@@ -28,11 +28,12 @@ pub async fn execute_leaf_admin(
     roles_store: &Arc<dyn RoleStore>,
     locks_store: &Arc<dyn LockStore>,
     audit: &Arc<dyn Log>,
-    operation_id: &str,
-    checks: Vec<Condition>,
+    context: crate::OperationContext,
 ) -> Result<()> {
     authorize_root_admin(trusted_root, &req.from_cluster)?;
     let actor = format!("root:{}", req.from_cluster);
+    let operation_id = &context.operation_id;
+    let checks = context.checks;
     match &req.op {
         LeafAdminOp::PutRole { name, allow_json } => {
             let allow: Vec<Rule> = serde_json::from_str(allow_json)
@@ -51,7 +52,7 @@ pub async fn execute_leaf_admin(
                     delegated_step_up: Vec::new(),
                     require_mfa: false,
                 },
-                &operation_id,
+                operation_id,
                 checks.clone(),
             )
             .await
@@ -62,7 +63,7 @@ pub async fn execute_leaf_admin(
                 audit,
                 &actor,
                 name,
-                &operation_id,
+                operation_id,
                 checks.clone(),
             )
             .await
@@ -79,8 +80,10 @@ pub async fn execute_leaf_admin(
                 target,
                 reason,
                 *ttl_secs,
-                &operation_id,
-                checks.clone(),
+                crate::OperationContext {
+                    operation_id: operation_id.to_owned(),
+                    checks: checks.clone(),
+                },
             )
             .await
         }
@@ -90,7 +93,7 @@ pub async fn execute_leaf_admin(
                 audit,
                 &actor,
                 target,
-                &operation_id,
+                operation_id,
                 checks.clone(),
             )
             .await
@@ -108,8 +111,10 @@ pub async fn execute_leaf_admin(
                 &role_names,
                 audit,
                 &actor,
-                &operation_id,
-                checks.clone(),
+                crate::OperationContext {
+                    operation_id: operation_id.to_owned(),
+                    checks: checks.clone(),
+                },
             )
             .await?;
             Ok(())
@@ -128,8 +133,10 @@ pub async fn execute_leaf_admin(
                 &role_names,
                 audit,
                 &actor,
-                &operation_id,
-                checks,
+                crate::OperationContext {
+                    operation_id: operation_id.to_owned(),
+                    checks,
+                },
             )
             .await?;
             Ok(())
@@ -202,8 +209,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "role-put",
-            Vec::new(),
+            crate::OperationContext { operation_id: "role-put".into(), checks: Vec::new() },
         )
         .await?;
         assert!(roles.get("svc").await?.is_some());
@@ -215,8 +221,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "role-put",
-            Vec::new(),
+            crate::OperationContext { operation_id: "role-put".into(), checks: Vec::new() },
         )
         .await?;
         // Audited with the root as actor.
@@ -242,8 +247,7 @@ mod tests {
                 &roles,
                 &locks,
                 &audit,
-                &changed.operation_id,
-                Vec::new(),
+                crate::OperationContext { operation_id: changed.operation_id.clone(), checks: Vec::new() },
             )
             .await,
             Err(Error::AlreadyExists(_))
@@ -256,8 +260,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            &changed.operation_id,
-            Vec::new(),
+            crate::OperationContext { operation_id: changed.operation_id.clone(), checks: Vec::new() },
         )
         .await?;
         let replacement = roles.get("svc").await?;
@@ -268,8 +271,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            &req.operation_id,
-            Vec::new(),
+            crate::OperationContext { operation_id: req.operation_id.clone(), checks: Vec::new() },
         )
         .await?;
         assert_eq!(
@@ -288,8 +290,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            &changed.operation_id,
-            Vec::new(),
+            crate::OperationContext { operation_id: changed.operation_id.clone(), checks: Vec::new() },
         )
         .await?;
         let recreated = roles.get("svc").await?;
@@ -321,8 +322,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "foreign",
-            Vec::new()
+            crate::OperationContext { operation_id: "foreign".into(), checks: Vec::new() }
         )
         .await
         .is_err());
@@ -351,8 +351,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "lock",
-            Vec::new(),
+            crate::OperationContext { operation_id: "lock".into(), checks: Vec::new() }
         )
         .await?;
         assert_eq!(locks.list().await?.len(), 1);
@@ -370,8 +369,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "unlock",
-            Vec::new(),
+            crate::OperationContext { operation_id: "unlock".into(), checks: Vec::new() }
         )
         .await?;
         assert_eq!(locks.list().await?.len(), 0);
@@ -425,8 +423,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "sso-put",
-            Vec::new(),
+            crate::OperationContext { operation_id: "sso-put".into(), checks: Vec::new() },
         )
         .await?;
         assert_eq!(
@@ -451,8 +448,7 @@ mod tests {
             &roles,
             &locks,
             &audit,
-            "evil",
-            Vec::new()
+            crate::OperationContext { operation_id: "evil".into(), checks: Vec::new() }
         )
         .await
         .is_err());

@@ -503,7 +503,7 @@ impl RuntimeRecovery for RemoteBackend {
             let mut page = match self.call(
                 connection, operation, HostCommand::Inventory { cursor: inner.clone() },
             ).await? {
-                HostValue::Inventory(page) => page,
+                HostValue::Inventory(page) => *page,
                 HostValue::RecoveryUnsupported { recovery_required } => {
                     self.hosts.check_authority(connection).await?;
                     self.hosts.observe_recovery(&connection.binding, recovery_required).await?;
@@ -570,7 +570,7 @@ impl RuntimeRecovery for RemoteBackend {
         match value {
             HostValue::AbsenceProof(proof) => {
                 proof.validate_for(request)?;
-                Ok(proof)
+                Ok(*proof)
             }
             other => Err(unexpected(other)),
         }

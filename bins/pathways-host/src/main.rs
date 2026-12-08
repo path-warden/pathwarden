@@ -102,6 +102,10 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("pathways-host failed: {error}");
+        return ExitCode::FAILURE;
+    }
     // Namespace helpers must be dispatched before constructing a multi-thread runtime.
     let first = std::env::args_os().nth(1);
     if first.as_deref() == Some(std::ffi::OsStr::new("--firecracker-sandbox-helper")) {
@@ -434,12 +438,14 @@ async fn run_host(cli: Cli, shutdown: CancellationToken) -> Result<()> {
                 &cli.proxy_sni,
                 &identity.cert_pem,
                 &identity.key_pem,
-                authority.clone(),
-                backend.clone(),
-                audit,
-                state.clone(),
-                egress_authority.clone(),
-                session_shutdown.clone(),
+                DialContext {
+                    authority: authority.clone(),
+                    backend: backend.clone(),
+                    audit,
+                    state: state.clone(),
+                    egress_authority: egress_authority.clone(),
+                    shutdown: session_shutdown.clone(),
+                },
             );
             tokio::pin!(serve);
             let refresh = refresh_trust_worker(
@@ -605,18 +611,30 @@ async fn refresh_trust(
     Ok(())
 }
 
-async fn dial_and_serve(
-    proxy_addr: &str,
-    proxy_sni: &str,
-    cert_pem: &str,
-    key_pem: &str,
+struct DialContext {
     authority: Arc<HostSession>,
     backend: Arc<dyn VmBackend>,
     audit: Arc<dyn Log>,
     state: Arc<Mutex<TrustState>>,
     egress_authority: Arc<HostAuthorityClient>,
     shutdown: CancellationToken,
+}
+
+async fn dial_and_serve(
+    proxy_addr: &str,
+    proxy_sni: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    context: DialContext,
 ) -> Result<()> {
+    let DialContext {
+        authority,
+        backend,
+        audit,
+        state,
+        egress_authority,
+        shutdown,
+    } = context;
     let (view, source_expires) = {
         let guard = state
             .lock()
@@ -916,12 +934,14 @@ mod tests {
                 "localhost",
                 &issued.cert_pem,
                 &issued.key_pem,
-                authority,
-                Arc::new(MockBackend::new("mock")),
-                ca_log,
-                state,
-                Arc::new(HostAuthorityClient::default()),
-                CancellationToken::new(),
+                DialContext {
+                    authority,
+                    backend: Arc::new(MockBackend::new("mock")),
+                    audit: ca_log,
+                    state,
+                    egress_authority: Arc::new(HostAuthorityClient::default()),
+                    shutdown: CancellationToken::new(),
+                },
             ),
         )
         .await

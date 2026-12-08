@@ -19,9 +19,10 @@ x509-parser = { workspace = true }
 ring = { workspace = true }
 hex = { workspace = true }
 rustls = { workspace = true }
+pw-tls = { path = "../tls" }
 rcgen = { workspace = true }
 russh = { workspace = true }
-ssh-key = { version = "=0.7.0-rc.11", features = ["ed25519"] }
+ssh-key = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }

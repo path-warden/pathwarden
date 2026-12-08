@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod forwarded;
 pub mod grants;
+pub mod replica;
 pub mod ssh;
 mod transport_io;
 
@@ -413,7 +414,7 @@ impl AuthContext {
             .certificate_der
             .as_deref()
             .ok_or_else(|| Error::unauthenticated("authenticated certificate required"))?;
-        verify_certificate_signature(der, ca_pems)
+        verify_certificate_signature(der, ca_pems, now)
     }
 
     /// Bind a destination-signed application credential to its already authenticated root source.
@@ -770,11 +771,24 @@ pub fn certificate_fingerprint(der: &[u8]) -> String {
 /// This verifies the credential, not peer possession or transport/IP provenance; it does not
 /// construct an [`AuthContext`].
 pub fn verify_certificate_der(der: &[u8], ca_pems: &[String]) -> Result<CertIdentity> {
-    verify_certificate_signature(der, ca_pems)?;
+    verify_certificate_der_at(der, ca_pems, SystemTime::now())
+}
+
+/// Verify a leaf against the current cluster TLS roots at the caller's time.
+pub fn verify_certificate_der_at(
+    der: &[u8],
+    ca_pems: &[String],
+    now: SystemTime,
+) -> Result<CertIdentity> {
+    verify_certificate_signature(der, ca_pems, now)?;
     parse_cert_der(der)
 }
 
-fn verify_certificate_signature(der: &[u8], ca_pems: &[String]) -> Result<()> {
+fn verify_certificate_signature(
+    der: &[u8],
+    ca_pems: &[String],
+    now: SystemTime,
+) -> Result<()> {
     use rustls::pki_types::{CertificateDer, UnixTime};
     use rustls::server::WebPkiClientVerifier;
     use std::io::Cursor;
@@ -789,11 +803,21 @@ fn verify_certificate_signature(der: &[u8], ca_pems: &[String]) -> Result<()> {
     if roots.is_empty() {
         return Err(Error::unavailable("cluster TLS roots are empty"));
     }
-    let verifier = WebPkiClientVerifier::builder(roots.into())
-        .build()
-        .map_err(Error::bad_parameter)?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        roots.into(),
+        pw_tls::crypto_provider(),
+    )
+    .build()
+    .map_err(Error::bad_parameter)?;
+    let unix_duration = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::bad_parameter("certificate verification time is before Unix epoch"))?;
     verifier
-        .verify_client_cert(&CertificateDer::from(der), &[], UnixTime::now())
+        .verify_client_cert(
+            &CertificateDer::from(der),
+            &[],
+            UnixTime::since_unix_epoch(unix_duration),
+        )
         .map_err(|error| {
             Error::unauthenticated(format!("certificate verification failed: {error}"))
         })?;
@@ -1019,11 +1043,13 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         let cert = rcgen::generate_simple_self_signed(vec!["transport.test".to_string()])?;
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(Error::internal)?
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert_der],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
             )?;
         let connection = rustls::ServerConnection::new(Arc::new(config))?;
         let result = TransportContext::from_tls(&connection, None);

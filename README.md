@@ -16,10 +16,10 @@ tunnel.
 
 The [`docs/`](docs/README.md) set is the operator- and evaluator-facing documentation:
 
-- [Quickstart](docs/quickstart.md) — a working cluster and one reachable resource, single binary or Helm.
+- [Install from scratch](docs/quickstart.md) — start an independent cluster and enroll an app relay. The standalone Helm deployment does not require an IdP or an existing Teleport cluster.
 - [Admin guide](docs/admin-guide.md) — configuration, roles, join methods, SSO, recording, session controls.
-- [PathWarden vs Teleport](docs/pathwarden-vs-teleport.md) — an honest, verified capability comparison.
-- [Migrating from Teleport](docs/migrating-from-teleport.md) — import an existing Teleport RBAC config.
+- [Migrate from Teleport](docs/migrating-from-teleport.md) — build a separate destination, re-author access policy, verify allow **and** deny, and move one cohort with a way back. No export is required.
+- [Supported migration profiles and release limits](docs/wp9-release.md) — what has been exercised, what must stay on the source, and what still needs operator qualification.
 - [Threat model](docs/threat-model.md) — trust boundaries, mitigations, and residual risks (v1.0 self-assessment).
 
 ---
@@ -48,7 +48,7 @@ The [`docs/`](docs/README.md) set is the operator- and evaluator-facing document
   (`Impersonate-User`/`Impersonate-Group`).
 - **Machine / workload identity** — the `connector` agent gives CI jobs and services rotating,
   per-app credentials derived from a bounded "bot" identity.
-- **Browser SSO** — OIDC authorization-code login with optional WebAuthn second factor.
+- **Browser SSO** — configure a named OIDC or solicited SAML login. For Okta SAML, use a new IdP registration and the [operator worksheet](docs/okta-saml-worksheet.md).
 
 ---
 
@@ -75,18 +75,19 @@ The whole control plane is a single binary, **`pathward-server`**.
 
 ## Install
 
+For operator deployment, follow the [installation walkthrough](docs/quickstart.md). Use [`pathwarden-cluster`](deploy/helm/pathwarden-cluster/README.md) for Auth/Proxy and [`pathwarden-kube-agent`](deploy/helm/pathwarden-kube-agent/README.md) for an app relay. The combined `deploy/helm/pathwarden` chart is a local integration harness, not the install or migration path.
+
 ### Prerequisites
 - **Rust 1.96+** (stable). Install via [rustup](https://rustup.rs).
 - A Unix-like OS (Linux/macOS) with a C toolchain for native dependencies, including AWS-LC for SAML. The SAML integration tests also require the `openssl` executable to generate disposable keys and certificates.
 
 ### Build from source
 ```bash
-git clone <this-repo> pathwarden
-cd pathwarden
+# From the root of a checkout of the desired revision:
 cargo build --release
 ```
 
-This produces six binaries in `target/release/`:
+Operator and test binaries include the following (under `target/release/` unless `CARGO_TARGET_DIR` is set):
 
 | Binary | Who runs it | Purpose |
 |---|---|---|
@@ -103,60 +104,11 @@ This produces six binaries in `target/release/`:
 
 ---
 
-## Quickstart (local, single host)
+## First login and enrollment
 
-This mirrors the end-to-end test in [`test/e2e.sh`](test/e2e.sh).
+Use the [quickstart](docs/quickstart.md) for the install sequence and the [client guide](docs/wp6-clients.md) for the first login. Compare the native CA fingerprint through a trusted administrative channel before enrollment. A successful browser TLS check does not validate native ALPN. Keep the recovery administrator, ordinary user and machine identities separate.
 
-**1. Start the control plane.** For a local demo, point it at loopback and ask it to write a
-bootstrap admin certificate:
-
-```bash
-export PATHWARD_JOIN_TOKEN=dev-secret
-export PATHWARD_PROXY_LISTEN_ADDR=127.0.0.1:8443
-export PATHWARD_DEBUG_LISTEN_ADDR=127.0.0.1:3434
-export PATHWARD_BOOTSTRAP_ADMIN_DIR=./admin        # writes admin-cert.pem, admin-key.pem, trust.json, bootstrap-ca.pem
-export PATHWARD_ENCRYPTION_KEY=$(openssl rand -hex 32)   # seals CA keys at rest
-
-./target/release/pathward-server
-```
-
-**2. Run a relay** next to something to expose (here, a local web server on `:8080`). The
-`--proxy-sni` must match the proxy certificate's hostname (derived from `PATHWARD_PROXY_PUBLIC_ADDR`,
-default `localhost`):
-
-```bash
-./target/release/relay \
-  --proxy-addr localhost:8443 --proxy-sni localhost \
-  --token dev-secret --node-name relay-1 --ca ./admin/bootstrap-ca.pem \
-  --app-name web --app-uri http://127.0.0.1:8080
-```
-
-The relay joins, registers itself in inventory, and opens the reverse tunnel. The server logs
-`relay tunnel registered`.
-
-**3. Log in as a user and get credentials:**
-
-```bash
-./target/release/pathward --proxy-addr localhost:8443 login --token dev-secret --node-name laptop --ca ./admin/bootstrap-ca.pem
-./target/release/pathward --proxy-addr localhost:8443 whoami           # decodes your cert identity
-./target/release/pathward --proxy-addr localhost:8443 app --name web   # mint an app JWT
-./target/release/pathward --proxy-addr localhost:8443 ssh alice@node-1 # mint an SSH cert + print the ssh command
-```
-
-Credentials are stored under `~/.pathward/keys/<cluster>/` (private keys `0600`).
-Enrollment requires an out-of-band root CA (`--ca`, or `PATHWARD_ROOT_CA` for agents and login).
-The local bootstrap directory supplies it for this single-host example. Remote deployments must
-provision the anchor before joining; no client fetches its initial trust over unverified TLS.
-
-**4. Administer the cluster** with the bootstrap admin cert:
-
-```bash
-CTL="./target/release/pathwardctl --proxy-addr localhost:8443 --cert ./admin/admin-cert.pem --key ./admin/admin-key.pem --trust ./admin/trust.json"
-$CTL lock create --user alice --reason "incident-123"   # instant revocation
-$CTL audit --kind lock.created                          # read the audit log
-$CTL ca rotate --ca-type tls                            # prepare a durable rotation
-$CTL ca status --ca-type tls                            # phase, deadlines, pending consumers
-```
+For a machine calling a TCP service, put the `connector` next to the caller and the `relay` next to the receiver. Register the receiver as an app, grant the bot only its required impersonation role, and bind the connector's plaintext forward to loopback. Verify a fresh request against a receiver-side marker; a Ready pod or a minted app credential is not proof of delivery. See [machine clients](docs/wp6-clients.md#machines-consume-a-bot-identity-not-a-relay-token) and the [pod-loss qualification boundary](docs/wp7-availability.md).
 
 `bootstrap-ca.pem` authenticates initial enrollment only. Successful enrollment installs
 private `trust.json`: a finite signed trust view plus an independently enrolled recovery
@@ -181,8 +133,7 @@ close at their original source/trust deadline; refreshing trust does not extend 
 
 ## Configuration
 
-pathwarden is configured by environment variables (and an optional config file). Below are the real
-flags and variables for each binary.
+Start with the [v2 server, relay and SAML examples](examples/config/README.md). The [admin guide](docs/admin-guide.md#1-configuration-model) explains bootstrap settings, environment overrides and accepted backend policy.
 
 ### `pathward-server` (environment)
 | Variable | Default | Purpose |
@@ -191,9 +142,9 @@ flags and variables for each binary.
 | `PATHWARD_PROXY_LISTEN_ADDR` | `0.0.0.0:443` | The single public TLS port. |
 | `PATHWARD_PROXY_PUBLIC_ADDR` | `localhost` | Public hostname; its host part becomes the proxy cert hostname **and** the WebAuthn RP ID. |
 | `PATHWARD_DEBUG_LISTEN_ADDR` | `127.0.0.1:3434` | Health/metrics/log-level (keep on localhost). |
-| `PATHWARD_ENCRYPTION_KEY` | *(unset → ephemeral, warns)* | Seals CA private keys at rest (HKDF→AES-256-GCM). **Set this in production.** |
-| `PATHWARD_JOIN_TOKEN` | `dev-token` | The join token agents/users present. |
-| `PATHWARD_JOIN_ROLES` | `node,app,proxy,bot` | Roles granted by the join token. |
+| `PATHWARD_ENCRYPTION_KEY` | Required outside dev mode | Stable key for sealing CA material. Back it up separately from the backend; do not regenerate it on restart. |
+| `PATHWARD_JOIN_TOKEN` | `dev-token` if not configured | Configure a private bootstrap token. Do not distribute the authority Secret to relays or connectors. |
+| `PATHWARD_JOIN_ROLES` | `node,app,proxy,bot` for environment-only startup | The standalone chart narrows its bootstrap role to `app`. Enroll workloads with separately scoped authority. |
 | `PATHWARD_BOOTSTRAP_ADMIN_DIR` | *(unset)* | If set, writes a 24h admin cert/key here at startup (dev/bootstrap). |
 | `RUST_LOG` | `info` | Log verbosity (`tracing`). |
 
@@ -201,22 +152,18 @@ flags and variables for each binary.
 (see [`crates/config/DESIGN.md`](crates/config/DESIGN.md)); env variables override file values using
 the `PATHWARD_<SECTION>_<KEY>` convention.
 
-> **Production note:** set `PATHWARD_ENCRYPTION_KEY` to a stable 32-byte secret (otherwise CA keys are
-> lost on restart), front the auth service with the proxy rather than exposing `:3025`, replace the
-> default join token, and put real persistence behind the `Backend` trait (the bundled server uses an
-> in-memory backend; SQLite/Postgres adapters are available — see
-> [`crates/backend/DESIGN.md`](crates/backend/DESIGN.md)).
+Outside dev mode, the server defaults to durable SQLite; `PATHWARD_PG_URL` selects PostgreSQL. The supported Helm installation uses one server. Shared storage alone does not provide HA; the [two-pod profile](docs/wp7-availability.md) is for qualification only.
 
 ### `pathward` (end-user CLI)
-- Global: `--auth-addr` (default `127.0.0.1:3025`), `--cluster` (default `pathwarden`; selects the key dir).
-- `login [--token <t>] [--node-name <n>] [--browser]` — token join, or `--browser` for OIDC SSO (polls a login token).
+- Global: `--proxy-addr` (default `127.0.0.1:443`), `--cluster` (default `pathwarden`; selects the key directory).
+- `login --browser --auth <name> --ca <native-ca.pem>` — select a configured connector, or use `--auth local` for independent recovery.
 - `whoami` — decode the stored certificate's identity.
 - `app --name <app>` — mint an application JWT.
 - `ssh <USER@NODE>` — mint an SSH cert and print the `ssh -i …` command to use it.
-- `kube` — mint a client cert/key for Kubernetes access.
+- `kube` — run a loopback Kubernetes proxy and write its kubeconfig; this requires a separately configured Kubernetes target, not the Helm app agent.
 
 ### `pathwardctl` (admin CLI)
-- Global: `--auth-addr` (default `127.0.0.1:3025`), `--cert <path>` (or `PATHWARDCTL_CERT`; **required** — your admin cert).
+- Global: `--proxy-addr` (default `127.0.0.1:443`); for authenticated operations supply `--cert`, `--key` and `--trust` from the destination operator profile.
 - `lock create --user <u> [--reason <r>]` / `lock delete --user <u>` — revoke / restore access.
 - `ca rotate [--ca-type tls|ssh|jwt]` — rotate a CA key (default `tls`).
 - `audit [--kind <k>] [--limit <n>]` — read the audit log (default limit 50).
@@ -230,7 +177,7 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - Every console action the CLI also exposes runs the **same internal code** (`crates/adminops`), so the two interfaces never drift in behavior, validation, or audit. Secrets are returned once and never written into any generated YAML/ConfigMap.
 
 ### `relay` (app reverse-tunnel agent)
-- `--config <file.yaml>` — the source of truth for non-secret settings (`proxy_addr`, `proxy_sni`, `node_name`, `apps: [{name, uri, tcp_ports?}]`). See [`examples/config/relay.yaml`](examples/config/relay.yaml). The config and a join token can also be generated for you by `pathwardctl relay create` or the admin console's Add Relay.
+- `--config <file.yaml>` — for new installations use the [v2 agent file](examples/config/agent.yaml); the [flat relay file](examples/config/relay.yaml) is the older form. Use the same reviewed config for `pathwardctl relay create --config` and the running relay.
 - `--token` (or `PATHWARD_JOIN_TOKEN`, required) — the secret, never in the config file.
 - CLI overrides (take precedence over the file): `--proxy-addr`, `--proxy-sni`, `--node-name`, and `--app-name` + `--app-uri` (a single app).
 
@@ -239,7 +186,7 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 - `--token` (or `PATHWARD_JOIN_TOKEN`, required) — the secret, never in the config file.
 - CLI overrides: `--proxy-addr`, `--proxy-sni`, `--bot-name`, `--dest-dir`, `--renew-secs`, repeatable `--app <name:role1,role2>` and `--forward <app=host:port>` (any given replace the file's lists), and `--once` (join + write once, then exit).
 - A `--forward` binds a local plain-TCP listener and bridges each connection through the cluster as a proxy-app client for `app`, so a service in front of the connector stays transport-agnostic.
-- On each `renew_secs` interval the connector **re-joins** (refreshing its server-side record so the admin console shows accurate online/last-seen state), falling back to a plain credential renewal if a re-join momentarily fails — forwarding is never interrupted while the bot holds valid roles.
+- Enrollment and renewal are distinct. A running connector renews using its bot identity, not by replaying its join token. App issuance waits for an already-due bot renewal. An expired identity is not a valid fallback; see the [credential lifecycle](crates/connector/DESIGN.md).
 
 ### `pathward-mock` (integration-test traffic service)
 - `respond --bind <host:port>… [--health <addr>] [--config <file.yaml>]` — echo every byte received (stands in for a service behind a relay).
@@ -260,6 +207,9 @@ the `PATHWARD_<SECTION>_<KEY>` convention.
 ## Security model (summary)
 
 - Identity is read **only** from CA-signed certificate material, never from request bodies.
+- New clusters use **ML-DSA-87** by default to sign private TLS and recovery certificates.
+  Clients using those certificates must support ML-DSA-87. SSH certificates still use Ed25519,
+  and application JWTs use ES256.
 - The reverse tunnel's trust boundary is the outer **mTLS**; the app certificate inside each channel
   is independently re-verified on the relay.
 - Everything fails **closed**: backend errors deny access, unknown ALPN is dropped, RBAC is

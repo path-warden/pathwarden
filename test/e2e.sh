@@ -111,15 +111,15 @@ k8scfg=$(grep -c 'Kubernetes ServiceAccount join enabled' "$WORK/server.log")
 check "$k8scfg" "1" "server enables the Kubernetes join method from env config"
 
 # An allowlisted ServiceAccount JWT joins over the wire and receives a cert (REQ-153/158/163).
-kbody="{\"token\":\"$K8S_GOOD_JWT\",\"method\":\"kubernetes\",\"target\":{\"kind\":\"kubernetes_service_account\",\"name\":\"k8s-node\"}}"
-kreq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#kbody}\r\nConnection: close\r\n\r\n${kbody}"
+kbody="{\"token\":\"$K8S_GOOD_JWT\",\"method\":\"kubernetes\",\"target\":{\"kind\":\"kubernetes_service_account\",\"name\":\"pathwarden:e2e\"}}"
+kreq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nIdempotency-Key: k8s-e2e-good\r\nContent-Length: ${#kbody}\r\nConnection: close\r\n\r\n${kbody}"
 kjoin=$( { printf '%b' "$kreq"; sleep 2; } \
     | openssl s_client -alpn pathward-auth -servername localhost -verify_hostname localhost -verify_return_error -CAfile "$WORK/admin/bootstrap-ca.pem" -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
 check "$kjoin" "1" "allowlisted ServiceAccount JWT joins via the kubernetes method"
 
 # A syntactically-valid token for a non-allowlisted subject is denied — no cert issued (REQ-159).
-bbody="{\"token\":\"$K8S_BAD_JWT\",\"method\":\"kubernetes\",\"target\":{\"kind\":\"kubernetes_service_account\",\"name\":\"k8s-node\"}}"
-breq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${#bbody}\r\nConnection: close\r\n\r\n${bbody}"
+bbody="{\"token\":\"$K8S_BAD_JWT\",\"method\":\"kubernetes\",\"target\":{\"kind\":\"kubernetes_service_account\",\"name\":\"pathwarden:e2e\"}}"
+breq="POST /auth/v1/join HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nIdempotency-Key: k8s-e2e-bad\r\nContent-Length: ${#bbody}\r\nConnection: close\r\n\r\n${bbody}"
 bjoin=$( { printf '%b' "$breq"; sleep 2; } \
     | openssl s_client -alpn pathward-auth -servername localhost -verify_hostname localhost -verify_return_error -CAfile "$WORK/admin/bootstrap-ca.pem" -connect "127.0.0.1:${PROXY##*:}" -quiet -ign_eof 2>/dev/null | grep -c 'cert_pem')
 check "$bjoin" "0" "a non-allowlisted ServiceAccount subject is denied"

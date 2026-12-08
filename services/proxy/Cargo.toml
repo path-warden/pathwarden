@@ -22,11 +22,13 @@ pw-app = { path = "../app" }
 pw-rbac = { path = "../../crates/rbac" }
 pw-ca = { path = "../../crates/ca" }
 pw-federation = { path = "../../crates/federation" }
+pw-tls = { path = "../../crates/tls" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+x509-parser = { workspace = true }
 arc-swap = { workspace = true }
 tracing = { workspace = true }
 axum = "0.7"

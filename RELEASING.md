@@ -4,6 +4,10 @@ PathWarden's release process is built for **trust**: a reproducible build, a bil
 tamper-evident signature over every published binary. This is Phase 3 #14 of the v1.0 gameplan
 (supply-chain hardening).
 
+### 0.1.0 installation boundary
+
+Use fresh cluster storage. There is no in-place migration for CA keys sealed by older development builds. See the [quickstart](docs/quickstart.md) and [threat model](docs/threat-model.md#5-residual-risks-v10) before deployment.
+
 ### Unreleased: inbound SSO profiles and declarative management
 
 - [Provider recipes and evidence](docs/provider-qualification.md) distinguish a rendered preset, a tested local Keycloak flow and a live vendor tenant. Publishing a recipe does not qualify a vendor.
@@ -31,11 +35,12 @@ key fingerprint, and the SBOM files. It is **fail-closed**: any step failing (or
 to verify) aborts before the manifest is written, so the manifest's existence means the release path
 succeeded. This is the command a CI release stage runs as one step.
 
-**Real release** — supply your offline release keypair via the environment (the script never generates
-or stores a production key):
+**Real release** — mount the release keypair on the signing host outside the checkout and Docker build context. Set `RELEASE_KEY` and `RELEASE_PUBKEY` to those absolute paths; only the public key is distributed.
 
 ```bash
-RELEASE_KEY=release-priv.pem RELEASE_PUBKEY=release-pub.pem scripts/release.sh
+: "${RELEASE_KEY:?set the external private PEM path}" "${RELEASE_PUBKEY:?set the public PEM path}"
+export RELEASE_KEY RELEASE_PUBKEY
+scripts/release.sh
 ```
 
 **Rehearsal** — exercise the entire path with an ephemeral, auto-discarded keypair and no production
@@ -95,19 +100,21 @@ full resolved dependency tree. Publish these alongside the release.
 PathWarden signs releases with a **detached ES256 signature** — the same format the cluster uses for
 signed agent-upgrade artifacts — verifiable offline against a published release public key.
 
-Generate a dedicated release keypair once (kept offline; distinct from any cluster CA key):
+Generate the dedicated keypair **once on the offline signer**, not in the repository. Use new paths in a private directory on protected storage, distinct from any cluster CA or previous release key:
 
 ```bash
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out release-priv.pem
-openssl pkey -in release-priv.pem -pubout -out release-pub.pem
+umask 077
+: "${RELEASE_KEY:?set the external private PEM path}" "${RELEASE_PUBKEY:?set the public PEM path}"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$RELEASE_KEY"
+openssl pkey -in "$RELEASE_KEY" -pubout -out "$RELEASE_PUBKEY"
 ```
 
 Sign each binary and record the signature; verify to confirm before publishing:
 
 ```bash
-sig=$(pathwardctl release sign --artifact target/release/pathward-server --key release-priv.pem)
+sig=$(pathwardctl release sign --artifact target/release/pathward-server --key "$RELEASE_KEY")
 pathwardctl release verify --artifact target/release/pathward-server \
-  --signature "$sig" --pubkey release-pub.pem
+  --signature "$sig" --pubkey "$RELEASE_PUBKEY"
 ```
 
 `release sign` prints **only** the signature to stdout (the status note goes to stderr), so it captures

@@ -1,5 +1,5 @@
 use pw_authclient::{Client, TrustEnrollment};
-use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
+use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, RecoveryTlsReq, TlsCertReq};
 use pw_test_support::TestResult;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{self, Cursor};
@@ -12,6 +12,71 @@ use tokio_rustls::TlsAcceptor;
 
 const CLUSTER: &str = "renewal-cluster";
 const ALPN_AUTH: &[u8] = b"pathward-auth";
+const ALPN_RECOVERY: &[u8] = b"pathward-ca-recovery";
+
+async fn start_recovery_server(
+    cert_pem: &str,
+    key_pem: &str,
+    recovery_anchor: &str,
+    response: Vec<u8>,
+    requests: usize,
+) -> TestResult<(std::net::SocketAddr, JoinHandle<TestResult>)> {
+    let (chain, key) = tls_material(cert_pem, key_pem)?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(pw_ca::pem_to_der(recovery_anchor)?))?;
+    let provider = pw_tls::crypto_provider();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    ).build()?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .map_err(|error| io::Error::other(format!("TLS server certificate: {error}")))?;
+    config.alpn_protocols = vec![ALPN_RECOVERY.to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            for index in 0..requests {
+                let (tcp, _) = listener.accept().await?;
+                let mut tls = acceptor.accept(tcp).await?;
+                let mut request = [0_u8; 4096];
+                let bytes = tls.read(&mut request).await?;
+                if bytes == 0 {
+                    return Err(
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "request missing").into(),
+                    );
+                }
+                let expected_path = if index == 0 {
+                    b"GET /auth/v1/ca/trust?type=tls" as &[u8]
+                } else {
+                    b"POST /auth/v1/ca/trust/ack"
+                };
+                if !request[..bytes]
+                    .windows(expected_path.len())
+                    .any(|window| window == expected_path)
+                {
+                    return Err(io::Error::other("unexpected recovery request path").into());
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                tls.write_all(header.as_bytes()).await?;
+                tls.write_all(&response).await?;
+                tls.shutdown().await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "recovery server timed out"))?
+    });
+    Ok((address, task))
+}
 
 async fn authority(cluster: &str, key: &[u8]) -> TestResult<CertAuthority> {
     let backend = pw_backend::MemoryBackend::new();
@@ -64,8 +129,7 @@ async fn start_server(
     response: Vec<u8>,
 ) -> TestResult<(std::net::SocketAddr, JoinHandle<TestResult>)> {
     let (chain, key) = tls_material(cert_pem, key_pem)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+    let mut config = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|error| io::Error::other(format!("TLS protocol versions: {error}")))?
         .with_no_client_auth()
@@ -207,5 +271,126 @@ async fn renewal_rejects_unrelated_recovery_anchor_with_same_cluster() -> TestRe
         "same-cluster self-consistent foreign enrollment must be rejected"
     );
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_agent_recovers_after_stale_view_without_fallback() -> TestResult {
+    let ca = authority(CLUSTER, b"offline-rotation").await?;
+    let old = ca.issue_tls(request("offline-old")).await?;
+    let durable_enrollment = enrollment(&ca, &old.cert_pem, "offline-enrollment").await?;
+    let durable_enrollment = serde_json::to_vec(&durable_enrollment)?;
+    let mut enrolled = serde_json::from_slice::<TrustEnrollment>(&durable_enrollment)?;
+    let initial = enrolled.live_view(CLUSTER, std::time::SystemTime::now())?;
+
+    ca.prepare_rotation(CaType::Tls, "offline-rotation", "offline-test", Vec::new())
+        .await?;
+    ca.commit_rotation(CaType::Tls, "offline-rotation", "offline-test", Vec::new())
+        .await?;
+    let committed = ca.trust_view(CaType::Tls).await?;
+    assert!(committed.generation() > initial.generation());
+    let renewed = ca.issue_tls(request("offline-renewed")).await?;
+    let renewed_enrollment = enrollment(&ca, &renewed.cert_pem, "offline-renewed-enrollment").await?;
+    let response = serde_json::to_vec(&serde_json::json!({
+        "cert_pem": renewed.cert_pem,
+        "key_pem": renewed.key_pem,
+        "trust": renewed_enrollment,
+    }))?;
+    let (address, stale_server) =
+        start_server(&renewed.cert_pem, &renewed.key_pem, response).await?;
+    let stale_client = Client::with_trust_identity(
+        format!("localhost:{}", address.port()),
+        &old.cert_pem,
+        &old.key_pem,
+        initial.clone(),
+    )?
+    .with_dial_address(address);
+    assert!(
+        stale_client.renew_tls_identity().await.is_err(),
+        "stale trust must reject a real request signed by the new root"
+    );
+    let _ = stale_server.await;
+    assert!(
+        enrolled
+            .live_view(CLUSTER, initial.valid_until() + Duration::from_secs(1))
+            .is_err(),
+        "an offline credential must be stale after its finite trust view expires"
+    );
+
+    let recovery_server = ca
+        .issue_recovery_tls(RecoveryTlsReq {
+            operation_id: "offline-recovery-server".into(),
+            actor: "offline-test".into(),
+            name: "offline-recovery-server".into(),
+            dns_names: vec!["localhost".into()],
+            ttl: Duration::from_secs(3600),
+            checks: Vec::new(),
+        })
+        .await?;
+    let recovery_anchor = ca.recovery_anchor().await?;
+    let (address, recovery_server_task) = start_recovery_server(
+        &recovery_server.cert_pem,
+        &recovery_server.key_pem,
+        &recovery_anchor,
+        serde_json::to_vec(&committed.as_signed())?,
+        2,
+    )
+    .await?;
+    let recovery = enrolled
+        .recovery_client(&format!("localhost:{}", address.port()), CLUSTER)?
+        .with_server_name("localhost")?;
+    let recovered = recovery.trust_view(CaType::Tls).await?;
+    enrolled.install_view(recovered.clone())?;
+    assert_eq!(enrolled.view_version().0, committed.generation());
+    recovery.acknowledge(&recovered).await?;
+    recovery_server_task.await??;
+    let response = serde_json::to_vec(&serde_json::json!({
+        "cert_pem": renewed.cert_pem,
+        "key_pem": renewed.key_pem,
+        "trust": renewed_enrollment,
+    }))?;
+    let (address, normal_server) =
+        start_server(&renewed.cert_pem, &renewed.key_pem, response).await?;
+    let recovered_client = Client::with_trust_identity(
+        format!("localhost:{}", address.port()),
+        &old.cert_pem,
+        &old.key_pem,
+        recovered,
+    )?
+    .with_dial_address(address);
+    assert!(
+        recovered_client.renew_tls_identity().await.is_ok(),
+        "recovered trust must verify a real request signed by the new root"
+    );
+    normal_server.await??;
+
+    let foreign = authority(CLUSTER, b"offline-foreign").await?;
+    let foreign_view = foreign.trust_view(CaType::Tls).await?;
+    let foreign_server = foreign
+        .issue_recovery_tls(RecoveryTlsReq {
+            operation_id: "offline-foreign-server".into(),
+            actor: "offline-test".into(),
+            name: "offline-foreign-server".into(),
+            dns_names: vec!["localhost".into()],
+            ttl: Duration::from_secs(3600),
+            checks: Vec::new(),
+        })
+        .await?;
+    let (address, foreign_server_task) = start_recovery_server(
+        &foreign_server.cert_pem,
+        &foreign_server.key_pem,
+        &foreign.recovery_anchor().await?,
+        serde_json::to_vec(&foreign_view.as_signed())?,
+        1,
+    )
+    .await?;
+    let foreign_recovery = enrolled
+        .recovery_client(&format!("localhost:{}", address.port()), CLUSTER)?
+        .with_server_name("localhost")?;
+    assert!(
+        foreign_recovery.trust_view(CaType::Tls).await.is_err(),
+        "a foreign recovery anchor must not replace durable trust"
+    );
+    let _ = foreign_server_task.await;
     Ok(())
 }

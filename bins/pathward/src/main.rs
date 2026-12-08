@@ -173,6 +173,10 @@ enum PathwayAction {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(error) = pw_tls::install_crypto_provider() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     match run().await {
         Ok(msg) => {
             if !msg.is_empty() {
@@ -564,30 +568,43 @@ async fn pathway_command(
             route_key,
         } => pathway_ssh(
             client,
-            keys_dir,
-            proxy_addr,
-            cluster,
-            &id,
-            &login,
-            exec.as_deref(),
-            &route_cert,
-            &route_key,
+            SshPathwayRequest {
+                keys_dir,
+                proxy_addr,
+                cluster,
+                id: &id,
+                login: &login,
+                exec: exec.as_deref(),
+                route_cert: &route_cert,
+                route_key: &route_key,
+            },
         )
         .await,
     }
 }
 
-async fn pathway_ssh(
-    client: &Client,
-    keys_dir: &Path,
-    proxy_addr: &str,
-    cluster: &str,
-    id: &str,
-    login: &str,
-    exec: Option<&str>,
-    route_cert: &Path,
-    route_key: &Path,
-) -> Result<String> {
+struct SshPathwayRequest<'a> {
+    keys_dir: &'a Path,
+    proxy_addr: &'a str,
+    cluster: &'a str,
+    id: &'a str,
+    login: &'a str,
+    exec: Option<&'a str>,
+    route_cert: &'a Path,
+    route_key: &'a Path,
+}
+
+async fn pathway_ssh(client: &Client, request: SshPathwayRequest<'_>) -> Result<String> {
+    let SshPathwayRequest {
+        keys_dir,
+        proxy_addr,
+        cluster,
+        id,
+        login,
+        exec,
+        route_cert,
+        route_key,
+    } = request;
     let _ = safe_pathway_path(id)?;
     if id.starts_with('-') || exec.is_some_and(|s| s.is_empty() || s.contains('\0')) {
         return Err(Error::bad_parameter("invalid SSH destination or empty exec command"));
@@ -1205,11 +1222,13 @@ async fn browser_login(
 ) -> Result<String> {
     let (key, csr_pem) = client_key_csr()?;
     browser_login_with(
-        proxy_addr,
-        keys_dir,
-        connector,
-        150,
-        key,
+        BrowserLoginConfig {
+            proxy_addr,
+            keys_dir,
+            connector,
+            max_polls: 150,
+            client_key: key,
+        },
         || {
             authed_json(
                 client,
@@ -1241,12 +1260,16 @@ async fn browser_login(
     .await
 }
 
-async fn browser_login_with<Create, CreateFuture, Poll, PollFuture, Wait, WaitFuture>(
-    proxy_addr: &str,
-    keys_dir: &std::path::Path,
-    connector: Option<&str>,
+struct BrowserLoginConfig<'a> {
+    proxy_addr: &'a str,
+    keys_dir: &'a std::path::Path,
+    connector: Option<&'a str>,
     max_polls: usize,
     client_key: rcgen::KeyPair,
+}
+
+async fn browser_login_with<Create, CreateFuture, Poll, PollFuture, Wait, WaitFuture>(
+    config: BrowserLoginConfig<'_>,
     create: Create,
     mut poll: Poll,
     mut wait: Wait,
@@ -1259,6 +1282,13 @@ where
     Wait: FnMut() -> WaitFuture,
     WaitFuture: std::future::Future<Output = ()>,
 {
+    let BrowserLoginConfig {
+        proxy_addr,
+        keys_dir,
+        connector,
+        max_polls,
+        client_key,
+    } = config;
     let created = create().await?;
     let token_id = field(&created, "token_id")?;
     let secret = field(&created, "poll_secret")?;
@@ -1313,8 +1343,8 @@ where
 }
 
 fn client_key_csr() -> Result<(rcgen::KeyPair, String)> {
-    let key = rcgen::KeyPair::generate()
-        .map_err(|e| Error::internal(format!("generate client key: {e}")))?;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .map_err(|e| Error::internal(format!("generate ML-DSA-87 client key: {e}")))?;
     let csr = rcgen::CertificateParams::default()
         .serialize_request(&key)
         .map_err(|e| Error::internal(format!("create client CSR: {e}")))?;
@@ -1326,7 +1356,7 @@ fn client_key_csr() -> Result<(rcgen::KeyPair, String)> {
 fn verify_client_key_matches_certificate(cert_der: &[u8], key: &rcgen::KeyPair) -> Result<()> {
     let (_, certificate) = x509_parser::parse_x509_certificate(cert_der)
         .map_err(|e| Error::bad_parameter(format!("invalid client certificate: {e:?}")))?;
-    if certificate.tbs_certificate.subject_pki.raw != key.public_key_der().as_slice() {
+    if certificate.tbs_certificate.subject_pki.raw != rcgen::PublicKeyData::subject_public_key_info(key) {
         return Err(Error::access_denied(
             "released certificate does not match the generated client key",
         ));
@@ -1911,11 +1941,13 @@ mod tests {
     async fn browser_login_reports_expired_token() -> TestResult {
         let dir = test_dir("browser-expired");
         let result = browser_login_with(
-            "proxy.example.com:443",
-            &dir,
-            None,
-            1,
-            rcgen::KeyPair::generate()?,
+            BrowserLoginConfig {
+                proxy_addr: "proxy.example.com:443",
+                keys_dir: &dir,
+                connector: None,
+                max_polls: 1,
+                client_key: rcgen::KeyPair::generate()?,
+            },
             || {
                 std::future::ready(Ok(
                     serde_json::json!({"token_id": "expired", "poll_secret":"private"}),
@@ -1933,11 +1965,13 @@ mod tests {
     async fn browser_login_propagates_poll_response_failure() -> TestResult {
         let dir = test_dir("browser-failure");
         let result = browser_login_with(
-            "proxy.example.com:443",
-            &dir,
-            None,
-            1,
-            rcgen::KeyPair::generate()?,
+            BrowserLoginConfig {
+                proxy_addr: "proxy.example.com:443",
+                keys_dir: &dir,
+                connector: None,
+                max_polls: 1,
+                client_key: rcgen::KeyPair::generate()?,
+            },
             || {
                 std::future::ready(Ok(
                     serde_json::json!({"token_id": "token-2", "poll_secret":"private"}),
@@ -1958,11 +1992,13 @@ mod tests {
         let dir = test_dir("browser-timeout");
         let polls = AtomicUsize::new(0);
         let result = browser_login_with(
-            "proxy.example.com:443",
-            &dir,
-            Some("okta"),
-            2,
-            rcgen::KeyPair::generate()?,
+            BrowserLoginConfig {
+                proxy_addr: "proxy.example.com:443",
+                keys_dir: &dir,
+                connector: Some("okta"),
+                max_polls: 2,
+                client_key: rcgen::KeyPair::generate()?,
+            },
             || {
                 std::future::ready(Ok(
                     serde_json::json!({"token_id": "pending", "poll_secret":"private"}),

@@ -13,9 +13,10 @@ pub(crate) async fn authenticated() -> TestResult<AuthContext> {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate()?;
     let ca = ca_params.self_signed(&ca_key)?;
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
     let server_key = KeyPair::generate()?;
     let server =
-        CertificateParams::new(vec!["guard.test".into()])?.signed_by(&server_key, &ca, &ca_key)?;
+        CertificateParams::new(vec!["guard.test".into()])?.signed_by(&server_key, &issuer)?;
     let client_key = KeyPair::generate()?;
     let mut client_params = CertificateParams::new(Vec::<String>::new())?;
     let mut name = DistinguishedName::new();
@@ -33,18 +34,23 @@ pub(crate) async fn authenticated() -> TestResult<AuthContext> {
                 key: pw_locks::revocation::subject_key("alice"),
             }])?,
         ));
-    let client = client_params.signed_by(&client_key, &ca, &ca_key)?;
+    let client = client_params.signed_by(&client_key, &issuer)?;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca.der().to_vec()))?;
     let verifier =
-        rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone())).build()?;
-    let server = rustls::ServerConfig::builder()
+        rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            pw_tls::crypto_provider(),
+        ).build()?;
+    let server = rustls::ServerConfig::builder_with_provider(pw_tls::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(
             vec![CertificateDer::from(server.der().to_vec())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
         )?;
-    let client = rustls::ClientConfig::builder()
+    let client = rustls::ClientConfig::builder_with_provider(pw_tls::crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_client_auth_cert(
             vec![CertificateDer::from(client.der().to_vec())],

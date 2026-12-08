@@ -45,7 +45,7 @@ enum Event {
     },
     Accepted {
         key: String,
-        record: OperationRecord,
+        record: Box<OperationRecord>,
     },
     Sequence {
         key: String,
@@ -170,7 +170,7 @@ impl State {
                 let query = is_query(record.action);
                 let records = if query { &mut self.queries } else { &mut self.operations };
                 if (!query && records.len() >= MAX_OPERATIONS)
-                    || records.insert(key, record).is_some()
+                    || records.insert(key, *record).is_some()
                 {
                     return Err(Error::access_denied(
                         "duplicate or excessive host operations",
@@ -609,14 +609,14 @@ impl HostJournal {
         let accepting_binding = state.binding.clone();
         state.record(Event::Accepted {
             key,
-            record: OperationRecord {
+            record: Box::new(OperationRecord {
                 identity: request.operation.clone(),
                 action: request.command.action(),
                 digest,
                 sequence: request.sequence,
                 outcome: HostOutcome::Accepted,
                 accepting_binding,
-            },
+            }),
         })?;
         Ok(None)
     }

@@ -1,5 +1,8 @@
 .DS_Store
 
+# Never stage the documented private release signing key.
+release-priv.pem
+
 specs/*
 !specs/clippy-error-handling-hardening/
 !specs/clippy-error-handling-hardening/**

@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-pub const MAX_CERT_LEN: usize = 4096;
+pub const MAX_CERT_LEN: usize = 16 * 1024;
 
 /// The identity and its authenticated channel cannot be constructed or substituted by callers.
 pub struct ForwardedChannel {
@@ -91,10 +91,13 @@ impl<H: ForwardedHandler> russh::client::Handler for ForwardedClient<H> {
 
     async fn check_server_key(
         &mut self,
-        _key: &russh::keys::PublicKey,
+        key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        // The consumed outer TLS stream has authenticated the explicit proxy service role.
-        Ok(true)
+        // mTLS authenticates the proxy; SSH certificates are not independently trusted here.
+        Ok(matches!(
+            key,
+            russh::keys::PublicKeyOrCertificate::PublicKey { .. }
+        ))
     }
 
     async fn server_channel_open_session(
@@ -362,7 +365,10 @@ where
     if proxy.not_after <= SystemTime::now() {
         return Err(Error::unauthenticated("proxy TLS peer certificate expired"));
     }
-    let verifier = WebPkiClientVerifier::builder(roots_from_pem(ca_pems)?.into())
+    let verifier = WebPkiClientVerifier::builder_with_provider(
+        roots_from_pem(ca_pems)?.into(),
+        pw_tls::crypto_provider(),
+    )
         .build()
         .map_err(Error::bad_parameter)?;
     let tasks = Arc::new(Mutex::new(JoinSet::new()));

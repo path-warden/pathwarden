@@ -88,6 +88,6 @@ run_suite() {
 run_suite backend 10 test -p pw-backend-pg -- --ignored --skip tests::pg_commit_worker
 run_suite audit 1 test -p pw-audit --test postgres -- --ignored --skip pg_audit_worker
 run_suite database-resource-store 1 test -p pw-database --test resource_store -- --ignored
-run_suite recording-matrix 1 test -p pw-recording --test backend_matrix -- --ignored
+run_suite recording-matrix 2 test -p pw-recording --test backend_matrix -- --ignored
 
-printf 'POSTGRES-INTEGRATION: PASS: all 13 live PostgreSQL contracts executed\n'
+printf 'POSTGRES-INTEGRATION: PASS: all live PostgreSQL contracts executed\n'

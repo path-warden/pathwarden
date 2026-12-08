@@ -1,6 +1,6 @@
 //! One secret-free command surface for the web console and the mTLS CLI. Browser
 //! callback material is deliberately not part of this command type.
-use crate::sso::candidate::Controller;
+use crate::sso::candidate::{ActivationInput, Controller};
 use pw_backend::authority::AdmissionChecks;
 use pw_errs::{Error, Result};
 use pw_sso::resource::SsoConnectorResource;
@@ -11,6 +11,8 @@ pub enum Command {
     Schema,
     Status,
     Plan { resource: Box<SsoConnectorResource> },
+    /// Build the same verifier used for a candidate test and return only its public SP XML.
+    Metadata { expected_revision: u64, candidate_revision: u64 },
     Save {
         expected_revision: u64,
         resource: Box<SsoConnectorResource>,
@@ -43,6 +45,7 @@ impl Command {
             Self::Schema => "sso.schema",
             Self::Status => "sso.status",
             Self::Plan { .. } => "sso.plan",
+            Self::Metadata { .. } => "sso.metadata",
             Self::Save { .. } => "sso.save",
             Self::Publish { .. } => "sso.publish",
             Self::Rollback { .. } => "sso.rollback",
@@ -69,6 +72,10 @@ impl Command {
             }
             Self::Status => controller.status(checks).await?,
             Self::Plan { resource } => controller.plan(checks, *resource).await?,
+            Self::Metadata { expected_revision, candidate_revision } => {
+                let xml = controller.metadata(checks, expected_revision, candidate_revision).await?;
+                return Ok(serde_json::Value::String(xml));
+            }
             Self::Delete { expected_revision } => controller.delete(checks, expected_revision, op).await?,
             Self::Save {
                 expected_revision,
@@ -92,16 +99,16 @@ impl Command {
                 expected_pointer_revision,
             } => {
                 controller
-                    .activate(
+                    .activate(ActivationInput {
                         checks,
-                        expected_revision,
-                        candidate_revision,
+                        expected: expected_revision,
+                        candidate: candidate_revision,
                         rollback,
-                        make_default,
-                        expected_pointer_revision.as_deref(),
-                        tester.as_deref(),
-                        op,
-                    )
+                        select: make_default,
+                        pointer_revision: expected_pointer_revision.as_deref(),
+                        tested_by: tester.as_deref(),
+                        operation: op,
+                    })
                     .await?
             }
             Self::Disable { expected_revision } => {

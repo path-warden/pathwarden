@@ -65,13 +65,13 @@ pub(in crate::okta) async fn reconcile(
 ) -> Result<assignment::Delivery> {
     let (enrollment, checks) = ctx.admit(Privilege::EnableWrites).await?;
     let writer = writers.for_enrollment(&enrollment)?;
-    let key = assignment::key(ctx, &kind, &id, &user);
+    let key = assignment::key(ctx, &kind, id, user);
     let (edge, fence) = ctx.load::<Edge>(&key).await?;
     let edge = edge.ok_or_else(|| Error::access_denied("no accepted obligation"))?;
     if edge.kind != kind || edge.id != id || edge.user != user {
         return Err(Error::access_denied("edge identity mismatch"));
     }
-    let o = review::observation(ctx, &kind, &id, &user).await?;
+    let o = review::observation(ctx, &kind, id, user).await?;
     let mut checks = checks;
     checks.add_conditions(o.checks);
     // An expired workforce observation cannot justify a new grant or repair. It

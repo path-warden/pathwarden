@@ -161,16 +161,14 @@ impl Privilege {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifecycle {
+    #[default]
     Active,
     Paused,
     Disabled,
-}
-
-impl Default for Lifecycle {
-    fn default() -> Self { Self::Active }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

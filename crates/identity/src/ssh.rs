@@ -7,7 +7,10 @@
 
 use crate::transport_io::RevocableIo;
 use crate::{AuthContext, Identity};
-use russh::server::{self, Auth, ChannelOpenHandle, Handler, Msg, Response, Session};
+use russh::server::{
+    self, Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Response, Session,
+    VerifiedPublicKey,
+};
 use russh::{Channel, ChannelId, Pty, Sig};
 use ssh_key::Certificate;
 use std::future::Future;
@@ -161,14 +164,14 @@ impl<H: AuthenticatedSshHandler> Handler for Adapter<H> {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: &ssh_key::PublicKey,
+        key: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
         self.inner.auth_publickey_offered(user, key).await
     }
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _key: &ssh_key::PublicKey,
+        _key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         Ok(reject())
     }

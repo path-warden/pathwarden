@@ -57,20 +57,23 @@ impl pw_pathways_svc::authority::ApplicationConnector for AppConnector {
             if item.key != format!("{}{}", pw_adminops::relays::RELAY_DEF_PREFIX, definition.node_name) {
                 return Err(Error::access_denied("application catalog key/name mismatch"));
             }
-            for app in definition.apps.iter().filter(|app| app.name == name) {
+            for app in definition.apps.into_iter().filter(|app| app.name == name) {
                 pw_app::validate_target_port(&app.uri, port,
                     app.tcp_ports.iter().map(|port| pw_app::TcpPort { port: *port, end_port: 0 }))?;
                 if authority.roles.is_empty() || (!app.required_roles.is_empty()
                     && !app.required_roles.iter().any(|role| authority.roles.contains_key(role))) {
                     return Err(Error::access_denied("no current role permits this application"));
                 }
+                if authority.requires_step_up(parent.identity(), pw_rbac::ResourceKind::App,
+                    pw_rbac::Action::Read, &app.into_access_labels())? {
+                    return Err(Error::mfa_required("application read requires separate approval"));
+                }
                 found = true;
                 route_conditions.push(Condition::Revision { key: item.key.clone(), revision: item.revision.clone() });
             }
         }
         if !found { return Ok(None); }
-        let mut checks = authority.check_access(parent.identity(), pw_rbac::ResourceKind::App,
-            pw_rbac::Action::Read, &pw_rbac::Labels::new())?;
+        let mut checks = authority.checks;
         route_conditions.extend(self.auth.ca.trust_view(pw_ca::CaType::Tls).await?.authority_checks());
         checks.add_conditions(route_conditions);
         Ok(Some(checks))

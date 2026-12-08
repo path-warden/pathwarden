@@ -15,7 +15,8 @@ use pw_backend::{
 use pw_backend_sql::{expiry_to_ms, ms_to_expiry, now_ms, SWEEP_INTERVAL};
 use pw_errs::{Error, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Connection, Database, Row, Sqlite, SqlitePool, TransactionManager};
+use sqlx::{query, AssertSqlSafe, Connection, Row, SqlitePool};
+use sqlx_core::transaction::TransactionManager;
 use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +73,7 @@ fn pool_options() -> SqlitePoolOptions {
             // that unowned transaction before reuse, preserving in-memory databases
             // and avoiding detached tasks for every ordinary transaction.
             if connection.is_in_transaction() {
-                <Sqlite as Database>::TransactionManager::rollback(connection).await?;
+                <sqlx::Sqlite as sqlx::Database>::TransactionManager::rollback(connection).await?;
             }
             Ok(true)
         })
@@ -123,8 +124,12 @@ impl SqliteBackend {
             || !names.iter().any(|name| name == "sequence");
         for name in ["floor", "sequence", "log_bytes"] {
             if !names.iter().any(|existing| existing == name) {
-                sqlx::query(&format!("ALTER TABLE backend_revision_gate ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"))
-                    .execute(&mut *transaction).await.map_err(map_db)?;
+                query(AssertSqlSafe(format!(
+                    "ALTER TABLE backend_revision_gate ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+                )))
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_db)?;
             }
         }
         if names.iter().any(|name| name == "floor_ms") {

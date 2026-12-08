@@ -408,10 +408,10 @@ impl ProviderClient {
                 return Err(invalid());
             }
             reqwest::Url::parse(target).map_err(|_| invalid())?;
-            if rel.split_ascii_whitespace().any(|r| r == "next") {
-                if next.replace(target.to_string()).is_some() {
-                    return Err(invalid());
-                }
+            if rel.split_ascii_whitespace().any(|r| r == "next")
+                && next.replace(target.to_string()).is_some()
+            {
+                return Err(invalid());
             }
         }
         Ok(next)

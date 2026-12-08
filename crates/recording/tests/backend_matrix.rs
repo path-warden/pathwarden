@@ -90,6 +90,9 @@ async fn sqlite_partial_recording_is_recoverable_after_crash() -> TestResult {
         backend.close().await?;
     }
     let backend = sqlite_backend(&path).await?;
+    // Recovery fences only after the writer lease expires. This models the process being gone
+    // without allowing an immediately-restarted handle to interrupt a live writer.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
     let recovered = recover_interrupted(&backend).await?;
     assert_eq!(recovered, 1);
     let store = RecordingStore::new(backend.clone());
@@ -140,5 +143,72 @@ async fn pg_roundtrip_and_chunk_burst() -> TestResult {
     let idx = store.get(&id).await?;
     backend.delete(&idx.key()).await?;
     backend.close().await?;
+    Ok(())
+}
+/// Run the writer in a child process: dropping a recorder handle is not a process crash.
+/// The survivor must not end the idle writer early or lose its last acknowledged chunk.
+#[tokio::test]
+#[ignore = "requires PostgreSQL; run by WP7 qualification"]
+async fn pg_independent_handles_recover_expired_writer() -> TestResult {
+    let url = std::env::var("PATHWARD_TEST_PG_URL")?;
+    use std::time::Duration;
+    const MARKER: &[u8] = b"wp7-live-marker";
+    const CHILD: &str = "WP7_RECORDING_CHILD_ID";
+    if let Ok(id) = std::env::var(CHILD) {
+        let backend: Arc<dyn Backend> = pw_backend_pg::PgBackend::connect(&url).await?;
+        let rec = BackendRecorder::new(backend.clone(), audit(backend), 1 << 20)
+            .with_flush_bytes(1);
+        rec.start(&SessionMeta::new(&id, SessionKind::SshPty, "alice", "n1")).await?;
+        rec.write(&id, MARKER).await?;
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        return Err("writer was not killed during the qualification window".into());
+    }
+    let id = format!("pg-failover-{}", uuid::Uuid::new_v4());
+    let mut writer = tokio::process::Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", "pg_independent_handles_recover_expired_writer"])
+        .env(CHILD, &id)
+        .kill_on_drop(true)
+        .spawn()?;
+    let backend_b: Arc<dyn Backend> = pw_backend_pg::PgBackend::connect(&url).await?;
+    let store = RecordingStore::new(backend_b.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = writer.try_wait()? {
+                return Err(format!("recording writer exited early: {status}").into());
+            }
+            if let Ok(events) = store.stream_events(&id, 0).await {
+                if pw_recording::format::reassemble_output(&events)? == MARKER {
+                    return TestResult::Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await??;
+    // Cross an entire lease interval while idle; a writer that never renews must fail.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    recover_interrupted(&backend_b).await?;
+    assert_eq!(store.get(&id).await?.state, pw_recording::index::RecordingState::Active);
+    writer.kill().await?;
+    let killed = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            recover_interrupted(&backend_b).await?;
+            if store.get(&id).await?.state == pw_recording::index::RecordingState::Interrupted {
+                return Ok::<(), pw_errs::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }).await??;
+    println!("recording: interrupted and replayable {} ms after writer process loss", killed.elapsed().as_millis());
+    assert_eq!(
+        store.get(&id).await?.state,
+        pw_recording::index::RecordingState::Interrupted
+    );
+    let events = store.stream_events(&id, 0).await?;
+    assert_eq!(
+        pw_recording::format::reassemble_output(&events)?,
+        MARKER
+    );
+    backend_b.close().await?;
     Ok(())
 }

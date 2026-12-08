@@ -85,7 +85,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 ### Certificates & machine identity
 | Crate | Role | Design |
 |---|---|---|
-| `pw-ca` | The CA: TLS (rcgen ECDSA P-256), SSH (ssh-key Ed25519), JWT (ES256) issuance; private keys sealed at rest (AES-256-GCM via HKDF over `PATHWARD_ENCRYPTION_KEY`, `ring`); graceful multi-key rotation. | [→](crates/ca/DESIGN.md) |
+| `pw-ca` | The CA: TLS and recovery (ML-DSA-87), SSH (Ed25519), JWT (ES256); private keys sealed at rest using AES-256-GCM and HKDF-SHA-384 over `PATHWARD_ENCRYPTION_KEY`; graceful multi-key rotation. | [→](crates/ca/DESIGN.md) |
 | `pw-authclient` | Client every non-proxy component uses to reach the auth API over ALPN `pathward-auth`; TOFU CA bootstrap (`NoVerify` for the first `/ca/certs` only) then pinned mTLS via `ArcSwap`. | [→](crates/authclient/DESIGN.md) |
 | `pw-connector` | Connector credential lifecycle: persist creds (0600), decide join-vs-renew (`StartupAction`) from cert expiry + `token_hash` change; plus the local-forward primitives (`forward`: proxy-app client config + per-connection bridge). | [→](crates/connector/DESIGN.md) |
 
@@ -140,7 +140,7 @@ protected resources. **`pathward`** (end-user CLI), **`pathwardctl`** (admin CLI
 The CA (`pw-ca`) mints three credential classes, all short-lived:
 
 - **TLS leaf certificates** — the universal identity. Issued by `issue_tls`, signed by the TLS CA
-  (ECDSA P-256). Identity is embedded as custom X.509 extensions so verifiers read it from the cert,
+  (ML-DSA-87). Identity is embedded as custom X.509 extensions so verifiers read it from the cert,
   not from a request body:
 
   Extensions live on pathwarden's IANA Private-Enterprise arc `1.3.6.1.4.1.66208.1.x` (`66208` is
@@ -169,10 +169,10 @@ step-up and requests issuance through the MFA-gated path, which stamps `OID_MFA_
 short-lived cert; access to a `require_mfa` resource is denied without that marker. Per-role
 `session_ttl` independently caps the issued cert's lifetime (minimum across the caller's roles).
 
-**Key protection.** CA private keys are sealed with AES-256-GCM, the key derived via HKDF-SHA256 from
-`PATHWARD_ENCRYPTION_KEY` (blob = `nonce‖ciphertext‖tag`); if the env var is unset the CA runs with an
-ephemeral random key (and warns). **Rotation** (`rotate`) appends a new key while old keys remain
-active; `ca_certs` returns all active public keys newest-first so verifiers honor a grace period.
+**Key protection.** CA private keys are sealed with AES-256-GCM, the key derived via HKDF-SHA-384 from
+`PATHWARD_ENCRYPTION_KEY` (blob = `nonce‖ciphertext‖tag`). A missing key fails startup unless the
+operator explicitly enables ephemeral development mode. This seal format is for fresh clusters.
+**Rotation** retains active public keys during the grace period.
 
 ---
 
@@ -328,7 +328,7 @@ filtered by key prefix.
   (a russh 0.49 signature-verify quirk rejects before the handler); the CA decision it would cover is
   tested directly via `validate_user_cert`.
 
-See [`specs/pathwarden-rust-port/tasks.md`](specs/pathwarden-rust-port/tasks.md) for the
+See [the Rust implementation tracker](okf/pathwarden-rust-port/tasks.md) for the
 implementation tracker and the short list of remaining integration wrappers.
 
 ---
@@ -336,7 +336,7 @@ implementation tracker and the short list of remaining integration wrappers.
 ## 9. Mandated technology choices
 
 Per the project's hard requirements, the security-sensitive primitives use vetted crates:
-`ring` (sealing + ECDSA verify), `tokio` (async runtime), `russh` (SSH transport),
-`rustls`/`tokio-rustls` (TLS, ring provider), `jsonwebtoken` (JWT/ES256), `reqwest` (OIDC
+`ring` (sealing), `tokio` (async runtime), `russh` (SSH transport),
+`rustls`/`tokio-rustls` (TLS, AWS-LC authentication and ML-KEM-1024), `jsonwebtoken` (JWT/ES256), `reqwest` (OIDC
 discovery/JWKS/token exchange), `serde` (all wire/state encoding). TLS leaf/CA generation uses
 `rcgen`; SSH certs use `ssh-key`; X.509 parsing/verification uses `x509-parser`.

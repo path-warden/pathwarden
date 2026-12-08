@@ -1,4 +1,5 @@
 //! Region-pinned IAM Identity Center assignment API client.
+use jiff::Timestamp;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -251,9 +252,9 @@ impl Client {
         };
         #[cfg(not(test))]
         let url = format!("https://{host}/");
-        let now = chrono::Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date = now.format("%Y%m%d").to_string();
+        let now = Timestamp::now();
+        let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let date = now.strftime("%Y%m%d").to_string();
         let target = format!("SWBExternalService.{action}");
         let signed = if credentials.session_token.is_some() {
             "content-type;host;x-amz-date;x-amz-security-token;x-amz-target"

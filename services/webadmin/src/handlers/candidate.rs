@@ -142,15 +142,15 @@ pub async fn finish(
         saml_request: None,
     };
     let report = controller(&s, &caller, &name)
-        .finish(
+        .finish(pw_adminops::sso::candidate::FinishInput {
             checks,
-            input.expected_revision,
-            input.candidate_revision,
-            &store,
-            &caller.session_id,
-            &input.state,
+            expected: input.expected_revision,
+            candidate: input.candidate_revision,
+            transactions: &store,
+            browser: &caller.session_id,
+            state: &input.state,
             callback,
-        )
+        })
         .await?;
     Ok(([("cache-control", "no-store")], Json(report)))
 }

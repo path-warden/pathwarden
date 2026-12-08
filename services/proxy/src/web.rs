@@ -219,16 +219,18 @@ mod tests {
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let mut roots = RootCertStore::empty();
         roots.add(cert_der.clone())?;
-        let client = ClientConfig::builder()
+        let client = ClientConfig::builder_with_provider(pw_tls::crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server = ServerConfig::builder()
+        let server = ServerConfig::builder_with_provider(pw_tls::crypto_provider())
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert_der],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
             )?;
-        Ok(pw_test_support::transport_context(server, client, "web.test", None).await?)
+        pw_test_support::transport_context(server, client, "web.test", None).await
     }
     #[tokio::test]
     async fn bridges_request_into_router() -> TestResult {

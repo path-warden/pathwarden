@@ -68,8 +68,7 @@
 				rootName: t.cluster_name,
 				rootAddr: t.root_addr,
 				tunnelAddr: t.tunnel_addr,
-				roleMap: fRoleMap,
-				token: t.token
+				roleMap: fRoleMap
 			});
 			helmSnippet = artifacts.helmValues;
 			cliSnippet = artifacts.joinCommand;
@@ -190,7 +189,7 @@
 		<Dialog.Header>
 			<Dialog.Title>Leaf join configuration</Dialog.Title>
 			<Dialog.Description>
-				Copy this now — the token is shown only once. Apply one of the following on the leaf cluster.
+				Copy the token now; it is shown only once. Supply it separately and verify both root CA files before enrolling the leaf.
 			</Dialog.Description>
 		</Dialog.Header>
 		<div class="space-y-3">
