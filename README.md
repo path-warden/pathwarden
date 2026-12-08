@@ -55,6 +55,10 @@ Verify the cluster CA fingerprint through a trusted administrative channel befor
 
 Building from source requires Rust 1.96 or newer and a Unix-like system with a C toolchain for native dependencies. The SAML integration tests also use the `openssl` executable. For Kubernetes, the [installation walkthrough](docs/quickstart.md) lists the Helm 3, storage, DNS, and TLS requirements.
 
+### Install a published release
+
+For a version distributed through GitHub Actions, use its [GitHub Release](https://github.com/path-warden/pathwarden/releases) for signed Linux/amd64 and Linux/arm64 binaries. The matching server, relay and connector images are in `ghcr.io/path-warden`; the two operator charts are in `oci://ghcr.io/path-warden/charts`. See [release verification and chart selection](RELEASING.md#install-a-published-version). A Git tag alone does not mean all packages have been published.
+
 ### Build from source
 
 From the repository root:

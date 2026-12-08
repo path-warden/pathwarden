@@ -15,6 +15,40 @@ Use fresh cluster storage. There is no in-place migration for CA keys sealed by 
 - [Local declarative acceptance record](test/cross-provider/declarative-results.json): fixture versions, cases exercised, and cleanup. This is management lifecycle evidence, not vendor certification.
 - [Teleport import](docs/migrating-from-teleport.md) reports connector/rule compatibility offline. No credential is transferred. `--apply` refuses exports containing SSO, routing, or untranslated role predicates before creating any roles; the legacy role-only mapping of supported verbs/resources remains available.
 
+## GitHub release pipeline
+
+Pushing a release tag to `path-warden/pathwarden` selects the version. `0.1.0` is an example, not a special case. Use `MAJOR.MINOR.PATCH`, optionally prefixed with `v` or followed by a prerelease suffix such as `-rc.1`. Use only one spelling for a version. Build metadata (`+...`) is not an OCI tag and is rejected. Branch pushes do not publish.
+
+**Before tagging:**
+
+1. On the public release commit, set `[workspace.package].version` and both operator charts' `appVersion` to the normalized version. Update versioned dependencies/`Cargo.lock` as needed. Bump **both chart `version` fields** for a new app release: the image digests embedded in those packages change. Keep chart versions independent of each other. `python3 scripts/release-version.py "$TAG"` checks the application version against the tag.
+2. Protect release tags with a GitHub ruleset restricting creation, update and deletion to release maintainers. The tag selects executable workflow code; review it and its scripts before pushing. Configure a GitHub environment named `release-signing` with required reviewers, prevent self-review where supported, and restrict its deployment tags. These protections are repository settings, not created by YAML.
+3. Generate a dedicated P-256 keypair outside Git (see [step 4](#4-sign-the-release-artifacts)); store the private PEM as the environment secret `RELEASE_SIGNING_KEY_PEM` and the matching public PEM as the environment variable `RELEASE_PUBLIC_KEY_PEM`. Distribute the **public key's SHA-256 fingerprint** through a separate trusted channel. Do not use a cluster CA or pass a release key as a build argument.
+4. Enable GitHub Actions, hosted Ubuntu x64 and ARM64 runners, and package creation for the organization. Allow the workflow token to write releases and the five GHCR packages. If the packages already exist, grant this repository Actions access. For anonymous installs, make the three images and both chart packages public in GitHub Packages; a public source repo alone does not establish their visibility.
+5. Push the reviewed version tag to **the public repository** once. Do not retag an older commit or push private development history. Approve signing for that tag and SHA. A workflow added after an existing tag was pushed does not run retroactively.
+
+**Publication order:** the CI gate and native builds precede signing. GitHub Releases distributes two archives, each containing the seven native binaries, `MANIFEST.txt`, `release-pub.pem` and `sbom/`. Package jobs download and verify those exact archives, use one resolved `cgr.dev/chainguard/wolfi-base:latest` digest, and publish two Linux architectures for each versioned image (`pathward-server`, `relay`, `connector`). The final job publishes the two operator charts with image **index digests** as defaults. The integration charts and a moving `:latest` Pathwarden tag are not release outputs.
+
+Treat a failed packaging job as a partial release, not a successful installation target. Inspect the failed run, existing Release assets, image indexes and chart versions. Re-run **failed jobs** on the same trusted run when it is safe; never delete or overwrite conflicting published content to make a retry pass. If published bytes are wrong, issue a corrected version and fresh chart versions.
+
+### Install a published version
+
+Get `pathwarden-VERSION-linux-amd64.tar.gz` or `pathwarden-VERSION-linux-arm64.tar.gz` from the [release for the exact tag](https://github.com/path-warden/pathwarden/releases). Verify the archive against its release checksum. Before executing any downloaded binary, compare `sha256sum release-pub.pem` with the independently trusted fingerprint; use a **previously trusted** `pathwardctl release verify` to check the selected binary with the detached signature in its manifest row (see [step 4](#4-sign-the-release-artifacts)). Neither the downloaded verifier nor a key from the same archive is a trust anchor by itself.
+
+For example, after publication of the current chart metadata for application `0.1.0`:
+
+```bash
+charts=oci://ghcr.io/path-warden/charts
+helm pull "$charts/pathwarden-cluster" --version 0.4.0 --untar
+helm pull "$charts/pathwarden-kube-agent" --version 0.1.0 --untar
+helm show chart ./pathwarden-cluster
+helm show values ./pathwarden-cluster
+helm show chart ./pathwarden-kube-agent
+helm show values ./pathwarden-kube-agent
+```
+
+Check both `appVersion` fields against the release and keep the packaged `image.ref` defaults (`ghcr.io/path-warden/…@sha256:…`). For later releases, select **each chart's own version** from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/quickstart.md#2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is a separate binary/image and has no Helm chart.
+
 ## Prerequisites
 
 Install the supply-chain tools once:
@@ -23,8 +57,7 @@ Install the supply-chain tools once:
 cargo install cargo-deny cargo-audit cargo-cyclonedx
 ```
 
-The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml), so CI, developers, and the
-release build all use the same `rustc`.
+The [GitHub worker](.github/workflows/release.yml) pins `RUSTUP_TOOLCHAIN=1.96.0`. The [developer override](rust-toolchain.toml) selects the rolling `stable` channel; set `RUSTUP_TOOLCHAIN` to the worker's version when reproducing a release. Matching Rust alone does not pin the hosted runner's linker or OS image.
 
 ## The single command: `scripts/release.sh`
 
@@ -33,7 +66,7 @@ binary → **verify every signature** — and emits one publishable manifest, `t
 tying each binary to its SHA-256, its detached ES256 signature, the source commit, the release public
 key fingerprint, and the SBOM files. It is **fail-closed**: any step failing (or any signature failing
 to verify) aborts before the manifest is written, so the manifest's existence means the release path
-succeeded. This is the command a CI release stage runs as one step.
+succeeded. Use the command below for a local release or rehearsal; GitHub separates compilation from access to the production signer.
 
 **Real release** — mount the release keypair on the signing host outside the checkout and Docker build context. Set `RELEASE_KEY` and `RELEASE_PUBKEY` to those absolute paths; only the public key is distributed.
 

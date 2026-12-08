@@ -9,7 +9,7 @@ For SAML qualification, use the [fresh-install exercise](./wp9-fresh-install.md)
 
 Run these steps from the repository root, in Bash. You need Docker, Helm 3, kubectl, OpenSSL, curl, jq, and an explicitly selected Kubernetes context with permission to create namespaces, Secrets and workloads. Provide a writable default StorageClass (or set `persistence.storageClass`), a reachable TCP load balancer, DNS and a browser certificate for that DNS name. Substitute your actual host for `access.example.test` throughout. For capacity, TLS and storage options see the [cluster chart reference](../deploy/helm/pathwarden-cluster/README.md).
 
-Use the two operator charts in the **same checkout** as your clients and images. Check their names and chart versions before installing:
+Choose either a [published release](../RELEASING.md#install-a-published-version) or a source build. For a release, download the verified clients and pull **both** versioned OCI charts as described there. Use the pulled chart directories instead of `deploy/helm/...` in the commands below, including when copying examples. **Omit `image.ref` overrides** from your values to keep the packaged image digest. For a source build, use the two operator charts in the same checkout as your clients and images. Check their metadata:
 
 ```bash
 helm show chart ./deploy/helm/pathwarden-cluster
@@ -18,7 +18,7 @@ helm show chart ./deploy/helm/pathwarden-kube-agent
 
 The first chart installs Auth/Proxy; the second installs an app relay. Their versions advance independently. Use `version` to identify each chart, not `appVersion` or the container tag. Do not substitute `deploy/helm/pathwarden` or `pathwarden-integration-relay-config`; both are local integration fixtures.
 
-## 1. Build matching clients and images
+## 1. Build matching clients and images (source installs only)
 
 Build or obtain `pathward` and `pathwardctl` from the same revision as the images. With the [Rust build prerequisites](../README.md#prerequisites), run:
 
@@ -65,7 +65,7 @@ Service's port 443. `publicAddr` is `host:port`, not a URL.
 
 ## 3. Install the standalone chart
 
-Create `cluster-values.yaml`. This example uses a local preloaded image; for a shared deployment substitute its registry digest. The remaining keys use chart defaults.
+Create `cluster-values.yaml`. The `image` block below is **only for a local preloaded build**. Remove it entirely for a published chart, or provide a verified digest if using your own registry.
 
 ```yaml
 image:
@@ -133,7 +133,7 @@ pathwardctl role ls
 
 ## 5. Install a workload relay (optional)
 
-For an app workload in the same cluster, prepare two files from the [workload chart examples](../deploy/helm/pathwarden-kube-agent/examples/). Use an innocuous upstream you control. In `relay-configmap.yaml` edit `pathwarden.proxy_server` to the advertised `host:port`, `proxy_sni` to its DNS name, and the app URIs to addresses reachable **from the relay**. In `agent-values.yaml`, match `proxyAddr`, set `image.ref` to the relay image built in step 1, and retain the references to the immutable ConfigMap, token Secret, native CA and private identity PVC. Do not grant the relay an admin role or mount the server's Secret.
+For an app workload in the same cluster, prepare two files from the workload chart's `examples/` directory. Use an innocuous upstream you control. In `relay-configmap.yaml` edit `pathwarden.proxy_server` to the advertised `host:port`, `proxy_sni` to its DNS name, and the app URIs to addresses reachable **from the relay**. In `agent-values.yaml`, match `proxyAddr`. For a published chart, omit `image.ref` to keep its digest; for a source install, set it to the relay image built in step 1. Retain the references to the immutable ConfigMap, token Secret, native CA and private identity PVC. Do not grant the relay an admin role or mount the server's Secret.
 
 ```bash
 cp deploy/helm/pathwarden-kube-agent/examples/relay-configmap.yaml "$work/relay-configmap.yaml"

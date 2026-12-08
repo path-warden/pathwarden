@@ -35,15 +35,22 @@ echo "   SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 echo "   RUSTFLAGS=$RUSTFLAGS"
 cargo build --release --locked --workspace
 
-# Hash the shipped binaries for the release manifest.
+# Hash the shipped binaries for the release manifest. Every release must contain
+# exactly the seven platform binaries; silently omitting one would produce a
+# signed but incomplete release.
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi; }
 out="$root/target/release"
 manifest="$root/target/release-sha256.txt"
 : > "$manifest"
+# shellcheck source=release-binaries.sh
+source "$root/scripts/release-binaries.sh"
+cd "$out"
 echo "== sha256 of release binaries =="
-for b in pathward-server pathwardctl pathward relay connector pathway-agent pathways-host; do
-    if [ -x "$out/$b" ] && [ ! -d "$out/$b" ]; then
-        sha "$out/$b" | tee -a "$manifest"
+for b in "${release_binaries[@]}"; do
+    if [ ! -f "$out/$b" ] || [ ! -s "$out/$b" ] || [ ! -x "$out/$b" ]; then
+        echo "ERROR: expected release binary is missing, empty, or not executable: $out/$b" >&2
+        exit 1
     fi
+    sha "$b" | tee -a "$manifest"
 done
 echo "release binaries + hashes written under target/ (manifest: $manifest)"

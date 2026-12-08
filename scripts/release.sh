@@ -65,12 +65,13 @@ else
     fi
 fi
 
-# --- 2. Reproducible build + SBOM (REQ-270, 271) ----------------------------------------------------
-# pipefail + set -e: a failure in either sub-script aborts before any signing or manifest write.
-echo "== [1/5] reproducible build =="
-bash "$root/scripts/release-build.sh"
-echo "== [2/5] SBOM =="
-bash "$root/scripts/sbom.sh"
+# GitHub signs on a clean native runner, after the unprivileged job transferred its
+# outputs. Local runs still build, generate the SBOM and sign in one command.
+case "$#:${1:-}" in
+    0:) bash "$root/scripts/release-build.sh"; bash "$root/scripts/sbom.sh" ;;
+    1:--sign-built) ;;
+    *) echo "usage: scripts/release.sh [--sign-built]" >&2; exit 2 ;;
+esac
 
 out="$root/target/release"
 sha_manifest="$root/target/release-sha256.txt"
@@ -85,31 +86,25 @@ if [ ! -x "$pwctl" ]; then
     exit 1
 fi
 
-# The set of binaries to sign is exactly what the build hashed — single source of truth, no drift
-# between "built" and "signed" (REQ-273). Each line of release-sha256.txt is: <sha256>  <path>.
-bins=()
-while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    p="$(echo "$line" | awk '{print $2}')"
-    bins+=("$(basename "$p")")
-done < "$sha_manifest"
-
-# --- 3. Presence / non-empty check BEFORE signing (REQ-279) -----------------------------------------
-echo "== [3/5] presence check (${#bins[@]} binaries) =="
-for b in "${bins[@]}"; do
-    if [ ! -s "$out/$b" ] || [ -d "$out/$b" ]; then
-        echo "ERROR: expected release binary $out/$b is missing or empty — refusing to build an incomplete signed release." >&2
-        exit 1
-    fi
+# Validate the complete portable build manifest, not arbitrary paths named by a build artifact.
+# shellcheck source=release-binaries.sh
+source "$root/scripts/release-binaries.sh"
+[[ $(wc -l < "$sha_manifest") -eq ${#release_binaries[@]} ]] || { echo 'wrong binary count' >&2; exit 1; }
+for b in "${release_binaries[@]}"; do
+    [[ -s "$out/$b" && -x "$out/$b" && ! -L "$out/$b" ]] || { echo "missing executable $b" >&2; exit 1; }
+    grep -Fxq "$(sha_hex "$out/$b")  $b" "$sha_manifest" || { echo "incorrect hash for $b" >&2; exit 1; }
 done
-
+if ! compgen -G "$root/target/sbom/*.cdx.json" >/dev/null || ! compgen -G "$root/target/sbom/*.cdx.xml" >/dev/null; then
+    echo 'missing CycloneDX JSON or XML output' >&2
+    exit 1
+fi
 # --- 4 & 5. Sign + verify each binary, accumulating manifest body lines (REQ-277, 278) --------------
 # Body lines are staged in a temp file; the final manifest is written only after every signature has
 # verified, so an aborted run leaves no manifest (fail-closed).
 body="$(mktemp)"
 trap 'rm -f "$body"; [ "$MODE" = "REHEARSAL" ] && rm -rf "${keydir:-}"' EXIT
 echo "== [4/5] sign + [5/5] verify =="
-for b in "${bins[@]}"; do
+for b in "${release_binaries[@]}"; do
     hash="$(sha_hex "$out/$b")"
     sig="$("$pwctl" release sign --artifact "$out/$b" --key "$priv")"
     # Verify the signature we just produced against the public key BEFORE trusting it (REQ-277).
@@ -145,7 +140,7 @@ mv "$tmp_manifest" "$manifest"
 rm -f "$body"
 
 echo "== release manifest written: $manifest (mode: $MODE) =="
-echo "   ${#bins[@]} binaries signed + verified; SBOM under target/sbom/"
+echo "   ${#release_binaries[@]} binaries signed + verified; SBOM under target/sbom/"
 if [ "$MODE" = "REHEARSAL" ]; then
     echo "   REHEARSAL: signatures were made with an ephemeral key (now discarded); NOT a publishable release."
 fi
