@@ -1,0 +1,175 @@
+name: Release
+on:
+  push:
+    tags: ['[0-9]*.[0-9]*.[0-9]*', 'v[0-9]*.[0-9]*.[0-9]*']
+permissions: {}
+env:
+  RUSTUP_TOOLCHAIN: 1.96.0
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  preflight:
+    if: github.repository == 'path-warden/pathwarden' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - &source
+        name: Check out the exact pushed tag (SHA-1 or SHA-256 repository)
+        run: |
+          set -eu
+          format=sha1; if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init -q --object-format="$format"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" || $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]]
+          git checkout --detach 'FETCH_HEAD^{commit}'
+      - id: version
+        run: |
+          set -eu
+          version=$(python3 scripts/release-version.py "$GITHUB_REF_NAME")
+          alternate="v$version"; if [[ $GITHUB_REF_NAME == v* ]]; then alternate=$version; fi
+          # A given OCI tag has exactly one Git spelling; never merge two releases.
+          other=$(git ls-remote --refs origin "refs/tags/$alternate")
+          [[ -z $other ]] || { echo "Conflicting tag: $alternate" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - *source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.14.0'
+      - name: Run required repository checks
+        run: |
+          set -eu
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          cargo install --locked cargo-deny --version 0.18.3
+          cargo install --locked cargo-audit --version 0.22.1
+          scripts/ci.sh
+
+  build:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix: &native
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - *source
+      - name: Compile and generate native SBOMs
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo install --locked cargo-cyclonedx --version 0.5.7
+          scripts/release-build.sh
+          scripts/sbom.sh
+          # Hash list is the build contract. Don't upload Cargo deps or lose executable modes.
+          cd target
+          (cd release && sha256sum -c ../release-sha256.txt)
+          mapfile -t bins < <(awk '{print "release/" $2}' release-sha256.txt)
+          tar -czf "$RUNNER_TEMP/native-$ARCH.tgz" release-sha256.txt sbom "${bins[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-${{ matrix.arch }}
+          overwrite: true
+          path: ${{ runner.temp }}/native-${{ matrix.arch }}.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  sign:
+    needs: [preflight, gate, build]
+    environment: release-signing
+    strategy:
+      matrix: *native
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - *source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native-${{ matrix.arch }}
+          path: ${{ runner.temp }}
+      - name: Check transferred native binaries before signing
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          mkdir -p target
+          tar -C target -xzf "$RUNNER_TEMP/native-$ARCH.tgz"
+          cd target/release && sha256sum -c ../release-sha256.txt
+      - name: Sign and verify native archive
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ secrets.RELEASE_SIGNING_KEY_PEM }}
+          RELEASE_PUBLIC_KEY_PEM: ${{ vars.RELEASE_PUBLIC_KEY_PEM }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          umask 077
+          keys=$(mktemp -d "$RUNNER_TEMP/keys.XXXXXXXX")
+          trap 'rm -rf -- "$keys"' EXIT
+          export RELEASE_KEY="$keys/key.pem" RELEASE_PUBKEY="$keys/pub.pem"
+          printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$RELEASE_KEY"
+          printf '%s\n' "$RELEASE_PUBLIC_KEY_PEM" | openssl pkey -pubin -pubout > "$RELEASE_PUBKEY"
+          unset RELEASE_SIGNING_KEY_PEM RELEASE_PUBLIC_KEY_PEM
+          scripts/release-package.sh "$VERSION" "$ARCH" "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-${{ matrix.arch }}
+          path: ${{ runner.temp }}/package/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [preflight, sign]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    concurrency: release-${{ needs.preflight.outputs.version }}
+    outputs:
+      amd64_sha256: ${{ steps.release.outputs.amd64_sha256 }}
+      arm64_sha256: ${{ steps.release.outputs.arm64_sha256 }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: signed-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      - name: Create release without replacing published assets
+        id: release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/release"
+          assets=(); flags=()
+          for arch in amd64 arm64; do
+            file="pathwarden-$VERSION-linux-$arch.tar.gz"
+            sha256sum -c "$file.sha256"
+            assets+=("$file" "$file.sha256")
+            echo "${arch}_sha256=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          done
+          if [[ $VERSION == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "Pathwarden $VERSION" "${flags[@]}" "${assets[@]}"
+
+  packages:
+    needs: [preflight, publish]
+    permissions: { contents: read, packages: write }
+    uses: ./.github/workflows/publish-packages.yml
+    with:
+      tag: ${{ github.ref_name }}
+      version: ${{ needs.preflight.outputs.version }}
+      amd64_sha256: ${{ needs.publish.outputs.amd64_sha256 }}
+      arm64_sha256: ${{ needs.publish.outputs.arm64_sha256 }}
