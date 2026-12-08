@@ -1,0 +1,83 @@
+name: Publish Helm charts
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      server_digest:
+        required: true
+        type: string
+      relay_digest:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    # workflow_call preserves the caller's push event and ref. Do not permit forks,
+    # branches, or non-tag invocations to publish to the production namespace.
+    if: github.repository == 'path-warden/pathwarden' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch the exact tagged source revision
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "${#EXPECTED_SHA}" in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo 'unexpected GitHub SHA length' >&2; exit 1 ;;
+          esac
+          git init --quiet --object-format="$format"
+          git remote add origin "https://github.com/${REPOSITORY}.git"
+          git fetch --quiet --no-tags --depth=1 origin "$REF"
+          [[ $(git rev-parse FETCH_HEAD) == "$EXPECTED_SHA" || $(git rev-parse 'FETCH_HEAD^{commit}') == "$EXPECTED_SHA" ]]
+          git checkout --quiet --detach 'FETCH_HEAD^{commit}'
+
+      - name: Install pinned Helm
+        run: |
+          set -euo pipefail
+          url=https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz
+          expected=a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+          curl --fail --location --silent --show-error "$url" --output /tmp/helm.tgz
+          printf '%s  %s\n' "$expected" /tmp/helm.tgz | sha256sum --check --status
+          tar -xzf /tmp/helm.tgz -C /tmp
+          install -m 0755 /tmp/linux-amd64/helm "$RUNNER_TEMP/helm"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Package and validate charts
+        env:
+          VERSION: ${{ inputs.version }}
+          SERVER_DIGEST: ${{ inputs.server_digest }}
+          RELAY_DIGEST: ${{ inputs.relay_digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/charts"
+          python3 scripts/release-version.py "$GITHUB_REF_NAME" | grep -Fx -- "$VERSION"
+          python3 scripts/package-charts.py \
+            --version "$VERSION" \
+            --server-digest "$SERVER_DIGEST" \
+            --relay-digest "$RELAY_DIGEST" \
+            --output-dir "$RUNNER_TEMP/charts" \
+            --helm "$RUNNER_TEMP/helm"
+
+      - name: Authenticate and publish immutable chart packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | "$RUNNER_TEMP/helm" registry login ghcr.io \
+            --username "$GH_ACTOR" --password-stdin
+          for archive in "$RUNNER_TEMP/charts/"*.tgz; do
+            scripts/publish-chart-oci.sh "$archive" ghcr.io/path-warden/charts
+          done

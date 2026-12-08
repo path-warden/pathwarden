@@ -1,0 +1,144 @@
+name: Publish runtime images
+on:
+  workflow_call:
+    inputs:
+      tag: { required: true, type: string }
+      version: { required: true, type: string }
+      amd64_sha256: { required: true, type: string }
+      arm64_sha256: { required: true, type: string }
+permissions: {}
+concurrency: publish-packages-${{ inputs.version }}
+
+jobs:
+  base:
+    if: github.repository == 'path-warden/pathwarden' && github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name == inputs.tag
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.base.outputs.digest }}
+    steps:
+      - id: base
+        name: Resolve the Wolfi index once for both architectures
+        run: |
+          set -eu
+          digest=$(docker buildx imagetools inspect --format '{{json .Manifest}}' cgr.dev/chainguard/wolfi-base:latest | jq -er .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: base
+    runs-on: ${{ matrix.runner }}
+    permissions: { packages: write }
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, sha: '${{ inputs.amd64_sha256 }}' }
+          - { arch: arm64, runner: ubuntu-24.04-arm, sha: '${{ inputs.arm64_sha256 }}' }
+    steps:
+      - name: Fetch trusted packaging code and verify release version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          format=sha1; if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init --quiet --object-format="$format"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --quiet --no-tags --depth=1 origin "$GITHUB_REF"
+          [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" || $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]]
+          git checkout --quiet --detach 'FETCH_HEAD^{commit}'
+          [[ $(python3 scripts/release-version.py "$GITHUB_REF_NAME") == "$VERSION" ]]
+      - name: Extract exact native runtime binaries from GitHub Release
+        env:
+          ARCH: ${{ matrix.arch }}
+          ARCHIVE_SHA: ${{ matrix.sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          [[ $ARCHIVE_SHA =~ ^[a-f0-9]{64}$ ]]
+          archive="pathwarden-$VERSION-linux-$ARCH.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$archive"
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$archive" | sha256sum -c -
+          mkdir runtime
+          tar -C runtime -xzf "$archive" -- pathward-server connector relay
+      - &login
+        name: Authenticate to GHCR
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Smoke-test and push native manifests by digest, without mutable staging tags
+        env:
+          ARCH: ${{ matrix.arch }}
+          ARCHIVE_SHA: ${{ matrix.sha }}
+          BASE: ${{ needs.base.outputs.digest }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx create --driver docker-container --use
+          for image in pathward-server relay connector; do
+            target=$image; if [[ $image == pathward-server ]]; then target=server; fi
+            repo="ghcr.io/path-warden/$image"
+            docker buildx build --file deploy/docker/Wolfi.Dockerfile --target "$target" --platform "linux/$ARCH" \
+              --build-arg "WOLFI_BASE_DIGEST=$BASE" --build-arg "RELEASE_REVISION=$(git rev-parse HEAD)" \
+              --build-arg "ARCHIVE_SHA256=$ARCHIVE_SHA" --label "org.opencontainers.image.version=$VERSION" \
+              --provenance=false --metadata-file "$RUNNER_TEMP/build.json" \
+              --output "type=image,name=$repo,push-by-digest=true,name-canonical=true,push=true" "$RUNNER_TEMP/runtime"
+            digest=$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/build.json")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$digest" > "$RUNNER_TEMP/$ARCH-$image.digest"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/*.digest
+          if-no-files-found: error
+          overwrite: true
+
+  indexes:
+    needs: native
+    permissions: { packages: write }
+    runs-on: ubuntu-24.04
+    outputs:
+      server_digest: ${{ steps.index.outputs.server_digest }}
+      relay_digest: ${{ steps.index.outputs.relay_digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-digests-*
+          path: digests
+          merge-multiple: true
+      - *login
+      - name: Publish each version tag only for the expected native manifest pair
+        id: index
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for image in pathward-server relay connector; do
+            repo="ghcr.io/path-warden/$image"; ref="$repo:$VERSION"
+            amd=$(cat "digests/amd64-$image.digest"); arm=$(cat "digests/arm64-$image.digest")
+            [[ $amd =~ ^sha256:[0-9a-f]{64}$ && $arm =~ ^sha256:[0-9a-f]{64}$ ]]
+            if ! desc=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref" 2>error); then
+              grep -Eiq 'manifest_unknown|manifest unknown|404 Not Found|: not found$' error || { cat error >&2; exit 1; }
+              docker buildx imagetools create --tag "$ref" "$repo@$amd" "$repo@$arm"
+              desc=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref")
+            fi
+            digest=$(jq -er .digest <<< "$desc")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect --raw "$repo@$digest" | jq -e --arg amd "$amd" --arg arm "$arm" '
+              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort == [["linux","amd64",$amd],["linux","arm64",$arm]]'
+            case $image in
+              pathward-server) echo "server_digest=$digest" >> "$GITHUB_OUTPUT" ;;
+              relay) echo "relay_digest=$digest" >> "$GITHUB_OUTPUT" ;;
+            esac
+          done
+
+  charts:
+    needs: indexes
+    permissions: { contents: read, packages: write }
+    uses: ./.github/workflows/publish-charts.yml
+    with:
+      version: ${{ inputs.version }}
+      server_digest: ${{ needs.indexes.outputs.server_digest }}
+      relay_digest: ${{ needs.indexes.outputs.relay_digest }}
