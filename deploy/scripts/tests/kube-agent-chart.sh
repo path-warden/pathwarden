@@ -15,7 +15,8 @@ base=(
 helm lint "$chart" "${base[@]}" >/dev/null
 helm template app-agent "$chart" "${base[@]}" >"$work/all.yaml"
 # Render the default: overriding image.ref here would hide a chart/builder mismatch.
-grep -Fq 'image: "pathwarden/relay:0.1.0"' "$work/all.yaml"
+app_version=$(awk -F'"' '/^appVersion:/ {print $2}' "$chart/Chart.yaml")
+grep -Fq "image: \"pathwarden/relay:$app_version\"" "$work/all.yaml"
 grep -q 'replicas: 1' "$work/all.yaml"
 grep -q 'type: Recreate' "$work/all.yaml"
 grep -q 'automountServiceAccountToken: false' "$work/all.yaml"

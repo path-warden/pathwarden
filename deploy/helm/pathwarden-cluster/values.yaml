@@ -1,5 +1,5 @@
 image:
-  ref: pathwarden/pathward-server:0.1.0
+  ref: pathwarden/pathward-server:0.1.1
   pullPolicy: IfNotPresent
 clusterName: pathwarden
 chartMode: standalone

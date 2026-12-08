@@ -40,7 +40,7 @@ pub fn validate_app_uri(raw: &str) -> std::result::Result<(), &'static str> {
     if authority.host().is_empty() || authority.as_str().contains('@') {
         return Err("application URI requires a host without embedded credentials");
     }
-    if authority.as_str() != authority.host() && !authority.port_u16().is_some_and(|port| port != 0) {
+    if authority.as_str() != authority.host() && authority.port_u16().is_none_or(|port| port == 0) {
         return Err("invalid application URI port");
     }
     Ok(())

@@ -574,10 +574,10 @@ impl Backend for MemoryBackend {
                 expected_revision: Some(expected),
             } = write
             {
-                if !guard
+                if guard
                     .map
                     .get(key)
-                    .is_some_and(|item| item.revision == *expected)
+                    .is_none_or(|item| item.revision != *expected)
                 {
                     return Err(Error::already_exists(
                         "conditional delete revision mismatch",

@@ -510,7 +510,7 @@ async fn route_connector_post(
         let default = if route.is_none() {
             pw_adminops::okta::login_default(&web.backend, &web.audit, &web.cluster).await.ok().flatten()
         } else { None };
-        if !default.is_some_and(|(name, revision)| snapshot.revision(&name) == Some(revision)) {
+        if default.is_none_or(|(name, revision)| snapshot.revision(&name) != Some(revision)) {
             preference = pw_config::SsoPreference::Chooser;
         }
     }

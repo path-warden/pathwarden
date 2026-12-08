@@ -4,7 +4,7 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 chart="$root/deploy/helm/pathwarden-cluster"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-base=(--set credentials.existingSecret=cluster-credentials --set tls.existingSecret=cluster-tls --set publicAddr=demo.pathwarden.test:443 --set image.ref=pathwarden/pathward-server:0.1.0)
+base=(--set credentials.existingSecret=cluster-credentials --set tls.existingSecret=cluster-tls --set publicAddr=demo.pathwarden.test:443)
 helm lint "$chart" "${base[@]}" >/dev/null
 helm template demo "$chart" "${base[@]}" >"$work/all.yaml"
 grep -q 'type: Recreate' "$work/all.yaml"
