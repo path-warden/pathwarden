@@ -20,11 +20,11 @@ Deep-research market analysis completed 2026-07-07 (verified-claim synthesis; so
 
 **Question raised:** Given the plan to release the majority of source under a tight license while monetizing paid auditing features and a hosted option — in a climate where AI is widely available, couldn't others simply breach the license and recreate the code with AI tools?
 
-**Assessment:** The concern is valid, but aimed at the wrong layer — and PathWarden itself is the proof.
+**Assessment:** The concern is valid, but licensing and competition pose different risks.
 
 ### Yes, AI makes license-laundering cheap. But it makes *legal* recreation even cheaper, and that was always allowed.
 
-A tight license (FSL, BSL, AGPL) protects the copyrighted *expression* of the code — it has never protected the functionality. Clean-room reimplementation of an entire product has been legal for decades. What's changed is the cost curve: an AI-equipped competitor doesn't need to breach the license to recreate PathWarden, because the feature matrix, docs, threat model, and public API surface are a sufficient spec. The uncomfortable mirror: PathWarden is itself a fast, largely AI-accelerated reconstruction of Teleport's core capabilities without touching Teleport's AGPL code. If that could be done to a company with a 9-year head start, someone can do it to PathWarden — *regardless* of the license chosen, and regardless of whether the source is published at all. Withholding source raises a cloner's cost only marginally; the license-breach scenario is actually the clumsy version of the attack.
+A license governs use of the code. A competitor can still design a similar product from public information: the feature matrix, documentation, threat model, and API tell them what customers expect. Withholding source does little to hide those requirements.
 
 So the right conclusion isn't "don't open the code" — it's "stop expecting any code, open or closed, to be the moat."
 

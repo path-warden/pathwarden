@@ -79,7 +79,7 @@ Exit criteria: all engineering gates ✅; test count and e2e scenarios green in 
 
 1. **Comparison pages** published from the verified §1.2 matrix, ❌s included; re-verify volatile cells ≤14 days before publish (G8).
 2. **Pricing page + policy** live (G9).
-3. **Migration story** front and center: "leave Teleport in one command" — importer guide, vs-Teleport page, migration guide polished.
+3. **Publish the [Teleport migration guide](docs/migrating-from-teleport.md).** Start with a separate PathWarden cluster, re-author access policies, and test both an allowed and a denied request against the intended service. Keep the source available for rollback. The optional importer helps inventory roles; its output is not proof of effective access.
 4. Launch content prepared: announcement post (the story: license betrayal → the cliff → the open-core-with-no-caps answer + tamper-evident evidence), Show HN draft, r/selfhosted + r/devops + lobste.rs posts, demo recording (asciicast playback of a recorded, MFA-gated session is itself the demo).
 5. Dry-run the quickstart from nothing on a clean VM — the first-hour experience is the funnel.
 

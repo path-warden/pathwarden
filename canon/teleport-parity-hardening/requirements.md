@@ -8,12 +8,9 @@ type: requirement
 
 ## Problem
 
-A comparative analysis of pathwarden against Teleport (`specs/security-and-scale-hardening/teleport-parity-analysis.md`,
-2026-07-06) confirmed that pathwarden is a faithful reduced-scope reimplementation of Teleport's
-access-proxy model, but surfaced a small set of **security-material** and **housekeeping** gaps that are
-defects rather than deliberate scope reductions. The prior `security-and-scale-hardening` spec explicitly
-deferred these as "a separate roadmap" and listed them under Out of Scope. This spec is that roadmap,
-narrowed to the items the analysis classifies as genuine gaps worth closing for parity.
+The 2026-07-06 access-proxy review (`specs/security-and-scale-hardening/teleport-parity-analysis.md`)
+identified five issues in Pathwarden's credential lifecycle and reverse tunnels. The earlier
+`security-and-scale-hardening` spec deferred them; this document defines their acceptance criteria.
 
 Five findings are in scope:
 
@@ -24,19 +21,17 @@ Five findings are in scope:
    Teleport already assigns different meanings.
 4. **Ephemeral-CA-key-when-unset** — a missing seal key silently produces an ephemeral key, which is a
    production foot-gun.
-5. **Reverse-tunnel SSH role inversion** — pathwarden's inner SSH roles are inverted vs Teleport (relay is
-   the SSH server, proxy is the SSH client, inner auth `none`). This is a firm requirement to match
-   Teleport: the relay/agent SHALL be the SSH client and the cluster proxy SHALL be the SSH server, with
-   the inner SSH layer authenticated. (Note: the transport-level firewall-traversal property is already
-   satisfied today — relays dial strictly outbound — so this item is scoped to the SSH role/authentication
-   inversion, not the network direction, which does not change.)
+5. **Reverse-tunnel SSH roles** — the relay/agent SHALL be the inner SSH client and the
+   cluster proxy SHALL be the inner SSH server. The proxy SHALL authenticate the relay at
+   the SSH layer. The relay still initiates the outbound network connection; no inbound
+   port is required at the relay.
 
 ### Priority tiers
 
 - **Must-have (P0):** Requirement 1 (generation counter + theft-lock) and Requirement 2 (dead-tunnel
   pruning) — the two findings with direct security/availability impact.
 - **Should-have (P1):** Requirement 4 (fail-closed CA seal key), a small change that removes a silent
-  prod foot-gun; and Requirement 5 (reverse-tunnel SSH inversion), a firm architectural-parity requirement.
+  production risk; and Requirement 5 (authenticated inner SSH with the relay as client).
 - **Nice-to-have (P2):** Requirement 3 (OID arc) — harmless while certs never cross systems, but worth
   fixing to keep certificates unambiguously interpretable and to stop squatting another vendor's arc.
 
@@ -103,9 +98,9 @@ recognized as valuable but are larger efforts with their own risk profiles.
 [REQ-023] WHEN determining production-vs-development behavior THEN the system SHALL derive it from explicit configuration only, such that the default (no opt-in, no key) is the safe fail-closed path.
 [REQ-024] WHEN the system fails closed for a missing seal key THEN the error message SHALL name the missing configuration and the opt-in that would permit insecure operation, so the failure is actionable.
 
-### Requirement 5 — Reverse-tunnel inner SSH roles must match Teleport, with an authenticated inner layer (P1, firm)
+### Requirement 5 — Authenticate the relay as the inner SSH client (P1, firm)
 
-#### User Story: As a security architect, I want the reverse tunnel's inner SSH roles to match Teleport — the relay/agent is the SSH **client** and the cluster proxy is the SSH **server** — with the inner SSH layer authenticated, so the topology is Teleport-faithful and the cluster cryptographically authenticates the agent at the SSH layer rather than relying solely on the outer mTLS handshake.
+#### User Story: As a security architect, I want the relay/agent to act as the SSH **client** and the cluster proxy as the SSH **server**, so the proxy authenticates the relay at the SSH layer rather than relying solely on the outer mTLS handshake.
 
 #### Scope note: The relay already establishes the tunnel with a strictly **outbound** connection, so the firewall-traversal property (no inbound port on the relay) already holds and SHALL be preserved unchanged. This requirement inverts only the inner SSH client/server roles and the inner authentication — not the network direction. The connector is explicitly out of scope: it runs no reverse SSH tunnel (it is an outbound credential agent plus local forwarder) and requires no change.
 
