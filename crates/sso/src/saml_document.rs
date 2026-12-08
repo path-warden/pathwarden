@@ -285,11 +285,11 @@ fn read_v2(doc: Document) -> Result<SsoConnectorResource> {
 
 fn literal(value: &str) -> bool {
     // URI-named claims and group names may contain ':' and '/'. Delimited regexes are not literals.
-    !value.trim().is_empty()
-        && !(value.starts_with('/') && value.ends_with('/'))
-        && !value
+    !(value.trim().is_empty()
+        || (value.starts_with('/') && value.ends_with('/'))
+        || value
             .chars()
-            .any(|c| c.is_control() || "*?+{}`$[]^|()<>\\".contains(c))
+            .any(|c| c.is_control() || "*?+{}`$[]^|()<>\\".contains(c)))
 }
 
 #[cfg(test)]
