@@ -1,0 +1,448 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026-11-25",
+  "generated_at": "2026-11-25T23:21:42.880529+00:00",
+  "live_qualified": false,
+  "results": [
+    {
+      "profile": "okta-oidc-v1",
+      "provider": "Okta",
+      "protocol": "oidc",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "offline-fixture-only",
+      "declared_cases": {
+        "allowed": true,
+        "candidate": true,
+        "denied": true,
+        "logout": true,
+        "mfa": true,
+        "ordinary": true,
+        "rollover": true,
+        "teardown": true
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "wrong_issuer",
+        "wrong_audience",
+        "replay",
+        "unregistered_callback",
+        "stale_auth_time",
+        "wrong_acr",
+        "key_rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No authorized Okta org was exercised; issuer propagation and tenant policy remain untested."
+    },
+    {
+      "profile": "okta-saml-v1",
+      "provider": "Okta",
+      "protocol": "saml",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "offline-fixture-only",
+      "declared_cases": {
+        "allowed": true,
+        "candidate": true,
+        "denied": true,
+        "logout": true,
+        "mfa": true,
+        "ordinary": true,
+        "rollover": true,
+        "teardown": true
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "bad_signature",
+        "wrong_audience",
+        "unknown_session_index",
+        "stale_authn_instant",
+        "wrong_authn_context",
+        "unregistered_acs",
+        "rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No Okta SAML application or signed SLO exchange was exercised in a tenant."
+    },
+    {
+      "profile": "keycloak-oidc-v1",
+      "provider": "Keycloak",
+      "protocol": "oidc",
+      "version": "v1",
+      "status": "observed-offline",
+      "catalog_status": "offline-fixture",
+      "declared_cases": {
+        "allowed": true,
+        "candidate": true,
+        "denied": true,
+        "logout": true,
+        "mfa": true,
+        "ordinary": true,
+        "rollover": true,
+        "teardown": true
+      },
+      "observed_cases": {
+        "allowed": true,
+        "candidate": true,
+        "denied": true,
+        "logout": true,
+        "mfa": false,
+        "ordinary": true,
+        "rollover": true,
+        "teardown": true
+      },
+      "negative_cases": [
+        "wrong_issuer",
+        "wrong_audience",
+        "replay",
+        "unregistered_callback",
+        "stale_auth_time",
+        "wrong_acr",
+        "key_rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "Only the installed generic Keycloak realm is covered by actual fixture output; arbitrary realm transforms and production propagation are untested.",
+      "fixture_mode": "keycloak-oidc",
+      "fixture_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
+      "tested_build": "sha256:a65b90ee6e5714e0f7158691a6cd693bf616f590d17763815deabf6e9d74818b",
+      "realm_signer_sha256": {
+        "before": "64956f965f65d839d8ada213b13ea25237cbe1e25692d65381757bdbd05e7699",
+        "after": "44adf34bc40a2d3e75fadacc231f3f3eb602a7991729f7edcce9f29b4e03d646"
+      },
+      "local_revocation_observed": true
+    },
+    {
+      "profile": "keycloak-saml-v1",
+      "provider": "Keycloak",
+      "protocol": "saml",
+      "version": "v1",
+      "status": "observed-offline",
+      "catalog_status": "offline-fixture",
+      "declared_cases": {
+        "allowed": true,
+        "candidate": true,
+        "denied": true,
+        "logout": true,
+        "mfa": true,
+        "ordinary": true,
+        "rollover": true,
+        "teardown": true
+      },
+      "observed_cases": {
+        "allowed": true,
+        "candidate": false,
+        "denied": true,
+        "logout": true,
+        "mfa": false,
+        "ordinary": true,
+        "rollover": true,
+        "teardown": true
+      },
+      "negative_cases": [
+        "bad_signature",
+        "wrong_audience",
+        "unknown_session_index",
+        "stale_authn_instant",
+        "wrong_authn_context",
+        "unregistered_acs",
+        "rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "Only the installed generic Keycloak realm is covered by actual fixture output; vendor-specific realm transforms remain untested.",
+      "fixture_mode": "saml-interop",
+      "fixture_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
+      "tested_build": "sha256:a65b90ee6e5714e0f7158691a6cd693bf616f590d17763815deabf6e9d74818b",
+      "local_revocation_observed": true,
+      "realm_signer_sha256": {
+        "before": "c70aecf4ef154f09c187d3589ceac45d35aa93b5a6abb43feab2eb8c58fe1344",
+        "after": "7d9906516619bcdcf02f66837b8bf95e8fb0a723bc1e7e8688bcd4cb6f7c0c0f"
+      }
+    },
+    {
+      "profile": "gitlab-oidc-v1",
+      "provider": "GitLab",
+      "protocol": "oidc",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "wrong_issuer",
+        "wrong_audience",
+        "replay",
+        "unregistered_callback",
+        "missing_claim",
+        "key_rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No GitLab instance or tenant was available; the generic preset has not been qualified."
+    },
+    {
+      "profile": "onelogin-saml-v1",
+      "provider": "OneLogin",
+      "protocol": "saml",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "bad_signature",
+        "wrong_nameid",
+        "wrong_audience",
+        "stale_authn_instant",
+        "unregistered_acs",
+        "rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No OneLogin descriptor or tenant was available; NameID/assertion shape remains untested."
+    },
+    {
+      "profile": "adfs-saml-v1",
+      "provider": "ADFS",
+      "protocol": "saml",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "bad_signature",
+        "wrong_context",
+        "wrong_audience",
+        "stale_authn_instant",
+        "unregistered_acs",
+        "rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No Windows AD FS server was available; canonicalization and requested-context behavior are untested."
+    },
+    {
+      "profile": "jumpcloud-saml-v1",
+      "provider": "JumpCloud",
+      "protocol": "saml",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "bad_signature",
+        "wrong_context",
+        "wrong_audience",
+        "stale_authn_instant",
+        "unregistered_acs",
+        "rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No JumpCloud tenant was available; canonicalization and context comparison are untested."
+    },
+    {
+      "profile": "pingone-oidc-v1",
+      "provider": "PingOne",
+      "protocol": "oidc",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "wrong_issuer",
+        "wrong_audience",
+        "replay",
+        "stale_auth_time",
+        "wrong_acr",
+        "unregistered_callback",
+        "key_rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No PingOne tenant was available; claims and freshness dialect are untested."
+    },
+    {
+      "profile": "pingfederate-saml-v1",
+      "provider": "PingFederate",
+      "protocol": "saml",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "bad_signature",
+        "wrong_context",
+        "wrong_audience",
+        "stale_authn_instant",
+        "unregistered_acs",
+        "rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No PingFederate server was available; SAML claims and freshness remain untested."
+    },
+    {
+      "profile": "netiq-oidc-v1",
+      "provider": "NetIQ",
+      "protocol": "oidc",
+      "version": "v1",
+      "status": "not-run",
+      "catalog_status": "recipe-only",
+      "declared_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "observed_cases": {
+        "allowed": false,
+        "candidate": false,
+        "denied": false,
+        "logout": false,
+        "mfa": false,
+        "ordinary": false,
+        "rollover": false,
+        "teardown": false
+      },
+      "negative_cases": [
+        "wrong_issuer",
+        "wrong_audience",
+        "replay",
+        "stale_auth_time",
+        "wrong_acr",
+        "unregistered_callback",
+        "key_rollover_gap"
+      ],
+      "live_qualified": false,
+      "live_gap": "No NetIQ issuer was available; actual vendor ACR representation and MFA validation are untested."
+    }
+  ]
+}

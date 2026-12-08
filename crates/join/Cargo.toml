@@ -1,0 +1,27 @@
+[package]
+name = "pw-join"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+pw-locks = { path = "../locks" }
+async-trait = { workspace = true }
+bcrypt = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+jsonwebtoken = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+pw-ca = { path = "../ca" }
+tokio = { workspace = true }
+base64 = { workspace = true }

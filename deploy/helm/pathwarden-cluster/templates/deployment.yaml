@@ -1,0 +1,146 @@
+{{- $root := . -}}
+{{- if and (not .Values.qualification.twoPod.enabled) .Values.qualification.twoPod.admission.enabled }}
+{{- fail "qualification.twoPod.admission requires qualification.twoPod.enabled" }}
+{{- end }}
+{{- if and (not .Values.qualification.twoPod.admission.enabled) (or .Values.qualification.twoPod.admission.a.existingConfigMap .Values.qualification.twoPod.admission.b.existingConfigMap) }}
+{{- fail "qualification.twoPod.admission refs require admission.enabled" }}
+{{- end }}
+{{- if .Values.qualification.twoPod.enabled }}
+{{- if eq .Values.qualification.twoPod.peerSecrets.a.existingSecret .Values.qualification.twoPod.peerSecrets.b.existingSecret }}
+{{- fail "qualification.twoPod requires distinct peer Secrets for A and B" }}
+{{- end }}
+{{- if .Values.qualification.twoPod.admission.enabled }}
+{{- range $replica := list "a" "b" }}
+{{- $admission := index $root.Values.qualification.twoPod.admission $replica }}
+{{- if not $admission.existingConfigMap }}
+{{- fail (printf "qualification.twoPod.admission.%s.existingConfigMap is required" $replica) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $replica := list "a" "b" }}
+{{- include "pathwarden-cluster.deployment" (dict "root" $root "replica" $replica) }}
+---
+{{- end }}
+{{- else }}
+{{- include "pathwarden-cluster.deployment" (dict "root" $root "replica" "") }}
+{{- end }}
+{{- define "pathwarden-cluster.deployment" }}
+{{- $root := .root -}}
+{{- $replica := .replica -}}
+{{- $join := $root.Values.kubernetesJoin.existingConfigMap -}}
+{{- $admission := dict -}}
+{{- $admissionEnabled := and $replica $root.Values.qualification.twoPod.admission.enabled }}
+{{- if $admissionEnabled }}{{ $admission = index $root.Values.qualification.twoPod.admission $replica }}{{ end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ if $replica }}{{ printf "%s-%s" (include "pathwarden-cluster.fullname" $root) $replica | trunc 63 | trimSuffix "-" }}{{ else }}{{ include "pathwarden-cluster.fullname" $root }}{{ end }}
+  labels:
+    {{- include "pathwarden-cluster.labels" $root | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "pathwarden-cluster.selector" $root | nindent 6 }}
+      {{ if $replica }}pathwarden.io/replica: {{ $replica }}{{ end }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden-cluster.selector" $root | nindent 8 }}
+        {{ if $replica }}pathwarden.io/replica: {{ $replica }}{{ end }}
+      annotations:
+        checksum/config: {{ include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: pathward-server
+          image: {{ $root.Values.image.ref | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          args: ["--config", "/etc/pathwarden/server.yaml"]
+          ports: [{name: proxy, containerPort: 8443}]
+          env:
+            - {name: PATHWARD_JOIN_ROLES, value: "app"}
+            {{ if $replica }}- {name: PATHWARD_MULTI_INSTANCE, value: "true"}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_PATHWAYS_ENABLED, value: "true"}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_PATHWAYS_DEFAULT_BACKEND, value: "remote"}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_PATHWAYS_REQUIRE_TUNNEL, value: "true"}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_RECORDING_ENABLED, value: "true"}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_RECORDING_FAILURE_POLICY, value: "strict"}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_QUALIFICATION_PROFILE, value: /etc/pathwarden-admission/profile.json}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_QUALIFICATION_RECORD, value: /etc/pathwarden-admission/record.json}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_QUALIFICATION_SIGNATURE, value: /etc/pathwarden-admission/signature.jwt}{{ end }}
+            {{ if $admissionEnabled }}- {name: PATHWARD_QUALIFICATION_KEY, value: /etc/pathwarden-admission/public.pem}{{ end }}
+            {{ if $replica }}- {name: PATHWARD_REPLICA_PEER_CONFIG, value: /run/pathwarden/peer/peer.json}{{ end }}
+            {{- if $join }}
+            - {name: PATHWARD_JOIN_K8S_JWKS, value: /etc/pathwarden/kubernetes-join/jwks.json}
+            - {name: PATHWARD_JOIN_K8S_ISSUER, valueFrom: {configMapKeyRef: {name: {{ $join | quote }}, key: issuer}}}
+            - {name: PATHWARD_JOIN_K8S_AUDIENCES, valueFrom: {configMapKeyRef: {name: {{ $join | quote }}, key: audiences}}}
+            - {name: PATHWARD_JOIN_K8S_SUBJECTS, valueFrom: {configMapKeyRef: {name: {{ $join | quote }}, key: subjects}}}
+            - {name: PATHWARD_JOIN_K8S_ROLES, value: "node,app"}
+            - {name: PATHWARD_JOIN_K8S_RELAY_BINDINGS, valueFrom: {configMapKeyRef: {name: {{ $join | quote }}, key: relayBindings}}}
+            {{- end }}
+            - {name: PATHWARD_WEB_ADMIN_USER, value: {{ $root.Values.admin.username | quote }}}
+            - {name: PATHWARD_JOIN_TOKEN, valueFrom: {secretKeyRef: {name: {{ $root.Values.credentials.existingSecret | quote }}, key: {{ $root.Values.credentials.joinTokenKey | quote }}}}}
+            - {name: PATHWARD_ENCRYPTION_KEY, valueFrom: {secretKeyRef: {name: {{ $root.Values.credentials.existingSecret | quote }}, key: {{ $root.Values.credentials.sealingKeyKey | quote }}}}}
+            - {name: PATHWARD_WEB_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: {{ $root.Values.credentials.existingSecret | quote }}, key: {{ $root.Values.credentials.adminPasswordKey | quote }}}}}
+            {{- if eq $root.Values.backend.type "postgres" }}
+            - {name: PATHWARD_PG_URL, valueFrom: {secretKeyRef: {name: {{ $root.Values.backend.existingSecret | quote }}, key: {{ $root.Values.backend.secretKey | quote }}}}}
+            {{- end }}
+            - {name: PATHWARD_PUBLIC_CA_FILE, value: /var/lib/pathwarden/public-ca.pem}
+            {{- if $root.Values.tls.existingSecret }}
+            - {name: PATHWARD_WEB_TLS_CERT_FILE, value: /run/pathwarden/tls/tls.crt}
+            - {name: PATHWARD_WEB_TLS_KEY_FILE, value: /run/pathwarden/tls/tls.key}
+            {{- end }}
+            {{- if $root.Values.saml.existingSecret }}
+            {{- range $key := list "PATHWARD_CANDIDATE_SECRET_POLICY" "OKTA_METADATA_SIGNER" "OKTA_SP_KEY" "OKTA_SP_CERT" }}
+            - {name: {{ $key }}, valueFrom: {secretKeyRef: {name: {{ $root.Values.saml.existingSecret | quote }}, key: {{ $key }}}}}
+            {{- end }}
+            {{- end }}
+          readinessProbe: {httpGet: {scheme: HTTPS, path: /readyz, port: proxy}, periodSeconds: 5, timeoutSeconds: 3, failureThreshold: 12}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources:
+            {{- toYaml $root.Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pathwarden, readOnly: true}
+            {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/profile.json, subPath: profile.json, readOnly: true}{{ end }}
+            {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/record.json, subPath: record.json, readOnly: true}{{ end }}
+            {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/signature.jwt, subPath: signature.jwt, readOnly: true}{{ end }}
+            {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/public.pem, subPath: public.pem, readOnly: true}{{ end }}
+            {{ if $join }}- {name: kubernetes-join, mountPath: /etc/pathwarden/kubernetes-join, readOnly: true}{{ end }}
+            - {name: data, mountPath: /var/lib/pathwarden}
+            {{ if $root.Values.tls.existingSecret }}- {name: tls, mountPath: /run/pathwarden/tls, readOnly: true}{{ end }}
+            {{ if $replica }}- {name: peer, mountPath: /run/pathwarden/peer, readOnly: true}{{ end }}
+      volumes:
+        - {name: config, configMap: {name: {{ include "pathwarden-cluster.fullname" $root }}-config}}
+        {{- if $admissionEnabled }}
+        - name: admission
+          configMap:
+            name: {{ $admission.existingConfigMap | quote }}
+            defaultMode: 0444
+            items:
+              - {key: {{ $admission.profileKey | quote }}, path: profile.json}
+              - {key: {{ $admission.recordKey | quote }}, path: record.json}
+              - {key: {{ $admission.signatureKey | quote }}, path: signature.jwt}
+              - {key: {{ $admission.trustedKeyKey | quote }}, path: public.pem}
+        {{- end }}
+        {{ if $join }}- {name: kubernetes-join, configMap: {name: {{ $join | quote }}}}{{ end }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ if $root.Values.persistence.existingClaim }}{{ $root.Values.persistence.existingClaim | quote }}{{ else if $replica }}{{ printf "%s-data-%s" (include "pathwarden-cluster.fullname" $root) $replica | quote }}{{ else }}{{ printf "%s-data" (include "pathwarden-cluster.fullname" $root) | quote }}{{ end }}
+        {{- if $root.Values.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ $root.Values.tls.existingSecret | quote }}
+            items:
+              - {key: {{ $root.Values.tls.certKey | quote }}, path: tls.crt}
+              - {key: {{ $root.Values.tls.keyKey | quote }}, path: tls.key}
+        {{- end }}
+        {{- if $replica }}
+        - name: peer
+          secret:
+            secretName: {{ (index $root.Values.qualification.twoPod.peerSecrets $replica).existingSecret | quote }}
+            items: [{key: peer.json, path: peer.json}, {key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}, {key: ca.crt, path: ca.crt}]
+        {{- end }}
+{{- end }}

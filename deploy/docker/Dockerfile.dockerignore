@@ -1,0 +1,16 @@
+# Build-context ignore for deploy/docker/Dockerfile (BuildKit uses <dockerfile>.dockerignore).
+# Context is the repo root; keep only what the workspace build needs.
+target/
+.git/
+.github/
+specs/
+deploy/
+test/
+**/*.md
+**/.DS_Store
+**/release-priv.pem
+# Frontend: node_modules is huge and the SPA is rebuilt in the `frontend` stage (npm ci); ui/build
+# and .svelte-kit are regenerated there too, so they need not enter the context.
+**/node_modules/
+services/webadmin/ui/.svelte-kit/
+services/webadmin/ui/build/

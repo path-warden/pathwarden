@@ -1,0 +1,23 @@
+# Teleport source profile. The app_service.apps entries are carried into the
+# operator-authored Pathwarden relay document; token_name is intentionally not
+# accepted by the Pathwarden chart.
+version: v3
+teleport:
+  nodename: app-agent-1
+  proxy_server: teleport.example.com:443
+  join_params:
+    method: token
+    token_name: /run/secrets/teleport-join-token
+auth_service:
+  enabled: false
+proxy_service:
+  enabled: false
+ssh_service:
+  enabled: false
+app_service:
+  enabled: true
+  apps:
+    - name: web
+      uri: http://web.workload.svc.cluster.local:8080
+    - name: metrics
+      uri: http://metrics.workload.svc.cluster.local:9090

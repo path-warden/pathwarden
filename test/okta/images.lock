@@ -1,0 +1,5 @@
+# Immutable public inputs to the offline lab. Only the explicit prestage command pulls.
+postgres:16.6@sha256:2c70671424b21cc706545c364bc96d12ea1526d6080e29abf7e25b50b28ba97b
+quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+selenium/standalone-chromium:4.27.0-20241127@sha256:aaeaebd21b37d3213249dcaabdd1acdefc344e1e1106bc4aec778004d85ebd31
+python:3.12.8-slim@sha256:8859bd6ca943079262c27e38b7119cdacede77c463139a15651dd340087a6cc9

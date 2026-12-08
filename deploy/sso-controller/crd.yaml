@@ -1,0 +1,113 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ssoconnectors.sso.pathwarden.dev
+spec:
+  group: sso.pathwarden.dev
+  scope: Namespaced
+  names:
+    plural: ssoconnectors
+    singular: ssoconnector
+    kind: SSOConnector
+    shortNames: [ssoc]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources: {status: {}}
+    schema:
+      openAPIV3Schema:
+        type: object
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [resource]
+            properties:
+              importRevision: {type: integer, format: int64, minimum: 1}
+              candidateRevision: {type: integer, format: int64, minimum: 1}
+              retainOnDelete: {type: boolean, default: false}
+              testedBy: {type: string, minLength: 1, maxLength: 256}
+              resource:
+                type: object
+                required: [kind]
+                properties:
+                  allow_metadata_other_canonicalization: {"type":"boolean"}
+                  allow_verified_email: {"type":"boolean"}
+                  allowed_signing_algorithms: {"type":"array","items":{"type":"string"}}
+                  assertion_consumer_url: {"type":"string"}
+                  audience: {"type":"string"}
+                  authn_context_comparison: {"type":"string","enum":["exact","minimum","maximum","better"]}
+                  binding: {"type":"string","enum":["http_post","http_redirect"]}
+                  callback_uris: {"type":"array","items":{"type":"string"}}
+                  cap_by_evidence_expiry: {"type":"boolean"}
+                  cli_return_uris: {"type":"array","items":{"type":"string"}}
+                  client_authentication: {"type":"string","enum":["client_secret_post","client_secret_basic"]}
+                  client_id: {"type":"string"}
+                  client_secret: {"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$"}
+                  credential_ttl_secs: {"type":"integer","minimum":0,"nullable":true}
+                  decryption_key: {"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$","nullable":true}
+                  directory: {"type":"object","required":["provider","allowed_groups"],"properties":{"allowed_groups":{"type":"array","items":{"type":"string"}},"provider":{"type":"object","required":["kind"],"properties":{"client_id":{"type":"string"},"cloud":{"type":"string","enum":["global","us_government","china"]},"credential":{"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$"},"group_type":{"type":"string","enum":["security","microsoft365","any"]},"tenant_id":{"type":"string"},"customer_id":{"type":"string"},"delegated_admin":{"type":"string"},"delegated_credential":{"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$"},"domain":{"type":"string"},"membership_mode":{"type":"string","enum":["direct","transitive"]},"service_account_email":{"type":"string"},"kind":{"type":"string","enum":["entra","workspace"]}}}},"nullable":true}
+                  endpoints: {"type":"object","required":["authorization","token","jwks"],"properties":{"authorization":{"type":"string"},"jwks":{"type":"string"},"token":{"type":"string"},"userinfo":{"type":"string","nullable":true}},"nullable":true}
+                  group_claim: {"type":"string"}
+                  groups_claim: {"type":"string"}
+                  issuer: {"type":"string"}
+                  kind: {"type":"string","enum":["oidc","okta_oidc","github","saml"]}
+                  login_rules: {"type":"object","properties":{"approved_roles":{"type":"array","items":{"type":"string"}},"rules":{"type":"array","items":{"type":"object","required":["claim","value","roles"],"properties":{"claim":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"value":{"type":"string"}}}},"transforms":{"type":"array","items":{"type":"object","required":["claim"],"properties":{"add":{"type":"array","items":{"type":"string"}},"claim":{"type":"string"},"drop":{"type":"boolean"},"normalize":{"type":"boolean"}}}}},"nullable":true}
+                  logout_policy: {"type":"string","enum":["local_only","oidc_rp_initiated","saml_single_logout"]}
+                  mappings: {"type":"array","items":{"type":"object","required":["claim","value","roles"],"properties":{"claim":{"type":"string"},"roles":{"type":"array","items":{"type":"string"}},"value":{"type":"string"}}}}
+                  max_age_secs: {"type":"integer","minimum":0,"nullable":true}
+                  metadata_url: {"type":"string"}
+                  metadata_xml: {"type":"string","nullable":true}
+                  mfa: {"type":"object","required":["client_id","client_secret"],"properties":{"client_authentication":{"type":"string","enum":["client_secret_post","client_secret_basic"]},"client_id":{"type":"string"},"client_secret":{"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$"},"required_acr":{"type":"array","items":{"type":"string"}}},"nullable":true}
+                  organization_roles: {"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}}
+                  post_logout_redirect_uris: {"type":"array","items":{"type":"string"}}
+                  prompt: {"type":"string","nullable":true}
+                  redirect_uri: {"type":"string"}
+                  request_binding: {"type":"string","enum":["http_post","http_redirect"]}
+                  request_object: {"type":"object","required":["signing_secret","key_id"],"properties":{"algorithm":{"type":"string"},"key_id":{"type":"string"},"next_key_id":{"type":"string","nullable":true},"signing_secret":{"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$"},"signing_secret_next":{"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$","nullable":true},"use_next":{"type":"boolean"}},"nullable":true}
+                  require_signed_assertions: {"type":"boolean"}
+                  required_acr: {"type":"array","items":{"type":"string"}}
+                  required_authn_context: {"type":"array","items":{"type":"string"}}
+                  scopes: {"type":"array","items":{"type":"string"}}
+                  server: {"type":"string"}
+                  service_provider_issuer: {"type":"string","nullable":true}
+                  sign_requests: {"type":"boolean"}
+                  signing_certificate: {"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$","nullable":true}
+                  signing_certificate_next: {"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$","nullable":true}
+                  signing_certificates: {"type":"array","items":{"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$"}}
+                  signing_key: {"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$","nullable":true}
+                  signing_key_next: {"type":"string","pattern":"^env:[A-Za-z_][A-Za-z0-9_]*$","nullable":true}
+                  signing_key_slot: {"type":"string","enum":["current","next"]}
+                  stable_subject_attribute: {"type":"string","nullable":true}
+                  stable_subject_claim: {"type":"string"}
+                  team_roles: {"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}}
+                  test_mode: {"type":"boolean"}
+                  token_endpoint_auth_method: {"type":"string","enum":["client_secret_post","client_secret_basic"],"nullable":true}
+                  trait_allowlist: {"type":"array","items":{"type":"string"}}
+                  trusted_username_attribute: {"type":"string","nullable":true}
+                  use_email_name_id: {"type":"boolean"}
+                  userinfo: {"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"},"mapped_claims":{"type":"array","items":{"type":"string"}}},"nullable":true}
+                  username_attribute: {"type":"string","nullable":true}
+                  username_claim: {"type":"string"}
+                  verified_email_attribute: {"type":"string","nullable":true}
+                  verified_email_claim: {"type":"string","nullable":true}
+          status:
+            type: object
+            properties:
+              observedGeneration: {type: integer, format: int64}
+              revision: {type: integer, format: int64}
+              candidateRevision: {type: integer, format: int64}
+              activeRevision: {type: integer, format: int64}
+              conditions:
+                type: array
+                items:
+                  type: object
+                  required: [type, status, reason, message]
+                  properties:
+                    type: {type: string}
+                    status: {type: string, enum: ["True", "False"]}
+                    reason: {type: string}
+                    message: {type: string}
+                    observedGeneration: {type: integer, format: int64}
+                    lastTransitionTime: {type: string, format: date-time}

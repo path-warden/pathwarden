@@ -1,0 +1,26 @@
+image:
+  ref: pathwarden/relay:0.1.0
+  pullPolicy: IfNotPresent
+roles: app
+proxyAddr: pathwarden.example.com:443
+joinParams:
+  method: token
+  existingSecret: app-agent-token
+  serviceAccountName: ""
+  audience: ""
+ca:
+  existingConfigMap: pathwarden-cluster-ca-v1
+relay:
+  config:
+    existingConfigMap: app-agent-relay-v1
+    key: relay.yaml
+persistence:
+  storageClass: ""
+  size: 1Gi
+  accessModes: [ReadWriteOnce]
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 256Mi

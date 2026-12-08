@@ -1,0 +1,104 @@
+{{- $relayConfigMap := required "relay.config.existingConfigMap is required" .Values.relay.config.existingConfigMap -}}
+{{- $relayConfigKey := required "relay.config.key is required" .Values.relay.config.key -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-relay
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: relay
+spec:
+  replicas: {{ .Values.relay.replicas }}
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "relay") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "relay") | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # Numeric UID/GID of the distroless "nonroot" user; kubelet cannot verify a named user
+        # against runAsNonRoot, so it must be given explicitly.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          image: "{{ .Values.image.prefix }}/relay:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Configuration is the mounted YAML file; the join token is the only secret and stays in
+          # env (--token binds PATHWARD_JOIN_TOKEN).
+          args:
+            - "--ca"
+            - "/admin/bootstrap-ca.pem"
+            - "--config"
+            - "/etc/pathwarden/relay.yaml"
+          env:
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: join-token
+          volumeMounts:
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
+            - name: identity
+              mountPath: /var/lib/pathwarden/relay
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.relay.resources | nindent 12 }}
+        {{- if .Values.mock.responder.enabled }}
+        - name: target-recorder
+          image: "{{ .Values.image.prefix }}/pathward-mock:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "http-respond"
+            - "--bind"
+            - {{ printf "127.0.0.1:%v" .Values.mock.responder.port | quote }}
+            - "--control"
+            - {{ printf "0.0.0.0:%v" .Values.mock.responder.healthPort | quote }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.mock.responder.healthPort }}
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 1
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.mock.responder.resources | nindent 12 }}
+        {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $relayConfigMap | quote }}
+            items:
+              - key: {{ $relayConfigKey | quote }}
+                path: relay.yaml
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
+        - name: identity
+          {{- if .Values.relay.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-relay-identity" (include "pathwarden.fullname" .)) .Values.relay.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

@@ -1,0 +1,174 @@
+{
+  "realm": "pathwarden-offline",
+  "enabled": true,
+  "sslRequired": "all",
+  "clients": [{
+    "clientId": "pathwarden-synthetic",
+    "enabled": true,
+    "protocol": "openid-connect",
+    "publicClient": false,
+    "secret": "synthetic-web-client-only",
+    "protocolMappers": [{
+      "name": "pathwarden-username",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-usermodel-property-mapper",
+      "config": {
+        "user.attribute": "username",
+        "claim.name": "preferred_username",
+        "jsonType.label": "String",
+        "id.token.claim": "true"
+      }
+    }, {
+      "name": "pathwarden-department",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-usermodel-attribute-mapper",
+      "config": {
+        "user.attribute": "department",
+        "claim.name": "department",
+        "jsonType.label": "String",
+        "id.token.claim": "true",
+        "access.token.claim": "true",
+        "userinfo.token.claim": "true"
+      }
+    }, {
+      "name": "pathwarden-audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {
+        "included.client.audience": "pathwarden-synthetic",
+        "id.token.claim": "true",
+        "access.token.claim": "false"
+      }
+    }],
+    "attributes": {"pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "https://pw.test/web/auth/logout/return"},
+    "redirectUris": ["https://pw.test/web/sso/okta/callback", "https://pw.test/web/sso/test-oidc/callback"],
+    "webOrigins": ["https://pw.test"]
+  }, {
+    "clientId": "publish-oidc",
+    "enabled": true,
+    "protocol": "openid-connect",
+    "publicClient": false,
+    "secret": "synthetic-publish-oidc-client",
+    "protocolMappers": [{
+      "name": "pathwarden-publisher-username",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-usermodel-property-mapper",
+      "config": {
+        "user.attribute": "username",
+        "claim.name": "preferred_username",
+        "jsonType.label": "String",
+        "id.token.claim": "true",
+        "access.token.claim": "true",
+        "userinfo.token.claim": "true"
+      }
+    }],
+    "redirectUris": ["https://pw.test/web/sso/publish-oidc/callback"],
+    "webOrigins": ["https://pw.test"],
+    "authenticationFlowBindingOverrides": {"browser": "47706509-ac55-4cbd-9a12-37ffcf54e22b"},
+    "attributes": {"pkce.code.challenge.method": "S256", "acr.loa.map": "{\"urn:pathwarden:assurance:step-up\":2}"}
+  }, {
+    "clientId": "https://pw.test/saml",
+    "enabled": true,
+    "protocol": "saml",
+    "attributes": {
+      "saml.assertion.signature": "true",
+      "saml.server.signature": "false",
+      "saml.signature.algorithm": "RSA_SHA256",
+      "saml_name_id_format": "email",
+      "saml_force_name_id_format": "true",
+      "saml.force.post.binding": "true",
+      "saml.client.signature": "true",
+      "saml.encrypt": "false",
+      "saml.authnstatement": "true"
+    },
+    "redirectUris": ["https://pw.test/web/sso/saml/callback", "https://pw.test/web/sso/workforce/callback", "https://pw.test/web/sso/cli-workforce/callback", "https://pw.test/web/sso/assured-workforce/callback", "https://pw.test/web/sso/test-saml/callback"],
+    "protocolMappers": [{
+      "name": "pathwarden-username",
+      "protocol": "saml",
+      "protocolMapper": "saml-user-property-mapper",
+      "config": {
+        "user.attribute": "username",
+        "attribute.name": "username",
+        "friendly.name": "username",
+        "attribute.nameformat": "Basic"
+      }
+    }]
+  }],
+  "authenticationFlows": [{
+    "id": "47706509-ac55-4cbd-9a12-37ffcf54e22b",
+    "alias": "browser-loa2",
+    "description": "Password and OTP authentication for publish step-up",
+    "providerId": "basic-flow",
+    "topLevel": true,
+    "builtIn": false,
+    "authenticationExecutions": [
+      {"authenticator": "auth-username-password-form", "requirement": "REQUIRED", "priority": 10},
+      {"flowAlias": "browser-loa2-forms", "authenticatorFlow": true, "requirement": "CONDITIONAL", "priority": 20}
+    ]
+  }, {
+    "alias": "browser-loa2-forms",
+    "description": "Award LoA 2 only after the publisher verifies a fresh OTP",
+    "providerId": "basic-flow",
+    "topLevel": false,
+    "builtIn": false,
+    "authenticationExecutions": [
+      {"authenticator": "conditional-level-of-authentication", "authenticatorConfig": "browser-loa2-level", "requirement": "REQUIRED", "priority": 10},
+      {"authenticator": "auth-otp-form", "requirement": "REQUIRED", "priority": 20}
+    ]
+  }],
+  "authenticatorConfig": [{
+    "alias": "browser-loa2-level",
+    "config": {"loa-condition-level": "2", "loa-max-age": "0"}
+  }],
+  "users": [{
+    "id": "00000000-1111-4111-8111-000000000001",
+    "username": "synthetic.operator",
+    "enabled": true,
+    "email": "operator@offline.invalid",
+    "emailVerified": true,
+    "attributes": {"department": ["engineering"]},
+    "firstName": "Synthetic",
+    "lastName": "Operator",
+    "credentials": [{"type": "password", "value": "synthetic-password", "temporary": false}]
+  }, {
+    "id": "00000000-1111-4111-8111-000000000003",
+    "username": "synthetic.finance",
+    "enabled": true,
+    "email": "finance@offline.invalid",
+    "emailVerified": true,
+    "attributes": {"department": ["finance"]},
+    "firstName": "Synthetic",
+    "lastName": "Finance",
+    "credentials": [{"type": "password", "value": "synthetic-finance-password", "temporary": false}]
+  }, {
+    "username": "synthetic.saml.operator",
+    "enabled": true,
+    "email": "saml.operator@offline.invalid",
+    "emailVerified": true,
+    "firstName": "Synthetic SAML",
+    "lastName": "Operator",
+    "credentials": [{"type": "password", "value": "synthetic-saml-password", "temporary": false}]
+  }, {
+    "username": "plain.saml",
+    "enabled": true, "email": "plain.saml@offline.invalid", "emailVerified": true,
+    "firstName": "Plain", "lastName": "SAML",
+    "credentials": [{"type": "password", "value": "synthetic-saml-password", "temporary": false}]
+  }, {
+    "username": "assured.saml",
+    "enabled": true, "email": "assured.saml@offline.invalid", "emailVerified": true,
+    "firstName": "Assured", "lastName": "SAML",
+    "credentials": [{"type": "password", "value": "synthetic-saml-password", "temporary": false}]
+  }, {
+    "id": "00000000-1111-4111-8111-000000000002",
+    "username": "synthetic.publisher",
+    "enabled": true,
+    "email": "publisher@offline.invalid",
+    "emailVerified": true,
+    "firstName": "Synthetic",
+    "lastName": "Publisher",
+    "credentials": [
+      {"type": "password", "value": "synthetic-publish-password", "temporary": false},
+      {"type": "otp", "userLabel": "fixture publisher TOTP", "secretData": "{\"value\":\"fixture-publisher-key\"}", "credentialData": "{\"subType\":\"totp\",\"digits\":6,\"counter\":0,\"period\":30,\"algorithm\":\"HmacSHA1\"}"}
+    ]
+  }]
+}

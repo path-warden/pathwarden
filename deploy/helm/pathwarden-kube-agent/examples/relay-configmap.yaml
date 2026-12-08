@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-agent-relay-v1
+  namespace: workload
+  labels:
+    app.kubernetes.io/managed-by: operator
+immutable: true
+data:
+  relay.yaml: |
+    version: v2
+    pathwarden:
+      nodename: app-agent-1
+      proxy_server: pathwarden.example.com:443
+      proxy_sni: pathwarden.example.com
+    app_service:
+      apps:
+        - name: web
+          uri: http://web.workload.svc.cluster.local:8080
+        - name: metrics
+          uri: http://metrics.workload.svc.cluster.local:9090

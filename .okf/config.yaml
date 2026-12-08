@@ -1,0 +1,26 @@
+# Repository key: prefix for minted Canon artifact IDs (e.g. OKF-3F8A...).
+repository_key: OKF
+
+# Canon roots: directories that hold the authoritative tier. Everything else
+# under the store is treated as Reference. Files here are validated by `memphis gate`.
+canon_roots:
+  - canon
+
+# Spec roots: directories scanned for spec documents (requirements.md,
+# design.md) that `memphis project` turns into typed Canon. Covers the local
+# specs/ layout and Kiro's .kiro/specs/ layout by default.
+spec_roots:
+  - specs
+  - .kiro/specs
+
+# Ticketing provider: format-lints external "## Related Tickets" links.
+# One of: github, jira, linear, azure-devops, servicenow, none.
+ticketing:
+  provider: github
+
+# Enforcement: reclassify gate findings by rule code. Empty = each rule keeps
+# its default severity. Uncomment and list rule codes to override.
+enforcement: {}
+  # blocking: [missing_required_section]
+  # advisory: [ears_conformance]
+  # disabled: [iso29148_singular]

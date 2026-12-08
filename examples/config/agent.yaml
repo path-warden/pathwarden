@@ -1,0 +1,12 @@
+# Same document for relay --config and pathwardctl relay create --config.
+version: v2
+pathwarden:
+  nodename: app-agent-1
+  proxy_server: "localhost:18443"
+  proxy_sni: localhost
+app_service:
+  apps:
+    - name: web
+      uri: "http://127.0.0.1:8080"
+    - name: metrics
+      uri: "http://127.0.0.1:9090"

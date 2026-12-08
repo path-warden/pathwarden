@@ -1,0 +1,34 @@
+[package]
+name = "pw-ca"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-identity = { path = "../identity" }
+pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
+pw-locks = { path = "../locks" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true }
+ring = { workspace = true }
+rcgen = { workspace = true, features = ["x509-parser"] }
+aws-lc-rs = { workspace = true }
+x509-parser = { workspace = true }
+jsonwebtoken = { workspace = true }
+ssh-key = { workspace = true }
+rand = { version = "0.10", features = ["thread_rng"] }
+base64 = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+time = "0.3"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+pw-tls = { path = "../tls" }

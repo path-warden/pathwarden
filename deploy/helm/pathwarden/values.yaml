@@ -1,0 +1,192 @@
+# Default values for the pathwarden integration chart. Defaults are safe for rendering; the local
+# k3d harness supplies immutable run tags, run-scoped secrets, and the integration topology.
+
+image:
+  # Images are referenced as <prefix>/pathward-server, <prefix>/relay, <prefix>/connector at <tag>.
+  prefix: pathwarden
+  tag: dev
+  # Local harnesses import this image into k3d or kind; registry pulls are disabled.
+  pullPolicy: Never
+
+cluster:
+  # PATHWARD_CLUSTER_NAME
+  name: pathwarden
+  # PATHWARD_JOIN_ROLES — must include the roles relay (node, app, proxy) and connector (bot) need.
+  joinRoles: "node,app,proxy,bot,pathway-user"
+  # PATHWARD_JOIN_IMPERSONATE_ROLES — roles a bot joining with the dev token may impersonate so a
+  # connector can mint app certificates (required for connector app access / forwarding). Empty by
+  # default; set e.g. "app" to enable. Dev convenience only — use real token grants in production.
+  impersonateRoles: ""
+
+# Secrets are delivered through one Kubernetes Secret (templates/secret.yaml) and referenced via
+# secretKeyRef, so no secret value appears literally in a pod spec. Dev defaults keep `helm install`
+# zero-setup for local testing.
+#
+# ⚠  LOCAL TESTING ONLY: these defaults are well-known development credentials. NEVER deploy this
+#    chart unchanged to a shared or internet-reachable cluster — override joinToken and
+#    webAdminPassword. (NOTES.txt prints a warning while the default join token is in use.)
+# Each value is written to a single Secret (templates/secret.yaml) on install and PRESERVED on
+# upgrade: if a value is left empty here and the Secret already exists, its current value is reused
+# (so `helm upgrade` never rotates a secret); on a first install an empty value is generated (the
+# encryption key) or falls back to the dev default.
+secrets:
+  # Leave empty to reuse an existing Secret's join token, else falls back to "dev-token".
+  joinToken: "dev-token"
+  # Empty => the chart generates a stable random CA encryption key, stores it in the Secret, and
+  # preserves it across upgrades (so sealed cluster state stays decryptable). Set explicitly to pin
+  # a known key. A stable key is REQUIRED to run with server.dev=false (durable / federation-capable).
+  encryptionKey: ""
+  # Leave empty to reuse an existing Secret's password, else falls back to "admin-dev-password".
+  webAdminPassword: "admin-dev-password"
+
+server:
+  replicas: 1
+  # Development mode (default): ephemeral in-memory store + ephemeral CA, zero-config. Trusted
+  # clusters require a durable CA, so set dev=false (+ a persistent secrets.encryptionKey) to use
+  # federation. dev=false uses the persistent store below unless persistence is explicitly disabled.
+  dev: true
+  # Durable store location (used when dev=false). Mounted as a writable volume.
+  dataDir: "/var/lib/pathwarden"
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  # Non-privileged proxy port (the nonroot container cannot bind <1024). Clients and the Service all
+  # use this port; it is also advertised as the proxy public address.
+  proxyPort: 8443
+  service:
+    # ClusterIP (default) — reach the proxy/admin UI via `kubectl port-forward`.
+    # NodePort — exposes the proxy on the kind node at nodePort 30443, mapped to host localhost:8443.
+    type: ClusterIP
+    nodePort: 30443
+  # PATHWARD_PROXY_ADMIN_UI_ENABLED
+  adminUiEnabled: true
+  # PATHWARD_WEB_ADMIN_USER (password comes from secrets.webAdminPassword)
+  webAdminUser: "admin"
+  pathways:
+    enabled: true
+    # Production/qualification always use a remote Firecracker profile. Mock is a development-only
+    # choice and is intentionally explicit.
+    defaultBackend: "mock"
+    requireTunnel: false
+    qualify: false
+    profile:
+      existingConfigMap: ""
+      profileKey: "profile.json"
+      recordKey: "qualification.json"
+      signatureKey: "qualification.sig"
+      trustedKeyKey: "trusted-key.pem"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+relay:
+  replicas: 1
+  # Existing operator-owned ConfigMap containing the complete non-secret relay YAML. Changing its
+  # contents does not roll the Deployment; use an immutable/versioned name for each revision.
+  config:
+    existingConfigMap: ""
+    key: ""
+  # Identity must survive pod replacement because relay join tokens are single-use.
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+
+# Trusted-cluster (federation) startup join. When `token` is set, this server acts as a LEAF and
+# establishes trust with the named root at startup (requires server.dev=false). The token is read
+# from secrets.federationToken; the other fields are non-secret addresses + role map.
+federation:
+  # Local name for the root cluster.
+  name: "root"
+  # Root proxy/auth address (host:port) for the handshake + CA fetch.
+  rootAddr: ""
+  # Root tunnel address (host:port) the leaf dials for the reverse tunnel (usually the root proxy).
+  tunnelAddr: ""
+  # Role map "remote=local1,local2;remote2=local3".
+  roleMap: ""
+  # Set to the minted token to trigger the startup join (or use secrets.federationToken directly).
+  token: ""
+
+connector:
+  # Deploy the connector at all. Disable to stage a production-like rollout (create roles/config in
+  # the cluster first, then bring the connector up against them).
+  enabled: true
+  replicas: 1
+  # CLI flags for the connector binary.
+  botName: "bot-1"
+  destDir: "/var/run/pathwarden"
+  # One owner per durable identity/journal; pod replacement must not replay bootstrap enrollment.
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 1Gi
+  # Each entry is "name:role1,role2"; roles must exist before startup.
+  # Failed application credential issuance fails closed rather than skipping a requested app.
+  apps:
+    - "grafana:app"
+  renewSecs: 1800
+  # Local-forward listeners. The integration generator reaches the first entry through Pod
+  # loopback; no separate generator Deployment is required.
+  forwards: []
+  #  - app: echo
+  #    port: 9100
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+
+# Optional correlated HTTP integration sidecars. The target is colocated with the relay and binds
+# only Pod loopback. The generator is colocated with the connector and sends one request through its
+# first configured forward. Neither sidecar creates a Deployment, ConfigMap, or Service.
+mock:
+  responder:
+    enabled: false
+    port: 9000
+    healthPort: 8080
+    resources:
+      requests:
+        cpu: 25m
+        memory: 16Mi
+  initiator:
+    enabled: false
+    correlation: "disabled"
+    body: "pathwarden-integration"
+    connectTimeoutMs: 60000
+    responseTimeoutMs: 30000
+    healthPort: 8080
+    resources:
+      requests:
+        cpu: 25m
+        memory: 16Mi
+
+# Development/integration provisioning via pathwardctl (an in-cluster Job), as an alternative to the
+# admin console / API. When enabled: the server writes a bootstrap admin cert to a PVC, and the Job
+# provisions the relay from the same mounted relay YAML before creating the configured access role.
+# Pair it with cluster.impersonateRoles and connector.apps referencing the same role name.
+#
+# ⚠  DEV/TEST ONLY: enabling this writes a real bootstrap ADMIN certificate to a PVC (readable by any
+#    pod that can mount it). The auth API is certificate-authenticated through the proxy ingress, but
+#    do NOT enable this on a shared or production cluster — manage roles via the admin console / a
+#    properly credentialed pathwardctl instead.
+roleSetup:
+  enabled: false
+  # Copy only public bootstrap trust into a writable memory volume for CLI trust refresh.
+  # The admin certificate/key PVC remains read-only in every provisioning container.
+  trustInitImage: "busybox:1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
+  # Storage class for the admin-cred PVC. "" uses the cluster default (kind's local-path). Set this
+  # if the default class is unavailable/unsuitable.
+  storageClass: ""
+  role:
+    name: "echo-access"
+    # Allow rules, each "resource[,resource]:action[,action]" (e.g. "app:read").
+    allow:
+      - "app:read"

@@ -1,0 +1,24 @@
+# Control-plane (pathward-server) configuration file, mounted and passed via `--config`.
+#
+# This is a pw_config::Root document carrying the server's core networking/identity. Secrets
+# (PATHWARD_JOIN_TOKEN, PATHWARD_ENCRYPTION_KEY, PATHWARD_WEB_ADMIN_PASSWORD) and operational toggles
+# (join roles, RBAC enforcement, Pathways readiness, bootstrap-admin, federation, …) remain
+# environment variables in the Deployment — the server reads those directly from the environment, and
+# the loader ignores PATHWARD_* variables that are not Root sections, so they don't conflict with
+# --config.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-server-config
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+data:
+  server.yaml: |
+    version: v1
+    cluster_name: {{ .Values.cluster.name | quote }}
+    proxy:
+      listen_addr: {{ if .Values.server.pathways.qualify }}"127.0.0.1:{{ .Values.server.proxyPort }}"{{ else }}{{ printf "0.0.0.0:%v" .Values.server.proxyPort | quote }}{{ end }}
+      public_addr: {{ include "pathwarden.proxyHostPort" . | quote }}
+    debug:
+      listen_addr: {{ if .Values.server.pathways.qualify }}"127.0.0.1:3434"{{ else }}"0.0.0.0:3434"{{ end }}

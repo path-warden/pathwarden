@@ -1,0 +1,19 @@
+# kind cluster definition for the pathwarden local integration environment.
+# Create with: kind create cluster --name "$CLUSTER_NAME" --config deploy/kind/cluster.yaml
+# The cluster name is supplied by the --name flag (CLUSTER_NAME in scripts/lib.sh), so it is NOT set
+# here — that keeps the name in exactly one place and avoids flag/config divergence on override.
+#
+# A single control-plane node is sufficient for integration testing. The extraPortMapping exposes
+# the proxy on the host at localhost:8443 when the server Service is set to type NodePort
+# (server.service.type=NodePort, which uses nodePort 30443). With the default ClusterIP Service,
+# the mapping is unused and harmless — reach the proxy via `kubectl port-forward` instead.
+# NOTE: the host/nodePort below are fixed for the default PROXY_PORT (8443); a non-default PROXY_PORT
+# still works via ClusterIP + port-forward, but this NodePort host mapping assumes the default.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30443
+        hostPort: 8443
+        protocol: TCP

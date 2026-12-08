@@ -1,0 +1,10 @@
+# cargo-audit configuration (Phase 3 #14, specs/supply-chain-hardening; REQ-217, REQ-218).
+#
+# These are the SAME accepted-risk advisories documented — with full rationale — in `deny.toml`
+# (`deny.toml` is the source of truth for *why* each is tolerated). cargo-audit uses its own ignore
+# list, so the IDs are mirrored here to keep the two tools in agreement:
+#   RUSTSEC-2023-0071  rsa Marvin sidechannel — transitive via ssh-key/russh, no upstream fix, off
+#                      PathWarden's key path (we issue Ed25519/ECDSA, not RSA).
+#   RUSTSEC-2025-0134  rustls-pemfile unmaintained — startup-only PEM parsing; migration tracked.
+[advisories]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2025-0134"]

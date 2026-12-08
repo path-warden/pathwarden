@@ -1,0 +1,17 @@
+[package]
+name = "pw-scim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+pw-errs = { path = "../errs" }
+pw-locks = { path = "../locks" }
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }

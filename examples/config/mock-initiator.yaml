@@ -1,0 +1,18 @@
+# Example pathward-mock initiator (connector-side traffic generator) configuration.
+#
+# Run with:  pathward-mock initiate --config mock-initiator.yaml
+# CLI flags (--target, --interval-ms, --payload, --health) override these values.
+
+# Plain-TCP targets to drive (typically a connector forward address). Each connection is kept open,
+# sends the payload, and verifies the echoed reply.
+targets:
+  - name: echo
+    addr: "connector.example.com:9100"
+# Delay between round trips on a connection, milliseconds.
+interval_ms: 1000
+# Reply read timeout, milliseconds (optional; defaults to 5000).
+read_timeout_ms: 5000
+# Payload sent each cycle.
+payload: "pathwarden-mock-traffic"
+# Optional HTTP health+metrics endpoint.
+health_addr: "0.0.0.0:8080"

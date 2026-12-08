@@ -1,0 +1,43 @@
+pathwarden integration environment "{{ .Release.Name }}" installed in namespace "{{ .Release.Namespace }}".
+{{- if eq .Values.secrets.joinToken "dev-token" }}
+
+  ⚠  DEV SECRETS IN USE: the default join token and web-admin password are well-known development
+     values. This is for LOCAL TESTING ONLY — never deploy this chart as-is to a shared or
+     internet-reachable cluster. Override secrets.joinToken / secrets.webAdminPassword for anything
+     beyond a throwaway local environment.
+{{- end }}
+
+Components:
+  - control plane : deployment/{{ include "pathwarden.serverName" . }}  (proxy :{{ .Values.server.proxyPort }}, debug :3434)
+  - relay         : deployment/{{ include "pathwarden.fullname" . }}-relay      (x{{ .Values.relay.replicas }})
+  - connector     : deployment/{{ include "pathwarden.fullname" . }}-connector  (x{{ .Values.connector.replicas }})
+  - relay config  : ConfigMap/{{ .Values.relay.config.existingConfigMap }}, key {{ .Values.relay.config.key }} (operator-owned)
+
+1. Watch everything come up:
+   kubectl -n {{ .Release.Namespace }} get pods -w
+
+2. Check control-plane health (debug port is on the pod, not the Service):
+   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "pathwarden.serverName" . }} 3434:3434 &
+   curl -fsS http://127.0.0.1:3434/healthz && echo OK
+
+{{- if .Values.server.adminUiEnabled }}
+
+3. Reach the admin web UI:
+{{- if eq .Values.server.service.type "NodePort" }}
+   The proxy is exposed on the kind node; with the provided kind config it is at:
+     https://localhost:8443/web/
+{{- else }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "pathwarden.serverName" . }} {{ .Values.server.proxyPort }}:{{ .Values.server.proxyPort }}
+   then open: https://localhost:{{ .Values.server.proxyPort }}/web/
+{{- end }}
+   Login (local web user, for testing only):
+     user:     {{ .Values.server.webAdminUser }}
+     password: (value of secrets.webAdminPassword; default "admin-dev-password")
+   Note: the proxy uses a CA-issued cert for the in-cluster hostname, so your browser will warn on
+   the TLS name/issuer — expected for local testing.
+{{- end }}
+
+4. View logs:
+   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "pathwarden.serverName" . }}
+   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "pathwarden.fullname" . }}-relay
+   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "pathwarden.fullname" . }}-connector

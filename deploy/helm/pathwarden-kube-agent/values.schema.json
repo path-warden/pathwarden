@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "roles", "proxyAddr", "joinParams", "ca", "relay", "persistence", "resources"],
+  "properties": {
+    "image": {
+      "type": "object", "additionalProperties": false, "required": ["ref", "pullPolicy"],
+      "properties": {
+        "ref": {"type": "string", "pattern": "^.+:([0-9][^/:]*)$|^.+@sha256:[0-9a-f]{64}$"},
+        "pullPolicy": {"type": "string", "enum": ["IfNotPresent", "Always", "Never"]}
+      }
+    },
+    "roles": {"type": "string", "const": "app"},
+    "proxyAddr": {"type": "string", "minLength": 3, "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"},
+    "joinParams": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"method": {}, "existingSecret": {}, "serviceAccountName": {}, "audience": {}},
+      "oneOf": [
+        {
+          "required": ["method", "existingSecret", "serviceAccountName", "audience"],
+          "properties": {
+            "method": {"const": "token"},
+            "existingSecret": {"type": "string", "minLength": 1},
+            "serviceAccountName": {"type": "string", "const": ""},
+            "audience": {"type": "string", "const": ""}
+          }
+        },
+        {
+          "required": ["method", "existingSecret", "serviceAccountName", "audience"],
+          "properties": {
+            "method": {"const": "kubernetes"},
+            "existingSecret": {"type": "string", "const": ""},
+            "serviceAccountName": {"type": "string", "minLength": 1, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
+            "audience": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    },
+    "ca": {
+      "type": "object", "additionalProperties": false, "required": ["existingConfigMap"],
+      "properties": {"existingConfigMap": {"type": "string", "minLength": 1}}
+    },
+    "relay": {
+      "type": "object", "additionalProperties": false, "required": ["config"],
+      "properties": {
+        "config": {
+          "type": "object", "additionalProperties": false, "required": ["existingConfigMap", "key"],
+          "properties": {
+            "existingConfigMap": {"type": "string", "minLength": 1},
+            "key": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "persistence": {
+      "type": "object", "additionalProperties": false, "required": ["storageClass", "size", "accessModes"],
+      "properties": {
+        "storageClass": {"type": "string"},
+        "size": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"},
+        "accessModes": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string", "enum": ["ReadWriteOnce", "ReadWriteOncePod"]}}
+      }
+    },
+    "resources": {"type": "object"}
+  }
+}

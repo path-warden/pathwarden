@@ -1,0 +1,12 @@
+apiVersion: v2
+name: pathwarden
+description: Local integration deployment of the pathwarden control plane, relay, and connector.
+type: application
+# Chart version and the app version it deploys. Bump independently of the workspace crate version.
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - pathwarden
+  - proxy
+  - integration-testing
+home: https://example.com/pathwarden

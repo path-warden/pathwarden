@@ -1,0 +1,42 @@
+[package]
+name = "pw-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-lifecycle = { path = "../../crates/lifecycle" }
+pw-tls = { path = "../../crates/tls" }
+pw-identity = { path = "../../crates/identity" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-backend = { path = "../../crates/backend" }
+pw-locks = { path = "../../crates/locks" }
+pw-session = { path = "../../crates/session" }
+serde_json = { workspace = true }
+serde = { workspace = true }
+parking_lot = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+pin-project-lite = "0.2"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tracing = { workspace = true }
+x509-parser = { version = "0.16", features = ["verify"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pw-ca = { path = "../../crates/ca" }
+pw-test-support = { path = "../../crates/test-support" }
+jsonwebtoken = { workspace = true }
+futures = { workspace = true }
+rcgen = { workspace = true }
+pw-audit = { path = "../../crates/audit" }

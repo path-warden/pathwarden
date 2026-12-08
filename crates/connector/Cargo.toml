@@ -1,0 +1,35 @@
+[package]
+name = "pw-connector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-identity = { path = "../identity" }
+pw-ca = { path = "../ca" }
+pw-lifecycle = { path = "../lifecycle" }
+pw-authclient = { path = "../authclient" }
+pw-join = { path = "../join" }
+pw-mux = { path = "../mux" }
+pw-tls = { path = "../tls" }
+arc-swap = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+http = { workspace = true }
+uuid = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+tokio = { workspace = true, features = ["test-util"] }

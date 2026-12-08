@@ -1,0 +1,47 @@
+version: v1
+cluster_name: okta-offline
+proxy:
+  listen_addr: 0.0.0.0:443
+  public_addr: pw-a.test:443
+  admin_ui_enabled: true
+debug:
+  listen_addr: 0.0.0.0:3434
+sso:
+  connectors:
+    - name: okta
+      issuer: https://idp.test:8443/realms/pathwarden-offline
+      client_id: pathwarden-synthetic
+      client_secret: synthetic-web-client-only
+      redirect_uri: https://pw.test/web/sso/okta/callback
+      username_claim: preferred_username
+      trait_allowlist: [department]
+      credential_ttl_secs: 3600
+      scopes: openid profile email
+      claim_mappings:
+        - claim: preferred_username
+          value: synthetic.operator
+          roles: [admin, parity-status]
+        - claim: preferred_username
+          value: synthetic.finance
+          roles: [admin, parity-status]
+  resources:
+    - schema_version: 1
+      name: saml
+      revision: 0
+      kind: saml
+      metadata_url: https://provider.test:9443/saml/metadata
+      issuer: https://idp.test:8443/realms/pathwarden-offline
+      audience: https://pw.test/saml
+      assertion_consumer_url: https://pw.test/web/sso/saml/callback
+      # Only the middle certificate signs the fixture metadata.
+      signing_certificates: ["env:SAML_PREVIOUS_PIN", "env:SAML_SIGNING_CERT", "env:SAML_NEXT_PIN"]
+      signing_key: "env:SAML_SP_SIGNING_KEY"
+      signing_certificate: "env:SAML_SP_SIGNING_CERT"
+      sign_requests: true
+      require_signed_assertions: true
+      use_email_name_id: true
+      binding: http_post
+      mappings:
+        - claim: username
+          value: plain.saml
+          roles: [admin]

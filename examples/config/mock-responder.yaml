@@ -1,0 +1,11 @@
+# Example pathward-mock responder (relay-side echo service) configuration.
+#
+# Run with:  pathward-mock respond --config mock-responder.yaml
+# CLI flags (--bind, --health) override these values.
+
+# Addresses to bind and echo on. Point a relay's app upstream at one of these.
+binds:
+  - "0.0.0.0:9000"
+  - "0.0.0.0:9001"
+# Optional HTTP health+metrics endpoint (also used as the readiness tcpSocket probe in the chart).
+health_addr: "0.0.0.0:8080"

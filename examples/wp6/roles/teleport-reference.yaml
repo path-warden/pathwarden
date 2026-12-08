@@ -1,0 +1,50 @@
+# Teleport reference only; do not apply this file to Pathwarden.
+# It records the source intent beside the directly authored destination roles.
+kind: role
+version: v7
+metadata:
+  name: wp6-management-read
+spec:
+  allow:
+    rules:
+      - resources: [role]
+        verbs: [read, list]
+      # Teleport's readnosecrets verb is intentionally not copied to the destination:
+      # Pathwarden has no equivalent action or secret-filtering contract.
+      - resources: [node]
+        verbs: [readnosecrets]
+  deny:
+    rules:
+      - resources: [role]
+        verbs: [read, list]
+  options:
+    max_session_ttl: 1h
+    require_session_mfa: false
+---
+kind: role
+version: v7
+metadata:
+  name: wp6-infrastructure-operator
+spec:
+  allow:
+    node_labels:
+      os: linux
+      owner: '{{internal.username}}'
+    logins: [ubuntu]
+    kubernetes_labels:
+      cluster: '{{external.kubernetes_clusters}}'
+    kubernetes_groups: [platform-operators]
+    kubernetes_users: [alice]
+  options:
+    max_session_ttl: 15m
+    require_session_mfa: true
+---
+kind: role
+version: v7
+metadata:
+  name: wp6-second-role-scope-deny
+spec:
+  deny:
+    rules:
+      - resources: [role]
+        verbs: [read, list]

@@ -1,0 +1,11 @@
+{
+  "name": "second-role-scope-deny",
+  "allow": [],
+  "deny": [
+    {
+      "resources": ["role"],
+      "actions": ["read", "list"],
+      "labels": {"*": "*"}
+    }
+  ]
+}

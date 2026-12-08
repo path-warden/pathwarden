@@ -1,0 +1,24 @@
+node_modules
+
+# Output
+.output
+.vercel
+.netlify
+.wrangler
+/.svelte-kit
+# NOTE: /build is intentionally committed — it is the rust-embed embed folder (the build→embed
+# contract), so cargo build needs no Node. CI verifies it stays in sync (git diff --exit-code).
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.*
+!.env.example
+!.env.test
+
+# Vite
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*

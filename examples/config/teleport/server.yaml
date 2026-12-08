@@ -1,0 +1,13 @@
+# Teleport reference only. Not a Pathwarden input.
+version: v3
+teleport:
+  nodename: control-1
+auth_service:
+  enabled: true
+  cluster_name: pathwarden
+proxy_service:
+  enabled: true
+  web_listen_addr: "127.0.0.1:18443"
+  public_addr: "localhost:18443"
+ssh_service:
+  enabled: false

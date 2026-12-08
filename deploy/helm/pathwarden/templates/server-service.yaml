@@ -1,0 +1,24 @@
+{{- if not .Values.server.pathways.qualify }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pathwarden.serverName" . }}
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  type: {{ .Values.server.service.type }}
+  selector:
+    {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}
+  ports:
+    # Only the proxy is exposed via the Service. The debug/health endpoint (3434) is intentionally
+    # not a Service port — the readiness/liveness probes reach it on the pod IP directly, and for ad
+    # hoc health checks you port-forward to the pod (see NOTES.txt / README).
+    - name: proxy
+      port: {{ .Values.server.proxyPort }}
+      targetPort: proxy
+      protocol: TCP
+      {{- if eq .Values.server.service.type "NodePort" }}
+      nodePort: {{ .Values.server.service.nodePort }}
+      {{- end }}
+{{- end }}

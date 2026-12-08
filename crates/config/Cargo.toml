@@ -1,0 +1,26 @@
+[package]
+name = "pw-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+pw-sso = { path = "../sso" }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+serde_json = { workspace = true }
+serde_path_to_error.workspace = true
+http.workspace = true
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }

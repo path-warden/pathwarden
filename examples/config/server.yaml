@@ -1,0 +1,47 @@
+# Example pathward-server (control plane) configuration — a pw_config::Root document.
+#
+# Run with:  pathward-server --config server.yaml
+#
+# Secrets are NEVER stored here. The CA encryption key and join token come from the environment:
+#   PATHWARD_ENCRYPTION_KEY, PATHWARD_JOIN_TOKEN, PATHWARD_WEB_ADMIN_PASSWORD
+#
+# Note: the loader also applies PATHWARD_<SECTION>_<KEY> environment overrides on top of this file.
+# Some operational toggles (join roles, RBAC enforcement, Pathways readiness, bootstrap-admin,
+# federation) are read directly from PATHWARD_* env at runtime and are not represented below.
+# The integration Helm chart mounts a generated server.yaml as well as supplying environment inputs.
+
+version: v1
+cluster_name: pathwarden
+
+
+proxy:
+  listen_addr: "0.0.0.0:443"
+  # Host part is the CA-issued proxy certificate identity; relays/connectors dial and SNI to it.
+  public_addr: "pathwarden.example.com:443"
+  # Serve the admin web console on the proxy ingress.
+  admin_ui_enabled: true
+
+debug:
+  listen_addr: "127.0.0.1:3434"
+
+# Optional Pathways orchestrator.
+# pathways:
+#   enabled: true
+#   default_backend: mock
+
+# Standalone Okta login via generic OIDC (not a typed okta_oidc resource).
+# Register a Web application with client_secret_post and the exact redirect URI below.
+# Emit the "groups" claim in the ID token; "viewer" must already exist locally.
+# sso:
+#   connectors:
+#     - name: okta
+#       issuer: "https://example.okta.com/oauth2/default"
+#       client_id: "<Okta application client ID>"
+#       client_secret: "<supply the value through protected configuration>"
+#       redirect_uri: "https://pathwarden.example.com/web/sso/okta/callback"
+#       scopes: "openid profile groups"
+#       username_claim: sub
+#       claim_mappings:
+#         - claim: groups
+#           value: pathwarden-viewers
+#           roles: [viewer]

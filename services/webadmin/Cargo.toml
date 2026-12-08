@@ -1,0 +1,58 @@
+[package]
+name = "pw-webadmin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-identity = { path = "../../crates/identity" }
+pw-rbac = { path = "../../crates/rbac" }
+pw-adminops = { path = "../../crates/adminops" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-pathways = { path = "../../crates/pathways" }
+pw-pathways-remote = { path = "../../crates/pathways-remote" }
+pw-pathways-svc = { path = "../pathways" }
+pw-config = { path = "../../crates/config" }
+pw-metrics = { path = "../../crates/metrics" }
+pw-audit = { path = "../../crates/audit" }
+pw-recording = { path = "../../crates/recording" }
+pw-session = { path = "../../crates/session" }
+pw-websession = { path = "../../crates/websession" }
+pw-backend = { path = "../../crates/backend" }
+pw-locks = { path = "../../crates/locks" }
+pw-scim = { path = "../../crates/scim" }
+pw-webuser = { path = "../../crates/webuser" }
+pw-ca = { path = "../../crates/ca" }
+pw-auth = { path = "../auth" }
+pw-federation = { path = "../../crates/federation" }
+pw-sso = { path = "../../crates/sso" }
+pw-tls = { path = "../../crates/tls" }
+pw-join = { path = "../../crates/join" }
+ring = { workspace = true }
+hex = { workspace = true }
+axum = "0.7"
+http = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust-embed = { version = "8", features = ["mime-guess"] }
+tracing = { workspace = true }
+jsonwebtoken = { workspace = true }
+reqwest = { workspace = true }
+uuid = { workspace = true }
+opensaml = { workspace = true }
+x509-parser = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+time = { version = "0.3", features = ["parsing"] }
+
+[dev-dependencies]
+pw-okta-client = { path = "../../crates/okta-client" }
+pw-credentials = { path = "../../crates/credentials" }
+tokio = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+pw-test-support = { path = "../../crates/test-support" }
+tempfile = { workspace = true }

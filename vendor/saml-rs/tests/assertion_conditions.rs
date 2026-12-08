@@ -1,0 +1,1499 @@
+//! Typed SSO acceptance of assertion conditions and every assertion in a response.
+#![cfg(crypto)]
+
+mod common;
+
+#[path = "common/replay_cache.rs"]
+mod replay_cache;
+
+use replay_cache::RecordingReplayCache;
+
+use common::signing_credentials;
+
+#[cfg(not(feature = "crypto-fips"))]
+use saml_rs::{Credentials, PrivateKeyPem};
+
+use std::time::SystemTime;
+
+use saml_rs::binding::{base64_decode, base64_encode};
+use saml_rs::constants::name_id_format::{PERSISTENT, UNSPECIFIED};
+use saml_rs::constants::signature_algorithm::{RSA_SHA256, RSA_SHA384, RSA_SHA512};
+use saml_rs::crypto::{
+    construct_message_signature, construct_saml_signature, keys::load_private_key,
+};
+use saml_rs::error::SignatureVerificationReason;
+use saml_rs::{
+    AcsEndpoint, AssertionSignaturePolicy, AuthnRequest, BrowserInput, EntityId, FormField,
+    IdpConfig, IdpDescriptor, IdpValidationPolicy, MetadataTrustPolicy, NameId, Outbound,
+    PendingAuthnRequest, ReplayPolicy, RespondSso, Saml, SamlError, SamlValidationContext,
+    SpConfig, SpDescriptor, SpValidationPolicy, SsoEndpoint, SsoResponse, SsoSession, StartSso,
+    Subject, VerifiedXmlSignatureCoverage,
+};
+
+const SP_ENTITY_ID: &str = "https://sp.example.com/metadata";
+const IDP_ENTITY_ID: &str = "https://idp.example.com/metadata";
+const SP_ACS_POST: &str = "https://sp.example.com/acs/post";
+const SP_ACS_SIMPLE: &str = "https://sp.example.com/acs/simple";
+const IDP_SSO_POST: &str = "https://idp.example.com/sso/post";
+const OTHER_AUDIENCE: &str = "https://other.example/metadata";
+const PRIVKEY: &str = include_str!("fixtures/key/sp/privkey.unencrypted.pkcs8.pem");
+const CERT: &str = include_str!("fixtures/key/sp/cert.unencrypted.pkcs8.cer");
+
+struct Exchange {
+    sp: Saml<saml_rs::Sp>,
+    idp_descriptor: IdpDescriptor,
+    pending: Option<PendingAuthnRequest>,
+    response_fields: Vec<FormField>,
+}
+
+fn validation() -> SamlValidationContext<'static> {
+    SamlValidationContext::new(SystemTime::now(), ReplayPolicy::DisabledForCompatibility)
+}
+
+fn subject() -> Subject {
+    Subject::new(NameId::new("alice@example.com", None), Vec::new())
+}
+
+fn post_fields<Message>(outbound: &Outbound<Message>) -> Result<Vec<FormField>, SamlError> {
+    Ok(outbound.post_form()?.fields().to_vec())
+}
+
+fn descriptors(
+    sp: &Saml<saml_rs::Sp>,
+    idp: &Saml<saml_rs::Idp>,
+) -> Result<(SpDescriptor, IdpDescriptor), SamlError> {
+    let sp_descriptor = SpDescriptor::from_metadata_xml_for(
+        EntityId::try_new(SP_ENTITY_ID)?,
+        sp.metadata_xml(),
+        MetadataTrustPolicy::UnsignedForCompatibility,
+    )?;
+    let idp_descriptor = IdpDescriptor::from_metadata_xml_for(
+        EntityId::try_new(IDP_ENTITY_ID)?,
+        idp.metadata_xml(),
+        MetadataTrustPolicy::UnsignedForCompatibility,
+    )?;
+    Ok((sp_descriptor, idp_descriptor))
+}
+
+fn exchange_for(
+    sp_validation: SpValidationPolicy,
+    unsolicited: bool,
+) -> Result<Exchange, Box<dyn std::error::Error>> {
+    let sp = Saml::sp(
+        SpConfig::builder(EntityId::try_new(SP_ENTITY_ID)?)
+            .acs_endpoint(AcsEndpoint::post(SP_ACS_POST)?.mark_default())
+            .credentials(signing_credentials())
+            .validation(sp_validation)
+            .build()?,
+    )?;
+    let idp = Saml::idp(
+        IdpConfig::builder(EntityId::try_new(IDP_ENTITY_ID)?)
+            .sso_endpoint(SsoEndpoint::post(IDP_SSO_POST)?)
+            .credentials(signing_credentials())
+            .validation(IdpValidationPolicy::recommended())
+            .build()?,
+    )?;
+    let (sp_descriptor, idp_descriptor) = descriptors(&sp, &idp)?;
+    if unsolicited {
+        let response = idp.initiate_sso(&sp_descriptor, subject(), RespondSso::post())?;
+        return Ok(Exchange {
+            sp,
+            idp_descriptor,
+            pending: None,
+            response_fields: post_fields(&response)?,
+        });
+    }
+    let started = sp.start_sso(&idp_descriptor, StartSso::post())?;
+    let received = idp.receive_sso(
+        &sp_descriptor,
+        BrowserInput::<AuthnRequest>::post(post_fields(&started.outbound)?),
+        validation(),
+    )?;
+    let response = idp.respond_sso(&sp_descriptor, &received, subject(), RespondSso::post())?;
+    Ok(Exchange {
+        sp,
+        idp_descriptor,
+        pending: Some(started.pending),
+        response_fields: post_fields(&response)?,
+    })
+}
+
+fn response_xml(fields: &[FormField]) -> Result<String, Box<dyn std::error::Error>> {
+    let encoded = fields
+        .iter()
+        .find(|field| field.name() == "SAMLResponse")
+        .map(FormField::value)
+        .ok_or("missing SAMLResponse")?;
+    Ok(String::from_utf8(base64_decode(encoded)?)?)
+}
+
+fn fields_with_xml(
+    mut fields: Vec<FormField>,
+    xml: &str,
+) -> Result<Vec<FormField>, Box<dyn std::error::Error>> {
+    let field = fields
+        .iter_mut()
+        .find(|field| field.name() == "SAMLResponse")
+        .ok_or("missing SAMLResponse")?;
+    *field = FormField::new("SAMLResponse", base64_encode(xml.as_bytes()));
+    Ok(fields)
+}
+
+fn strip_embedded_signatures(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut rest = xml;
+    let mut stripped = String::new();
+    while let Some(start) = rest.find("<ds:Signature") {
+        stripped.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find("</ds:Signature>")
+            .ok_or("unterminated XML signature")?;
+        rest = &after[end + "</ds:Signature>".len()..];
+    }
+    stripped.push_str(rest);
+    Ok(stripped)
+}
+
+fn resign_response(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let key = load_private_key(PRIVKEY, None)?;
+    Ok(construct_saml_signature(
+        &strip_embedded_signatures(xml)?,
+        true,
+        &key,
+        CERT,
+        RSA_SHA256,
+        &[],
+        None,
+    )?)
+}
+
+fn insert_after_audience_restriction(
+    xml: &str,
+    element: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let needle = "</saml:AudienceRestriction>";
+    let at = xml.find(needle).ok_or("missing audience restriction")?;
+    let mut altered = xml.to_string();
+    altered.insert_str(at + needle.len(), element);
+    Ok(altered)
+}
+
+fn duplicate_assertion(xml: &str, new_id: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let start = xml.find("<saml:Assertion").ok_or("missing assertion")?;
+    let end_tag = "</saml:Assertion>";
+    let relative_end = xml[start..].find(end_tag).ok_or("unterminated assertion")?;
+    let end = start + relative_end + end_tag.len();
+    let mut clone = xml[start..end].to_string();
+    let id_at = clone.find("ID=\"").ok_or("missing assertion ID")?;
+    let value_start = id_at + "ID=\"".len();
+    let value_end = clone[value_start..]
+        .find('"')
+        .ok_or("unterminated assertion ID")?
+        + value_start;
+    clone.replace_range(value_start..value_end, new_id);
+    let insert_at = xml
+        .rfind("</samlp:Response>")
+        .ok_or("missing response end")?;
+    let mut altered = xml.to_string();
+    altered.insert_str(insert_at, &clone);
+    Ok(altered)
+}
+
+fn replace_in_last_assertion(
+    xml: &str,
+    from: &str,
+    to: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let assertion = xml.rfind("<saml:Assertion").ok_or("missing assertion")?;
+    let at = xml[assertion..]
+        .find(from)
+        .ok_or("missing text in the last assertion")?
+        + assertion;
+    let mut altered = xml.to_string();
+    altered.replace_range(at..at + from.len(), to);
+    Ok(altered)
+}
+
+fn assertion_ids(xml: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut ids = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<saml:Assertion") {
+        let open_end = rest[start..].find('>').ok_or("unterminated assertion")?;
+        let opening = &rest[start..start + open_end];
+        let id_at = opening.find("ID=\"").ok_or("missing assertion ID")?;
+        let value = &opening[id_at + "ID=\"".len()..];
+        let value_end = value.find('"').ok_or("unterminated assertion ID")?;
+        ids.push(value[..value_end].to_string());
+        rest = &rest[start + open_end..];
+    }
+    Ok(ids)
+}
+
+fn accept(exchange: &Exchange, xml: &str) -> Result<SsoSession, Box<dyn std::error::Error>> {
+    accept_with(exchange, xml, validation())
+}
+
+fn accept_with<'a>(
+    exchange: &Exchange,
+    xml: &str,
+    validation: SamlValidationContext<'a>,
+) -> Result<SsoSession, Box<dyn std::error::Error>> {
+    let fields = fields_with_xml(exchange.response_fields.clone(), xml)?;
+    let input = BrowserInput::<SsoResponse>::post(fields);
+    if let Some(pending) = &exchange.pending {
+        return Ok(exchange
+            .sp
+            .finish_sso(&exchange.idp_descriptor, pending, input, validation)?);
+    }
+    Ok(exchange
+        .sp
+        .accept_unsolicited_sso(&exchange.idp_descriptor, input, validation)?)
+}
+
+fn resigned(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    resign_response(xml)
+}
+
+fn replace_element_id(
+    xml: &str,
+    element: &str,
+    new_id: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let start = xml.find(element).ok_or("missing element")?;
+    let id_at = xml[start..].find("ID=\"").ok_or("missing element ID")? + start;
+    let value_start = id_at + "ID=\"".len();
+    let value_end = xml[value_start..]
+        .find('"')
+        .ok_or("unterminated element ID")?
+        + value_start;
+    let mut altered = xml.to_string();
+    altered.replace_range(value_start..value_end, new_id);
+    Ok(altered)
+}
+
+fn set_name_id_format(
+    xml: &str,
+    index: usize,
+    format: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut rest = xml;
+    let mut offset = 0;
+    for _ in 0..index {
+        let start = rest.find("<saml:NameID").ok_or("missing NameID")?;
+        let end = rest[start..].find('>').ok_or("unterminated NameID")? + start;
+        offset += end + 1;
+        rest = &xml[offset..];
+    }
+    let start = xml[offset..].find("<saml:NameID").ok_or("missing NameID")? + offset;
+    let end = xml[start..].find('>').ok_or("unterminated NameID")? + start;
+    let opening = xml[start..=end].to_string();
+    let replaced = match (opening.find(" Format=\""), format) {
+        (Some(format_at), Some(format)) => {
+            let value_start = format_at + " Format=\"".len();
+            let value_end = opening[value_start..]
+                .find('"')
+                .ok_or("unterminated Format")?
+                + value_start;
+            let mut opening = opening;
+            opening.replace_range(value_start..value_end, format);
+            opening
+        }
+        (Some(format_at), None) => {
+            let value_start = format_at + " Format=\"".len();
+            let value_end = opening[value_start..]
+                .find('"')
+                .ok_or("unterminated Format")?
+                + value_start
+                + 1;
+            let mut opening = opening;
+            opening.replace_range(format_at..value_end, "");
+            opening
+        }
+        (None, Some(format)) => {
+            opening.replace("<saml:NameID", &format!("<saml:NameID Format=\"{format}\""))
+        }
+        (None, None) => opening,
+    };
+    let mut altered = xml.to_string();
+    altered.replace_range(start..=end, &replaced);
+    Ok(altered)
+}
+
+fn simple_sign_fields(
+    fields: &[FormField],
+    xml: &str,
+) -> Result<Vec<FormField>, Box<dyn std::error::Error>> {
+    let sig_alg = fields
+        .iter()
+        .find(|field| field.name() == "SigAlg")
+        .map(FormField::value)
+        .ok_or("missing SigAlg")?;
+    let relay_state = fields
+        .iter()
+        .find(|field| field.name() == "RelayState")
+        .map(FormField::value);
+    let octet = match relay_state {
+        Some(relay_state) => {
+            format!("SAMLResponse={xml}&RelayState={relay_state}&SigAlg={sig_alg}")
+        }
+        None => format!("SAMLResponse={xml}&SigAlg={sig_alg}"),
+    };
+    let key = load_private_key(PRIVKEY, None)?;
+    let signature = construct_message_signature(&octet, &key, sig_alg)?;
+    let mut signed = vec![
+        FormField::new("SAMLResponse", base64_encode(xml.as_bytes())),
+        FormField::new("SigAlg", sig_alg),
+        FormField::new("Signature", signature),
+    ];
+    if let Some(relay_state) = relay_state {
+        signed.insert(1, FormField::new("RelayState", relay_state));
+    }
+    Ok(signed)
+}
+
+fn exchange_simple_sign() -> Result<Exchange, Box<dyn std::error::Error>> {
+    let sp = Saml::sp(
+        SpConfig::builder(EntityId::try_new(SP_ENTITY_ID)?)
+            .acs_endpoint(AcsEndpoint::post(SP_ACS_POST)?)
+            .acs_endpoint(AcsEndpoint::simple_sign(SP_ACS_SIMPLE)?.mark_default())
+            .credentials(signing_credentials())
+            .validation(SpValidationPolicy::recommended())
+            .build()?,
+    )?;
+    let idp = Saml::idp(
+        IdpConfig::builder(EntityId::try_new(IDP_ENTITY_ID)?)
+            .sso_endpoint(SsoEndpoint::post(IDP_SSO_POST)?)
+            .credentials(signing_credentials())
+            .validation(IdpValidationPolicy::recommended())
+            .build()?,
+    )?;
+    let (sp_descriptor, idp_descriptor) = descriptors(&sp, &idp)?;
+    let response = idp.initiate_sso(&sp_descriptor, subject(), RespondSso::simple_sign())?;
+    Ok(Exchange {
+        sp,
+        idp_descriptor,
+        pending: None,
+        response_fields: post_fields(&response)?,
+    })
+}
+
+fn accept_simple_sign(
+    exchange: &Exchange,
+    xml: &str,
+) -> Result<SsoSession, Box<dyn std::error::Error>> {
+    let fields = simple_sign_fields(&exchange.response_fields, xml)?;
+    Ok(exchange.sp.accept_unsolicited_sso(
+        &exchange.idp_descriptor,
+        BrowserInput::<SsoResponse>::simple_sign(fields),
+        validation(),
+    )?)
+}
+
+fn sign_first_assertion(xml: &str, algorithm: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let key = load_private_key(PRIVKEY, None)?;
+    Ok(construct_saml_signature(
+        xml,
+        false,
+        &key,
+        CERT,
+        algorithm,
+        &[],
+        None,
+    )?)
+}
+
+fn move_last_assertion_first(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let first = xml.find("<saml:Assertion").ok_or("missing assertion")?;
+    let last = xml.rfind("<saml:Assertion").ok_or("missing assertion")?;
+    if first == last {
+        return Err("expected two assertions".into());
+    }
+    let end_tag = "</saml:Assertion>";
+    let relative_end = xml[last..].find(end_tag).ok_or("unterminated assertion")?;
+    let end = last + relative_end + end_tag.len();
+    let assertion = xml[last..end].to_string();
+    let mut moved = xml.to_string();
+    moved.replace_range(last..end, "");
+    let insert_at = moved.find("<saml:Assertion").ok_or("missing assertion")?;
+    moved.insert_str(insert_at, &assertion);
+    Ok(moved)
+}
+
+fn drop_assertion_namespace_declaration(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let start = xml.find("<saml:Assertion").ok_or("missing assertion")?;
+    let open_end = xml[start..].find('>').ok_or("unterminated assertion")? + start;
+    let attr = " xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\"";
+    let relative = xml[start..open_end]
+        .find(attr)
+        .ok_or("missing assertion namespace declaration")?;
+    let at = start + relative;
+    let mut altered = xml.to_string();
+    altered.replace_range(at..at + attr.len(), "");
+    Ok(altered)
+}
+
+fn expect_unrecognized(
+    result: Result<SsoSession, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match result {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::UnrecognizedCondition { element }) if element == "Condition" => Ok(()),
+            _ => Err(format!("expected UnrecognizedCondition, got {error}").into()),
+        },
+        Ok(_) => Err("expected UnrecognizedCondition".into()),
+    }
+}
+
+#[test]
+fn finish_sso_rejects_an_unknown_condition() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &response_xml(&exchange.response_fields)?,
+        "<saml:Condition/>",
+    )?)?;
+    expect_unrecognized(accept(&exchange, &xml))
+}
+
+#[test]
+fn accept_unsolicited_sso_rejects_an_unknown_condition() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), true)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &response_xml(&exchange.response_fields)?,
+        "<saml:Condition/>",
+    )?)?;
+    expect_unrecognized(accept(&exchange, &xml))
+}
+
+#[test]
+fn compatibility_still_rejects_an_unknown_condition() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::compatibility(), false)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &response_xml(&exchange.response_fields)?,
+        "<saml:Condition/>",
+    )?)?;
+    expect_unrecognized(accept(&exchange, &xml))
+}
+
+#[test]
+fn finish_sso_accepts_proxy_restriction() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &response_xml(&exchange.response_fields)?,
+        "<saml:ProxyRestriction Count=\"0\"/>",
+    )?)?;
+    let session = accept(&exchange, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    Ok(())
+}
+
+#[test]
+fn accept_unsolicited_sso_accepts_proxy_restriction() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), true)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &response_xml(&exchange.response_fields)?,
+        "<saml:ProxyRestriction Count=\"0\"/>",
+    )?)?;
+    let session = accept(&exchange, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    Ok(())
+}
+
+#[test]
+fn one_time_use_is_accepted_and_a_later_exchange_succeeds() -> Result<(), Box<dyn std::error::Error>>
+{
+    let first = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &response_xml(&first.response_fields)?,
+        "<saml:OneTimeUse/>",
+    )?)?;
+    let session = accept(&first, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+
+    let later = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let later_session = accept(&later, &response_xml(&later.response_fields)?)?;
+    assert_ne!(
+        session.assertion_id().as_str(),
+        later_session.assertion_id().as_str()
+    );
+    Ok(())
+}
+
+#[test]
+fn audience_restrictions_are_conjoined_and_audiences_are_alternatives(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let original = response_xml(&exchange.response_fields)?;
+
+    let both = resigned(&insert_after_audience_restriction(
+        &original,
+        &format!(
+            "<saml:AudienceRestriction><saml:Audience>{SP_ENTITY_ID}</saml:Audience></saml:AudienceRestriction>"
+        ),
+    )?)?;
+    assert_eq!(
+        accept(&exchange, &both)?.name_id().value(),
+        "alice@example.com"
+    );
+
+    let alternatives = resigned(&original.replacen(
+        &format!("<saml:Audience>{SP_ENTITY_ID}</saml:Audience>"),
+        &format!(
+            "<saml:Audience>{SP_ENTITY_ID}</saml:Audience><saml:Audience>{OTHER_AUDIENCE}</saml:Audience>"
+        ),
+        1,
+    ))?;
+    assert_eq!(
+        accept(&exchange, &alternatives)?.name_id().value(),
+        "alice@example.com"
+    );
+
+    let missing = resigned(&insert_after_audience_restriction(
+        &original,
+        &format!(
+            "<saml:AudienceRestriction><saml:Audience>{OTHER_AUDIENCE}</saml:Audience></saml:AudienceRestriction>"
+        ),
+    )?)?;
+    match accept(&exchange, &missing) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::AudienceMismatch { expected }) if expected == SP_ENTITY_ID => Ok(()),
+            _ => Err(format!("expected AudienceMismatch, got {error}").into()),
+        },
+        Ok(_) => Err("expected AudienceMismatch".into()),
+    }
+}
+
+#[test]
+fn every_assertion_is_evaluated_when_they_share_issuer_and_principal(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let original = response_xml(&exchange.response_fields)?;
+    let xml = resigned(&duplicate_assertion(&original, "_second_assertion")?)?;
+    let session = accept(&exchange, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    assert_eq!(
+        session.assertion_id().as_str(),
+        assertion_ids(&original)?[0]
+    );
+    let keys: Vec<_> = session
+        .replay_keys()
+        .into_iter()
+        .map(|key| key.cache_key())
+        .collect();
+    for id in assertion_ids(&xml)? {
+        let key = format!("assertion_id:{id}");
+        if !keys.contains(&key) {
+            return Err(format!("missing replay key {key}").into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_assertion_with_another_issuer_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&replace_in_last_assertion(
+        &duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?,
+        IDP_ENTITY_ID,
+        "https://other.example/metadata",
+    )?)?;
+    match accept(&exchange, &xml) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::IssuerMismatch { .. }) => Ok(()),
+            _ => Err(format!("expected IssuerMismatch, got {error}").into()),
+        },
+        Ok(_) => Err("expected IssuerMismatch".into()),
+    }
+}
+
+#[test]
+fn a_second_assertion_with_another_principal_is_rejected() -> Result<(), Box<dyn std::error::Error>>
+{
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&replace_in_last_assertion(
+        &duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?,
+        "alice@example.com",
+        "mallory@example.com",
+    )?)?;
+    match accept(&exchange, &xml) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::PrincipalMismatch) => Ok(()),
+            _ => Err(format!("expected PrincipalMismatch, got {error}").into()),
+        },
+        Ok(_) => Err("expected PrincipalMismatch".into()),
+    }
+}
+
+#[test]
+fn one_valid_bearer_confirmation_is_enough() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let original = response_xml(&exchange.response_fields)?;
+    let at = original.find("</saml:Subject>").ok_or("missing subject")?;
+    let mut altered = original;
+    altered.insert_str(
+        at,
+        "<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:holder-of-key\"><saml:SubjectConfirmationData/></saml:SubjectConfirmation>",
+    );
+    let session = accept(&exchange, &resigned(&altered)?)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    Ok(())
+}
+
+#[test]
+fn an_additional_assertion_without_bearer_stays_accepted() -> Result<(), Box<dyn std::error::Error>>
+{
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&replace_in_last_assertion(
+        &duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?,
+        "urn:oasis:names:tc:SAML:2.0:cm:bearer",
+        "urn:oasis:names:tc:SAML:2.0:cm:holder-of-key",
+    )?)?;
+    let session = accept(&exchange, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    Ok(())
+}
+
+#[test]
+fn a_second_bearer_assertion_with_the_wrong_audience_is_rejected(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&replace_in_last_assertion(
+        &duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?,
+        SP_ENTITY_ID,
+        OTHER_AUDIENCE,
+    )?)?;
+    match accept(&exchange, &xml) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::AudienceMismatch { expected }) if expected == SP_ENTITY_ID => Ok(()),
+            _ => Err(format!("expected AudienceMismatch, got {error}").into()),
+        },
+        Ok(_) => Err("expected AudienceMismatch".into()),
+    }
+}
+
+#[test]
+fn an_unsigned_sibling_assertion_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let stripped = strip_embedded_signatures(&response_xml(&exchange.response_fields)?)?;
+    let key = load_private_key(PRIVKEY, None)?;
+    let signed = construct_saml_signature(&stripped, false, &key, CERT, RSA_SHA256, &[], None)?;
+    let forged = "<saml:Assertion xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_forged\" Version=\"2.0\" IssueInstant=\"2024-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/metadata</saml:Issuer><saml:Subject><saml:NameID>attacker@evil.com</saml:NameID></saml:Subject></saml:Assertion>";
+    let at = signed.find("<saml:Assertion").ok_or("missing assertion")?;
+    let mut attacked = signed;
+    attacked.insert_str(at, forged);
+    match accept(&exchange, &attacked) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::PotentialWrappingAttack) => Ok(()),
+            _ => Err(format!("expected PotentialWrappingAttack, got {error}").into()),
+        },
+        Ok(session) => Err(format!(
+            "trusted {}, including a forged sibling",
+            session.name_id().value()
+        )
+        .into()),
+    }
+}
+
+#[test]
+fn an_unknown_condition_is_rejected_when_its_namespace_is_inherited(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&insert_after_audience_restriction(
+        &drop_assertion_namespace_declaration(&response_xml(&exchange.response_fields)?)?,
+        "<saml:Condition/>",
+    )?)?;
+    expect_unrecognized(accept(&exchange, &xml))
+}
+
+#[test]
+fn the_session_comes_from_the_bearer_assertion() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let duplicated = duplicate_assertion(
+        &response_xml(&exchange.response_fields)?,
+        "_second_assertion",
+    )?;
+    let bearer = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
+    let at = duplicated
+        .find(bearer)
+        .ok_or("missing bearer confirmation")?;
+    let mut altered = duplicated;
+    altered.replace_range(
+        at..at + bearer.len(),
+        "urn:oasis:names:tc:SAML:2.0:cm:holder-of-key",
+    );
+    let session = accept(&exchange, &resigned(&altered)?)?;
+    assert_eq!(session.assertion_id().as_str(), "_second_assertion");
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    Ok(())
+}
+
+/// The response of `exchange` without signatures, with a holder-of-key
+/// assertion `_second_assertion` before the bearer assertion.
+fn holder_of_key_assertion_first(
+    exchange: &Exchange,
+) -> Result<String, Box<dyn std::error::Error>> {
+    move_last_assertion_first(&replace_in_last_assertion(
+        &duplicate_assertion(
+            &strip_embedded_signatures(&response_xml(&exchange.response_fields)?)?,
+            "_second_assertion",
+        )?,
+        "urn:oasis:names:tc:SAML:2.0:cm:bearer",
+        "urn:oasis:names:tc:SAML:2.0:cm:holder-of-key",
+    )?)
+}
+
+#[test]
+fn only_the_bearer_assertion_signature_is_consumed_assertion_evidence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let holder_of_key_signed =
+        sign_first_assertion(&holder_of_key_assertion_first(&exchange)?, RSA_SHA384)?;
+    let both_signed = sign_first_assertion(
+        &move_last_assertion_first(&holder_of_key_signed)?,
+        RSA_SHA512,
+    )?;
+    let xml = move_last_assertion_first(&both_signed)?;
+    assert_eq!(xml.matches("</ds:Signature>").count(), 2);
+
+    let session = accept(&exchange, &xml)?;
+
+    assert_ne!(session.assertion_id().as_str(), "_second_assertion");
+    let [signature] = session.verified_xml_signatures() else {
+        return Err(format!(
+            "expected only the bearer assertion signature, got {:?}",
+            session.verified_xml_signatures()
+        )
+        .into());
+    };
+    assert_eq!(
+        (signature.algorithm_uri(), signature.coverage()),
+        (RSA_SHA512, VerifiedXmlSignatureCoverage::ConsumedAssertion)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "crypto-rustcrypto")]
+#[test]
+fn a_later_sha1_assertion_signature_is_rejected_by_the_rsa_sha2_profile(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use saml_rs::constants::signature_algorithm::{RSA_SHA1, RSA_SHA256};
+    use saml_rs::XmlSignatureProfile;
+
+    let mut policy = SpValidationPolicy::recommended();
+    policy.xml_signatures = XmlSignatureProfile::StrictRsaSha2;
+    let exchange = exchange_for(policy, false)?;
+    let duplicated = duplicate_assertion(
+        &strip_embedded_signatures(&response_xml(&exchange.response_fields)?)?,
+        "_second_assertion",
+    )?;
+    let sha1_on_first = sign_first_assertion(&duplicated, RSA_SHA1)?;
+    let unsigned_first = move_last_assertion_first(&sha1_on_first)?;
+    let signed = sign_first_assertion(&unsigned_first, RSA_SHA256)?;
+    match accept(&exchange, &signed) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::AlgorithmUnsupported) => Ok(()),
+            _ => Err(format!("expected AlgorithmUnsupported, got {error}").into()),
+        },
+        Ok(_) => Err("expected AlgorithmUnsupported".into()),
+    }
+}
+
+#[test]
+fn accept_unsolicited_sso_rejects_a_different_principal() -> Result<(), Box<dyn std::error::Error>>
+{
+    let exchange = exchange_for(SpValidationPolicy::recommended(), true)?;
+    let xml = resigned(&replace_in_last_assertion(
+        &duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?,
+        "alice@example.com",
+        "mallory@example.com",
+    )?)?;
+    match accept(&exchange, &xml) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::PrincipalMismatch) => Ok(()),
+            _ => Err(format!("expected PrincipalMismatch, got {error}").into()),
+        },
+        Ok(_) => Err("expected PrincipalMismatch".into()),
+    }
+}
+
+#[test]
+fn an_omitted_name_id_format_matches_unspecified() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let duplicated = duplicate_assertion(
+        &response_xml(&exchange.response_fields)?,
+        "_second_assertion",
+    )?;
+    let xml = resigned(&set_name_id_format(
+        &set_name_id_format(&duplicated, 0, Some(UNSPECIFIED))?,
+        1,
+        None,
+    )?)?;
+    let session = accept(&exchange, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    Ok(())
+}
+
+#[test]
+fn a_different_name_id_format_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let xml = resigned(&set_name_id_format(
+        &duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?,
+        1,
+        Some(PERSISTENT),
+    )?)?;
+    match accept(&exchange, &xml) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::PrincipalMismatch) => Ok(()),
+            _ => Err(format!("expected PrincipalMismatch, got {error}").into()),
+        },
+        Ok(_) => Err("expected PrincipalMismatch".into()),
+    }
+}
+
+#[test]
+fn replay_stores_every_assertion_identifier() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::recommended(), false)?;
+    let original = response_xml(&exchange.response_fields)?;
+    let xml = resigned(&duplicate_assertion(&original, "_second_assertion")?)?;
+    let mut cache = RecordingReplayCache::default();
+    accept_with(
+        &exchange,
+        &xml,
+        SamlValidationContext::new(SystemTime::now(), ReplayPolicy::RequireCache(&mut cache)),
+    )?;
+    if !cache.seen.contains_key("assertion_id:_second_assertion") {
+        return Err("second assertion identifier was not stored".into());
+    }
+
+    let reused = resigned(&replace_element_id(
+        &replace_element_id(&original, "<saml:Assertion", "_second_assertion")?,
+        "<samlp:Response",
+        "_other_response",
+    )?)?;
+    match accept_with(
+        &exchange,
+        &reused,
+        SamlValidationContext::new(SystemTime::now(), ReplayPolicy::RequireCache(&mut cache)),
+    ) {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(SamlError::ReplayDetected { key }) if key == "assertion_id:_second_assertion" => {
+                Ok(())
+            }
+            _ => Err(format!("expected ReplayDetected, got {error}").into()),
+        },
+        Ok(_) => Err("expected ReplayDetected".into()),
+    }
+}
+
+#[test]
+fn several_assertions_are_accepted_over_simple_sign() -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_simple_sign()?;
+    let xml = duplicate_assertion(
+        &response_xml(&exchange.response_fields)?,
+        "_second_assertion",
+    )?;
+    let session = accept_simple_sign(&exchange, &xml)?;
+    assert_eq!(session.name_id().value(), "alice@example.com");
+    assert_ne!(session.assertion_id().as_str(), "_second_assertion");
+    Ok(())
+}
+
+fn expect_error(
+    result: Result<SsoSession, Box<dyn std::error::Error>>,
+    expected: fn(&SamlError) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match result {
+        Err(error) => match error.downcast_ref::<SamlError>() {
+            Some(saml_error) if expected(saml_error) => Ok(()),
+            _ => Err(format!("unexpected error {error:?}").into()),
+        },
+        Ok(session) => {
+            Err(format!("accepted assertion {}", session.assertion_id().as_str()).into())
+        }
+    }
+}
+
+/// `xml` signed over the Response root, keeping its assertion signatures.
+fn sign_response(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let key = load_private_key(PRIVKEY, None)?;
+    Ok(construct_saml_signature(
+        xml,
+        true,
+        &key,
+        CERT,
+        RSA_SHA256,
+        &[],
+        None,
+    )?)
+}
+
+/// The response of `exchange` with its first assertion signed and no other
+/// signature.
+fn assertion_signed(exchange: &Exchange) -> Result<String, Box<dyn std::error::Error>> {
+    sign_first_assertion(
+        &strip_embedded_signatures(&response_xml(&exchange.response_fields)?)?,
+        RSA_SHA256,
+    )
+}
+
+/// `xml` with its first `NameID` changed, so a signature over its assertion
+/// no longer verifies.
+fn with_name_id_changed(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if !xml.contains(">alice@example.com<") {
+        return Err("missing NameID value".into());
+    }
+    Ok(xml.replacen(">alice@example.com<", ">mallory@example.com<", 1))
+}
+
+fn is_xml_signature_failure(error: &SamlError) -> bool {
+    matches!(
+        error,
+        SamlError::SignatureVerification {
+            reason: SignatureVerificationReason::XmlSignature
+        }
+    )
+}
+
+#[test]
+fn an_assertion_signature_that_does_not_verify_rejects_a_signed_response(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for policy in [
+        SpValidationPolicy::recommended(),
+        SpValidationPolicy {
+            assertions: AssertionSignaturePolicy::RequireSigned,
+            ..SpValidationPolicy::recommended()
+        },
+    ] {
+        let exchange = exchange_for(policy, false)?;
+        let signed = assertion_signed(&exchange)?;
+        accept(&exchange, &sign_response(&signed)?)?;
+        expect_error(
+            accept(&exchange, &sign_response(&with_name_id_changed(&signed)?)?),
+            is_xml_signature_failure,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn compatibility_accepts_an_assertion_signature_that_does_not_verify_beside_a_signed_response(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_for(SpValidationPolicy::compatibility(), false)?;
+    let altered = with_name_id_changed(&assertion_signed(&exchange)?)?;
+    let session = accept(&exchange, &sign_response(&altered)?)?;
+    assert_eq!(session.name_id().value(), "mallory@example.com");
+    Ok(())
+}
+
+#[test]
+fn an_assertion_signature_that_does_not_verify_rejects_a_simple_sign_response(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let exchange = exchange_simple_sign()?;
+    let signed = assertion_signed(&exchange)?;
+    accept_simple_sign(&exchange, &signed)?;
+    expect_error(
+        accept_simple_sign(&exchange, &with_name_id_changed(&signed)?),
+        is_xml_signature_failure,
+    )
+}
+
+/// Each `<EncryptedAssertion>` of a response is decrypted and evaluated as a
+/// plaintext `<Assertion>` is (Conformance §3.4).
+///
+/// FIPS rejects the SHA-1 RSA-OAEP key transport these tests use.
+#[cfg(not(feature = "crypto-fips"))]
+mod encrypted_assertions {
+    use super::*;
+    use saml_rs::constants::data_encryption_algorithm::{AES_128_GCM, AES_256};
+    use saml_rs::constants::key_encryption_algorithm::RSA_OAEP_MGF1P;
+    use saml_rs::crypto::encrypt_assertion;
+
+    const OTHER_RECIPIENT_CERT: &str = include_str!("fixtures/key/idp/cert.cer");
+    const ENCRYPTED_ID: &str = concat!(
+        "<saml:EncryptedID><xenc:EncryptedData xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\">",
+        "<xenc:CipherData><xenc:CipherValue>AAAA</xenc:CipherValue></xenc:CipherData>",
+        "</xenc:EncryptedData></saml:EncryptedID>",
+    );
+
+    fn decrypting_sp(
+        acs: AcsEndpoint,
+        validation: SpValidationPolicy,
+    ) -> Result<Saml<saml_rs::Sp>, SamlError> {
+        Saml::sp(
+            SpConfig::builder(EntityId::try_new(SP_ENTITY_ID)?)
+                .acs_endpoint(acs)
+                .credentials(Credentials {
+                    decryption_key: Some(PrivateKeyPem::new(PRIVKEY)),
+                    ..signing_credentials()
+                })
+                .validation(validation)
+                .build()?,
+        )
+    }
+
+    fn post_exchange(
+        validation: SpValidationPolicy,
+    ) -> Result<Exchange, Box<dyn std::error::Error>> {
+        Ok(Exchange {
+            sp: decrypting_sp(AcsEndpoint::post(SP_ACS_POST)?.mark_default(), validation)?,
+            ..exchange_for(SpValidationPolicy::recommended(), false)?
+        })
+    }
+
+    /// The response of `exchange` with a second assertion `_second_assertion`
+    /// for the same principal, and no signatures.
+    fn two_assertions(exchange: &Exchange) -> Result<String, Box<dyn std::error::Error>> {
+        strip_embedded_signatures(&duplicate_assertion(
+            &response_xml(&exchange.response_fields)?,
+            "_second_assertion",
+        )?)
+    }
+
+    /// `xml` with its first plaintext `<Assertion>` encrypted for `recipient_cert`.
+    fn encrypt_first(
+        xml: &str,
+        data_algorithm: &str,
+        recipient_cert: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        Ok(encrypt_assertion(
+            xml,
+            recipient_cert,
+            data_algorithm,
+            RSA_OAEP_MGF1P,
+            "saml",
+        )?)
+    }
+
+    /// `xml` with both assertions encrypted for the service provider, and the
+    /// response signed over the ciphertext.
+    fn both_encrypted_then_response_signed(
+        xml: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let first = encrypt_first(xml, AES_256, CERT)?;
+        let both = encrypt_first(&first, AES_256, CERT)?;
+        assert_eq!(both.matches("<saml:EncryptedAssertion").count(), 2);
+        resign_response(&both)
+    }
+
+    #[test]
+    fn every_encrypted_assertion_is_evaluated_and_replay_recorded(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let plaintext = two_assertions(&exchange)?;
+        let xml = both_encrypted_then_response_signed(&plaintext)?;
+        let mut cache = RecordingReplayCache::default();
+        let session = accept_with(
+            &exchange,
+            &xml,
+            SamlValidationContext::new(SystemTime::now(), ReplayPolicy::RequireCache(&mut cache)),
+        )?;
+        assert_eq!(session.name_id().value(), "alice@example.com");
+        for id in assertion_ids(&plaintext)? {
+            if !cache.seen.contains_key(&format!("assertion_id:{id}")) {
+                return Err(format!("assertion {id} was not replay-recorded").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_encrypted_assertion_with_the_wrong_audience_is_rejected(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let plaintext =
+            replace_in_last_assertion(&two_assertions(&exchange)?, SP_ENTITY_ID, OTHER_AUDIENCE)?;
+        let xml = both_encrypted_then_response_signed(&plaintext)?;
+        expect_error(
+            accept(&exchange, &xml),
+            |error| matches!(error, SamlError::AudienceMismatch { expected } if expected == SP_ENTITY_ID),
+        )
+    }
+
+    #[test]
+    fn a_second_encrypted_assertion_that_does_not_decrypt_is_rejected(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let first = encrypt_first(&two_assertions(&exchange)?, AES_256, CERT)?;
+        let xml = resign_response(&encrypt_first(&first, AES_256, OTHER_RECIPIENT_CERT)?)?;
+        expect_error(accept(&exchange, &xml), |error| {
+            matches!(error, SamlError::Crypto(_))
+        })
+    }
+
+    #[test]
+    fn each_decrypted_assertion_must_be_signed_when_assertions_must_be_signed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy {
+            assertions: AssertionSignaturePolicy::RequireSigned,
+            ..SpValidationPolicy::recommended()
+        })?;
+        let first_signed = encrypt_first(
+            &sign_first_assertion(&two_assertions(&exchange)?, RSA_SHA256)?,
+            AES_256,
+            CERT,
+        )?;
+
+        let both_signed = encrypt_first(
+            &sign_first_assertion(&first_signed, RSA_SHA256)?,
+            AES_256,
+            CERT,
+        )?;
+        accept(&exchange, &resign_response(&both_signed)?)?;
+
+        let second_unsigned = encrypt_first(&first_signed, AES_256, CERT)?;
+        expect_error(
+            accept(&exchange, &resign_response(&second_unsigned)?),
+            |error| matches!(error, SamlError::SignatureMissing),
+        )
+    }
+
+    #[test]
+    fn only_the_decrypted_bearer_assertion_signature_is_consumed_assertion_evidence(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(require_signed())?;
+        let holder_of_key_encrypted = encrypt_first(
+            &sign_first_assertion(&holder_of_key_assertion_first(&exchange)?, RSA_SHA384)?,
+            AES_256,
+            CERT,
+        )?;
+        let both_encrypted = encrypt_first(
+            &sign_first_assertion(&holder_of_key_encrypted, RSA_SHA512)?,
+            AES_256,
+            CERT,
+        )?;
+
+        let session = accept(&exchange, &resign_response(&both_encrypted)?)?;
+
+        assert_ne!(session.assertion_id().as_str(), "_second_assertion");
+        let evidence: Vec<_> = session
+            .verified_xml_signatures()
+            .iter()
+            .map(|signature| (signature.algorithm_uri(), signature.coverage()))
+            .collect();
+        assert_eq!(
+            evidence,
+            [
+                (RSA_SHA256, VerifiedXmlSignatureCoverage::ResponseRoot),
+                (RSA_SHA512, VerifiedXmlSignatureCoverage::ConsumedAssertion),
+            ]
+        );
+        Ok(())
+    }
+
+    fn require_signed() -> SpValidationPolicy {
+        SpValidationPolicy {
+            assertions: AssertionSignaturePolicy::RequireSigned,
+            ..SpValidationPolicy::recommended()
+        }
+    }
+
+    /// `xml` with its first plaintext `<Assertion>` signed, then encrypted.
+    fn sign_and_encrypt_first(
+        xml: &str,
+        data_algorithm: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        encrypt_first(
+            &sign_first_assertion(xml, RSA_SHA256)?,
+            data_algorithm,
+            CERT,
+        )
+    }
+
+    #[test]
+    fn each_assertion_signed_inside_its_encryption_must_be_signed_when_assertions_must_be_signed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(require_signed())?;
+        let first_signed = sign_and_encrypt_first(&two_assertions(&exchange)?, AES_128_GCM)?;
+
+        accept(
+            &exchange,
+            &sign_and_encrypt_first(&first_signed, AES_128_GCM)?,
+        )?;
+
+        let second_unsigned = encrypt_first(&first_signed, AES_128_GCM, CERT)?;
+        assert!(!second_unsigned.contains("<ds:Signature"));
+        expect_error(accept(&exchange, &second_unsigned), |error| {
+            matches!(error, SamlError::PotentialWrappingAttack)
+        })
+    }
+
+    #[test]
+    fn an_unsigned_plaintext_assertion_beside_a_signed_encrypted_one_is_rejected_when_assertions_must_be_signed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(require_signed())?;
+        let xml = sign_and_encrypt_first(&two_assertions(&exchange)?, AES_128_GCM)?;
+        assert_eq!(xml.matches("<saml:EncryptedAssertion").count(), 1);
+        assert!(xml.contains("<saml:Assertion "));
+        expect_error(accept(&exchange, &xml), |error| {
+            matches!(error, SamlError::PotentialWrappingAttack)
+        })
+    }
+
+    #[test]
+    fn each_encrypted_assertion_must_be_signed_over_simple_sign_when_assertions_must_be_signed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = Exchange {
+            sp: decrypting_sp(
+                AcsEndpoint::simple_sign(SP_ACS_SIMPLE)?.mark_default(),
+                require_signed(),
+            )?,
+            ..exchange_simple_sign()?
+        };
+        let first_signed = sign_and_encrypt_first(&two_assertions(&exchange)?, AES_256)?;
+
+        accept_simple_sign(&exchange, &sign_and_encrypt_first(&first_signed, AES_256)?)?;
+
+        let second_unsigned = encrypt_first(&first_signed, AES_256, CERT)?;
+        expect_error(accept_simple_sign(&exchange, &second_unsigned), |error| {
+            matches!(error, SamlError::PotentialWrappingAttack)
+        })
+    }
+
+    #[test]
+    fn an_encrypted_id_in_several_assertions_of_an_unsigned_response_is_not_decrypted(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let plaintext = two_assertions(&exchange)?;
+        let last = plaintext
+            .rfind("<saml:Assertion")
+            .ok_or("missing assertion")?;
+        let name_id_start = plaintext[last..]
+            .find("<saml:NameID")
+            .ok_or("missing NameID")?
+            + last;
+        let end_tag = "</saml:NameID>";
+        let name_id_end = plaintext[name_id_start..]
+            .find(end_tag)
+            .ok_or("unterminated NameID")?
+            + name_id_start
+            + end_tag.len();
+        let with_encrypted_id = format!(
+            "{}{ENCRYPTED_ID}{}",
+            &plaintext[..name_id_start],
+            &plaintext[name_id_end..]
+        );
+        let first_signed = sign_first_assertion(&with_encrypted_id, RSA_SHA256)?;
+        let xml = sign_first_assertion(&move_last_assertion_first(&first_signed)?, RSA_SHA256)?;
+        assert_eq!(xml.matches("</ds:Signature>").count(), 2);
+        expect_error(
+            accept(&exchange, &xml),
+            |error| matches!(error, SamlError::Unsupported(message) if message.contains("several assertions")),
+        )
+    }
+
+    #[test]
+    fn every_assertion_signed_inside_its_encryption_is_evaluated(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let plaintext =
+            replace_in_last_assertion(&two_assertions(&exchange)?, SP_ENTITY_ID, OTHER_AUDIENCE)?;
+        let first = encrypt_first(
+            &sign_first_assertion(&plaintext, RSA_SHA256)?,
+            AES_128_GCM,
+            CERT,
+        )?;
+        let xml = encrypt_first(
+            &sign_first_assertion(&first, RSA_SHA256)?,
+            AES_128_GCM,
+            CERT,
+        )?;
+        assert!(!xml.contains("<ds:Signature"));
+        expect_error(
+            accept(&exchange, &xml),
+            |error| matches!(error, SamlError::AudienceMismatch { expected } if expected == SP_ENTITY_ID),
+        )
+    }
+
+    /// `xml` with its `<EncryptedAssertion>` moved after the plaintext `<Assertion>`.
+    fn move_encrypted_assertion_last(xml: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let start = xml
+            .find("<saml:EncryptedAssertion")
+            .ok_or("missing encrypted assertion")?;
+        let end_tag = "</saml:EncryptedAssertion>";
+        let end = xml[start..]
+            .find(end_tag)
+            .ok_or("unterminated encrypted assertion")?
+            + start
+            + end_tag.len();
+        let encrypted = xml[start..end].to_string();
+        let mut moved = xml.to_string();
+        moved.replace_range(start..end, "");
+        let insert_at = moved
+            .rfind("</samlp:Response>")
+            .ok_or("missing response end")?;
+        moved.insert_str(insert_at, &encrypted);
+        Ok(moved)
+    }
+
+    /// `xml`, whose first `<Assertion>` is already encrypted, in both orders:
+    /// `[EncryptedAssertion, Assertion]` and `[Assertion, EncryptedAssertion]`.
+    fn both_orders(xml: &str) -> Result<[String; 2], Box<dyn std::error::Error>> {
+        assert_eq!(xml.matches("<saml:EncryptedAssertion").count(), 1);
+        assert_eq!(xml.matches("<saml:Assertion ").count(), 1);
+        Ok([xml.to_string(), move_encrypted_assertion_last(xml)?])
+    }
+
+    #[test]
+    fn a_signed_response_mixing_a_plaintext_and_an_encrypted_assertion_is_accepted(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let plaintext = two_assertions(&exchange)?;
+        let mixed = encrypt_first(&plaintext, AES_256, CERT)?;
+        let inherited_prefix = drop_assertion_namespace_declaration(&mixed)?;
+        for unsigned in both_orders(&mixed)?
+            .into_iter()
+            .chain(both_orders(&inherited_prefix)?)
+        {
+            let mut cache = RecordingReplayCache::default();
+            let session = accept_with(
+                &exchange,
+                &resign_response(&unsigned)?,
+                SamlValidationContext::new(
+                    SystemTime::now(),
+                    ReplayPolicy::RequireCache(&mut cache),
+                ),
+            )?;
+            assert_eq!(session.name_id().value(), "alice@example.com");
+            for id in assertion_ids(&plaintext)? {
+                if !cache.seen.contains_key(&format!("assertion_id:{id}")) {
+                    return Err(format!("assertion {id} was not replay-recorded").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn each_assertion_of_a_signed_mixed_response_is_evaluated(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let wrong_audience =
+            replace_in_last_assertion(&two_assertions(&exchange)?, SP_ENTITY_ID, OTHER_AUDIENCE)?;
+        let plaintext_wrong = encrypt_first(&wrong_audience, AES_256, CERT)?;
+        let encrypted_wrong =
+            encrypt_first(&move_last_assertion_first(&wrong_audience)?, AES_256, CERT)?;
+        for unsigned in both_orders(&plaintext_wrong)?
+            .into_iter()
+            .chain(both_orders(&encrypted_wrong)?)
+        {
+            expect_error(
+                accept(&exchange, &resign_response(&unsigned)?),
+                |error| matches!(error, SamlError::AudienceMismatch { expected } if expected == SP_ENTITY_ID),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_assertion_of_a_signed_mixed_response_must_be_signed_when_assertions_must_be_signed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(require_signed())?;
+        let encrypted_signed = encrypt_first(
+            &sign_first_assertion(&two_assertions(&exchange)?, RSA_SHA512)?,
+            AES_256,
+            CERT,
+        )?;
+        for unsigned_plaintext in both_orders(&encrypted_signed)? {
+            expect_error(
+                accept(&exchange, &sign_response(&unsigned_plaintext)?),
+                |error| matches!(error, SamlError::AssertionSignatureRequired),
+            )?;
+        }
+
+        let [encrypted_first, plaintext_first] =
+            both_orders(&sign_first_assertion(&encrypted_signed, RSA_SHA384)?)?;
+        for (xml, consumed_algorithm) in
+            [(encrypted_first, RSA_SHA512), (plaintext_first, RSA_SHA384)]
+        {
+            let session = accept(&exchange, &sign_response(&xml)?)?;
+            let evidence: Vec<_> = session
+                .verified_xml_signatures()
+                .iter()
+                .map(|signature| (signature.algorithm_uri(), signature.coverage()))
+                .collect();
+            assert_eq!(
+                evidence,
+                [
+                    (RSA_SHA256, VerifiedXmlSignatureCoverage::ResponseRoot),
+                    (
+                        consumed_algorithm,
+                        VerifiedXmlSignatureCoverage::ConsumedAssertion
+                    ),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_encrypted_assertion_is_evaluated_over_simple_sign(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = Exchange {
+            sp: decrypting_sp(
+                AcsEndpoint::simple_sign(SP_ACS_SIMPLE)?.mark_default(),
+                SpValidationPolicy::recommended(),
+            )?,
+            ..exchange_simple_sign()?
+        };
+        let plaintext =
+            replace_in_last_assertion(&two_assertions(&exchange)?, SP_ENTITY_ID, OTHER_AUDIENCE)?;
+        let first = encrypt_first(&plaintext, AES_256, CERT)?;
+        let xml = encrypt_first(&first, AES_256, CERT)?;
+        expect_error(
+            accept_simple_sign(&exchange, &xml),
+            |error| matches!(error, SamlError::AudienceMismatch { expected } if expected == SP_ENTITY_ID),
+        )
+    }
+
+    #[test]
+    fn a_decrypted_assertion_signature_that_does_not_verify_rejects_a_signed_response(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = post_exchange(SpValidationPolicy::recommended())?;
+        let signed = assertion_signed(&exchange)?;
+        accept(
+            &exchange,
+            &resign_response(&encrypt_first(&signed, AES_256, CERT)?)?,
+        )?;
+        let altered = encrypt_first(&with_name_id_changed(&signed)?, AES_256, CERT)?;
+        expect_error(
+            accept(&exchange, &resign_response(&altered)?),
+            is_xml_signature_failure,
+        )
+    }
+
+    #[test]
+    fn a_decrypted_assertion_signature_that_does_not_verify_rejects_a_simple_sign_response(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let exchange = Exchange {
+            sp: decrypting_sp(
+                AcsEndpoint::simple_sign(SP_ACS_SIMPLE)?.mark_default(),
+                SpValidationPolicy::recommended(),
+            )?,
+            ..exchange_simple_sign()?
+        };
+        let signed = assertion_signed(&exchange)?;
+        accept_simple_sign(&exchange, &encrypt_first(&signed, AES_256, CERT)?)?;
+        let altered = encrypt_first(&with_name_id_changed(&signed)?, AES_256, CERT)?;
+        expect_error(
+            accept_simple_sign(&exchange, &altered),
+            is_xml_signature_failure,
+        )
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "pw-mock-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pw_mock"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pathward-mock"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-config = { path = "../../crates/config" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../../crates/test-support" }

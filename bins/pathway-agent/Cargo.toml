@@ -1,0 +1,43 @@
+[package]
+name = "pathway-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pathway-agent"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-lifecycle = { path = "../../crates/lifecycle" }
+pw-ssh = { path = "../../services/ssh" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-session = { path = "../../crates/session" }
+pw-identity = { path = "../../crates/identity" }
+pw-recording = { path = "../../crates/recording" }
+pw-mux = { path = "../../crates/mux" }
+pw-tls = { path = "../../crates/tls" }
+pw-ca = { path = "../../crates/ca" }
+pw-pathways = { path = "../../crates/pathways" }
+pw-authclient = { path = "../../crates/authclient" }
+clap = { version = "4", features = ["derive", "env"] }
+russh = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+rustls-pemfile = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true }
+zeroize = { workspace = true }
+rustix = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+russh = { workspace = true }
+tempfile = { workspace = true }

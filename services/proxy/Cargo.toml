@@ -1,0 +1,52 @@
+[package]
+name = "pw-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-mux = { path = "../../crates/mux" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-identity = { path = "../../crates/identity" }
+pw-test-support = { path = "../../crates/test-support" }
+pw-locks = { path = "../../crates/locks" }
+pw-audit = { path = "../../crates/audit" }
+pw-backend = { path = "../../crates/backend" }
+pw-pathways-remote = { path = "../../crates/pathways-remote" }
+pw-database = { path = "../../crates/database" }
+pw-session = { path = "../../crates/session" }
+pw-authclient = { path = "../../crates/authclient" }
+pw-app = { path = "../app" }
+pw-rbac = { path = "../../crates/rbac" }
+pw-ca = { path = "../../crates/ca" }
+pw-federation = { path = "../../crates/federation" }
+pw-tls = { path = "../../crates/tls" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+x509-parser = { workspace = true }
+arc-swap = { workspace = true }
+tracing = { workspace = true }
+axum = "0.7"
+http = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+async-trait = { workspace = true }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = { workspace = true }
+base64 = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+rcgen = { workspace = true }
+async-trait = { workspace = true }
+pw-identity = { path = "../../crates/identity" }
+pw-kube = { path = "../kube" }
+pw-adminops = { path = "../../crates/adminops" }

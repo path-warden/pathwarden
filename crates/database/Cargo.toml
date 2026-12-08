@@ -1,0 +1,23 @@
+[package]
+name = "pw-database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
+pw-errs = { path = "../errs" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = "1.8"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+time = "0.3"
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }
+pw-backend-sqlite = { path = "../backend-sqlite" }
+pw-backend-pg = { path = "../backend-pg" }

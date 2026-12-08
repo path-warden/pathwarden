@@ -1,0 +1,7 @@
+# Local single-process control plane. Replace loopback endpoints for a remote deployment.
+version: v2
+auth_service:
+  cluster_name: pathwarden
+proxy_service:
+  web_listen_addr: "127.0.0.1:18443"
+  public_addr: "localhost:18443"

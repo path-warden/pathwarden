@@ -1,0 +1,125 @@
+{{- if .Values.connector.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-connector
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: connector
+spec:
+  replicas: {{ .Values.connector.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "connector") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "connector") | nindent 8 }}
+      annotations:
+        # Roll the pods when the mounted config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/connector-configmap.yaml") . | sha256sum }}
+        {{- if .Values.mock.initiator.enabled }}
+        pathwarden.dev/integration-correlation: {{ .Values.mock.initiator.correlation | quote }}
+        {{- end }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # Numeric UID/GID of the distroless "nonroot" user; kubelet cannot verify a named user
+        # against runAsNonRoot, so it must be given explicitly.
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Group-own the identity volume so the nonroot connector can persist its journal.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: connector
+          image: "{{ .Values.image.prefix }}/connector:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Configuration is the mounted YAML file; the join token is the only secret and stays in
+          # env (--token binds PATHWARD_JOIN_TOKEN).
+          args:
+            - "--config"
+            - "/etc/pathwarden/connector.yaml"
+          {{- if .Values.connector.forwards }}
+          ports:
+            {{- range .Values.connector.forwards }}
+            - name: {{ printf "fwd-%v" .port }}
+              containerPort: {{ .port }}
+            {{- end }}
+          {{- end }}
+          env:
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: join-token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+            # Credentials, enrollment journal and trust survive Pod replacement.
+            - name: creds
+              mountPath: {{ .Values.connector.destDir | quote }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.connector.resources | nindent 12 }}
+        {{- if .Values.mock.initiator.enabled }}
+        - name: traffic-generator
+          image: "{{ .Values.image.prefix }}/pathward-mock:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "http-initiate"
+            - "--target"
+            - {{ printf "127.0.0.1:%v" (first .Values.connector.forwards).port | quote }}
+            - "--correlation"
+            - {{ .Values.mock.initiator.correlation | quote }}
+            - "--body"
+            - {{ .Values.mock.initiator.body | quote }}
+            - "--connect-timeout-ms"
+            - {{ .Values.mock.initiator.connectTimeoutMs | quote }}
+            - "--response-timeout-ms"
+            - {{ .Values.mock.initiator.responseTimeoutMs | quote }}
+            - "--control"
+            - {{ printf "0.0.0.0:%v" .Values.mock.initiator.healthPort | quote }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.mock.initiator.healthPort }}
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 1
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.mock.initiator.resources | nindent 12 }}
+        {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden.fullname" . }}-connector-config
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
+        - name: creds
+          {{- if .Values.connector.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-connector-identity" (include "pathwarden.fullname" .)) .Values.connector.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- end }}

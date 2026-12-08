@@ -1,0 +1,77 @@
+[package]
+name = "pathward-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pathward-server"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-lifecycle = { path = "../../crates/lifecycle" }
+pw-config = { path = "../../crates/config" }
+pw-backend = { path = "../../crates/backend" }
+pw-backend-sqlite = { path = "../../crates/backend-sqlite" }
+pw-backend-pg = { path = "../../crates/backend-pg" }
+pw-ca = { path = "../../crates/ca" }
+pw-credentials = { path = "../../crates/credentials" }
+pw-join = { path = "../../crates/join" }
+pw-locks = { path = "../../crates/locks" }
+pw-inventory = { path = "../../crates/inventory" }
+pw-audit = { path = "../../crates/audit" }
+pw-recording = { path = "../../crates/recording" }
+pw-session = { path = "../../crates/session" }
+pw-websession = { path = "../../crates/websession" }
+pw-webauthn = { path = "../../crates/webauthn" }
+pw-auth = { path = "../../services/auth" }
+pw-app = { path = "../../services/app" }
+pw-adminops = { path = "../../crates/adminops" }
+pw-proxy = { path = "../../services/proxy" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-ssh = { path = "../../services/ssh" }
+pw-kube = { path = "../../services/kube" }
+pw-pathways = { path = "../../crates/pathways" }
+pw-pathways-svc = { path = "../../services/pathways" }
+pw-pathways-remote = { path = "../../crates/pathways-remote" }
+pw-pathways-egress = { path = "../../crates/pathways-egress" }
+pw-pathways-cloud-hypervisor = { path = "../../crates/pathways-cloud-hypervisor" }
+pw-pathways-qemu = { path = "../../crates/pathways-qemu" }
+pw-pathways-kata = { path = "../../crates/pathways-kata" }
+pw-rbac = { path = "../../crates/rbac" }
+pw-sso = { path = "../../crates/sso" }
+pw-scim = { path = "../../crates/scim" }
+pw-federation = { path = "../../crates/federation" }
+pw-identity = { path = "../../crates/identity" }
+pw-mux = { path = "../../crates/mux" }
+pw-tls = { path = "../../crates/tls" }
+pw-authclient = { path = "../../crates/authclient" }
+rustls = { workspace = true }
+rustix.workspace = true
+zeroize.workspace = true
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+http = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+pw-metrics = { path = "../../crates/metrics" }
+pw-webuser = { path = "../../crates/webuser" }
+pw-webadmin = { path = "../../services/webadmin" }
+pw-debug = { path = "../../services/debug" }
+pw-supervisor = { path = "../../services/supervisor" }
+axum = "0.7"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../../crates/test-support" }
+jsonwebtoken = { workspace = true }
+pw-connector = { path = "../../crates/connector" }

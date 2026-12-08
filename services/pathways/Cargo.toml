@@ -1,0 +1,42 @@
+[package]
+name = "pw-pathways-svc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-identity = { path = "../../crates/identity" }
+pw-pathways = { path = "../../crates/pathways" }
+pw-backend = { path = "../../crates/backend" }
+pw-rbac = { path = "../../crates/rbac" }
+pw-locks = { path = "../../crates/locks" }
+pw-audit = { path = "../../crates/audit" }
+pw-inventory = { path = "../../crates/inventory" }
+pw-ca = { path = "../../crates/ca" }
+pw-tunnel = { path = "../../crates/tunnel" }
+pw-pathways-egress = { path = "../../crates/pathways-egress" }
+pw-pathways-remote = { path = "../../crates/pathways-remote" }
+pw-session = { path = "../../crates/session" }
+pw-supervisor = { path = "../supervisor" }
+pw-adminops = { path = "../../crates/adminops" }
+pw-config = { path = "../../crates/config" }
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+pw-backend-sqlite = { path = "../../crates/backend-sqlite" }
+tempfile = { workspace = true }
+pw-credentials = { path = "../../crates/credentials" }
+pw-test-support = { path = "../../crates/test-support" }
+pw-tls = { path = "../../crates/tls" }
+pw-federation = { path = "../../crates/federation" }
+tokio = { workspace = true }

@@ -1,0 +1,139 @@
+[workspace]
+resolver = "2"
+# backend-dynamo is excluded: the AWS SDK is heavy and its conformance suite needs a live DynamoDB.
+# Build it on demand: cargo build --manifest-path crates/backend-dynamo/Cargo.toml
+exclude = ["crates/backend-dynamo", "vendor/hyper", "vendor/saml-rs"]
+members = [
+    "crates/test-support",
+    "crates/errs",
+    "crates/lifecycle",
+    "crates/config",
+    "crates/backend",
+    "crates/identity",
+    "crates/database",
+    "crates/database-client",
+    "crates/ca",
+    "crates/credentials",
+    "crates/rbac",
+    "crates/join",
+    "crates/okta-client",
+    "crates/federation",
+    "crates/locks",
+    "crates/audit",
+    "crates/upgrade",
+    "crates/tls",
+    "crates/backend-sql",
+    "crates/metrics",
+    "crates/webuser",
+    "crates/inventory",
+    "crates/session",
+    "crates/recording",
+    "crates/authclient",
+    "crates/mux",
+    "services/proxy",
+    "services/auth",
+    "crates/tunnel",
+    "services/ssh",
+    "services/app",
+    "crates/websession",
+    "crates/backend-sqlite",
+    "crates/backend-pg",
+    "crates/connector",
+    "crates/sso",
+    "crates/webauthn",
+    "crates/scim",
+    "crates/pathways",
+    "crates/pathways-remote",
+    "crates/pathways-egress",
+    "crates/pathways-firecracker",
+    "crates/pathways-cloud-hypervisor",
+    "crates/pathways-qemu",
+    "crates/pathways-kata",
+    "services/supervisor",
+    "services/pathways",
+    "services/webadmin",
+    "services/debug",
+    "services/kube",
+    "bins/pathward-server",
+    "bins/pathwardctl",
+    "bins/pathward",
+    "bins/relay",
+    "bins/connector",
+    "bins/pathways-host",
+    "bins/pathway-agent",
+    "bins/pathward-mock",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "FSL-1.1-ALv2"
+rust-version = "1.96"
+
+# Mandated dependency stack (declared centrally; crates opt in as needed).
+[workspace.dependencies]
+# async runtime
+tokio = { version = "1", features = ["full"] }
+async-io = "2.6"
+tokio-util = "0.7"
+futures = "0.3"
+bytes = "1"
+async-trait = "0.1"
+# serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+sha2 = "0.10"
+serde_yaml = "0.9"
+# errors / http status
+thiserror = "2"
+http = "1"
+httparse = "1"
+# ring record protection, AWS-LC post-quantum key exchange and authentication.
+rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "ring", "logging", "tls12", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pemfile = "2"
+ring = "0.17"
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
+x509-parser = { version = "0.16", features = ["verify"] }
+bcrypt = "0.16"
+ciborium = "0.2"
+rustix = { version = "1", features = ["fs", "process"] }
+tempfile = "3"
+# ssh — keys live under `russh::keys` since 0.52 (the standalone russh-keys crate is folded in).
+russh = "0.65.1"
+ssh-key = { version = "=0.7.0-rc.11", features = ["ed25519"] }
+jiff = "0.2"
+# jwt / oidc
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# database
+sqlx = { version = "0.9.1", default-features = false }
+sqlx-core = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
+openidconnect = "3"
+# AWS-LC supports RSA-OAEP assertion decryption without an insecure compatibility opt-in.
+opensaml = { version = "=0.8.0", default-features = false, features = ["crypto-aws-lc"] }
+# concurrency helpers
+arc-swap = "1"
+dashmap = "6"
+parking_lot = "0.12"
+# observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# misc
+base64 = "0.22"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+zeroize = "1"
+
+
+[patch.crates-io]
+# Hyper 1.10.1 vendored for strict HTTP/1 request framing validation.
+hyper = { path = "vendor/hyper" }
+# Preserve inherited namespaces on decrypted SAML elements before signature verification.
+saml-rs = { path = "vendor/saml-rs" }
+
+[profile.release]
+opt-level = 3

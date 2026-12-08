@@ -1,0 +1,14 @@
+# Teleport reference only; use a separate Okta registration for Pathwarden.
+kind: saml
+version: v2
+metadata:
+  name: okta
+spec:
+  acs: https://teleport.example.com/v1/webapi/saml/acs/okta
+  audience: https://teleport.example.com/v1/webapi/saml/acs/okta
+  service_provider_issuer: https://teleport.example.com/v1/webapi/saml/acs/okta
+  entity_descriptor_url: https://example.okta.com/app/teleport/sso/saml/metadata
+  attributes_to_roles:
+    - name: groups
+      value: engineering
+      roles: [viewer]
