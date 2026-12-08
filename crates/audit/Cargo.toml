@@ -1,0 +1,26 @@
+[package]
+name = "pw-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-metrics = { path = "../metrics" }
+pw-backend = { path = "../backend" }
+pw-backend-sql = { path = "../backend-sql" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+pw-backend = { path = "../backend" }
+pw-backend-pg = { path = "../backend-pg" }
+pw-backend-sqlite = { path = "../backend-sqlite" }
+uuid = { workspace = true }
+tokio = { workspace = true }

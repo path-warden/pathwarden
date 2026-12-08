@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "pyra": {
+      "args": [
+        "serve",
+        ".",
+        "--mcp"
+      ],
+      "command": "pyra"
+    }
+  }
+}

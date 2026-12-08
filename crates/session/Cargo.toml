@@ -1,0 +1,29 @@
+[package]
+name = "pw-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-backend = { path = "../backend" }
+pw-identity = { path = "../identity" }
+pw-locks = { path = "../locks" }
+pw-audit = { path = "../audit" }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt", "codec"] }
+tracing = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+bytes = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+pw-tls = { path = "../tls" }

@@ -1,0 +1,17 @@
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: pathwarden-it
+servers: 1
+agents: 0
+image: rancher/k3s:v1.36.4-k3s1
+kubeAPI:
+  hostIP: "127.0.0.1"
+options:
+  k3d:
+    disableLoadbalancer: true
+  k3s:
+    extraArgs:
+      - arg: --disable=traefik,servicelb,metrics-server
+        nodeFilters:
+          - server:*

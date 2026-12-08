@@ -1,0 +1,22 @@
+[package]
+name = "pw-webuser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
+pw-locks = { path = "../locks" }
+bcrypt = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }

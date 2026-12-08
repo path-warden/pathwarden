@@ -1,0 +1,22 @@
+[package]
+name = "pw-webauthn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
+async-trait = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ciborium = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }

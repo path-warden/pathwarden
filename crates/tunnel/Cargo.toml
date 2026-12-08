@@ -1,0 +1,37 @@
+[package]
+name = "pw-tunnel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-lifecycle = { path = "../lifecycle" }
+pw-mux = { path = "../mux" }
+pw-identity = { path = "../identity" }
+pw-authclient = { path = "../authclient" }
+pw-join = { path = "../join" }
+pw-ca = { path = "../ca" }
+pw-tls = { path = "../tls" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+russh = { workspace = true }
+bytes = { workspace = true }
+tracing = { workspace = true }
+dashmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rand = { version = "0.10", features = ["thread_rng"] }
+arc-swap = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+pw-recording = { path = "../recording" }
+pw-session = { path = "../session" }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+pw-test-support = { path = "../test-support" }
+async-trait = { workspace = true }

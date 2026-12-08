@@ -1,0 +1,51 @@
+terraform {
+  required_providers {
+    pathwarden = {
+      source = "pathwarden/pathwarden"
+    }
+  }
+}
+
+provider "pathwarden" {
+  # Credentials are read by pathwardctl from these owner-controlled files.
+  pathwardctl = var.pathwardctl
+  proxy_addr  = var.proxy_addr
+  cert        = var.cert
+  key         = var.key
+  trust       = var.trust
+}
+
+variable "pathwardctl" { type = string }
+variable "proxy_addr" { type = string }
+variable "cert" {
+  type = string
+  sensitive = true
+}
+variable "key" {
+  type = string
+  sensitive = true
+}
+variable "trust" {
+  type = string
+  sensitive = true
+}
+variable "connector_file" { type = string }
+variable "connector_name" { type = string }
+variable "candidate_revision" {
+  type = number
+  default = null
+}
+variable "tested_by" {
+  type = string
+  default = null
+}
+
+resource "pathwarden_sso_connector" "this" {
+  name      = var.connector_name
+  file_path = var.connector_file
+
+  # Leave unset until an operator has completed the real browser callback.
+  # Activation is pinned; the provider refuses a different candidate revision.
+  activate_candidate_revision = var.candidate_revision
+  tested_by = var.tested_by
+}

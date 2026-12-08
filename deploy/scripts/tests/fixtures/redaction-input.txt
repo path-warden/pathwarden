@@ -1,0 +1,7 @@
+safe: keep
+joinToken: "plainsecret"
+data:
+  join-token: cGxhaW5zZWNyZXQ=
+Authorization: Bearer abc.def.ghi
+request: https://example.invalid/path?token=querysecret&mode=test
+message contains plainsecret

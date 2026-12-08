@@ -1,0 +1,63 @@
+# cargo-deny policy for PathWarden (Phase 3 #14 supply-chain hardening,
+# specs/supply-chain-hardening; REQ-213..222). Run via `cargo deny check` (wired into scripts/ci.sh).
+#
+# Philosophy: fail closed. Every tolerated advisory is an explicit, reasoned entry below — there is no
+# blanket "ignore everything". A newly disclosed advisory in a dependency fails CI until it is fixed or
+# consciously accepted here with a rationale.
+
+[advisories]
+version = 2
+# Only these specific advisories are tolerated, each with a documented reason (REQ-220..222).
+ignore = [
+  # rsa Marvin timing sidechannel. No upstream fix exists. Pulled in transitively by the SSH
+  # libraries (ssh-key / russh); PathWarden's own SSH and CA keys are Ed25519/ECDSA (ES256), never
+  # RSA, so RSA decryption is not on PathWarden's key path. Accepted risk for v1.0.
+  { id = "RUSTSEC-2023-0071", reason = "rsa Marvin sidechannel: transitive via ssh-key/russh, no upstream fix, and off PathWarden's key path (we issue Ed25519/ECDSA, not RSA)." },
+  # rustls-pemfile is unmaintained (not a vulnerability). Used only for PEM parsing at startup.
+  # Migration to a maintained successor is tracked; low risk in the meantime.
+  { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; startup-only PEM parsing, low risk; migration tracked." },
+]
+
+[licenses]
+version = 2
+# Permissive / OSI-approved licenses appropriate for PathWarden's dependency set. An unlisted or
+# unknown license fails the check (REQ-214). This list is finalized against `cargo deny check licenses`
+# — only licenses actually present in the tree are added, each permissive.
+allow = [
+  # PathWarden's own source license (fair source; converts to Apache-2.0 two years per release).
+  # Not an OSI/SPDX-registered id, but cargo and cargo-deny accept it as a license expression; this
+  # entry is required or the first-party crates fail the licenses check.
+  "FSL-1.1-ALv2",
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "0BSD", # OSI-approved zero-clause BSD; used by smoltcp and managed.
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+  "CC0-1.0",
+  "WTFPL",
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Warn (don't fail) on duplicate versions — the russh upgrade legitimately introduces some transitional
+# duplicates (e.g. two ssh-key/rsa lines pending a future dedup).
+multiple-versions = "warn"
+# Wildcards: the ONLY wildcard requirements in this tree are PathWarden's own workspace-internal
+# `{ path = ... }` crates (which resolve as `*`); every external dependency is version-pinned.
+# cargo-deny's `allow-wildcard-paths` exemption applies only to `publish = false` crates, which the
+# workspace members are not, so it cannot exempt them here — `warn` avoids failing CI on first-party
+# path deps while still surfacing any accidental external `*`. (Tighten to `deny` once workspace crates
+# are marked `publish = false`.)
+wildcards = "warn"
+
+[sources]
+# Crates may originate only from crates.io. An unknown registry or git source fails (REQ-215).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

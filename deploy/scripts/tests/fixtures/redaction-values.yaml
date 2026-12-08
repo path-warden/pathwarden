@@ -1,0 +1,4 @@
+secrets:
+  joinToken: "plainsecret"
+  encryptionKey: "anothersecret"
+  webAdminPassword: "passwordsecret"

@@ -1,0 +1,38 @@
+[package]
+name = "pw-pathways-firecracker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-pathways = { path = "../pathways" }
+pw-identity = { path = "../identity" }
+pw-upgrade = { path = "../upgrade" }
+rustix = { workspace = true, features = ["pipe"] }
+rustls-pemfile = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }
+async-io = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+kvm-ioctls = "0.19"
+pw-pathways-egress = { path = "../pathways-egress" }
+pw-session = { path = "../session" }
+pw-audit = { path = "../audit" }
+tokio-util = { workspace = true }
+httparse = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }
+pw-authclient = { path = "../authclient" }
+pw-backend = { path = "../backend" }
+pw-ca = { path = "../ca" }
+pw-locks = { path = "../locks" }
+rcgen = { workspace = true }
+tempfile = { workspace = true }

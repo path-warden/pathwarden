@@ -1,0 +1,39 @@
+[package]
+name = "pathward"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pathward"
+path = "src/main.rs"
+
+[dependencies]
+pw-errs = { path = "../../crates/errs" }
+pw-ca = { path = "../../crates/ca" }
+pw-identity = { path = "../../crates/identity" }
+pw-authclient = { path = "../../crates/authclient" }
+pw-join = { path = "../../crates/join" }
+pw-mux = { path = "../../crates/mux" }
+pw-session = { path = "../../crates/session" }
+pw-tls = { path = "../../crates/tls" }
+rcgen = { workspace = true }
+x509-parser = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+http = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+uuid = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../../crates/test-support" }
+pw-backend = { path = "../../crates/backend" }
+pw-audit = { path = "../../crates/audit" }

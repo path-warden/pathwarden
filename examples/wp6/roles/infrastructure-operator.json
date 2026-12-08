@@ -1,0 +1,17 @@
+{
+  "name": "infrastructure-operator",
+  "allow": [
+    {
+      "resources": ["node"],
+      "actions": ["ssh"],
+      "labels": {"os": "linux", "owner": "{{internal.username}}"}
+    },
+    {
+      "resources": ["kube_cluster"],
+      "actions": ["read", "exec"],
+      "labels": {"cluster": "{{external.kubernetes_clusters}}"}
+    }
+  ],
+  "session_ttl": 900,
+  "require_mfa": true
+}

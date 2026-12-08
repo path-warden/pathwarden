@@ -1,0 +1,18 @@
+[{
+  "cluster": "main",
+  "name": "okta",
+  "registration": {
+    "kind": "saml",
+    "issuer": "https://idp.example.com/okta-workforce",
+    "metadata_url": "https://example.okta.com/app/workforce/sso/saml/metadata",
+    "service_provider_issuer": "https://pathwarden.example.com/saml",
+    "audience": "https://pathwarden.example.com/saml",
+    "assertion_consumer_url": "https://pathwarden.example.com/web/sso/okta/callback",
+    "binding": "http_post",
+    "sign_requests": true,
+    "require_signed_assertions": true,
+    "signing_certificates": ["env:OKTA_METADATA_SIGNER"],
+    "signing_key": "env:OKTA_SP_KEY",
+    "signing_certificate": "env:OKTA_SP_CERT"
+  }
+}]

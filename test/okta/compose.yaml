@@ -1,0 +1,155 @@
+
+# This file is deliberately pull-free by default. `prestage.sh` is the only supported
+# operation that resolves image references; `run-okta-integration.sh` uses --pull=never.
+services:
+  postgres:
+    image: postgres:16.6@sha256:2c70671424b21cc706545c364bc96d12ea1526d6080e29abf7e25b50b28ba97b
+    environment:
+      POSTGRES_DB: pathwarden
+      POSTGRES_USER: pathwarden
+      POSTGRES_PASSWORD: synthetic-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pathwarden -d pathwarden"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [okta]
+    tmpfs: [/var/lib/postgresql/data]
+
+  ingress:
+    image: python:3.12.8-slim@sha256:8859bd6ca943079262c27e38b7119cdacede77c463139a15651dd340087a6cc9
+    command: ["python", "-IB", "/fixture/ingress.py"]
+    volumes:
+      - ./clients/ingress.py:/fixture/ingress.py:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/cluster-ca.pem:/trust/cluster-ca.pem:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/pw.crt:/tls/pw.crt:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/pw.key:/tls/pw.key:ro
+    networks:
+      okta:
+        aliases: [pw.test]
+
+  pathward-a:
+    image: ${PATHWARD_IMAGE:?set PATHWARD_IMAGE to a locally prestaged image}
+    command: ["--config", "/fixture/server.yaml"]
+    env_file: ${FIXTURE_DIR:?set FIXTURE_DIR}/saml.env
+    environment: &pathward-env
+      PATHWARD_CLUSTER_NAME: okta-offline
+      PATHWARD_PROXY_LISTEN_ADDR: 0.0.0.0:443
+      PATHWARD_PROXY_PUBLIC_ADDR: pw-a.test
+      PATHWARD_DEBUG_LISTEN_ADDR: 0.0.0.0:3434
+      PATHWARD_ENCRYPTION_KEY: synthetic-offline-key-32-bytes-000000
+      PATHWARD_PG_URL: postgres://pathwarden:synthetic-only@postgres:5432/pathwarden
+      PATHWARD_MULTI_INSTANCE: "true"
+      PATHWARD_JOIN_TOKEN: synthetic-join-token
+      PATHWARD_BOOTSTRAP_ADMIN_DIR: /run/pathwarden/admin
+      PATHWARD_WEB_ADMIN_USER: fixture-admin
+      PATHWARD_WEB_ADMIN_PASSWORD: synthetic-password-offline
+      PATHWARD_PROXY_ADMIN_UI_ENABLED: "true"
+      PATHWARD_IDP_CA_FILE: /fixture/idp-ca.pem
+      RUST_LOG: info,pw_webadmin=debug
+    depends_on:
+      postgres: {condition: service_healthy}
+    volumes:
+      - pw-a-admin:/run/pathwarden/admin
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/server.yaml:/fixture/server.yaml:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/offline-ca.pem:/fixture/idp-ca.pem:ro
+    networks:
+      okta:
+        aliases: [pw-a.test]
+    # The image entrypoint is the actual pathward-server binary.
+  pathward-b:
+    image: ${PATHWARD_IMAGE:?set PATHWARD_IMAGE to a locally prestaged image}
+    command: ["--config", "/fixture/server.yaml"]
+    env_file: ${FIXTURE_DIR:?set FIXTURE_DIR}/saml.env
+    environment:
+      <<: *pathward-env
+      PATHWARD_PROXY_PUBLIC_ADDR: pw-b.test
+    depends_on:
+      postgres: {condition: service_healthy}
+    volumes:
+      - pw-b-admin:/run/pathwarden/admin
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/server.yaml:/fixture/server.yaml:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/offline-ca.pem:/fixture/idp-ca.pem:ro
+    networks:
+      okta:
+        aliases: [pw-b.test]
+    # The image entrypoint is the actual pathward-server binary.
+  idp:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    command: ["start", "--https-port=8443", "--http-enabled=false", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: synthetic-admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: synthetic-admin-password
+      KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/certs/idp.crt
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/certs/idp.key
+      JAVA_OPTS_KC_HEAP: "-Xms64m -Xmx512m"
+      JAVA_OPTS_APPEND: "-XX:ActiveProcessorCount=2"
+      KC_HOSTNAME: https://idp.test:8443
+      KC_HTTP_ACCESS_LOG_ENABLED: "true"
+      KC_HTTP_ACCESS_LOG_PATTERN: "%m %U %s"
+      KC_HOSTNAME_STRICT: "true"
+    volumes:
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/pathwarden-offline-realm.json:/opt/keycloak/data/import/pathwarden-offline-realm.json:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/idp.crt:/opt/keycloak/conf/certs/idp.crt:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/idp.key:/opt/keycloak/conf/certs/idp.key:ro
+    networks:
+      okta:
+        aliases: [idp.test]
+    expose: [8443]
+
+  entra:
+    profiles: [entra]
+    image: python:3.12.8-slim@sha256:8859bd6ca943079262c27e38b7119cdacede77c463139a15651dd340087a6cc9
+    command: ["python", "-IB", "/fixture/entra_fixture.py"]
+    volumes:
+      - ../cross-provider/entra_fixture.py:/fixture/entra_fixture.py:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/entra.key:/tls/entra.key:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/entra.crt:/tls/entra.crt:ro
+    networks:
+      okta:
+        aliases: [login.microsoftonline.com, graph.microsoft.com]
+
+  provider:
+    image: python:3.12.8-slim@sha256:8859bd6ca943079262c27e38b7119cdacede77c463139a15651dd340087a6cc9
+    working_dir: /work
+    command: ["python", "-m", "management.launch", "--cert", "/tls/provider.crt", "--key", "/tls/provider.key", "--host", "0.0.0.0", "--port", "9443", "--origin", "https://provider.test:9443", "--reader-public-key", "/keys/reader.pem", "--writer-public-key", "/keys/writer.pem", "--saml-metadata", "/saml/metadata.xml"]
+    volumes:
+      - ./management:/work/management:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/saml-metadata.xml:/saml/metadata.xml:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/offline-ca.pem:/tls/ca.pem:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/provider.crt:/tls/provider.crt:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/certs/provider.key:/tls/provider.key:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/keys:/keys:ro
+    networks:
+      okta:
+        aliases: [provider.test]
+    expose: [9443]
+
+  management:
+    image: pathwarden-okta-emulator:fixture
+    networks: [okta]
+    expose: [4000]
+
+  browser:
+    image: selenium/standalone-chromium:4.27.0-20241127@sha256:aaeaebd21b37d3213249dcaabdd1acdefc344e1e1106bc4aec778004d85ebd31
+    shm_size: 2gb
+    environment:
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_OVERRIDE_MAX_SESSIONS: "true"
+    networks: [okta]
+    expose: [4444]
+  scim-client:
+    profiles: [scim]
+    image: pathwarden-okta-scim:fixture
+    volumes:
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/cluster-ca.pem:/run/scim/ca.pem:ro
+      - ${FIXTURE_DIR:?set FIXTURE_DIR}/scim-token:/run/scim/token:ro
+    networks: [okta]
+
+networks:
+  okta:
+    internal: true
+    driver: bridge
+volumes:
+  pw-a-admin: {}
+  pw-b-admin: {}

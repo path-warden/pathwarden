@@ -1,0 +1,368 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "pathwarden integration chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "image",
+    "cluster",
+    "secrets",
+    "server",
+    "relay",
+    "federation",
+    "connector",
+    "mock",
+    "roleSetup"
+  ],
+  "properties": {
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prefix", "tag", "pullPolicy"],
+      "properties": {
+        "prefix": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1, "not": { "const": "latest" } },
+        "pullPolicy": { "type": "string", "enum": ["Never", "IfNotPresent", "Always"] }
+      }
+    },
+    "cluster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "joinRoles", "impersonateRoles"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "joinRoles": { "type": "string", "minLength": 1 },
+        "impersonateRoles": { "type": "string" }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["joinToken", "encryptionKey", "webAdminPassword"],
+      "properties": {
+        "joinToken": { "type": "string" },
+        "encryptionKey": { "type": "string" },
+        "webAdminPassword": { "type": "string" }
+      }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "replicas",
+        "dev",
+        "dataDir",
+        "proxyPort",
+        "service",
+        "adminUiEnabled",
+        "webAdminUser",
+        "pathways",
+        "resources"
+      ],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1, "maximum": 1 },
+        "dev": { "type": "boolean" },
+        "dataDir": { "type": "string", "minLength": 1 },
+        "proxyPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "nodePort"],
+          "properties": {
+            "type": { "type": "string", "enum": ["ClusterIP", "NodePort"] },
+            "nodePort": { "type": "integer", "minimum": 30000, "maximum": 32767 }
+          }
+        },
+        "adminUiEnabled": { "type": "boolean" },
+        "webAdminUser": { "type": "string", "minLength": 1 },
+        "pathways": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "defaultBackend", "requireTunnel", "qualify", "profile"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "defaultBackend": { "type": "string", "minLength": 1 },
+            "requireTunnel": { "type": "boolean" },
+            "qualify": { "type": "boolean" },
+            "profile": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["existingConfigMap", "profileKey", "recordKey", "signatureKey", "trustedKeyKey"],
+              "properties": {
+                "existingConfigMap": { "type": "string" },
+                "profileKey": { "type": "string", "minLength": 1 },
+                "recordKey": { "type": "string", "minLength": 1 },
+                "signatureKey": { "type": "string", "minLength": 1 },
+                "trustedKeyKey": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "existingClaim", "storageClass", "size"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
+    "relay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["replicas", "config", "resources"],
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingConfigMap", "key"],
+          "properties": {
+            "existingConfigMap": { "type": "string", "minLength": 1 },
+            "key": { "type": "string", "minLength": 1 }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "existingClaim", "storageClass", "size"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
+    "federation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "rootAddr", "tunnelAddr", "roleMap", "token"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "rootAddr": { "type": "string" },
+        "tunnelAddr": { "type": "string" },
+        "roleMap": { "type": "string" },
+        "token": { "type": "string" }
+      }
+    },
+    "connector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "replicas",
+        "botName",
+        "destDir",
+        "persistence",
+        "apps",
+        "renewSecs",
+        "forwards",
+        "resources"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicas": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "botName": { "type": "string", "minLength": 1 },
+        "destDir": { "type": "string", "minLength": 1 },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "existingClaim", "storageClass", "size"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClass": { "type": "string" },
+            "size": { "type": "string", "minLength": 1 }
+          }
+        },
+        "apps": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "renewSecs": { "type": "integer", "minimum": 1 },
+        "forwards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["app", "port"],
+            "properties": {
+              "app": { "type": "string", "minLength": 1 },
+              "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+            }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
+    "mock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["responder", "initiator"],
+      "properties": {
+        "responder": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "port", "healthPort", "resources"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+            "healthPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+            "resources": { "type": "object" }
+          }
+        },
+        "initiator": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "correlation",
+            "body",
+            "connectTimeoutMs",
+            "responseTimeoutMs",
+            "healthPort",
+            "resources"
+          ],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "correlation": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            },
+            "body": { "type": "string", "minLength": 1, "maxLength": 65536 },
+            "connectTimeoutMs": { "type": "integer", "minimum": 1 },
+            "responseTimeoutMs": { "type": "integer", "minimum": 1 },
+            "healthPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+            "resources": { "type": "object" }
+          }
+        }
+      }
+    },
+    "roleSetup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "trustInitImage", "storageClass", "role"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "trustInitImage": { "type": "string", "minLength": 1 },
+        "storageClass": { "type": "string" },
+        "role": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "allow"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "allow": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "server": { "properties": {
+            "dev": { "const": false },
+            "pathways": { "properties": { "enabled": { "const": true } } }
+          } }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": { "properties": {
+            "pathways": { "properties": {
+              "defaultBackend": { "const": "remote" },
+              "requireTunnel": { "const": true },
+              "profile": { "properties": { "existingConfigMap": { "minLength": 1 } } }
+            } }
+          } }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "server": { "properties": {
+            "pathways": { "properties": { "qualify": { "const": true } } }
+          } }
+        }
+      },
+      "then": {
+        "properties": {
+          "server": { "properties": {
+            "dev": { "const": false },
+            "pathways": { "properties": { "enabled": { "const": true } } }
+          } },
+          "roleSetup": { "properties": { "enabled": { "const": false } } },
+          "connector": { "properties": { "enabled": { "const": false } } },
+          "relay": { "properties": { "replicas": { "const": 0 } } },
+          "federation": { "properties": { "token": { "maxLength": 0 } } },
+          "mock": { "properties": {
+            "initiator": { "properties": { "enabled": { "const": false } } },
+            "responder": { "properties": { "enabled": { "const": false } } }
+          } }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mock": {
+            "properties": {
+              "initiator": {
+                "properties": { "enabled": { "const": true } },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["initiator"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "connector": {
+            "properties": {
+              "enabled": { "const": true },
+              "replicas": { "const": 1 },
+              "forwards": { "minItems": 1 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mock": {
+            "properties": {
+              "responder": {
+                "properties": { "enabled": { "const": true } },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["responder"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "relay": { "properties": { "replicas": { "const": 1 } } }
+        }
+      }
+    }
+  ]
+}

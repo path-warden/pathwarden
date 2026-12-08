@@ -1,0 +1,17 @@
+[package]
+name = "pw-pathways-kata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-pathways = { path = "../pathways" }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }

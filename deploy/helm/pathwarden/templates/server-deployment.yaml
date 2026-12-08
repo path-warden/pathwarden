@@ -1,0 +1,226 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden.serverName" . }}
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  replicas: {{ .Values.server.replicas }}
+  selector:
+    matchLabels:
+      {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "server") | nindent 8 }}
+      annotations:
+        # Roll the pods when the mounted config changes.
+        checksum/config: {{ include (print $.Template.BasePath "/server-configmap.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # Numeric UID/GID of the distroless "nonroot" user; kubelet cannot verify a named user
+        # against runAsNonRoot, so it must be given explicitly.
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- if .Values.roleSetup.enabled }}
+        # Group-own mounted volumes (the admin-creds PVC) so the nonroot server can write the
+        # bootstrap admin cert into it.
+        fsGroup: 65532
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pathward-server
+          image: "{{ .Values.image.prefix }}/pathward-server:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Core networking/identity (cluster name + listen addresses + proxy public address) comes
+          # from the mounted config file. Secrets and operational toggles remain env below — the
+          # server reads those directly from the environment, and the config loader ignores PATHWARD_*
+          # variables that are not Root sections, so they do not conflict with --config.
+          args:
+            - "--config"
+            - "/etc/pathwarden/server.yaml"
+            {{- if .Values.server.pathways.qualify }}
+            - "--pathways-qualify"
+            {{- end }}
+          ports:
+            - name: proxy
+              containerPort: {{ .Values.server.proxyPort }}
+            - name: debug
+              containerPort: 3434
+          env:
+            - name: PATHWARD_JOIN_ROLES
+              value: {{ .Values.cluster.joinRoles | quote }}
+            {{- if .Values.cluster.impersonateRoles }}
+            # Roles a bot joining with the dev token may impersonate, so a connector can mint app
+            # certs (and thus forward). Dev convenience; configure real token grants in production.
+            - name: PATHWARD_JOIN_IMPERSONATE_ROLES
+              value: {{ .Values.cluster.impersonateRoles | quote }}
+            {{- end }}
+            - name: PATHWARD_PROXY_ADMIN_UI_ENABLED
+              value: {{ .Values.server.adminUiEnabled | quote }}
+            - name: PATHWARD_WEB_ADMIN_USER
+              value: {{ .Values.server.webAdminUser | quote }}
+            - name: PATHWARD_PATHWAYS_ENABLED
+              value: {{ .Values.server.pathways.enabled | quote }}
+            - name: PATHWARD_PATHWAYS_DEFAULT_BACKEND
+              value: {{ .Values.server.pathways.defaultBackend | quote }}
+            - name: PATHWARD_PATHWAYS_REQUIRE_TUNNEL
+              value: {{ .Values.server.pathways.requireTunnel | quote }}
+            {{- if .Values.server.pathways.profile.existingConfigMap }}
+            - name: PATHWARD_QUALIFICATION_PROFILE
+              value: "/etc/pathwarden-qualification/profile.json"
+            {{- if not .Values.server.pathways.qualify }}
+            - name: PATHWARD_QUALIFICATION_RECORD
+              value: "/etc/pathwarden-qualification/record.json"
+            - name: PATHWARD_QUALIFICATION_SIGNATURE
+              value: "/etc/pathwarden-qualification/signature.jwt"
+            - name: PATHWARD_QUALIFICATION_KEY
+              value: "/etc/pathwarden-qualification/public.pem"
+            {{- end }}
+            {{- end }}
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: join-token
+            - name: PATHWARD_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: encryption-key
+            - name: PATHWARD_WEB_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: web-admin-password
+            {{- if .Values.roleSetup.enabled }}
+            # Write a bootstrap admin cert to the shared PVC so the pathwardctl role-setup Job can
+            # authenticate as admin against the auth API.
+            - name: PATHWARD_BOOTSTRAP_ADMIN_DIR
+              value: "/admin"
+            {{- end }}
+            {{- if .Values.server.dev }}
+            # Development mode: ephemeral in-memory store + ephemeral CA (trusted clusters disabled).
+            - name: PATHWARD_DEV
+              value: "true"
+            {{- else }}
+            # Production mode: durable SQLite store under a writable data dir (mounted below).
+            - name: PATHWARD_PROXY_DATA_DIR
+              value: {{ .Values.server.dataDir | quote }}
+            {{- end }}
+            {{- if .Values.federation.token }}
+            # Declarative trusted-cluster join: this server (a leaf) trusts the named root at startup.
+            - name: PATHWARD_FEDERATION_NAME
+              value: {{ .Values.federation.name | quote }}
+            - name: PATHWARD_FEDERATION_ROOT_ADDR
+              value: {{ .Values.federation.rootAddr | quote }}
+            - name: PATHWARD_FEDERATION_TUNNEL_ADDR
+              value: {{ .Values.federation.tunnelAddr | quote }}
+            - name: PATHWARD_FEDERATION_ROLE_MAP
+              value: {{ .Values.federation.roleMap | quote }}
+            - name: PATHWARD_FEDERATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pathwarden.secretName" . }}
+                  key: federation-token
+            {{- end }}
+          {{- if not .Values.server.pathways.qualify }}
+          # Readiness gates on the proxy actually accepting connections (a "serving" signal), so the
+          # Service only routes once the ingress is up. Liveness uses the debug /healthz process
+          # check to restart a wedged process.
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3434
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          {{- end }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          # The config file is always mounted read-only. The root filesystem is read-only, so the
+          # durable SQLite store and the bootstrap admin cert each need their own writable mount.
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
+            {{- if .Values.server.pathways.profile.existingConfigMap }}
+            - name: qualification
+              mountPath: /etc/pathwarden-qualification/profile.json
+              subPath: profile.json
+              readOnly: true
+            {{- if not .Values.server.pathways.qualify }}
+            - name: qualification
+              mountPath: /etc/pathwarden-qualification/record.json
+              subPath: record.json
+              readOnly: true
+            - name: qualification
+              mountPath: /etc/pathwarden-qualification/signature.jwt
+              subPath: signature.jwt
+              readOnly: true
+            - name: qualification
+              mountPath: /etc/pathwarden-qualification/public.pem
+              subPath: public.pem
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- if not .Values.server.dev }}
+            - name: data
+              mountPath: {{ .Values.server.dataDir | quote }}
+            {{- end }}
+            {{- if .Values.roleSetup.enabled }}
+            - name: admin-creds
+              mountPath: /admin
+            {{- end }}
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden.fullname" . }}-server-config
+        {{- if .Values.server.pathways.profile.existingConfigMap }}
+        - name: qualification
+          configMap:
+            name: {{ .Values.server.pathways.profile.existingConfigMap | quote }}
+            defaultMode: 0444
+            items:
+              - key: {{ .Values.server.pathways.profile.profileKey | quote }}
+                path: profile.json
+            {{- if not .Values.server.pathways.qualify }}
+              - key: {{ .Values.server.pathways.profile.recordKey | quote }}
+                path: record.json
+              - key: {{ .Values.server.pathways.profile.signatureKey | quote }}
+                path: signature.jwt
+              - key: {{ .Values.server.pathways.profile.trustedKeyKey | quote }}
+                path: public.pem
+            {{- end }}
+        {{- end }}
+        {{- if not .Values.server.dev }}
+        - name: data
+          {{- if .Values.server.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-server-data" (include "pathwarden.fullname" .)) .Values.server.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- if .Values.roleSetup.enabled }}
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
+        {{- end }}

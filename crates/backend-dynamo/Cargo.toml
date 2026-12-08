@@ -1,0 +1,25 @@
+[package]
+name = "pw-backend-dynamo"
+version = "0.1.0"
+edition = "2021"
+# This crate is excluded from the workspace (see root Cargo.toml `exclude`), so it cannot inherit
+# `license.workspace = true` — keep the FSL-1.1-ALv2 id in sync with the workspace license by hand.
+license = "FSL-1.1-ALv2"
+rust-version = "1.96"
+
+# Excluded from the workspace (see root Cargo.toml `exclude`) because the AWS SDK is heavy and the
+# conformance suite needs a live DynamoDB (DynamoDB-Local / AWS). Build with:
+#   cargo build --manifest-path crates/backend-dynamo/Cargo.toml
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-backend = { path = "../backend" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+parking_lot = "0.12"
+aws-sdk-dynamodb = "1"
+aws-smithy-types = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }

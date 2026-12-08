@@ -1,0 +1,152 @@
+{{- $relayConfigMap := required "relay.config.existingConfigMap is required" .Values.relay.config.existingConfigMap -}}
+{{- $relayConfigKey := required "relay.config.key is required" .Values.relay.config.key -}}
+{{- if .Values.roleSetup.enabled }}
+# Cluster role configuration via the command-line tool. The server writes bootstrap admin
+# credentials to the admin-creds PVC; this Job reaches the mTLS proxy ingress to create the access
+# role. It retries (the server may still be coming up / writing the credentials) until it succeeds,
+# so a Helm `--wait` blocks until the role exists.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-admin-creds
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: role-setup
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.roleSetup.storageClass }}
+  storageClassName: {{ .Values.roleSetup.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: 16Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-role-setup
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: role-setup
+spec:
+  backoffLimit: 30
+  # Absolute bound so a never-ready server can't keep the Job (and a `helm --wait`) hanging for hours.
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden.selectorLabels" (dict "ctx" . "component" "role-setup") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: trust-copy
+          image: {{ .Values.roleSetup.trustInitImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-ec"]
+          args:
+            - |
+              until [ -s /admin/trust.json ]; do sleep 1; done
+              umask 077
+              cp /admin/trust.json /tmp/trust.json
+          volumeMounts:
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        - name: relay-provision
+          image: "{{ .Values.image.prefix }}/pathwardctl:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--proxy-addr"
+            - "{{ include "pathwarden.serverName" . }}:{{ .Values.server.proxyPort }}"
+            - "--cert"
+            - "/admin/admin-cert.pem"
+            - "--key"
+            - "/admin/admin-key.pem"
+            - "--trust"
+            - "/tmp/trust.json"
+            - "relay"
+            - "create"
+            - "--config"
+            - "/etc/pathwarden/relay.yaml"
+            - "--role"
+            - "app"
+          volumeMounts:
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+            - name: config
+              mountPath: /etc/pathwarden
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: pathwardctl
+          image: "{{ .Values.image.prefix }}/pathwardctl:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--proxy-addr"
+            - "{{ include "pathwarden.serverName" . }}:{{ .Values.server.proxyPort }}"
+            - "--cert"
+            - "/admin/admin-cert.pem"
+            - "--key"
+            - "/admin/admin-key.pem"
+            - "--trust"
+            - "/tmp/trust.json"
+            - "role"
+            - "create"
+            - {{ .Values.roleSetup.role.name | quote }}
+            {{- range .Values.roleSetup.role.allow }}
+            - "--allow"
+            - {{ . | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: admin-creds
+              mountPath: /admin
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+              readOnly: false
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: admin-creds
+          persistentVolumeClaim:
+            claimName: {{ include "pathwarden.fullname" . }}-admin-creds
+        - name: config
+          configMap:
+            name: {{ $relayConfigMap | quote }}
+            items:
+              - key: {{ $relayConfigKey | quote }}
+                path: relay.yaml
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+{{- end }}

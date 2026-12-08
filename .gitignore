@@ -1,0 +1,45 @@
+.DS_Store
+
+# Never stage the documented private release signing key.
+release-priv.pem
+
+# Keep private development records and local workstation settings out of this snapshot.
+/.claude/settings.local.json
+/okf/changelog.txt
+/business-decisions.md
+/business-model-pricing-analysis.md
+/competitive-eval-v1.0.0.md
+/launch-plan.md
+/v1.0.0-gameplan.md
+/RELEASE-READINESS-*.md
+/canon/company-website/
+/canon/docs-as-product/
+/docs/teleport-competitive-evaluation.md
+
+specs/*
+!specs/clippy-error-handling-hardening/
+!specs/clippy-error-handling-hardening/**
+!specs/okta-operator-parity/
+!specs/okta-operator-parity/*.md
+!specs/cross-provider-sso-parity/
+!specs/cross-provider-sso-parity/*.md
+
+# Cargo build outputs at any depth, including standalone and vendored crates
+target/
+*.profraw
+*.profdata
+
+# JavaScript dependencies and test output (including offline integration clients)
+node_modules/
+playwright-report/
+test-results/
+
+# Python tools and integration fixtures
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Do not ignore services/webadmin/ui/build/: Rust embeds it on a clean checkout.

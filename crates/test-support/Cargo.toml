@@ -1,0 +1,21 @@
+[package]
+name = "pw-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-identity = { path = "../identity" }
+pw-ca = { path = "../ca" }
+pw-backend = { path = "../backend" }
+pw-audit = { path = "../audit" }
+pw-sso = { path = "../sso" }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+pw-tls = { path = "../tls" }
+async-trait = { workspace = true }
+pw-errs = { path = "../errs" }
+rustls-pemfile = { workspace = true }
