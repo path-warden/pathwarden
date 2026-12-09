@@ -1,0 +1,22 @@
+image:
+  ref: ghcr.io/path-warden/connector:0.1.3
+  pullPolicy: IfNotPresent
+
+proxyAddr: ""
+proxySNI: ""
+botName: ""
+tokenSecret:
+  name: ""
+  key: token
+caConfigMap:
+  name: ""
+  key: ca.pem
+
+persistence:
+  existingClaim: ""
+  size: 1Gi
+
+# Each application gets one native TCP forward and one same-namespace ingress policy.
+apps: []
+
+resources: {}

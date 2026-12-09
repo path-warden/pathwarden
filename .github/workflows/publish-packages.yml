@@ -102,6 +102,7 @@ jobs:
     outputs:
       server_digest: ${{ steps.index.outputs.server_digest }}
       relay_digest: ${{ steps.index.outputs.relay_digest }}
+      connector_digest: ${{ steps.index.outputs.connector_digest }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -131,6 +132,8 @@ jobs:
             case $image in
               pathward-server) echo "server_digest=$digest" >> "$GITHUB_OUTPUT" ;;
               relay) echo "relay_digest=$digest" >> "$GITHUB_OUTPUT" ;;
+              connector) echo "connector_digest=$digest" >> "$GITHUB_OUTPUT" ;;
+              *) echo "unexpected image: $image" >&2; exit 1 ;;
             esac
           done
 
@@ -142,3 +145,4 @@ jobs:
       version: ${{ inputs.version }}
       server_digest: ${{ needs.indexes.outputs.server_digest }}
       relay_digest: ${{ needs.indexes.outputs.relay_digest }}
+      connector_digest: ${{ needs.indexes.outputs.connector_digest }}

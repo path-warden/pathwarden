@@ -1,0 +1,24 @@
+image:
+  ref: ghcr.io/path-warden/connector:0.1.3
+proxyAddr: pathwarden-cluster:443
+proxySNI: pathwarden-cluster
+botName: workload-connector
+tokenSecret:
+  name: connector-token
+  key: token
+caConfigMap:
+  name: pathwarden-ca
+  key: ca.pem
+persistence:
+  size: 1Gi
+apps:
+  - name: grafana
+    roles: [grafana-app]
+    port: 9443
+    consumerMatchLabels:
+      app.kubernetes.io/name: grafana
+  - name: prometheus
+    roles: [prometheus-app]
+    port: 9101
+    consumerMatchLabels:
+      app.kubernetes.io/name: prometheus

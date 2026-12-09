@@ -1,0 +1,14 @@
+{{- if not .Values.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "pathwarden-connector.fullname" . }}-identity
+  annotations: {"helm.sh/resource-policy": keep}
+  labels:
+    {{- include "pathwarden-connector.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size | quote }}
+{{- end }}

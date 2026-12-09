@@ -1,0 +1,18 @@
+{{- if not .Values.apps }}{{ fail "apps must contain at least one application" }}{{ end -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "pathwarden-connector.fullname" . }}
+  labels:
+    {{- include "pathwarden-connector.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "pathwarden-connector.selectorLabels" . | nindent 4 }}
+  ports:
+{{- range .Values.apps }}
+    - name: {{ printf "fwd-%v" .port | quote }}
+      port: {{ .port }}
+      targetPort: {{ .port }}
+      protocol: TCP
+{{- end }}

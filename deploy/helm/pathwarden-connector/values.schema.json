@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "proxyAddr", "proxySNI", "botName", "tokenSecret", "caConfigMap", "persistence", "apps"],
+  "properties": {
+    "image": {
+      "type": "object", "additionalProperties": false, "required": ["ref", "pullPolicy"],
+      "properties": {
+        "ref": {"type": "string", "minLength": 1, "pattern": "^.+:([0-9][^/:]*)$|^.+@sha256:[0-9a-f]{64}$"},
+        "pullPolicy": {"type": "string", "enum": ["IfNotPresent", "Always", "Never"]}
+      }
+    },
+    "proxyAddr": {"type": "string", "minLength": 3, "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"},
+    "proxySNI": {"type": "string", "minLength": 1},
+    "botName": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]+$"},
+    "tokenSecret": {
+      "type": "object", "additionalProperties": false, "required": ["name", "key"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "caConfigMap": {
+      "type": "object", "additionalProperties": false, "required": ["name", "key"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "persistence": {
+      "type": "object", "additionalProperties": false, "required": ["existingClaim", "size"],
+      "properties": {
+        "existingClaim": {"type": "string"},
+        "size": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"}
+      }
+    },
+    "apps": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "roles", "port", "consumerMatchLabels"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]+$"},
+          "roles": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]+$"}},
+          "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+          "consumerMatchLabels": {
+            "type": "object", "minProperties": 1,
+            "propertyNames": {"pattern": "^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?/)?[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$"},
+            "additionalProperties": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$"}
+          }
+        }
+      }
+    },
+    "resources": {"type": "object"}
+  }
+}

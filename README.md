@@ -57,7 +57,7 @@ Building from source requires Rust 1.96 or newer and a Unix-like system with a C
 
 ### Install a published release
 
-For a version distributed through GitHub Actions, use its [GitHub Release](https://github.com/path-warden/pathwarden/releases) for signed Linux/amd64 and Linux/arm64 binaries. The matching server, relay and connector images are in `ghcr.io/path-warden`; the two operator charts are in `oci://ghcr.io/path-warden/charts`. See [release verification and chart selection](RELEASING.md#install-a-published-version). A Git tag alone does not mean all packages have been published.
+For a version distributed through GitHub Actions, use its [GitHub Release](https://github.com/path-warden/pathwarden/releases) for signed Linux/amd64 and Linux/arm64 binaries. Images and OCI charts use the `ghcr.io/path-warden` namespace. Check the [package list for your release](RELEASING.md#install-a-published-version); a Git tag alone does not mean a chart has been published.
 
 ### Build from source
 
@@ -75,6 +75,7 @@ The binaries are written to `target/release/` unless `CARGO_TARGET_DIR` is set. 
 |---|---|
 | [`pathwarden-cluster`](deploy/helm/pathwarden-cluster/README.md) | Auth and Proxy in one server, with persistent storage. |
 | [`pathwarden-kube-agent`](deploy/helm/pathwarden-kube-agent/README.md) | An app relay using an operator-owned ConfigMap. It does **not** install a caller-side connector or grant Kubernetes API access. |
+| [`pathwarden-connector`](deploy/helm/pathwarden-connector/README.md) | A caller-side TCP connector with one restricted Service port per application, including applications on different relays. |
 
 > [!IMPORTANT]
 > Start with a fresh database and volume. The supported standalone chart runs one server; the [two-pod profile](docs/wp7-availability.md) is for qualification. `deploy/helm/pathwarden` is an integration fixture, not the operator install chart.

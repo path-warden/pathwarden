@@ -12,6 +12,9 @@ on:
       relay_digest:
         required: true
         type: string
+      connector_digest:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -59,14 +62,20 @@ jobs:
           VERSION: ${{ inputs.version }}
           SERVER_DIGEST: ${{ inputs.server_digest }}
           RELAY_DIGEST: ${{ inputs.relay_digest }}
+          CONNECTOR_DIGEST: ${{ inputs.connector_digest }}
         run: |
           set -euo pipefail
+          : "${VERSION:?missing version}"
+          : "${SERVER_DIGEST:?missing server digest}"
+          : "${RELAY_DIGEST:?missing relay digest}"
+          : "${CONNECTOR_DIGEST:?missing connector digest}"
           mkdir -p "$RUNNER_TEMP/charts"
           python3 scripts/release-version.py "$GITHUB_REF_NAME" | grep -Fx -- "$VERSION"
           python3 scripts/package-charts.py \
             --version "$VERSION" \
             --server-digest "$SERVER_DIGEST" \
             --relay-digest "$RELAY_DIGEST" \
+            --connector-digest "$CONNECTOR_DIGEST" \
             --output-dir "$RUNNER_TEMP/charts" \
             --helm "$RUNNER_TEMP/helm"
 
@@ -76,8 +85,13 @@ jobs:
           GH_ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
+          : "${GH_TOKEN:?missing GitHub token}"
+          : "${GH_ACTOR:?missing GitHub actor}"
           printf '%s' "$GH_TOKEN" | "$RUNNER_TEMP/helm" registry login ghcr.io \
             --username "$GH_ACTOR" --password-stdin
-          for archive in "$RUNNER_TEMP/charts/"*.tgz; do
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP/charts/"*.tgz)
+          ((${#archives[@]} == 3)) || { echo "expected exactly three chart archives" >&2; exit 1; }
+          for archive in "${archives[@]}"; do
             scripts/publish-chart-oci.sh "$archive" ghcr.io/path-warden/charts
           done

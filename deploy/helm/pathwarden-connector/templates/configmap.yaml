@@ -1,0 +1,31 @@
+{{- $proxyAddr := required "proxyAddr is required" .Values.proxyAddr -}}
+{{- $proxySNI := required "proxySNI is required" .Values.proxySNI -}}
+{{- $botName := required "botName is required" .Values.botName -}}
+{{- if not .Values.apps }}{{ fail "apps must contain at least one application" }}{{ end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pathwarden-connector.fullname" . }}-config
+  labels:
+    {{- include "pathwarden-connector.labels" . | nindent 4 }}
+data:
+  connector.yaml: |
+    proxy_addr: {{ $proxyAddr | quote }}
+    proxy_sni: {{ $proxySNI | quote }}
+    ca_pem: {{ printf "/etc/pathwarden/ca/%s" .Values.caConfigMap.key | quote }}
+    bot_name: {{ $botName | quote }}
+    destination_dir: /var/lib/pathwarden/connector
+    resilient_sessions: true
+    apps:
+{{- range .Values.apps }}
+      - name: {{ .name | quote }}
+        roles:
+{{- range .roles }}
+          - {{ . | quote }}
+{{- end }}
+{{- end }}
+    forwards:
+{{- range .Values.apps }}
+      - app: {{ .name | quote }}
+        port: {{ .port }}
+{{- end }}
