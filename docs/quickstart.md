@@ -9,14 +9,15 @@ For SAML qualification, use the [fresh-install exercise](./wp9-fresh-install.md)
 
 Run these steps from the repository root, in Bash. You need Docker, Helm 3, kubectl, OpenSSL, curl, jq, and an explicitly selected Kubernetes context with permission to create namespaces, Secrets and workloads. Provide a writable default StorageClass (or set `persistence.storageClass`), a reachable TCP load balancer, DNS and a browser certificate for that DNS name. Substitute your actual host for `access.example.test` throughout. For capacity, TLS and storage options see the [cluster chart reference](../deploy/helm/pathwarden-cluster/README.md).
 
-Choose either a [published release](../RELEASING.md#install-a-published-version) or a source build. For a release, download the verified clients and pull **both** versioned OCI charts as described there. Use the pulled chart directories instead of `deploy/helm/...` in the commands below, including when copying examples. **Omit `image.ref` overrides** from your values to keep the packaged image digest. For a source build, use the two operator charts in the same checkout as your clients and images. Check their metadata:
+Choose either a [published release](../RELEASING.md#install-a-published-version) or a source build. Pull the charts you need for that release: `pathwarden-cluster` for the server, `pathwarden-kube-agent` for an app relay, and `pathwarden-connector` for a standalone machine caller when available. Use the pulled chart directories instead of `deploy/helm/...` in the commands below, including when copying examples. **Omit `image.ref` overrides** to keep the packaged digest. For a source build, use charts from the same checkout as your clients and images. Check their metadata:
 
 ```bash
 helm show chart ./deploy/helm/pathwarden-cluster
 helm show chart ./deploy/helm/pathwarden-kube-agent
+helm show chart ./deploy/helm/pathwarden-connector
 ```
 
-The first chart installs Auth/Proxy; the second installs an app relay. Their versions advance independently. Use `version` to identify each chart, not `appVersion` or the container tag. Do not substitute `deploy/helm/pathwarden` or `pathwarden-integration-relay-config`; both are local integration fixtures.
+Chart versions advance independently. Use `version` to identify each chart, not `appVersion` or the container tag. Do not substitute `deploy/helm/pathwarden` or `pathwarden-integration-relay-config`; both are local integration fixtures.
 
 ## 1. Build matching clients and images (source installs only)
 
@@ -160,4 +161,5 @@ Verify the registered names and URIs. Registration authorizes the relay, **not**
 
 - [Standalone chart reference](../deploy/helm/pathwarden-cluster/README.md)
 - [Workload relay chart](../deploy/helm/pathwarden-kube-agent/README.md)
+- [Connect consumer pods to one or more apps: standalone connector or loopback sidecar](../deploy/helm/pathwarden-connector/README.md)
 - [Admin guide](./admin-guide.md)
