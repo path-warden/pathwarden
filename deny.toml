@@ -24,9 +24,8 @@ version = 2
 # unknown license fails the check (REQ-214). This list is finalized against `cargo deny check licenses`
 # — only licenses actually present in the tree are added, each permissive.
 allow = [
-  # PathWarden's own source license (fair source; converts to Apache-2.0 two years per release).
-  # Not an OSI/SPDX-registered id, but cargo and cargo-deny accept it as a license expression; this
-  # entry is required or the first-party crates fail the licenses check.
+  # PathWarden's own SPDX-listed license is fair source, not OSI-approved.
+  # Each release converts to Apache-2.0 after two years.
   "FSL-1.1-ALv2",
   "MIT",
   "Apache-2.0",

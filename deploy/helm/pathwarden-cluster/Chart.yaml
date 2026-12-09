@@ -2,8 +2,8 @@ apiVersion: v2
 name: pathwarden-cluster
 description: Standalone Pathwarden control-plane cluster (combined Auth and Proxy).
 type: application
-version: 0.4.1
-appVersion: "0.1.1"
+version: 0.4.2
+appVersion: "0.1.2"
 keywords:
   - pathwarden
   - cluster
