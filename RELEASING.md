@@ -21,13 +21,13 @@ Pushing a release tag to `path-warden/pathwarden` selects the version. `0.1.0` i
 
 **Before tagging:**
 
-1. On the public release commit, set `[workspace.package].version` and both operator charts' `appVersion` to the normalized version. Update versioned dependencies/`Cargo.lock` as needed. Bump **both chart `version` fields** for a new app release: the image digests embedded in those packages change. Keep chart versions independent of each other. `python3 scripts/release-version.py "$TAG"` checks the application version against the tag.
+1. On the public release commit, set `[workspace.package].version` and all three published operator charts' `appVersion` to the normalized version. Update versioned dependencies/`Cargo.lock` as needed. Bump **each chart's `version` field** for a new app release: the image digests embedded in those packages change. Keep chart versions independent of each other. `python3 scripts/release-version.py "$TAG"` checks the application version against the tag.
 2. Protect release tags with a GitHub ruleset restricting creation, update and deletion to release maintainers. The tag selects executable workflow code; review it and its scripts before pushing. Configure a GitHub environment named `release-signing` with required reviewers, prevent self-review where supported, and restrict its deployment tags. These protections are repository settings, not created by YAML.
 3. Generate a dedicated P-256 keypair outside Git (see [step 4](#4-sign-the-release-artifacts)); store the private PEM as the environment secret `RELEASE_SIGNING_KEY_PEM` and the matching public PEM as the environment variable `RELEASE_PUBLIC_KEY_PEM`. Distribute the **public key's SHA-256 fingerprint** through a separate trusted channel. Do not use a cluster CA or pass a release key as a build argument.
-4. Enable GitHub Actions, hosted Ubuntu x64 and ARM64 runners, and package creation for the organization. Allow the workflow token to write releases and the five GHCR packages. If the packages already exist, grant this repository Actions access. For anonymous installs, make the three images and both chart packages public in GitHub Packages; a public source repo alone does not establish their visibility.
+4. Enable GitHub Actions, hosted Ubuntu x64 and ARM64 runners, and package creation for the organization. Allow the workflow token to write releases and the six GHCR packages. If the packages already exist, grant this repository Actions access. For anonymous installs, make the three images and three chart packages public in GitHub Packages; a public source repo alone does not establish their visibility.
 5. Push the reviewed version tag to **the public repository** once. Do not retag an older commit or push private development history. Approve signing for that tag and SHA. A workflow added after an existing tag was pushed does not run retroactively.
 
-**Publication order:** the CI gate and native builds precede signing. GitHub Releases distributes two archives, each containing the seven native binaries, `MANIFEST.txt`, `release-pub.pem` and `sbom/`. Package jobs download and verify those exact archives, use one resolved `cgr.dev/chainguard/wolfi-base:latest` digest, and publish two Linux architectures for each versioned image (`pathward-server`, `relay`, `connector`). The final job publishes the two operator charts with image **index digests** as defaults. The integration charts and a moving `:latest` Pathwarden tag are not release outputs.
+**Publication order:** the CI gate and native builds precede signing. GitHub Releases distributes two archives, each containing the seven native binaries, `MANIFEST.txt`, `release-pub.pem` and `sbom/`. Package jobs download and verify those exact archives, use one resolved `cgr.dev/chainguard/wolfi-base:latest` digest, and publish two Linux architectures for each versioned image (`pathward-server`, `relay`, `connector`). The final job publishes the three operator charts (`pathwarden-cluster`, `pathwarden-kube-agent`, `pathwarden-connector`) with image **index digests** as defaults and examples. The integration chart and a moving `:latest` Pathwarden tag are not release outputs.
 
 Treat a failed packaging job as a partial release, not a successful installation target. Inspect the failed run, existing Release assets, image indexes and chart versions. Re-run **failed jobs** on the same trusted run when it is safe; never delete or overwrite conflicting published content to make a retry pass. If published bytes are wrong, issue a corrected version and fresh chart versions.
 
@@ -35,19 +35,20 @@ Treat a failed packaging job as a partial release, not a successful installation
 
 Get `pathwarden-VERSION-linux-amd64.tar.gz` or `pathwarden-VERSION-linux-arm64.tar.gz` from the [release for the exact tag](https://github.com/path-warden/pathwarden/releases). Verify the archive against its release checksum. Before executing any downloaded binary, compare `sha256sum release-pub.pem` with the independently trusted fingerprint; use a **previously trusted** `pathwardctl release verify` to check the selected binary with the detached signature in its manifest row (see [step 4](#4-sign-the-release-artifacts)). Neither the downloaded verifier nor a key from the same archive is a trust anchor by itself.
 
-After publication of application `0.1.2`, pull these chart versions:
+Read the **chart versions** from the tagged source for the release you are installing. The `0.1.2` tag predates the connector chart: do not look for it as part of that release. For a subsequent release that publishes all three:
 
 ```bash
 charts=oci://ghcr.io/path-warden/charts
-helm pull "$charts/pathwarden-cluster" --version 0.4.2 --untar
-helm pull "$charts/pathwarden-kube-agent" --version 0.1.2 --untar
-helm show chart ./pathwarden-cluster
-helm show values ./pathwarden-cluster
-helm show chart ./pathwarden-kube-agent
-helm show values ./pathwarden-kube-agent
+helm pull "$charts/pathwarden-cluster" --version "${CLUSTER_CHART_VERSION:?}" --untar
+helm pull "$charts/pathwarden-kube-agent" --version "${RELAY_CHART_VERSION:?}" --untar
+helm pull "$charts/pathwarden-connector" --version "${CONNECTOR_CHART_VERSION:?}" --untar
+for chart in pathwarden-cluster pathwarden-kube-agent pathwarden-connector; do
+  helm show chart "./$chart"
+  helm show values "./$chart"
+done
 ```
 
-Check both `appVersion` fields against the release and keep the packaged `image.ref` defaults (`ghcr.io/path-warden/…@sha256:…`). For later releases, select **each chart's own version** from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/quickstart.md#2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is a separate binary/image and has no Helm chart.
+Check all three `appVersion` fields against the release. The packaged `values.yaml` defaults **and the published examples** must retain digest-bound `image.ref` values (`ghcr.io/path-warden/…@sha256:…`); `helm show values` is the authoritative check. For later releases, select each chart's own version from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/quickstart.md#2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is the chart-backed connector deployment; the standalone image is also available for consumer-owned sidecars.
 
 ## Prerequisites
 

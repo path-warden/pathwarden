@@ -1,0 +1,100 @@
+{{- $tokenName := required "tokenSecret.name is required" .Values.tokenSecret.name -}}
+{{- $caName := required "caConfigMap.name is required" .Values.caConfigMap.name -}}
+{{- if not .Values.apps }}{{ fail "apps must contain at least one application" }}{{ end -}}
+{{- $names := list -}}
+{{- $ports := list -}}
+{{- range .Values.apps }}
+{{- if has .name $names }}{{ fail (printf "duplicate application name: %s" .name) }}{{ end -}}
+{{- if has .port $ports }}{{ fail (printf "duplicate application port: %v" .port) }}{{ end -}}
+{{- $names = append $names .name -}}
+{{- $ports = append $ports .port -}}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pathwarden-connector.fullname" . }}
+  labels:
+    {{- include "pathwarden-connector.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "pathwarden-connector.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pathwarden-connector.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: prepare-identity
+          image: {{ .Values.image.ref | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec", "umask 077; mkdir -p /identity/connector; chmod 700 /identity/connector"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: identity
+              mountPath: /identity
+      containers:
+        - name: connector
+          image: {{ .Values.image.ref | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/pathwarden/connector/connector.yaml"]
+          env:
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenName | quote }}
+                  key: {{ .Values.tokenSecret.key | quote }}
+          ports:
+{{- range .Values.apps }}
+            - name: {{ printf "fwd-%v" .port | quote }}
+              containerPort: {{ .port }}
+              protocol: TCP
+{{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pathwarden/connector
+              readOnly: true
+            - name: ca
+              mountPath: /etc/pathwarden/ca
+              readOnly: true
+            - name: identity
+              mountPath: /var/lib/pathwarden/connector
+              subPath: connector
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "pathwarden-connector.fullname" . }}-config
+        - name: ca
+          configMap:
+            name: {{ $caName | quote }}
+            items:
+              - key: {{ .Values.caConfigMap.key | quote }}
+                path: {{ .Values.caConfigMap.key | quote }}
+        - name: identity
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-identity" (include "pathwarden-connector.fullname" .)) .Values.persistence.existingClaim | quote }}

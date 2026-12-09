@@ -1,0 +1,44 @@
+# Strategic merge patch for a single-replica consumer Deployment. See the chart README.
+spec:
+  replicas: 1
+  strategy: {type: Recreate, rollingUpdate: null}
+  template:
+    spec:
+      securityContext: {fsGroup: 65532}
+      containers:
+        - name: pathwarden-connector
+          image: ${CONNECTOR_IMAGE}
+          args:
+            - --proxy-addr
+            - ${PROXY_ADDR}
+            - --proxy-sni
+            - ${PROXY_SNI}
+            - --ca
+            - /etc/pathwarden/ca/ca.pem
+            - --bot-name
+            - worker-sidecar
+            - --dest-dir
+            - /var/lib/pathwarden/identity
+            - --app
+            - grafana:grafana-reader
+            - --forward
+            - grafana=127.0.0.1:9100
+          env:
+            - name: PATHWARD_JOIN_TOKEN
+              valueFrom: {secretKeyRef: {name: sidecar-token, key: token}}
+          volumeMounts:
+            - {name: connector-identity, mountPath: /var/lib/pathwarden}
+            - {name: connector-ca, mountPath: /etc/pathwarden/ca, readOnly: true}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: {type: RuntimeDefault}
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: connector-ca
+          configMap: {name: pathwarden-ca, items: [{key: ca.pem, path: ca.pem}]}
+        - name: connector-identity
+          persistentVolumeClaim: {claimName: worker-sidecar-identity}
