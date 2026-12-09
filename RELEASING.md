@@ -35,12 +35,12 @@ Treat a failed packaging job as a partial release, not a successful installation
 
 Get `pathwarden-VERSION-linux-amd64.tar.gz` or `pathwarden-VERSION-linux-arm64.tar.gz` from the [release for the exact tag](https://github.com/path-warden/pathwarden/releases). Verify the archive against its release checksum. Before executing any downloaded binary, compare `sha256sum release-pub.pem` with the independently trusted fingerprint; use a **previously trusted** `pathwardctl release verify` to check the selected binary with the detached signature in its manifest row (see [step 4](#4-sign-the-release-artifacts)). Neither the downloaded verifier nor a key from the same archive is a trust anchor by itself.
 
-After publication of application `0.1.1`, pull these chart versions:
+After publication of application `0.1.2`, pull these chart versions:
 
 ```bash
 charts=oci://ghcr.io/path-warden/charts
-helm pull "$charts/pathwarden-cluster" --version 0.4.1 --untar
-helm pull "$charts/pathwarden-kube-agent" --version 0.1.1 --untar
+helm pull "$charts/pathwarden-cluster" --version 0.4.2 --untar
+helm pull "$charts/pathwarden-kube-agent" --version 0.1.2 --untar
 helm show chart ./pathwarden-cluster
 helm show values ./pathwarden-cluster
 helm show chart ./pathwarden-kube-agent
