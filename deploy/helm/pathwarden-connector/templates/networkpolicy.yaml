@@ -1,0 +1,25 @@
+{{- range .Values.apps }}
+{{- if not .consumerMatchLabels }}{{ fail (printf "consumerMatchLabels must not be empty for application %s" .name) }}{{ end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-%v" (include "pathwarden-connector.fullname" $ | trunc 55 | trimSuffix "-") .port | quote }}
+  labels:
+    {{- include "pathwarden-connector.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "pathwarden-connector.selectorLabels" $ | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+{{- range $key, $value := .consumerMatchLabels }}
+              {{ $key | quote }}: {{ $value | quote }}
+{{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+---
+{{- end }}

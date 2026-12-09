@@ -10,7 +10,8 @@ import tempfile
 from pathlib import Path
 
 CHARTS = (("pathwarden-cluster", "pathward-server", "standalone.yaml"),
-          ("pathwarden-kube-agent", "relay", "pathwarden-values.yaml"))
+          ("pathwarden-kube-agent", "relay", "pathwarden-values.yaml"),
+          ("pathwarden-connector", "connector", "standalone.yaml"))
 IMAGE = re.compile(r"^(image:\n  ref: )[^\n]+", re.M)
 
 
@@ -38,7 +39,8 @@ def package(args, work, name, binary, example, digest):
     if not re.search(rf'''^appVersion: *(?:{re.escape(args.version)}|"{re.escape(args.version)}"|'{re.escape(args.version)}') *$''', metadata, re.M):
         raise ValueError(f"{name}: appVersion does not match {args.version}")
     example = chart / "examples" / example
-    for path in (chart / "values.yaml", example):
+    values_files = (chart / "values.yaml", example)
+    for path in values_files:
         text, count = IMAGE.subn(rf"\g<1>{image}", path.read_text())
         if count != 1:
             raise ValueError(f"expected one image.ref in {path}")
@@ -64,11 +66,12 @@ if __name__ == "__main__":
     parser.add_argument("--version", required=True)
     parser.add_argument("--server-digest", required=True)
     parser.add_argument("--relay-digest", required=True)
+    parser.add_argument("--connector-digest", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--helm", default="helm")
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        for chart, digest in zip(CHARTS, (args.server_digest, args.relay_digest), strict=True):
+        for chart, digest in zip(CHARTS, (args.server_digest, args.relay_digest, args.connector_digest), strict=True):
             package(args, Path(tmp), *chart, digest)
