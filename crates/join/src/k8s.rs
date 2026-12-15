@@ -25,6 +25,571 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const SA_PREFIX: &str = "system:serviceaccount:";
 const AUTHORITY_KEY: &str = "/join_tokens/authority/kubernetes";
 
+const BOT_PROFILE_PREFIX: &str = "/workload_identity/k8s_profiles/";
+pub const K8S_BOT_JOIN_AUDIENCE: &str = "pathwarden-workload-enroll-v1";
+pub const K8S_BOT_ISSUE_AUDIENCE: &str = "pathwarden-workload-issue-v1";
+
+/// Exact Kubernetes identity pinned for one bot profile. This is deliberately disjoint from
+/// [`K8sJoinToken`]: relay audiences and relay bindings are never accepted here.
+#[derive(Clone)]
+pub struct K8sBotProfile {
+    pub name: String,
+    pub revision: String,
+    pub issuer: String,
+    pub jwks: JwkSet,
+    pub namespace: String,
+    pub service_account: String,
+    pub service_account_uid: String,
+    pub max_freshness: Duration,
+    bot_name: String,
+    role: String,
+    authority: Option<(Arc<dyn Backend>, Arc<dyn Log>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedK8sProof {
+    issuer: String,
+    audience: String,
+    namespace: String,
+    service_account: String,
+    service_account_uid: String,
+    expires_at: SystemTime,
+    pod_uid: String,
+    issued_at: SystemTime,
+    fingerprint: String,
+}
+
+impl VerifiedK8sProof {
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+    pub fn service_account(&self) -> &str {
+        &self.service_account
+    }
+    pub fn service_account_uid(&self) -> &str {
+        &self.service_account_uid
+    }
+    pub fn pod_uid(&self) -> &str {
+        &self.pod_uid
+    }
+    pub fn expires_at(&self) -> SystemTime {
+        self.expires_at
+    }
+    pub fn issued_at(&self) -> SystemTime {
+        self.issued_at
+    }
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BotAuthorityRecord {
+    fingerprint: String,
+    revision: String,
+    enabled: bool,
+    release: ReleaseRef,
+}
+
+fn profile_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        && value != "."
+        && value != ".."
+}
+
+impl K8sBotProfile {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: impl Into<String>,
+        revision: impl Into<String>,
+        issuer: impl Into<String>,
+        jwks: JwkSet,
+        namespace: impl Into<String>,
+        service_account: impl Into<String>,
+        service_account_uid: impl Into<String>,
+        max_freshness: Duration,
+    ) -> Result<Self> {
+        let profile = Self {
+            name: name.into(),
+            revision: revision.into(),
+            issuer: issuer.into(),
+            jwks,
+            namespace: namespace.into(),
+            service_account: service_account.into(),
+            service_account_uid: service_account_uid.into(),
+            max_freshness,
+            bot_name: String::new(),
+            role: String::new(),
+            authority: None,
+        };
+        profile.validate_config()?;
+        Ok(profile)
+    }
+
+    pub fn with_bot(mut self, bot_name: impl Into<String>, role: impl Into<String>) -> Self {
+        self.bot_name = bot_name.into();
+        self.role = role.into();
+        self
+    }
+
+    pub fn bot_name(&self) -> &str {
+        &self.bot_name
+    }
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_jwks_json(
+        name: impl Into<String>,
+        revision: impl Into<String>,
+        issuer: impl Into<String>,
+        jwks_json: &str,
+        namespace: impl Into<String>,
+        service_account: impl Into<String>,
+        service_account_uid: impl Into<String>,
+        max_freshness: Duration,
+    ) -> Result<Self> {
+        let jwks = serde_json::from_str(jwks_json)
+            .map_err(|e| Error::bad_parameter(format!("workload profile JWKS: {e}")))?;
+        Self::new(
+            name,
+            revision,
+            issuer,
+            jwks,
+            namespace,
+            service_account,
+            service_account_uid,
+            max_freshness,
+        )
+    }
+
+    fn validate_config(&self) -> Result<()> {
+        if [
+            self.name.as_str(),
+            self.revision.as_str(),
+            self.issuer.as_str(),
+            self.namespace.as_str(),
+            self.service_account.as_str(),
+            self.service_account_uid.as_str(),
+        ]
+        .iter()
+        .any(|v| v.trim().is_empty())
+            || !profile_component(&self.name)
+            || self.max_freshness.is_zero()
+        {
+            return Err(Error::bad_parameter("invalid Kubernetes workload profile"));
+        }
+        let _ = self.revision_number()?;
+        Ok(())
+    }
+
+    fn revision_number(&self) -> Result<u64> {
+        self.revision
+            .parse::<u64>()
+            .map_err(|_| Error::bad_parameter("workload profile revision must be numeric"))
+    }
+    fn key(&self) -> String {
+        format!("{BOT_PROFILE_PREFIX}{}", self.name)
+    }
+
+    fn fingerprint(&self) -> Result<String> {
+        let bytes = serde_json::to_vec(&(
+            &self.name,
+            &self.revision,
+            &self.issuer,
+            &self.jwks,
+            &self.namespace,
+            &self.service_account,
+            &self.service_account_uid,
+            self.max_freshness.as_secs(),
+            &self.bot_name,
+            &self.role,
+            K8S_BOT_JOIN_AUDIENCE,
+            K8S_BOT_ISSUE_AUDIENCE,
+        ))
+        .map_err(|_| Error::internal("workload profile fingerprint"))?;
+        Ok(hex::encode(ring::digest::digest(&SHA256, &bytes).as_ref()))
+    }
+
+    /// Persist the exact profile revision and require an audit receipt before accepting proofs.
+    pub async fn bind(
+        mut self,
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+        operation_id: &str,
+        actor: &str,
+    ) -> Result<Self> {
+        self.validate_config()?;
+        if !profile_component(&self.bot_name) || !profile_component(&self.role) {
+            return Err(Error::bad_parameter(
+                "workload profile bot and role are required",
+            ));
+        }
+        if operation_id.is_empty() || actor.is_empty() || !audit.is_bound_to(backend.as_ref()) {
+            return Err(Error::access_denied(
+                "workload profile authorization is invalid",
+            ));
+        }
+        let fingerprint = self.fingerprint()?;
+        let key = self.key();
+        let prior = match backend.get(&key).await {
+            Ok(item) => Some(item),
+            Err(Error::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let prior_revision = if let Some(item) = &prior {
+            let record: BotAuthorityRecord = serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid workload profile authority"))?;
+            let receipt = audit.check_release(&record.release).await?;
+            if receipt.committed_revision != item.revision {
+                return Err(Error::access_denied("unaccepted workload profile revision"));
+            }
+            if record.enabled
+                && record.fingerprint == fingerprint
+                && record.revision == self.revision
+            {
+                self.authority = Some((backend, audit));
+                return Ok(self);
+            }
+            if !record.enabled && record.revision == self.revision {
+                return Err(Error::access_denied(
+                    "workload profile is disabled; re-enroll with a new revision",
+                ));
+            }
+            let prior_number = record
+                .revision
+                .parse::<u64>()
+                .map_err(|_| Error::access_denied("invalid workload profile revision"))?;
+            if self.revision_number()? <= prior_number {
+                return Err(Error::access_denied(
+                    "workload profile revision must increase",
+                ));
+            }
+            Some(item.revision.clone())
+        } else {
+            None
+        };
+        let release = ReleaseRef {
+            operation_id: operation_id.into(),
+            phase: "workload-profile".into(),
+        };
+        let value = serde_json::to_vec(&BotAuthorityRecord {
+            fingerprint,
+            revision: self.revision.clone(),
+            enabled: true,
+            release: release.clone(),
+        })
+        .map_err(|_| Error::internal("workload profile encode"))?;
+        let result = audit
+            .commit(
+                AuditIntent::new(
+                    AuditEvent::new("workload.profile.enabled")
+                        .for_operation(operation_id, "workload-profile")
+                        .with("actor", actor)
+                        .with("profile", &self.name),
+                    vec![],
+                    None,
+                ),
+                Batch {
+                    operation_id: operation_id.into(),
+                    checks: vec![prior_revision.map_or(
+                        Condition::Absent { key: key.clone() },
+                        |revision| Condition::Revision {
+                            key: key.clone(),
+                            revision,
+                        },
+                    )],
+                    writes: vec![Mutation::Put(Item::new(&key, value))],
+                },
+            )
+            .await;
+        match result {
+            Ok(_) | Err(Error::AlreadyExists(_)) => {}
+            Err(error) => return Err(error),
+        }
+        self.authority = Some((backend, audit));
+        self.authority_condition().await?;
+        Ok(self)
+    }
+
+    /// Durable tombstone disable; unlike deletion this prevents a stale replica re-enabling it.
+    pub async fn disable(
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+        name: &str,
+        operation_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        Self::disable_if_revision(backend, audit, name, None, operation_id, actor).await
+    }
+
+    pub async fn disable_if_revision(
+        backend: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+        name: &str,
+        expected_revision: Option<&str>,
+        operation_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        if !profile_component(name)
+            || operation_id.is_empty()
+            || actor.is_empty()
+            || !audit.is_bound_to(backend.as_ref())
+        {
+            return Err(Error::access_denied(
+                "workload profile disable authorization is invalid",
+            ));
+        }
+        let key = format!("{BOT_PROFILE_PREFIX}{name}");
+        let item = backend.get(&key).await?;
+        let mut record: BotAuthorityRecord = serde_json::from_slice(&item.value)
+            .map_err(|_| Error::access_denied("invalid workload profile authority"))?;
+        if expected_revision.is_some_and(|expected| expected != record.revision) {
+            return Err(Error::access_denied("workload profile revision changed"));
+        }
+        if audit
+            .check_release(&record.release)
+            .await?
+            .committed_revision
+            != item.revision
+        {
+            return Err(Error::access_denied("unaccepted workload profile revision"));
+        }
+        if !record.enabled {
+            return Ok(());
+        }
+        record.release = ReleaseRef {
+            operation_id: operation_id.into(),
+            phase: "workload-profile".into(),
+        };
+        record.enabled = false;
+        let value =
+            serde_json::to_vec(&record).map_err(|_| Error::internal("workload profile disable"))?;
+        audit
+            .commit(
+                AuditIntent::new(
+                    AuditEvent::new("workload.profile.disabled")
+                        .for_operation(operation_id, "workload-profile")
+                        .with("actor", actor)
+                        .with("profile", name),
+                    vec![],
+                    None,
+                ),
+                Batch {
+                    operation_id: operation_id.into(),
+                    checks: vec![Condition::Revision {
+                        key: key.clone(),
+                        revision: item.revision.clone(),
+                    }],
+                    writes: vec![Mutation::Put(Item::new(&key, value))],
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn authority_enabled(&self) -> bool {
+        self.authority.is_some()
+    }
+
+    /// Verify the fresh, signed enrollment projection. Pod and ServiceAccount UIDs are mandatory.
+    pub fn verify_enrollment(&self, jwt: &str, now: SystemTime) -> Result<VerifiedK8sProof> {
+        self.verify(jwt, K8S_BOT_JOIN_AUDIENCE, now)
+    }
+
+    /// Verify the distinct issue projection; relay tokens can never enter this method.
+    pub fn verify_issue(&self, jwt: &str, now: SystemTime) -> Result<VerifiedK8sProof> {
+        self.verify(jwt, K8S_BOT_ISSUE_AUDIENCE, now)
+    }
+
+    /// Re-read the durable authority before accepting a proof. Callers on every Auth replica use
+    /// this variant for enrollment and issue admission; the synchronous verifier is only parsing.
+    pub async fn verify_enrollment_live(
+        &self,
+        jwt: &str,
+        now: SystemTime,
+    ) -> Result<VerifiedK8sProof> {
+        self.authority_condition().await?;
+        self.verify_enrollment(jwt, now)
+    }
+
+    pub async fn verify_issue_live(&self, jwt: &str, now: SystemTime) -> Result<VerifiedK8sProof> {
+        self.authority_condition().await?;
+        self.verify_issue(jwt, now)
+    }
+
+    pub async fn authority_condition(&self) -> Result<Condition> {
+        let (backend, audit) = self
+            .authority
+            .as_ref()
+            .ok_or_else(|| Error::access_denied("workload profile disabled"))?;
+        let item = backend.get(&self.key()).await?;
+        let record: BotAuthorityRecord = serde_json::from_slice(&item.value)
+            .map_err(|_| Error::access_denied("invalid workload profile authority"))?;
+        let receipt = audit.check_release(&record.release).await?;
+        if !record.enabled
+            || record.revision != self.revision
+            || record.fingerprint != self.fingerprint()?
+            || receipt.committed_revision != item.revision
+        {
+            return Err(Error::access_denied("workload profile authority changed"));
+        }
+        Ok(Condition::Revision {
+            key: item.key,
+            revision: item.revision,
+        })
+    }
+
+    fn verify(
+        &self,
+        jwt: &str,
+        expected_audience: &str,
+        now: SystemTime,
+    ) -> Result<VerifiedK8sProof> {
+        if !self.authority_enabled() {
+            return Err(Error::access_denied("workload profile disabled"));
+        }
+        let header =
+            decode_header(jwt).map_err(|_| Error::access_denied("workload proof invalid"))?;
+        let kid = header
+            .kid
+            .ok_or_else(|| Error::access_denied("workload proof invalid"))?;
+        let jwk = self
+            .jwks
+            .find(&kid)
+            .ok_or_else(|| Error::access_denied("workload proof invalid"))?;
+        let alg = algorithm_for_jwk(jwk)?;
+        let key = DecodingKey::from_jwk(jwk)
+            .map_err(|_| Error::access_denied("workload proof invalid"))?;
+        let mut validation = Validation::new(alg);
+        validation.algorithms = vec![alg];
+        validation.validate_exp = false;
+        validation.validate_nbf = false;
+        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.set_audience(&[expected_audience]);
+        let claims = decode::<serde_json::Value>(jwt, &key, &validation)
+            .map_err(|_| Error::access_denied("workload proof invalid"))?
+            .claims;
+        let exact_audience = match claims.get("aud") {
+            Some(serde_json::Value::String(audience)) => audience == expected_audience,
+            Some(serde_json::Value::Array(audiences)) => {
+                audiences.len() == 1
+                    && audiences.first().and_then(|audience| audience.as_str())
+                        == Some(expected_audience)
+            }
+            _ => false,
+        };
+        if claims.get("iss").and_then(|v| v.as_str()) != Some(self.issuer.as_str())
+            || !exact_audience
+        {
+            return Err(Error::access_denied(
+                "workload proof issuer or audience mismatch",
+            ));
+        }
+        let exp = claims
+            .get("exp")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::access_denied("workload proof expiry missing"))?;
+        let iat = claims
+            .get("iat")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::access_denied("workload proof freshness missing"))?;
+        let nbf = claims
+            .get("nbf")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Error::access_denied("workload proof not-before missing"))?;
+        let expires_at = UNIX_EPOCH
+            .checked_add(Duration::from_secs(exp))
+            .ok_or_else(|| Error::access_denied("workload proof expiry invalid"))?;
+        let issued = UNIX_EPOCH
+            .checked_add(Duration::from_secs(iat))
+            .ok_or_else(|| Error::access_denied("workload proof issued-at invalid"))?;
+        let not_before = UNIX_EPOCH
+            .checked_add(Duration::from_secs(nbf))
+            .ok_or_else(|| Error::access_denied("workload proof not-before invalid"))?;
+        if now >= expires_at
+            || now < issued
+            || now < not_before
+            || now.duration_since(issued).unwrap_or(Duration::MAX) > self.max_freshness
+        {
+            return Err(Error::access_denied("workload proof stale"));
+        }
+        let k = claims
+            .get("kubernetes.io")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| Error::access_denied("workload Kubernetes binding missing"))?;
+        let namespace = k
+            .get("namespace")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::access_denied("workload namespace missing"))?;
+        let sa = k
+            .get("serviceaccount")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| Error::access_denied("workload service account missing"))?;
+        let service_account = sa
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::access_denied("workload service account missing"))?;
+        let service_account_uid = sa
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::access_denied("workload service account UID missing"))?;
+        let pod_uid = k
+            .get("pod")
+            .and_then(|v| v.get("uid"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::access_denied("workload pod UID missing"))?;
+        let expected_sub = format!("system:serviceaccount:{namespace}:{service_account}");
+        if claims.get("sub").and_then(|v| v.as_str()) != Some(expected_sub.as_str()) {
+            return Err(Error::access_denied(
+                "workload service account subject mismatch",
+            ));
+        }
+        if namespace != self.namespace
+            || service_account != self.service_account
+            || service_account_uid != self.service_account_uid
+        {
+            return Err(Error::access_denied(
+                "workload service account binding mismatch",
+            ));
+        }
+        let expires_at = if expected_audience == K8S_BOT_ISSUE_AUDIENCE {
+            expires_at.min(
+                issued
+                    .checked_add(self.max_freshness)
+                    .ok_or_else(|| Error::access_denied("workload proof freshness invalid"))?,
+            )
+        } else {
+            expires_at
+        };
+        Ok(VerifiedK8sProof {
+            issuer: self.issuer.clone(),
+            audience: expected_audience.into(),
+            namespace: namespace.into(),
+            service_account: service_account.into(),
+            service_account_uid: service_account_uid.into(),
+            pod_uid: pod_uid.into(),
+            expires_at,
+            issued_at: issued,
+            fingerprint: digest(jwt),
+        })
+    }
+}
+
 /// Operator configuration for Kubernetes delegated joins. Private fields deliberately keep the
 /// verification material out of serialized authority records.
 #[derive(Clone)]
@@ -365,6 +930,15 @@ impl K8sJoinToken {
     }
 
     pub fn validate(&self, jwt: &str, now: SystemTime) -> Result<K8sGrant> {
+        if self
+            .audiences
+            .iter()
+            .any(|audience| audience == K8S_BOT_JOIN_AUDIENCE || audience == K8S_BOT_ISSUE_AUDIENCE)
+        {
+            return Err(Error::access_denied(
+                "workload audience is not valid for relay joins",
+            ));
+        }
         let header = decode_header(jwt).map_err(|_| Error::access_denied("k8s_jwt_invalid"))?;
         let kid = header
             .kid
@@ -1005,6 +1579,170 @@ mod tests {
         assert!(consumed.expires() <= expires);
         assert!(consumed.instance_id().is_some());
         assert!(verifier.validate(&jwt, expires).is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn bot_profile_accepts_signed_pod_bound_join_and_rejects_issue_audience() -> TestResult {
+        let (private_pem, jwk) = make_ec_key(KID)?;
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let profile = K8sBotProfile::new(
+            "prod-k8s",
+            "7",
+            "https://kubernetes.default.svc",
+            jwks_of(&[jwk])?,
+            "payments",
+            "api",
+            "sa-uid-1",
+            Duration::from_secs(300),
+        )?
+        .with_bot("payments-bot", "payments-issuer")
+        .bind(backend, audit, "op-profile", "operator")
+        .await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let claims = serde_json::json!({
+            "iss": "https://kubernetes.default.svc",
+            "aud": [K8S_BOT_JOIN_AUDIENCE],
+            "iat": now - 2, "nbf": now - 2, "exp": now + 60,
+            "sub": "system:serviceaccount:payments:api",
+            "kubernetes.io": {
+                "namespace": "payments",
+                "serviceaccount": {"name": "api", "uid": "sa-uid-1"},
+                "pod": {"uid": "pod-uid-1"}
+            }
+        });
+        let jwt = sign_es256(&private_pem, KID, &claims)?;
+        let proof = profile.verify_enrollment(&jwt, SystemTime::now())?;
+        assert_eq!(proof.pod_uid(), "pod-uid-1");
+        assert!(profile.verify_issue(&jwt, SystemTime::now()).is_err());
+        for (path, value) in [
+            ("/iss", serde_json::json!("other")),
+            ("/aud", serde_json::json!(["relay"])),
+            (
+                "/aud",
+                serde_json::json!([K8S_BOT_JOIN_AUDIENCE, K8S_BOT_ISSUE_AUDIENCE]),
+            ),
+            ("/iat", serde_json::json!(now - 301)),
+            ("/exp", serde_json::json!(now - 1)),
+            ("/nbf", serde_json::json!(now + 5)),
+            (
+                "/sub",
+                serde_json::json!("system:serviceaccount:payments:other"),
+            ),
+            ("/kubernetes.io/namespace", serde_json::json!("other")),
+            (
+                "/kubernetes.io/serviceaccount/name",
+                serde_json::json!("other"),
+            ),
+            (
+                "/kubernetes.io/serviceaccount/uid",
+                serde_json::json!("recreated"),
+            ),
+            ("/kubernetes.io/pod/uid", serde_json::json!("")),
+        ] {
+            let mut bad = claims.clone();
+            *bad.pointer_mut(path)
+                .ok_or_else(|| io::Error::other("missing test claim"))? = value;
+            assert!(
+                profile
+                    .verify_enrollment(&sign_es256(&private_pem, KID, &bad)?, SystemTime::now())
+                    .is_err(),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_bot_profile_rejects_even_a_valid_signed_assertion() -> TestResult {
+        let (private_pem, jwk) = make_ec_key(KID)?;
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let profile = K8sBotProfile::new(
+            "prod-k8s",
+            "7",
+            "https://kubernetes.default.svc",
+            jwks_of(&[jwk])?,
+            "payments",
+            "api",
+            "sa-uid-1",
+            Duration::from_secs(300),
+        )?
+        .with_bot("payments-bot", "payments-issuer")
+        .bind(backend.clone(), audit.clone(), "op-profile", "operator")
+        .await?;
+        K8sBotProfile::disable(backend, audit, "prod-k8s", "op-disable", "operator").await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        let claims = serde_json::json!({
+            "iss": "https://kubernetes.default.svc", "aud": [K8S_BOT_JOIN_AUDIENCE],
+            "iat": now - 1, "exp": now + 60,
+            "sub": "system:serviceaccount:payments:api",
+            "kubernetes.io": {"namespace":"payments","serviceaccount":{"name":"api","uid":"sa-uid-1"},"pod":{"uid":"pod-uid-1"}}
+        });
+        let jwt = sign_es256(&private_pem, KID, &claims)?;
+        assert!(profile
+            .verify_enrollment_live(&jwt, SystemTime::now())
+            .await
+            .is_err());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn stale_revision_cannot_reactivate_or_disable_newer_profile() -> TestResult {
+        let (_, jwk) = make_ec_key(KID)?;
+        let backend = MemoryBackend::new();
+        let audit = Arc::new(BackendLog::new(backend.clone()));
+        let profile = |revision: &str| -> TestResult<K8sBotProfile> {
+            Ok(K8sBotProfile::new(
+                "prod-k8s",
+                revision,
+                "https://kubernetes.default.svc",
+                jwks_of(std::slice::from_ref(&jwk))?,
+                "payments",
+                "api",
+                "sa-uid-1",
+                Duration::from_secs(300),
+            )?
+            .with_bot("payments-bot", "payments-issuer"))
+        };
+        let _current = profile("2")?
+            .bind(backend.clone(), audit.clone(), "op-v2", "operator")
+            .await?;
+        assert!(profile("1")?
+            .bind(backend.clone(), audit.clone(), "op-v1", "stale-replica",)
+            .await
+            .is_err());
+        assert!(K8sBotProfile::disable_if_revision(
+            backend.clone(),
+            audit.clone(),
+            "prod-k8s",
+            Some("1"),
+            "op-stale-disable",
+            "stale-replica",
+        )
+        .await
+        .is_err());
+        K8sBotProfile::disable_if_revision(
+            backend.clone(),
+            audit.clone(),
+            "prod-k8s",
+            Some("2"),
+            "op-disable",
+            "operator",
+        )
+        .await?;
+        assert!(profile("1")?
+            .bind(
+                backend.clone(),
+                audit.clone(),
+                "op-old-reactivate",
+                "stale-replica"
+            )
+            .await
+            .is_err());
+        let updated = profile("3")?
+            .bind(backend, audit, "op-reviewed-v3", "operator")
+            .await?;
+        updated.authority_condition().await?;
         Ok(())
     }
 }

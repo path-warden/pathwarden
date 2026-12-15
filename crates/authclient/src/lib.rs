@@ -9,6 +9,9 @@
 
 mod recovery;
 mod trust;
+pub mod workload;
+pub mod workload_enrollment;
+pub mod workload_svid;
 
 pub use recovery::RecoveryClient;
 pub use trust::TrustEnrollment;
@@ -338,6 +341,19 @@ impl Client {
         ca_pem: &[u8],
     ) -> Result<Self> {
         Self::new_with_timeouts(proxy_addr, client_auth, ca_pem, ClientTimeouts::default())
+    }
+    /// Construct a client using a caller-held certificate and private key.
+    pub fn new_with_identity_pem(
+        proxy_addr: impl Into<String>,
+        cert_pem: &str,
+        key_pem: &str,
+        ca_pem: &[u8],
+    ) -> Result<Self> {
+        Self::new(
+            proxy_addr,
+            Some(identity_material(cert_pem, key_pem)?),
+            ca_pem,
+        )
     }
 
     pub fn new_with_timeouts(

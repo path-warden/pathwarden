@@ -5,6 +5,15 @@
 {{- if and (not .Values.qualification.twoPod.admission.enabled) (or .Values.qualification.twoPod.admission.a.existingConfigMap .Values.qualification.twoPod.admission.b.existingConfigMap) }}
 {{- fail "qualification.twoPod.admission refs require admission.enabled" }}
 {{- end }}
+{{- $wk := .Values.workloadIssuer.kubernetes }}
+{{- if $wk.profiles }}
+{{- if or $wk.profile $wk.revision $wk.namespace $wk.serviceAccount $wk.serviceAccountUID $wk.bot $wk.role }}{{ fail "workloadIssuer: do not mix profiles with single-binding fields" }}{{ end }}
+{{- $names := dict }}
+{{- range $wk.profiles }}
+{{- if hasKey $names .name }}{{ fail (printf "workloadIssuer: duplicate profile %s" .name) }}{{ end }}
+{{- $_ := set $names .name true }}
+{{- end }}
+{{- end }}
 {{- if .Values.qualification.twoPod.enabled }}
 {{- if eq .Values.qualification.twoPod.peerSecrets.a.existingSecret .Values.qualification.twoPod.peerSecrets.b.existingSecret }}
 {{- fail "qualification.twoPod requires distinct peer Secrets for A and B" }}
@@ -28,6 +37,7 @@
 {{- $root := .root -}}
 {{- $replica := .replica -}}
 {{- $join := $root.Values.kubernetesJoin.existingConfigMap -}}
+{{- $wk := $root.Values.workloadIssuer.kubernetes -}}
 {{- $admission := dict -}}
 {{- $admissionEnabled := and $replica $root.Values.qualification.twoPod.admission.enabled }}
 {{- if $admissionEnabled }}{{ $admission = index $root.Values.qualification.twoPod.admission $replica }}{{ end }}
@@ -81,6 +91,30 @@ spec:
             - {name: PATHWARD_JOIN_K8S_ROLES, value: "node,app"}
             - {name: PATHWARD_JOIN_K8S_RELAY_BINDINGS, valueFrom: {configMapKeyRef: {name: {{ $join | quote }}, key: relayBindings}}}
             {{- end }}
+            {{- if $root.Values.workloadIssuer.enabled }}
+            - {name: PATHWARD_WORKLOAD_K8S_ENABLED, value: "true"}
+            - {name: PATHWARD_WORKLOAD_K8S_JWKS, value: /etc/pathwarden/workload-kubernetes/jwks.json}
+            - {name: PATHWARD_WORKLOAD_K8S_ISSUER, value: {{ $wk.issuer | quote }}}
+            {{- if $wk.profiles }}
+            - {name: PATHWARD_WORKLOAD_K8S_PROFILES, value: {{ $wk.profiles | mustToJson | quote }}}
+            {{- else }}
+            - {name: PATHWARD_WORKLOAD_K8S_PROFILE, value: {{ $root.Values.workloadIssuer.kubernetes.profile | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_REVISION, value: {{ $root.Values.workloadIssuer.kubernetes.revision | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_NAMESPACE, value: {{ $root.Values.workloadIssuer.kubernetes.namespace | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_SERVICE_ACCOUNT, value: {{ $root.Values.workloadIssuer.kubernetes.serviceAccount | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_SERVICE_ACCOUNT_UID, value: {{ $root.Values.workloadIssuer.kubernetes.serviceAccountUID | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_BOT, value: {{ $root.Values.workloadIssuer.kubernetes.bot | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_ROLE, value: {{ $root.Values.workloadIssuer.kubernetes.role | quote }}}
+            {{- end }}
+            - {name: PATHWARD_WORKLOAD_K8S_MAX_FRESHNESS_SECS, value: {{ $root.Values.workloadIssuer.kubernetes.maxFreshnessSecs | quote }}}
+            {{- else if $wk.profiles }}
+            - {name: PATHWARD_WORKLOAD_K8S_ENABLED, value: "false"}
+            - {name: PATHWARD_WORKLOAD_K8S_PROFILES, value: {{ $wk.profiles | mustToJson | quote }}}
+            {{- else if $root.Values.workloadIssuer.kubernetes.profile }}
+            - {name: PATHWARD_WORKLOAD_K8S_ENABLED, value: "false"}
+            - {name: PATHWARD_WORKLOAD_K8S_PROFILE, value: {{ $root.Values.workloadIssuer.kubernetes.profile | quote }}}
+            - {name: PATHWARD_WORKLOAD_K8S_REVISION, value: {{ required "draining workloadIssuer requires its current profile revision" $root.Values.workloadIssuer.kubernetes.revision | quote }}}
+            {{- end }}
             - {name: PATHWARD_WEB_ADMIN_USER, value: {{ $root.Values.admin.username | quote }}}
             - {name: PATHWARD_JOIN_TOKEN, valueFrom: {secretKeyRef: {name: {{ $root.Values.credentials.existingSecret | quote }}, key: {{ $root.Values.credentials.joinTokenKey | quote }}}}}
             - {name: PATHWARD_ENCRYPTION_KEY, valueFrom: {secretKeyRef: {name: {{ $root.Values.credentials.existingSecret | quote }}, key: {{ $root.Values.credentials.sealingKeyKey | quote }}}}}
@@ -109,6 +143,9 @@ spec:
             {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/signature.jwt, subPath: signature.jwt, readOnly: true}{{ end }}
             {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/public.pem, subPath: public.pem, readOnly: true}{{ end }}
             {{ if $join }}- {name: kubernetes-join, mountPath: /etc/pathwarden/kubernetes-join, readOnly: true}{{ end }}
+            {{- if $root.Values.workloadIssuer.enabled }}
+            - {name: workload-kubernetes, mountPath: /etc/pathwarden/workload-kubernetes, readOnly: true}
+            {{- end }}
             - {name: data, mountPath: /var/lib/pathwarden}
             {{ if $root.Values.tls.existingSecret }}- {name: tls, mountPath: /run/pathwarden/tls, readOnly: true}{{ end }}
             {{ if $replica }}- {name: peer, mountPath: /run/pathwarden/peer, readOnly: true}{{ end }}
@@ -126,6 +163,14 @@ spec:
               - {key: {{ $admission.trustedKeyKey | quote }}, path: public.pem}
         {{- end }}
         {{ if $join }}- {name: kubernetes-join, configMap: {name: {{ $join | quote }}}}{{ end }}
+        {{- if $root.Values.workloadIssuer.enabled }}
+        - name: workload-kubernetes
+          configMap:
+            name: {{ $root.Values.workloadIssuer.kubernetes.existingConfigMap | quote }}
+            defaultMode: 0444
+            items:
+              - {key: {{ $root.Values.workloadIssuer.kubernetes.jwksKey | quote }}, path: jwks.json}
+        {{- end }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ if $root.Values.persistence.existingClaim }}{{ $root.Values.persistence.existingClaim | quote }}{{ else if $replica }}{{ printf "%s-data-%s" (include "pathwarden-cluster.fullname" $root) $replica | quote }}{{ else }}{{ printf "%s-data" (include "pathwarden-cluster.fullname" $root) | quote }}{{ end }}

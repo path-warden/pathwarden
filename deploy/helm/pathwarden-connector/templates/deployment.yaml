@@ -1,3 +1,4 @@
+{{- if not .Values.workloadSidecar.enabled }}
 {{- $tokenName := required "tokenSecret.name is required" .Values.tokenSecret.name -}}
 {{- $caName := required "caConfigMap.name is required" .Values.caConfigMap.name -}}
 {{- if not .Values.apps }}{{ fail "apps must contain at least one application" }}{{ end -}}
@@ -98,3 +99,4 @@ spec:
         - name: identity
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-identity" (include "pathwarden-connector.fullname" .)) .Values.persistence.existingClaim | quote }}
+{{- end }}

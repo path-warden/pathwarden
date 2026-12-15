@@ -9,6 +9,9 @@ data:
     version: v2
     auth_service:
       cluster_name: {{ .Values.clusterName | quote }}
+      {{- if or .Values.workloadIssuer.enabled .Values.workloadIssuer.kubernetes.profile .Values.workloadIssuer.kubernetes.profiles }}
+      workload_trust_domain: {{ required "workloadIssuer requires its pinned trust domain while enabled or draining" .Values.workloadIssuer.trustDomain | quote }}
+      {{- end }}
     proxy_service:
       web_listen_addr: "0.0.0.0:8443"
       public_addr: {{ .Values.publicAddr | quote }}

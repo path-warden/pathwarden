@@ -34,7 +34,7 @@ RUN if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
     fi
 # musl-tools provides musl-gcc, the C compiler ring/rustls need to link statically against musl.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends musl-tools \
+ && apt-get install -y --no-install-recommends musl-tools protobuf-compiler \
  && rm -rf /var/lib/apt/lists/*
 # Map Docker's TARGETARCH to the Rust musl triple so the image matches the kind node architecture
 # (amd64 -> x86_64-unknown-linux-musl, arm64 -> aarch64-unknown-linux-musl).

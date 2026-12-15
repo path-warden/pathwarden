@@ -1,6 +1,7 @@
 //! Auth API handlers (Requirements 2, 3, 5, 6, 8, 10, 13).
 
 pub(super) mod candidate;
+pub(super) mod workload_control;
 use crate::dto::*;
 use crate::{token_hash, AuthState};
 use axum::extract::{FromRequestParts, Path, State};
@@ -9,42 +10,44 @@ use axum::Json;
 use base64::Engine;
 use http::{HeaderMap, StatusCode};
 use pw_adminops::accounts::{AccountDeactivation, AccountLifecycle};
-use pw_adminops::relays::{RelayDef, RELAY_DEF_PREFIX};
 use pw_adminops::okta;
+use pw_adminops::relays::{RelayDef, RELAY_DEF_PREFIX};
 use pw_audit::{events, AuditEvent, AuditIntent};
 use pw_backend::{authority::AdmissionChecks, Batch, Condition, Item, Mutation};
-use pw_ca::{CaOperationState, CaType, CertPair, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq};
+use pw_ca::{
+    CaOperationState, CaType, CertPair, Issuer, JwtAppReq, SshHostReq, SshUserReq, TlsCertReq,
+};
 use pw_credentials::{bot_instance_key, bot_key, BotInstance, BotRecord, Purpose};
 use pw_errs::Error;
 use pw_identity::{
     cap_ttl, AuthContext, CertIdentity, RouteToApp, RouteToDatabase, TransportContext,
 };
 use pw_inventory::Resource;
-use sha2::Digest;
 use pw_join::{
     JoinCtx, JoinMethod, JoinOperation, JoinOperationState, JoinOperationStore, JoinPublicOutcome,
     JoinTarget,
 };
 use pw_locks::Lock;
+use sha2::Digest;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+#[path = "aws_assignment_admin.rs"]
+pub(crate) mod aws_assignment_admin;
 #[path = "workforce_handlers.rs"]
 pub(crate) mod workforce;
 #[path = "workforce_admin.rs"]
 pub(crate) mod workforce_admin;
-#[path = "aws_assignment_admin.rs"]
-pub(crate) mod aws_assignment_admin;
 
 /// Request headers carry protocol inputs only. Identity and source binding come exclusively from
 /// the TLS adapter's in-process extension; neither reserved headers nor JSON can construct it.
 pub(crate) struct AuthRequest {
-    headers: HeaderMap,
-    transport: Option<TransportContext>,
+    pub(crate) headers: HeaderMap,
+    pub(crate) transport: Option<TransportContext>,
 }
 
 impl AuthRequest {
-    fn context(&self) -> Result<&AuthContext, Error> {
+    pub(crate) fn context(&self) -> Result<&AuthContext, Error> {
         self.transport
             .as_ref()
             .and_then(TransportContext::auth_context)
@@ -95,7 +98,11 @@ fn app_action_target_digest(
 }
 /// Scope retries to the authenticated actor and operation kind. The client key is hashed rather
 /// than persisted: even a mistakenly supplied credential cannot become audit metadata.
-fn audit_operation_id(headers: &HeaderMap, actor: &str, action: &str) -> Result<String, Error> {
+pub(crate) fn audit_operation_id(
+    headers: &HeaderMap,
+    actor: &str,
+    action: &str,
+) -> Result<String, Error> {
     use sha2::{Digest, Sha256};
     let key = match headers.get("idempotency-key") {
         Some(value) => {
@@ -186,7 +193,7 @@ fn unix_secs(t: SystemTime) -> u64 {
 
 /// Borrow possession-verified certificate facts from the immutable transport context. A long-lived
 /// connection must not retain authority after its certificate expires.
-async fn authed_identity<'a>(
+pub(crate) async fn authed_identity<'a>(
     state: &AuthState,
     request: &'a AuthRequest,
 ) -> Result<&'a CertIdentity, ApiError> {
@@ -217,6 +224,11 @@ async fn authed_identity<'a>(
             "verified client certificate required",
         ))
     })?;
+    if certificate.is_workload_issuer() {
+        return Err(ApiError(Error::access_denied(
+            "issuer credentials cannot access cluster APIs",
+        )));
+    }
     if certificate.cluster != state.cluster {
         return Err(ApiError(Error::access_denied(
             "certificate is not a local Auth authority",
@@ -293,7 +305,7 @@ async fn delegated_parent(
         ))
     }
 }
-async fn certificate_checks(
+pub(crate) async fn certificate_checks(
     state: &AuthState,
     certificate: &CertIdentity,
 ) -> Result<AdmissionChecks, Error> {
@@ -4411,6 +4423,236 @@ pub async fn get_bot(
         })
     })
     .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminBotProvision {
+    pub name: String,
+    pub roles: Vec<String>,
+    pub binding: String,
+}
+
+/// Provision the one configured native workload bot profile. The profile is the authority;
+/// callers cannot create arbitrary bindings or role ceilings.
+pub async fn provision_workload_bot(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Json(req): Json<AdminBotProvision>,
+) -> ApiResult<BotResp> {
+    let mut admin = require_admin(&state, &headers).await?;
+    let profile = Arc::clone(
+        state
+            .workload_bot_profiles
+            .get(&req.binding)
+            .filter(|profile| profile.name == req.binding)
+            .ok_or_else(|| ApiError(Error::not_found("workload issuer is disabled")))?,
+    );
+    if req.name != profile.bot_name()
+        || req.binding != profile.name
+        || req.roles.len() != 1
+        || req.roles[0] != profile.role()
+    {
+        return Err(ApiError(Error::bad_parameter(
+            "name, binding and role must match the configured workload profile",
+        )));
+    }
+    let operation_id =
+        audit_operation_id(&headers, &admin.identity.username, "workload_bot_provision")?;
+    let key = bot_key(&req.name);
+    let now = SystemTime::now();
+    let record = BotRecord {
+        name: req.name.clone(),
+        permitted_roles: req.roles.clone(),
+        last_join_time: now,
+    };
+    admin
+        .checks
+        .add_conditions(vec![profile.authority_condition().await?]);
+    match state.backend.get(&key).await {
+        Ok(item) => {
+            let current: BotRecord = serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid workload bot record"))?;
+            if current.name != record.name || current.permitted_roles != record.permitted_roles {
+                return Err(ApiError(Error::access_denied(
+                    "workload bot already provisioned with different authority",
+                )));
+            }
+            admin.checks.add_conditions(vec![Condition::Revision {
+                key: item.key,
+                revision: item.revision,
+            }]);
+            return admitted_response(&state, admin.checks, async move {
+                Ok(BotResp {
+                    name: current.name,
+                    permitted_roles: current.permitted_roles,
+                })
+            })
+            .await;
+        }
+        Err(Error::NotFound(_)) => {}
+        Err(error) => return Err(ApiError(error)),
+    }
+    let body = admin
+        .checks
+        .commit(|checks| async move {
+            let encoded = serde_json::to_vec(&record)
+                .map_err(|e| Error::internal(format!("encode workload bot: {e}")))?;
+            let event = AuditEvent::new("workload.bot.provisioned")
+                .for_operation(&operation_id, "commit")
+                .with("bot", record.name.clone())
+                .with("profile", profile.name.clone());
+            state
+                .audit
+                .commit(
+                    AuditIntent::new(event, checks, None),
+                    Batch {
+                        operation_id,
+                        checks: vec![
+                            Condition::Absent { key: key.clone() },
+                            Condition::Absent {
+                                key: format!(
+                                    "/workload_identity/k8s_profiles/{}/bot-bootstrap",
+                                    profile.name
+                                ),
+                            },
+                        ],
+                        writes: vec![Mutation::Put(Item::new(key, encoded))],
+                    },
+                )
+                .await?;
+            Ok(BotResp {
+                name: record.name,
+                permitted_roles: record.permitted_roles,
+            })
+        })
+        .await?;
+    Ok(Json(body))
+}
+
+pub async fn inspect_workload_bot(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Path(name): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let mut admin = require_admin(&state, &headers).await?;
+    let profile = state
+        .workload_bot_profiles
+        .values()
+        .find(|profile| profile.bot_name() == name)
+        .ok_or_else(|| Error::not_found("workload issuer is disabled"))?;
+    if name != profile.bot_name() {
+        return Err(ApiError(Error::not_found("unknown workload bot")));
+    }
+    admin
+        .checks
+        .add_conditions(vec![profile.authority_condition().await?]);
+    admitted_response(&state, admin.checks, async {
+        let item = state.backend.get(&bot_key(&name)).await?;
+        let record: BotRecord = serde_json::from_slice(&item.value)
+            .map_err(|e| Error::internal(format!("bot record decode: {e}")))?;
+        let prefix = format!("/bot_instances/{name}/");
+        let mut instances = Vec::new();
+        for row in state.backend.get_range(&prefix, &format!("{prefix}\u{10ffff}"), 0).await? {
+            let instance: BotInstance = serde_json::from_slice(&row.value)
+                .map_err(|_| Error::unavailable("invalid workload instance record"))?;
+            if instance.bot_name != name || row.key != bot_instance_key(&name, &instance.instance_id) {
+                return Err(Error::unavailable("workload instance key mismatch"));
+            }
+            let retired = match state.backend.get(&crate::workload_enrollment::revocation_key(&name,&instance.instance_id)).await {
+                Ok(_) => true, Err(Error::NotFound(_)) => false, Err(error) => return Err(error),
+            };
+            instances.push(serde_json::json!({"instance_id": instance.instance_id, "generation":instance.generation,
+                "created":instance.created,"last_renewal":instance.last_renewal,"last_operation_id":instance.last_operation_id,
+                "retired":retired}));
+        }
+        let locks = state
+            .locks
+            .list()
+            .await?
+            .into_iter()
+            .filter(|lock| lock.target == name)
+            .map(|lock| serde_json::json!({
+                "target": lock.target,
+                "reason": lock.reason,
+                "expires_at": lock.expires_at,
+            }))
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({
+            "name": record.name,
+            "permitted_roles": record.permitted_roles,
+            "instances": instances,
+            "locks": locks,
+        }))
+    }).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminBotReenroll {
+    pub binding: String,
+    pub instance_id: String,
+}
+
+/// Fence one enrolled instance before a replacement pod is allowed to join. The bot record,
+/// generation and claims are never edited; a new pod derives a fresh instance identity.
+pub async fn reenroll_workload_bot(
+    State(state): State<Arc<AuthState>>,
+    headers: AuthRequest,
+    Path(name): Path<String>,
+    Json(req): Json<AdminBotReenroll>,
+) -> ApiResult<serde_json::Value> {
+    let admin = require_admin(&state, &headers).await?;
+    let profile = Arc::clone(
+        state
+            .workload_bot_profiles
+            .get(&req.binding)
+            .filter(|profile| profile.name == req.binding)
+            .ok_or_else(|| ApiError(Error::not_found("workload issuer is disabled")))?,
+    );
+    if !req
+        .instance_id
+        .strip_prefix("wi-")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        || name != profile.bot_name()
+        || req.binding != profile.name
+    {
+        return Err(ApiError(Error::bad_parameter(
+            "bot, binding or instance is invalid",
+        )));
+    }
+    let bot_item = state.backend.get(&bot_key(&name)).await?;
+    let instance_item = state
+        .backend
+        .get(&bot_instance_key(&name, &req.instance_id))
+        .await?;
+    let tombstone = crate::workload_enrollment::revocation_key(&name, &req.instance_id);
+    let operation_id =
+        audit_operation_id(&headers, &admin.identity.username, "workload_bot_reenroll")?;
+    let body = admin.checks.commit(|mut checks| async move {
+        checks.push(profile.authority_condition().await?);
+        checks.push(Condition::Revision { key: bot_item.key.clone(), revision: bot_item.revision.clone() });
+        checks.push(Condition::Revision { key: instance_item.key.clone(), revision: instance_item.revision.clone() });
+        checks.push(Condition::Absent { key: tombstone.clone() });
+        let event = AuditEvent::new("workload.bot.reenroll_authorized")
+            .for_operation(&operation_id, "commit")
+            .with("bot", name.clone())
+            .with("instance_id", req.instance_id.clone());
+        state.audit.commit(
+            AuditIntent::new(event, checks, None),
+            Batch {
+                operation_id: operation_id.clone(),
+                checks: vec![],
+                writes: vec![Mutation::Put(Item::new(
+                    tombstone.clone(),
+                    serde_json::to_vec(&serde_json::json!({"bot": name, "instance_id": req.instance_id}))
+                        .map_err(|e| Error::internal(format!("encode reenroll tombstone: {e}")))?,
+                ))],
+            },
+        ).await?;
+        Ok(serde_json::json!({"bot": name, "revoked_instance": req.instance_id, "replacement": "fresh pod required"}))
+    }).await?;
+    Ok(Json(body))
 }
 
 // --- resources -------------------------------------------------------------------------------

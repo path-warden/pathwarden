@@ -1,3 +1,4 @@
+{{- if not .Values.workloadSidecar.enabled }}
 {{- $proxyAddr := required "proxyAddr is required" .Values.proxyAddr -}}
 {{- $proxySNI := required "proxySNI is required" .Values.proxySNI -}}
 {{- $botName := required "botName is required" .Values.botName -}}
@@ -28,4 +29,5 @@ data:
 {{- range .Values.apps }}
       - app: {{ .name | quote }}
         port: {{ .port }}
+{{- end }}
 {{- end }}

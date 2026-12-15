@@ -198,6 +198,19 @@ pub struct AuditReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_hash: Option<String>,
 }
+impl AuditReceipt {
+    fn verify_atomic_state(&self, revision: &str, scope_hash: &str) -> Result<()> {
+        if self.audit_revision != revision
+            || self.committed_revision != revision
+            || self.scope_hash.as_deref() != Some(scope_hash)
+        {
+            return Err(Error::access_denied(
+                "state does not match its audited commit",
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditIntent {
@@ -219,6 +232,13 @@ impl AuditIntent {
     }
 }
 
+/// An unpublished atomic write. The original preparation must still be live
+/// at any replacement attempt's commit; this is not a release receipt.
+pub struct PendingWrite {
+    pub intent: AuditIntent,
+    pub fences: Vec<Condition>,
+}
+
 #[async_trait]
 pub trait Log: Send + Sync {
     /// Durable evidence only. Ingested observations cannot mint workflow capabilities.
@@ -227,6 +247,25 @@ pub trait Log: Send + Sync {
     async fn accept(&self, release: &ReleaseRef) -> Result<AuditReceipt>;
     async fn commit(&self, intent: AuditIntent, batch: Batch) -> Result<AuditReceipt>;
     async fn check_release(&self, release: &ReleaseRef) -> Result<AuditReceipt>;
+    /// Inspect an interrupted single-key publication without accepting or changing it.
+    async fn pending_write(
+        &self,
+        _release: &ReleaseRef,
+        _key: &str,
+    ) -> Result<Option<PendingWrite>> {
+        Err(Error::unavailable("pending audit writes not supported"))
+    }
+    /// Evidence of an exact, already committed write, not authority to repeat it.
+    async fn verify_committed_state(
+        &self,
+        release: &ReleaseRef,
+        revision: &str,
+        scope_hash: &str,
+    ) -> Result<()> {
+        self.check_release(release)
+            .await?
+            .verify_atomic_state(revision, scope_hash)
+    }
     fn is_bound_to(&self, backend: &dyn Backend) -> bool;
     async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>>;
 }
@@ -327,6 +366,19 @@ impl Log for MetricsLog {
     }
     async fn check_release(&self, release: &ReleaseRef) -> Result<AuditReceipt> {
         self.inner.check_release(release).await
+    }
+    async fn pending_write(&self, release: &ReleaseRef, key: &str) -> Result<Option<PendingWrite>> {
+        self.inner.pending_write(release, key).await
+    }
+    async fn verify_committed_state(
+        &self,
+        release: &ReleaseRef,
+        revision: &str,
+        scope_hash: &str,
+    ) -> Result<()> {
+        self.inner
+            .verify_committed_state(release, revision, scope_hash)
+            .await
     }
     fn is_bound_to(&self, backend: &dyn Backend) -> bool {
         self.inner.is_bound_to(backend)
@@ -923,6 +975,30 @@ impl Log for BackendLog {
         self.atomic(intent, batch, Mode::Atomic).await
     }
 
+    async fn pending_write(&self, release: &ReleaseRef, key: &str) -> Result<Option<PendingWrite>> {
+        let keys = Keys::new(release);
+        let prepared = match self.load_intent(&keys).await {
+            Ok(prepared) => prepared,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (marker, _) = self.marker(&prepared, &keys).await?;
+        if marker.accepted
+            || prepared.intent.mode != Mode::Atomic
+            || !matches!(prepared.intent.bindings.as_slice(), [Binding::Put(k)] if k == key)
+        {
+            return Err(Error::already_exists(
+                "operation is not a pending atomic write",
+            ));
+        }
+        self.guard(&prepared, &keys).await?;
+        let fences = Self::publication_checks(&prepared, &keys);
+        let intent = prepared.intent;
+        Ok(Some(PendingWrite {
+            intent: AuditIntent::new(intent.event, intent.checks, intent.expires),
+            fences,
+        }))
+    }
     async fn check_release(&self, release: &ReleaseRef) -> Result<AuditReceipt> {
         let keys = Keys::new(release);
         let prepared = self.load_intent(&keys).await?;
@@ -934,6 +1010,25 @@ impl Log for BackendLog {
         }
         self.guard(&prepared, &keys).await?;
         self.accepted(&prepared, &marker, &item).await
+    }
+
+    async fn verify_committed_state(
+        &self,
+        release: &ReleaseRef,
+        revision: &str,
+        scope_hash: &str,
+    ) -> Result<()> {
+        let keys = Keys::new(release);
+        let prepared = self.load_intent(&keys).await?;
+        let (marker, item) = self.marker(&prepared, &keys).await?;
+        if prepared.intent.mode != Mode::Atomic || !marker.release_authorized {
+            return Err(Error::access_denied("not an authorized atomic commit"));
+        }
+        // The transaction tested the live guard when publishing the state and event.
+        // Proving that past commit must neither require nor renew a live release.
+        self.accepted(&prepared, &marker, &item)
+            .await?
+            .verify_atomic_state(revision, scope_hash)
     }
 
     fn is_bound_to(&self, backend: &dyn Backend) -> bool {

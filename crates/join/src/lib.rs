@@ -13,7 +13,10 @@ mod node_tokens;
 mod operation;
 mod ratelimit;
 
-pub use k8s::{K8sGrant, K8sJoinToken};
+pub use k8s::{
+    K8sBotProfile, K8sGrant, K8sJoinToken, VerifiedK8sProof, K8S_BOT_ISSUE_AUDIENCE,
+    K8S_BOT_JOIN_AUDIENCE,
+};
 pub use node_tokens::{NodeTokenRecord, NodeTokenStore};
 pub use operation::{
     JoinOperation, JoinOperationState, JoinOperationStore, JoinPublicOutcome, PreparedJoin,

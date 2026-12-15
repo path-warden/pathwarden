@@ -8,16 +8,26 @@ mod delegate;
 mod delegation_grant;
 mod policy;
 mod source;
+mod workload;
 
 pub use authority::{CredentialDerivation, Purpose};
 use delegation_grant::{DelegationGrantStore, StoredDelegationGrant};
 pub use policy::{bot_instance_key, bot_key, BotInstance, BotRecord, TtlCaps};
+pub use workload::{release_workload, WorkloadRelease};
 
 use pw_errs::{Error, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use pw_backend::{Backend, Condition};
 use std::time::SystemTime;
+
+/// Key of the persisted, server-accepted credential derivation (including bot impersonation).
+pub fn derivation_key(operation_id: &str) -> String {
+    format!(
+        "/auth/derivations/{:x}",
+        Sha256::digest(operation_id.as_bytes())
+    )
+}
 
 #[derive(Deserialize)]
 struct SshUserAdmissionRequest {

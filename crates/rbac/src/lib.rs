@@ -7,6 +7,8 @@
 //!
 //! Policy evaluation is pure. Runtime role authority uses accepted audit publication and retained
 //! revision guards; calling services emit their own `access.denied` events on denial.
+pub mod workload;
+
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use pw_audit::{AuditEvent, AuditIntent, AuditReceipt, Log};
@@ -60,6 +62,8 @@ pub enum ResourceKind {
     Recording,
     /// A reviewed database resource. Access is distinct from database session recording.
     Database,
+    /// An operator-owned native workload identity definition.
+    WorkloadIdentity,
 }
 
 /// Operations an identity may attempt on a resource.
@@ -75,6 +79,8 @@ pub enum Action {
     Exec,
     /// Establish a protocol session to a resource. Default-deny unless explicitly granted.
     Connect,
+    /// Issue a native workload identity. This is intentionally not implied by any other action.
+    Issue,
     OktaTest,
     OktaPublish,
     OktaViewPersonalData,
@@ -145,6 +151,15 @@ impl Role {
                 "role {}: session_ttl must be greater than zero",
                 self.name
             )));
+        }
+        if self
+            .allow
+            .iter()
+            .any(|r| r.actions.contains(&Action::Issue) && !workload::literal_issue_rule(r))
+        {
+            return Err(Error::bad_parameter(
+                "issue grants require workload_identity and nonempty literal labels",
+            ));
         }
         Ok(())
     }
@@ -270,6 +285,11 @@ fn evaluate_action<'a>(
     action: Action,
     labels: &Labels,
 ) -> Result<bool> {
+    if action == Action::Issue {
+        return Err(Error::access_denied(
+            "workload issuance requires recipient and delegated role authorization",
+        ));
+    }
     if !id.mfa_verified {
         if let Some(role) = roles.clone().find(|role| role.require_mfa) {
             return Err(Error::mfa_required(format!(

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod seal;
+pub mod workload;
 
 pub use seal::Encryptor;
 
@@ -2138,6 +2139,17 @@ fn verified_csr_key(pem: &str) -> Result<VerifiedPublicKey> {
         )
         .map_err(|_| Error::access_denied("invalid ML-DSA CSR signature"))?;
     Ok(VerifiedPublicKey::Mldsa(spki.subject_public_key.data.to_vec()))
+}
+
+/// Prove possession of the enrollment key before reserving a pod instance. No
+/// CSR subject, requested extension, or caller-supplied identity is trusted.
+pub fn workload_csr_fingerprint(csr_pem: &str) -> Result<String> {
+    match verified_csr_key(csr_pem)? {
+        VerifiedPublicKey::Mldsa(key) => Ok(digest(&key)),
+        VerifiedPublicKey::Classical(_) => Err(Error::bad_parameter(
+            "workload enrollment requires an ML-DSA-87 CSR",
+        )),
+    }
 }
 
 // rcgen generates ML-DSA PKCS#8 keys but cannot reload them. Delegate both parsing

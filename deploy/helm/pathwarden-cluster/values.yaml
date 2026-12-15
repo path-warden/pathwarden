@@ -46,6 +46,23 @@ saml:
   existingSecret: ""
 kubernetesJoin:
   existingConfigMap: ""
+workloadIssuer:
+  enabled: false
+  trustDomain: ""
+  kubernetes:
+    existingConfigMap: ""
+    jwksKey: jwks.json
+    profiles: []
+    # Legacy single-binding fields; do not combine with profiles.
+    profile: ""
+    revision: ""
+    issuer: ""
+    namespace: ""
+    serviceAccount: ""
+    serviceAccountUID: ""
+    bot: ""
+    role: ""
+    maxFreshnessSecs: 600
 persistence:
   existingClaim: ""
   storageClass: ""

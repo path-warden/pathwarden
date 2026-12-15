@@ -81,6 +81,8 @@ struct V2Document {
 #[serde(deny_unknown_fields)]
 struct V2AuthService {
     cluster_name: String,
+    #[serde(default)]
+    workload_trust_domain: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -523,6 +525,9 @@ pub struct AuthConfig {
     pub max_join_attempts_per_ip: Option<u32>,
     #[serde(default)]
     pub cert_ttl: Option<String>,
+    /// Enables the workload definition registry. Pinned across restarts even when disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_trust_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -651,10 +656,48 @@ impl Root {
                 "config: cluster_name must not be empty",
             ));
         }
+        if let Some(domain) = self
+            .auth
+            .as_ref()
+            .and_then(|a| a.workload_trust_domain.as_deref())
+        {
+            pw_rbac::workload::validate_trust_domain(domain)?;
+        }
         if let Some(recording) = &self.recording {
             recording.validate()?;
         }
         Ok(())
+    }
+
+    /// Establish the cluster's immutable workload namespace before serving registry requests.
+    /// With no opt-in, neither read nor initialize issuer state.
+    pub async fn pin_workload_trust_domain(
+        &self,
+        backend: &dyn pw_backend::Backend,
+    ) -> Result<Option<String>> {
+        const KEY: &str = "/workload_identity/trust_domain";
+        let Some(domain) = self
+            .auth
+            .as_ref()
+            .and_then(|a| a.workload_trust_domain.as_ref())
+        else {
+            return Ok(None);
+        };
+        pw_rbac::workload::validate_trust_domain(domain)?;
+        let record = match backend
+            .create(pw_backend::Item::new(KEY, domain.as_bytes()))
+            .await
+        {
+            Ok(record) => record,
+            Err(Error::AlreadyExists(_)) => backend.get(KEY).await?,
+            Err(error) => return Err(error),
+        };
+        if record.value != domain.as_bytes() {
+            return Err(Error::bad_parameter(
+                "configured workload trust domain differs from the cluster pin",
+            ));
+        }
+        Ok(Some(domain.clone()))
     }
 
     /// Load from a file, apply `PATHWARD_*` overrides from the process environment, then validate.
@@ -696,8 +739,16 @@ impl Root {
             let mut canonical = serde_yaml::Mapping::new();
             canonical.insert("version".into(), "v1".into());
             canonical.insert("cluster_name".into(), wire.auth_service.cluster_name.into());
-            canonical.insert("proxy".into(), serde_yaml::to_value(proxy)
-                .map_err(|_| Error::internal("encode proxy configuration"))?);
+            if let Some(domain) = wire.auth_service.workload_trust_domain {
+                let mut auth = serde_yaml::Mapping::new();
+                auth.insert("workload_trust_domain".into(), domain.into());
+                canonical.insert("auth".into(), Value::Mapping(auth));
+            }
+            canonical.insert(
+                "proxy".into(),
+                serde_yaml::to_value(proxy)
+                    .map_err(|_| Error::internal("encode proxy configuration"))?,
+            );
             doc = Value::Mapping(canonical);
         }
         apply_env_overrides(&mut doc, env)?;
@@ -845,6 +896,36 @@ ssh:
             Err(error) => Ok(error),
             Ok(_) => Err("configuration was unexpectedly accepted".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn workload_trust_domain_is_opt_in_and_never_reassigned() -> TestResult {
+        use pw_backend::{Backend, MemoryBackend};
+        let backend = MemoryBackend::new();
+        let disabled = Root::from_yaml_str(MINIMAL)?;
+        assert_eq!(disabled.pin_workload_trust_domain(&*backend).await?, None);
+        assert!(backend
+            .get_range("/workload_identity/", "/workload_identity0", 0)
+            .await?
+            .is_empty());
+        let yaml = |domain: &str| {
+            format!("version: v2\nauth_service: {{cluster_name: c, workload_trust_domain: '{domain}'}}\nproxy_service: {{web_listen_addr: 'localhost:443', public_addr: 'public:443'}}")
+        };
+        assert!(Root::from_yaml_str(&yaml("spiffe://wrong/path")).is_err());
+        let first = Root::from_yaml_str(&yaml("prod.example.org"))?;
+        let other = Root::from_yaml_str(&yaml("test.example.org"))?;
+        let (a, b) = tokio::join!(
+            first.pin_workload_trust_domain(&*backend),
+            other.pin_workload_trust_domain(&*backend)
+        );
+        let winner = match (a, b) {
+            (Ok(Some(name)), Err(Error::BadParameter(_))) if name == "prod.example.org" => &first,
+            (Err(Error::BadParameter(_)), Ok(Some(name))) if name == "test.example.org" => &other,
+            _ => return Err("competing trust domains did not produce exactly one owner".into()),
+        };
+        assert_eq!(disabled.pin_workload_trust_domain(&*backend).await?, None);
+        assert!(winner.pin_workload_trust_domain(&*backend).await?.is_some());
+        Ok(())
     }
 
     #[test]

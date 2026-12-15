@@ -25,6 +25,8 @@ mod okta;
 mod release;
 mod sso;
 mod teleport_import;
+mod workload;
+mod workload_preflight;
 
 #[derive(Parser)]
 #[command(name = "pathwardctl", about = "pathwarden admin CLI")]
@@ -105,6 +107,11 @@ enum Command {
     Upgrade {
         #[command(subcommand)]
         action: UpgradeAction,
+    },
+    /// Administer native workload identities, issuer bots and public trust diagnostics.
+    Workload {
+        #[command(subcommand)]
+        action: workload::Action,
     },
     /// Import configuration from another access system. Dry-run by default; use `--apply` to create
     /// the mapped roles (specs/teleport-import).
@@ -471,6 +478,12 @@ async fn run() -> Result<String> {
     {
         return run_import(&cli, from_teleport, *apply).await;
     }
+    if let Command::Workload {
+        action: workload::Action::Preflight { file },
+    } = &cli.command
+    {
+        return workload::preflight_offline(file);
+    }
 
     // Release signing/verification is a pure offline operation on local files — no cluster.
     if let Command::Release { action } = &cli.command {
@@ -484,6 +497,7 @@ async fn run() -> Result<String> {
     let client = admin_client(&cli).await?;
 
     match cli.command {
+        Command::Workload { action } => workload::execute(&client, action).await,
         Command::Okta { action } => action.execute(&client).await,
         Command::Sso { action } => action.execute(&client).await,
         Command::Lock { action } => match action {

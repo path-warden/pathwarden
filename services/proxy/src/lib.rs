@@ -1227,6 +1227,14 @@ async fn accept_nested_device(
         .auth_context()
         .cloned()
         .ok_or_else(|| Error::access_denied("inner TLS requires a device certificate"))?;
+    if auth
+        .certificate()
+        .is_some_and(|c| c.is_workload_issuer() || c.is_workload_parent())
+    {
+        return Err(Error::access_denied(
+            "issuer credential is not a device identity",
+        ));
+    }
     Ok((tls, auth, accepted.sni))
 }
 
@@ -1240,7 +1248,19 @@ async fn dispatch(
     enforcement: &Enforcement,
 ) {
     let transport = accepted.transport_context().clone();
-    match accepted.alpn().and_then(pw_mux::route_for) {
+    // Workload certificates reach only the purpose-filtered Auth router.
+    let route = accepted.alpn().and_then(pw_mux::route_for);
+    if transport
+        .auth_context()
+        .and_then(|c| c.certificate())
+        .is_some_and(|cert| {
+            (cert.is_workload_issuer() || cert.is_workload_parent())
+                && route != Some(pw_mux::Route::Auth)
+        })
+    {
+        return;
+    }
+    match route {
         Some(pw_mux::Route::Auth) => {
             if let Err(error) =
                 auth_proxy::handle_auth_conn(accepted.stream, auth_router, transport.clone()).await

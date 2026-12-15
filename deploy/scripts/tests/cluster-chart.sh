@@ -90,6 +90,13 @@ else
   exit 1
 fi
 if helm template demo "$chart" "${base[@]}" --set kubernetesJoin.bad=true >/dev/null 2>&1; then exit 1; fi
+workloads=(-f "$chart/examples/workload-issuer.yaml")
+for bad in 'profile=ambiguous' 'profiles[1].name=payments' 'profiles[0].serviceAccountUID='; do
+  if helm template demo "$chart" "${base[@]}" "${workloads[@]}" --set-string "workloadIssuer.kubernetes.$bad" >/dev/null 2>&1; then exit 1; fi
+done
+helm template demo "$chart" "${base[@]}" "${workloads[@]}" --set workloadIssuer.enabled=false >"$work/drain.yaml"
+grep -q PATHWARD_WORKLOAD_K8S_PROFILES "$work/drain.yaml"
+if grep -q PATHWARD_WORKLOAD_K8S_JWKS "$work/drain.yaml"; then exit 1; fi
 helm template demo "$chart" "${base[@]}" --set-string tls.existingSecret= --set saml.existingSecret=workforce-saml-v1 >"$work/saml.yaml"
 for key in PATHWARD_CANDIDATE_SECRET_POLICY OKTA_METADATA_SIGNER OKTA_SP_KEY OKTA_SP_CERT; do
   grep -Fq "name: $key, valueFrom: {secretKeyRef: {name: \"workforce-saml-v1\", key: $key}}" "$work/saml.yaml"
