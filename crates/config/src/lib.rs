@@ -83,6 +83,8 @@ struct V2AuthService {
     cluster_name: String,
     #[serde(default)]
     workload_trust_domain: Option<String>,
+    #[serde(default)]
+    workload_issuer_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -525,7 +527,11 @@ pub struct AuthConfig {
     pub max_join_attempts_per_ip: Option<u32>,
     #[serde(default)]
     pub cert_ttl: Option<String>,
-    /// Enables the workload definition registry. Pinned across restarts even when disabled.
+    /// Explicit workload issuer choice. Omitted on a fresh cluster defaults to enabled,
+    /// but still requires an explicit canonical trust domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_issuer_enabled: Option<bool>,
+    /// Immutable workload trust domain, required when the issuer is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload_trust_domain: Option<String>,
 }
@@ -669,35 +675,182 @@ impl Root {
         Ok(())
     }
 
-    /// Establish the cluster's immutable workload namespace before serving registry requests.
-    /// With no opt-in, neither read nor initialize issuer state.
+    /// Establish the cluster's immutable workload issuer choice and namespace before serving
+    /// requests. The choice is a durable first-write fence: replicas with conflicting choices
+    /// cannot race into different signer sets.
     pub async fn pin_workload_trust_domain(
         &self,
         backend: &dyn pw_backend::Backend,
     ) -> Result<Option<String>> {
-        const KEY: &str = "/workload_identity/trust_domain";
-        let Some(domain) = self
-            .auth
-            .as_ref()
-            .and_then(|a| a.workload_trust_domain.as_ref())
-        else {
-            return Ok(None);
+        use pw_backend::{Batch, Condition, Item, Mutation};
+        const CHOICE: &str = "/workload_identity/enabled";
+        const PIN: &str = "/workload_identity/trust_domain";
+        let auth = self.auth.as_ref();
+        let configured = auth.and_then(|a| a.workload_issuer_enabled);
+        let domain = auth.and_then(|a| a.workload_trust_domain.as_deref());
+        if let Some(domain) = domain {
+            pw_rbac::workload::validate_trust_domain(domain)?;
+        }
+        let required_domain = || {
+            domain.ok_or_else(|| {
+                Error::bad_parameter("workload issuer requires an explicit trust domain")
+            })
         };
-        pw_rbac::workload::validate_trust_domain(domain)?;
-        let record = match backend
-            .create(pw_backend::Item::new(KEY, domain.as_bytes()))
-            .await
-        {
-            Ok(record) => record,
-            Err(Error::AlreadyExists(_)) => backend.get(KEY).await?,
+        let row = match backend.get(CHOICE).await {
+            Ok(row) => row,
+            Err(Error::NotFound(_)) => {
+                if backend.watermark(&[]).await?.cursor.has_history()
+                    || !backend.get_range("", "\u{10ffff}", 1).await?.is_empty()
+                {
+                    // Another first-start replica may have committed after our initial read.
+                    backend.get(CHOICE).await.map_err(|error| match error {
+                        Error::NotFound(_) => Error::access_denied(
+                            "workload issuer bootstrap record missing on retained backend",
+                        ),
+                        other => other,
+                    })?
+                } else {
+                    let (value, mut writes) = if configured == Some(false) {
+                        (br#""disabled""#.as_slice(), Vec::new())
+                    } else {
+                        (
+                            br#""pending""#.as_slice(),
+                            vec![Mutation::Put(Item::new(PIN, required_domain()?.as_bytes()))],
+                        )
+                    };
+                    writes.push(Mutation::Put(Item::new(CHOICE, value)));
+                    match backend
+                        .conditional_batch(Batch {
+                            operation_id: uuid::Uuid::new_v4().to_string(),
+                            checks: vec![
+                                Condition::Absent { key: CHOICE.into() },
+                                Condition::Absent { key: PIN.into() },
+                            ],
+                            writes,
+                        })
+                        .await
+                    {
+                        Ok(_) | Err(Error::AlreadyExists(_)) => backend.get(CHOICE).await?,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
             Err(error) => return Err(error),
         };
-        if record.value != domain.as_bytes() {
+        match row.value.as_slice() {
+            br#""disabled""#
+                if configured == Some(true) || (configured.is_none() && domain.is_some()) =>
+            {
+                return Err(Error::bad_parameter(
+                    "retained opt-out requires reviewed issuer activation",
+                ))
+            }
+            br#""disabled""# => return Ok(None),
+            br#""pending""# if configured == Some(false) => {
+                return Err(Error::bad_parameter(
+                    "conflicting workload issuer bootstrap choices",
+                ))
+            }
+            br#""pending""# | br#""active""# | br#""suspended""# => {}
+            _ => {
+                return Err(Error::access_denied(
+                    "invalid workload issuer bootstrap record",
+                ))
+            }
+        }
+        let domain = required_domain()?;
+        let pin = backend.get(PIN).await?;
+        if pin.value != domain.as_bytes() {
             return Err(Error::bad_parameter(
-                "configured workload trust domain differs from the cluster pin",
+                "configured workload trust domain differs from cluster pin",
             ));
         }
-        Ok(Some(domain.clone()))
+        if configured == Some(false) && row.value == br#""active""# {
+            match backend
+                .conditional_batch(Batch {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    checks: vec![
+                        Condition::Revision {
+                            key: row.key.clone(),
+                            revision: row.revision,
+                        },
+                        Condition::Revision {
+                            key: pin.key,
+                            revision: pin.revision,
+                        },
+                    ],
+                    writes: vec![Mutation::Put(Item::new(CHOICE, br#""suspended""#))],
+                })
+                .await
+            {
+                Ok(_) => {}
+                Err(Error::AlreadyExists(_))
+                    if backend.get(CHOICE).await?.value == br#""suspended""# => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Some(domain.to_owned()))
+    }
+
+    /// One-shot operator decision, never called by normal startup or restore.
+    pub async fn activate_workload_issuer(&self, backend: &dyn pw_backend::Backend) -> Result<()> {
+        use pw_backend::{Batch, Condition, Item, Mutation};
+        const CHOICE: &str = "/workload_identity/enabled";
+        const PIN: &str = "/workload_identity/trust_domain";
+        let domain = self
+            .auth
+            .as_ref()
+            .filter(|a| a.workload_issuer_enabled == Some(true))
+            .and_then(|a| a.workload_trust_domain.as_deref())
+            .ok_or_else(|| {
+                Error::bad_parameter("activation requires explicit enabled=true and a trust domain")
+            })?;
+        pw_rbac::workload::validate_trust_domain(domain)?;
+        let row = backend.get(CHOICE).await?;
+        let mut checks = vec![
+            Condition::Revision {
+                key: row.key,
+                revision: row.revision,
+            },
+            Condition::Absent {
+                key: format!("/workload/control/{domain}/drain"),
+            },
+        ];
+        let mut writes = Vec::new();
+        let next = match row.value.as_slice() {
+            br#""disabled""# => {
+                checks.push(Condition::Absent { key: PIN.into() });
+                writes.push(Mutation::Put(Item::new(PIN, domain.as_bytes())));
+                br#""pending""#.as_slice()
+            }
+            br#""suspended""# => {
+                let pin = backend.get(PIN).await?;
+                if pin.value != domain.as_bytes() {
+                    return Err(Error::bad_parameter(
+                        "configured workload trust domain differs from cluster pin",
+                    ));
+                }
+                checks.push(Condition::Revision {
+                    key: pin.key,
+                    revision: pin.revision,
+                });
+                br#""active""#.as_slice()
+            }
+            _ => {
+                return Err(Error::bad_parameter(
+                    "activation requires a retained opt-out or suspended issuer",
+                ))
+            }
+        };
+        writes.push(Mutation::Put(Item::new(CHOICE, next)));
+        backend
+            .conditional_batch(Batch {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                checks,
+                writes,
+            })
+            .await?;
+        Ok(())
     }
 
     /// Load from a file, apply `PATHWARD_*` overrides from the process environment, then validate.
@@ -739,9 +892,16 @@ impl Root {
             let mut canonical = serde_yaml::Mapping::new();
             canonical.insert("version".into(), "v1".into());
             canonical.insert("cluster_name".into(), wire.auth_service.cluster_name.into());
-            if let Some(domain) = wire.auth_service.workload_trust_domain {
+            if wire.auth_service.workload_trust_domain.is_some()
+                || wire.auth_service.workload_issuer_enabled.is_some()
+            {
                 let mut auth = serde_yaml::Mapping::new();
-                auth.insert("workload_trust_domain".into(), domain.into());
+                if let Some(enabled) = wire.auth_service.workload_issuer_enabled {
+                    auth.insert("workload_issuer_enabled".into(), enabled.into());
+                }
+                if let Some(domain) = wire.auth_service.workload_trust_domain {
+                    auth.insert("workload_trust_domain".into(), domain.into());
+                }
                 canonical.insert("auth".into(), Value::Mapping(auth));
             }
             canonical.insert(
@@ -899,11 +1059,11 @@ ssh:
     }
 
     #[tokio::test]
-    async fn workload_trust_domain_is_opt_in_and_never_reassigned() -> TestResult {
+    async fn workload_fresh_default_pins_one_domain_and_never_reassigns() -> TestResult {
         use pw_backend::{Backend, MemoryBackend};
         let backend = MemoryBackend::new();
         let disabled = Root::from_yaml_str(MINIMAL)?;
-        assert_eq!(disabled.pin_workload_trust_domain(&*backend).await?, None);
+        assert!(disabled.pin_workload_trust_domain(&*backend).await.is_err());
         assert!(backend
             .get_range("/workload_identity/", "/workload_identity0", 0)
             .await?
@@ -923,8 +1083,41 @@ ssh:
             (Err(Error::BadParameter(_)), Ok(Some(name))) if name == "test.example.org" => &other,
             _ => return Err("competing trust domains did not produce exactly one owner".into()),
         };
-        assert_eq!(disabled.pin_workload_trust_domain(&*backend).await?, None);
+        assert!(disabled.pin_workload_trust_domain(&*backend).await.is_err());
         assert!(winner.pin_workload_trust_domain(&*backend).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workload_retained_opt_out_requires_reviewed_activation() -> TestResult {
+        use pw_backend::{Backend, Item, MemoryBackend};
+        let backend = MemoryBackend::new();
+        let config = |section: &str| {
+            Root::from_yaml_str(&format!(
+                "version: v1\ncluster_name: test\nauth: {{{section}}}"
+            ))
+        };
+        let off = config("workload_issuer_enabled: false")?;
+        let on = config("workload_issuer_enabled: true, workload_trust_domain: fresh.test")?;
+        assert_eq!(off.pin_workload_trust_domain(&*backend).await?, None);
+        assert_eq!(
+            config("")?.pin_workload_trust_domain(&*backend).await?,
+            None
+        );
+        assert!(matches!(
+            backend.get("/workload_identity/trust_domain").await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(on.pin_workload_trust_domain(&*backend).await.is_err());
+        on.activate_workload_issuer(&*backend).await?;
+        assert_eq!(
+            on.pin_workload_trust_domain(&*backend).await?.as_deref(),
+            Some("fresh.test")
+        );
+        let retained = MemoryBackend::new();
+        retained.create(Item::new("retained", b"data")).await?;
+        assert!(on.pin_workload_trust_domain(&*retained).await.is_err());
+        assert!(on.activate_workload_issuer(&*retained).await.is_err());
         Ok(())
     }
 

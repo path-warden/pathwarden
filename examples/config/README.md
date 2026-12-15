@@ -16,7 +16,8 @@ Installing with Helm and Okta? Start with the [fresh-install operator exercise](
 |---|---|---|
 | `version` | String, required: `v2` | The source daemon example uses `v3`. Versions are product-specific. |
 | `auth_service.cluster_name` | Nonempty string, required | Same key; Teleport can generate a name. Choose a stable name on the destination. |
-| `auth_service.workload_trust_domain` | Optional canonical DNS name, e.g. `prod.example.org`; absent on a fresh cluster means no workload signers. Setting it provisions separate X.509 and JWT signers but does not authorize any workload to issue. | Set the same value on every Auth replica. The first enabled start pins the name; disabling does not release it. See [Kubernetes enrollment and role binding](../../docs/admin-guide.md#kubernetes-workload-projection-profile). |
+| `auth_service.workload_issuer_enabled` | Defaults on at fresh bootstrap. Set `false` to install without a trust domain or workload keys. | Retained storage is not a fresh install. |
+| `auth_service.workload_trust_domain` | Canonical domain selected by the operator; required on a fresh install unless explicitly disabled. Creates separate X.509 and JWT signers, not workload grants. | Every Auth replica must use the same pinned domain. See [Kubernetes enrollment and role binding](../../docs/admin-guide.md#kubernetes-workload-projection-profile). |
 | `proxy_service.web_listen_addr` | Bind address and port, required | Same key. Do not assume the listener port is the port clients use. |
 | `proxy_service.public_addr` | One advertised host and port, required | Same key. Teleport can derive a public name; specify the external endpoint here, including any load-balancer port. |
 | `proxy_service.data_dir` | Optional path string; SQLite defaults to `/var/lib/pathwarden` | Destination storage for the single-node installation; not a Teleport data directory to reuse. |

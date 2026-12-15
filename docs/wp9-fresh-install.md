@@ -32,7 +32,7 @@ An already-existing namespace is not an empty start; select a different isolated
 
 | Edit this operator-owned input | Set for this exercise |
 |---|---|
-| `cluster-values.yaml` | `clusterName: workforce`, `chartMode: standalone`, `publicAddr` equal to `$P`; SQLite, dedicated claim, real server image digest, browser TLS and authority Secret names. Under `saml`, set `existingSecret: workforce-saml-v1`. |
+| `cluster-values.yaml` | `clusterName: workforce`, `chartMode: standalone`, `publicAddr` equal to `$P`; SQLite, dedicated claim, real server image digest, browser TLS and authority Secret names. For this SSO exercise use `workloadIssuer.enabled: false`; for an issuer-enabled installation supply the destination trust domain instead. Under `saml`, set `existingSecret: workforce-saml-v1`. |
 | `agent-values.yaml`, `relay-configmap.yaml` | `roles: app`, relay digest, `proxyAddr` and `pathwarden.proxy_server` equal to `$P`, `proxy_sni` equal to `$PUBLIC_HOST`. Keep `app-agent-1`, versioned immutable ConfigMap, `web` and `metrics`; set their actual upstream URIs. Use separate token, public trust and identity volume. |
 | `okta-saml.yaml`, `saml-policy.json` | Start a **new, unassigned** Custom SAML app per worksheet §1. Set the grant’s `cluster` to `workforce` (example starts at `main`); match connector name, issuer, descriptor source, SP entity ID, audience, exact named ACS, signing policy and three material references. Map `engineering` to **`web-client`**, not `viewer` or `admin`. No second owner under static `sso.resources`. |
 

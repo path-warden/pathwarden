@@ -34,6 +34,7 @@ common=(env -i "PATH=$PATH" "HOME=$work" RUST_LOG=warn)
 start() {
     local cluster=$1 proxy=$2 debug=$3
     "${common[@]}" PATHWARD_CLUSTER_NAME="$cluster" \
+        PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED=false \
         PATHWARD_PROXY_DATA_DIR="$work/$cluster/data" \
         PATHWARD_BOOTSTRAP_ADMIN_DIR="$work/$cluster/admin" \
         PATHWARD_ENCRYPTION_KEY="$(openssl rand -hex 32)" \

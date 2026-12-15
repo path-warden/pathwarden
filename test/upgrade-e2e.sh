@@ -48,6 +48,7 @@ cargo build -q -p pathward-server -p pathwardctl 2>&1 | tail -2
 
 echo "== starting server =="
 PATHWARD_DEV=true \
+    PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED=false \
     PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
     PATHWARD_PROXY_LISTEN_ADDR="$PROXY" \
     PATHWARD_DEBUG_LISTEN_ADDR="$DEBUG" PATHWARD_JOIN_TOKEN="upg-token" \

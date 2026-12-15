@@ -166,6 +166,59 @@ impl Drop for ConfigHandle {
     }
 }
 
+/// Verified restart configuration before any bootstrap evidence or authority is written.
+pub struct PreparedRestart {
+    pub effective: Arc<Root>,
+    base: Root,
+    overlay: Arc<dyn Backend>,
+    audit: Arc<dyn Log>,
+    checks: Vec<Condition>,
+}
+
+impl PreparedRestart {
+    /// Inspect the same settings as startup without making a fresh backend nonempty.
+    pub async fn inspect(&self) -> Result<(Arc<Root>, Condition)> {
+        let (root, live, _) =
+            fresh_live_snapshot(&self.effective, &self.overlay, &self.audit).await?;
+        let mut checks = self.checks.clone();
+        checks.push(live.clone());
+        self.overlay.watermark(&checks).await?;
+        Ok((root, live))
+    }
+
+    pub async fn start(self) -> Result<ConfigHandle> {
+        let Self {
+            effective: base,
+            base: source,
+            overlay,
+            audit,
+            checks,
+        } = self;
+        establish_base_evidence(&source, &overlay, &audit, checks).await?;
+        let current = Arc::new(ArcSwap::from(base.clone()));
+        let refresh = Arc::new(Mutex::new(()));
+        let (authority_status, authority_monitor) = start_authority_monitor(
+            overlay.clone(),
+            audit.clone(),
+            base.clone(),
+            current.clone(),
+            refresh.clone(),
+        )
+        .await?;
+        Ok(ConfigHandle {
+            current,
+            overlay,
+            audit,
+            pending: Mutex::new(None),
+            uncertain: AtomicBool::new(false),
+            authority_status,
+            authority_monitor,
+            base,
+            refresh,
+        })
+    }
+}
+
 impl ConfigHandle {
     pub async fn new(root: Root, overlay: Arc<dyn Backend>, audit: Arc<dyn Log>) -> Result<Self> {
         if !audit.is_bound_to(overlay.as_ref()) {
@@ -205,6 +258,17 @@ impl ConfigHandle {
         overlay: Arc<dyn Backend>,
         audit: Arc<dyn Log>,
     ) -> Result<Self> {
+        Self::prepare_restart(base, overlay, audit)
+            .await?
+            .start()
+            .await
+    }
+
+    pub async fn prepare_restart(
+        base: Root,
+        overlay: Arc<dyn Backend>,
+        audit: Arc<dyn Log>,
+    ) -> Result<PreparedRestart> {
         if !audit.is_bound_to(overlay.as_ref()) {
             return Err(Error::unavailable(
                 "config audit is not bound to config backend",
@@ -222,28 +286,12 @@ impl ConfigHandle {
             set_path(&mut doc, &patch.path, patch.value)?;
         }
         let merged = from_doc(doc)?;
-        establish_base_evidence(&base, &overlay, &audit, checks).await?;
-        let base = Arc::new(merged);
-        let current = Arc::new(ArcSwap::from(base.clone()));
-        let refresh = Arc::new(Mutex::new(()));
-        let (authority_status, authority_monitor) = start_authority_monitor(
-            overlay.clone(),
-            audit.clone(),
-            base.clone(),
-            current.clone(),
-            refresh.clone(),
-        )
-        .await?;
-        Ok(ConfigHandle {
-            current,
+        Ok(PreparedRestart {
+            effective: Arc::new(merged),
+            base,
             overlay,
             audit,
-            pending: Mutex::new(None),
-            uncertain: AtomicBool::new(false),
-            authority_status,
-            authority_monitor,
-            base,
-            refresh,
+            checks,
         })
     }
 

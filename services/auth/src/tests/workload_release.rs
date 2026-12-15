@@ -379,6 +379,10 @@ pub(super) async fn qualify(
             b"test".to_vec(),
         ))
         .await?;
+    state
+        .backend
+        .create(Item::new("/workload_identity/enabled", br#""pending""#))
+        .await?;
     ca.init_workload_signers("test").await?;
     let key = state.backend.get(ACTIVE).await?;
     let kp = KeyPair::generate_for(&PKCS_ML_DSA_87)?;

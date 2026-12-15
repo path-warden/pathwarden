@@ -216,6 +216,11 @@ impl ChangeCursor {
         (self.generation, self.sequence)
     }
 
+    /// A used backend is not fresh even if every application row has since been removed.
+    pub fn has_history(self) -> bool {
+        self.sequence != 0
+    }
+
     /// Whether two positions belong to the same backend generation.
     pub fn same_generation(self, other: Self) -> bool {
         self.generation == other.generation

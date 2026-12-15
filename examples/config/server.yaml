@@ -12,6 +12,8 @@
 
 version: v1
 cluster_name: pathwarden
+auth:
+  workload_issuer_enabled: false  # This proxy example does not issue workload credentials.
 
 
 proxy:

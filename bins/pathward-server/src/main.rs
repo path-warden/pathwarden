@@ -1004,6 +1004,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         ));
     }
     // Select the backend. SQLite lives under the configured data directory.
+    let mut pg_bootstrap = None;
     let backend: Arc<dyn Backend> = match kind {
         BackendKind::Memory => MemoryBackend::new(),
         BackendKind::Sqlite => {
@@ -1020,11 +1021,13 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             pw_backend_sqlite::SqliteBackend::open(&path).await?
         }
         BackendKind::Postgres => {
-            let url = pg_url.clone().ok_or_else(|| {
+            let url = pg_url.as_deref().ok_or_else(|| {
                 Error::bad_parameter("PATHWARD_PG_URL required for the Postgres backend")
             })?;
             tracing::info!("connecting to Postgres store (cross-instance coordination active)");
-            pw_backend_pg::PgBackend::connect(&url).await?
+            let pg = pw_backend_pg::PgBackend::connect(url).await?;
+            pg_bootstrap = Some(pg.clone());
+            pg
         }
         BackendKind::Dynamo => {
             return Err(Error::bad_parameter(
@@ -1041,15 +1044,22 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     let metrics = Arc::new(pw_metrics::Metrics::new());
     let audit: Arc<dyn pw_audit::Log> =
         Arc::new(pw_audit::MetricsLog::new(audit_store, metrics.clone()));
-    let config_handle = Arc::new(
-        pw_config::ConfigHandle::restore(config_root.clone(), backend.clone(), audit.clone())
-            .await?,
-    );
-    supervisor.register_started(Box::new(AuthoritySvc::Config(config_handle.clone())));
-    let (effective_root, authority) = config_handle.authority_snapshot().await?;
-    let settings = runtime_settings(&effective_root);
-    if std::env::args().any(|arg| arg == "--pathways-inspect") {
-        operator_inspection(&settings, &effective_root, authority.conditions())?;
+    let prepared = pw_config::ConfigHandle::prepare_restart(
+        config_root.clone(),
+        backend.clone(),
+        audit.clone(),
+    )
+    .await?;
+    let activate = std::env::args().any(|arg| arg == "--activate-workload-issuer");
+    let inspect = std::env::args().any(|arg| arg == "--pathways-inspect");
+    if activate && (dev || inspect) {
+        return Err(Error::bad_parameter(
+            "issuer activation requires a durable backend and cannot be combined with inspection",
+        ));
+    }
+    if inspect {
+        let (root, condition) = prepared.inspect().await?;
+        operator_inspection(&runtime_settings(&root), &root, &[condition])?;
         return Ok(None);
     }
     // Fail closed on a missing encryption key unless dev mode explicitly opts into an ephemeral key
@@ -1058,8 +1068,27 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     // Enforce the production safety gate and learn whether the CA is durable (Requirement 14).
     let persistent_ca = resolve_storage(dev, enc.ephemeral, kind)?;
     let retained_checkpoint = recovery::retained_checkpoint()?;
+    if activate || retained_checkpoint.is_some() {
+        backend.get("/ca/genesis").await?;
+    }
+    if activate {
+        if retained_checkpoint.is_some() {
+            return Err(Error::access_denied(
+                "cannot activate an issuer during explicit restore",
+            ));
+        }
+        prepared
+            .effective
+            .activate_workload_issuer(backend.as_ref())
+            .await?;
+        tracing::info!(
+            "workload issuer activation recorded; restart Auth to serve the configured domain"
+        );
+        return Ok(None);
+    }
     let workload_trust_domain = if retained_checkpoint.is_some() {
-        let domain = effective_root
+        let domain = prepared
+            .effective
             .auth
             .as_ref()
             .and_then(|auth| auth.workload_trust_domain.as_deref())
@@ -1069,10 +1098,20 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         recovery::validate_domain_pin(backend.as_ref(), domain).await?;
         Some(domain.to_string())
     } else {
-        effective_root
+        prepared
+            .effective
             .pin_workload_trust_domain(backend.as_ref())
             .await?
     };
+    let config_handle = Arc::new(prepared.start().await?);
+    supervisor.register_started(Box::new(AuthoritySvc::Config(config_handle.clone())));
+    let (effective_root, authority) = config_handle.authority_snapshot().await?;
+    let settings = runtime_settings(&effective_root);
+    let workload_issuer_requested = effective_root
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.workload_issuer_enabled)
+        != Some(false);
     if !persistent_ca {
         tracing::warn!(
             "running with an EPHEMERAL CA (dev mode): cluster state will not survive a restart and \
@@ -1081,15 +1120,16 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     }
     // Load-or-init the CA from the backend so the same CA keys are restored across restarts
     // (Requirement 14). On a durable backend with a stable encryption key this is persistent.
-    let ca = Arc::new(
-        CertAuthority::load_or_init(
-            settings.cluster.clone(),
-            enc.clone(),
-            backend.clone(),
-            audit.clone(),
-        )
-        .await?,
+    let initialize = CertAuthority::load_or_init(
+        settings.cluster.clone(),
+        enc.clone(),
+        backend.clone(),
+        audit.clone(),
     );
+    let ca = Arc::new(match pg_bootstrap {
+        Some(pg) => pg.with_ca_bootstrap_lock(initialize).await?,
+        None => initialize.await?,
+    });
     if let Some(domain) = workload_trust_domain.as_deref() {
         // An explicit restore must validate existing signer state before normal initialization;
         // otherwise init_workload_signers could create keys in a malformed restore.
@@ -1765,6 +1805,7 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
         workload_trust_domain,
+        workload_issuer_requested,
         workload_bot_profiles,
         app_proxy_peers: Some(proxy_peers),
         recovery_peers: Some(recovery),

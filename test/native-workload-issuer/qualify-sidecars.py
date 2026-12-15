@@ -93,6 +93,23 @@ def qualify(tmp):
             data=json.dumps(values).encode(),
             quiet=True,
         )
+    def upgrade(release, chart, values):
+        run(
+            HELM,
+            "--kubeconfig",
+            str(tmp / "config"),
+            "upgrade",
+            release,
+            str(CHART / chart),
+            "-n",
+            NS,
+            "--reuse-values",
+            "-f",
+            "-",
+            data=json.dumps(values).encode(),
+            quiet=True,
+        )
+
 
     initial = ROOT / "test/native-workload-issuer"
     run(
@@ -340,7 +357,7 @@ def qualify(tmp):
                 credentials=dict(existingSecret="authority-secrets"),
                 tls=dict(existingSecret="ingress-tls"),
                 persistence=dict(storageClass="wi10"),
-                workloadIssuer=dict(enabled=True, trustDomain="wi10.test", kubernetes=profile),
+                workloadIssuer=dict(trustDomain="wi10.test"),
             ),
         )
         # Dial loopback using the authority's authenticated native DNS name. This isolated
@@ -373,6 +390,15 @@ def qualify(tmp):
             "-p",
             json.dumps(admin_overlay),
             quiet=True,
+        )
+        run(*ns, "rollout", "status", "deploy/authority", "--timeout=75s")
+        # First boot intentionally supplied only the explicit trust domain.  The
+        # issuer must be usable without chart profiles; add scoped enrollment
+        # profiles only in a subsequent reviewed upgrade.
+        upgrade(
+            "authority",
+            "pathwarden-cluster",
+            {"workloadIssuer": {"trustDomain": "wi10.test", "kubernetes": profile}},
         )
         run(*ns, "rollout", "status", "deploy/authority", "--timeout=75s")
         native_ca = inspect(

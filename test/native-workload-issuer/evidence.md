@@ -458,3 +458,17 @@ python3 test/native-workload-issuer/qualify-tcp.py --server "$SERVER" --connecto
 ```
 
 Allow the rotation lane to run through the real X.509 and JWT overlap deadlines. A successful control response alone does not qualify application traffic during rotation. Component proofs do not substitute for any failing deployed release criterion.
+
+## WI12: Fresh-install default
+
+Two Auth replicas on PostgreSQL ran `localhost/wi12-pathward-server:1.fresh-f1a0ef7fcf74`.
+Both reported image ID `sha256:a039cd276f4b8369682165df5f66447a69680338a377be8e9a5037bd35b52d3d`.
+The workloads used connector `localhost/wi11-connector:1.fecc9aew` and probe `localhost/wi11-probe:1.recovery-865a7a6a915b`.
+
+| Gate | Observed result |
+| --- | --- |
+| `qualify-bindings.py --lane fresh-default` | Installed with `workloadIssuer.trustDomain=wi11.test` and no enable flag or enrollment profile. Both replicas denied both ServiceAccounts before provisioning. After provisioning, both published the same X.509 and JWT keys, the two authorized apps exchanged credentials and completed direct traffic, and an unbound ServiceAccount still received HTTP 403 on both replicas. Definition revisions: payments-api `1198`, ledger `1200`. |
+| `qualify-bindings.py --lane restore` | Both replicas rejected a bad checkpoint. A valid restore retained the public bundle and drain; fresh direct traffic succeeded after authenticated resume. Definition revisions: payments-api `1565`, ledger `1567`. |
+| Standalone SQLite | Missing or invalid domain failed closed. Explicit opt-out survived restart; explicit activation initialized signers. Restart and suspension preserved keys. Deleting signer or bootstrap state did not regenerate keys. |
+
+These checks qualify the changed default on this local candidate. They do not rerun the full WI11 matrix or qualify a published release image.

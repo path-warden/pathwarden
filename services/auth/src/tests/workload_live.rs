@@ -46,6 +46,10 @@ pub(super) async fn qualify(
             b"test".to_vec(),
         ))
         .await?;
+    state
+        .backend
+        .create(Item::new("/workload_identity/enabled", br#""pending""#))
+        .await?;
     ca.init_workload_signers("test").await?;
     let server = ca
         .issue_tls(TlsCertReq {

@@ -109,6 +109,8 @@ pub struct AuthState {
     pub workload_bot_profiles: std::collections::BTreeMap<String, Arc<pw_join::K8sBotProfile>>,
     /// Absent unless the operator has enabled and pinned a workload trust domain.
     pub workload_trust_domain: Option<String>,
+    /// Whether this Auth process's local startup configuration permits workload signing.
+    pub workload_issuer_requested: bool,
     pub ca: Arc<pw_ca::CertAuthority>,
     pub validator: Arc<dyn Validator>,
     pub rate: Arc<RateLimiter>,
@@ -739,6 +741,7 @@ mod tests {
         let state = Arc::new(AuthState {
             workload_bot_profiles: std::collections::BTreeMap::new(),
             workload_trust_domain: None,
+            workload_issuer_requested: false,
             ca: ca.clone(),
             trust,
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
@@ -1004,6 +1007,7 @@ mod tests {
         let state = Arc::new(AuthState {
             workload_bot_profiles: std::collections::BTreeMap::new(),
             workload_trust_domain: None,
+            workload_issuer_requested: false,
             ca: ca.clone(),
             trust,
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
@@ -1610,6 +1614,7 @@ mod tests {
         let state = Arc::new(AuthState {
             workload_bot_profiles: std::collections::BTreeMap::new(),
             workload_trust_domain: None,
+            workload_issuer_requested: false,
             ca: ca.clone(),
             trust,
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),

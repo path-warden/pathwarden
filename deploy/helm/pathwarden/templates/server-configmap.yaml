@@ -17,6 +17,8 @@ data:
   server.yaml: |
     version: v1
     cluster_name: {{ .Values.cluster.name | quote }}
+    auth:
+      workload_issuer_enabled: false  # This integration chart exercises the relay path.
     proxy:
       listen_addr: {{ if .Values.server.pathways.qualify }}"127.0.0.1:{{ .Values.server.proxyPort }}"{{ else }}{{ printf "0.0.0.0:%v" .Values.server.proxyPort | quote }}{{ end }}
       public_addr: {{ include "pathwarden.proxyHostPort" . | quote }}

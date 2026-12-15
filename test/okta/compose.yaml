@@ -34,6 +34,7 @@ services:
     env_file: ${FIXTURE_DIR:?set FIXTURE_DIR}/saml.env
     environment: &pathward-env
       PATHWARD_CLUSTER_NAME: okta-offline
+      PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED: "false"
       PATHWARD_PROXY_LISTEN_ADDR: 0.0.0.0:443
       PATHWARD_PROXY_PUBLIC_ADDR: pw-a.test
       PATHWARD_DEBUG_LISTEN_ADDR: 0.0.0.0:3434

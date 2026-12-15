@@ -78,6 +78,7 @@ done
 server=$("${run[@]}" -d --network-alias pw.test -v "$cfg:/fixture.yaml:ro" \
     -v "$certs/offline-ca.pem:/offline-ca.pem:ro" -e PATHWARD_IDP_CA_FILE=/offline-ca.pem \
     -e PATHWARD_ENCRYPTION_KEY=synthetic-offline-key-32-bytes-000000 \
+    -e PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED=false \
     -e PATHWARD_BOOTSTRAP_ADMIN_DIR=/tmp/admin -e OIDC_ORG=synthetic-org -e OIDC_CUSTOM=synthetic-custom \
     "$PATHWARD_IMAGE" --config /fixture.yaml)
 ids+=("$server")

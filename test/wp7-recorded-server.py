@@ -53,6 +53,7 @@ def qualify(binary, work, cleanup):
     (work/'passwd').write_text('root:x:0:0:root:/root:/bin/sh\nadmin:x:1001:1001:SSH fixture:/home/admin:/bin/sh\n')
     (work/'group').write_text('root:x:0:\nadmin:x:1001:\n')
     shared = {'PATHWARD_CLUSTER_NAME': 'wp7-record', 'PATHWARD_MULTI_INSTANCE': 'true',
+        'PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED': 'false',
         'PATHWARD_PROXY_ADMIN_UI_ENABLED': 'true', 'PATHWARD_PG_URL': f'postgres://postgres:{password}@127.0.0.1:5432/postgres',
         'PATHWARD_ENCRYPTION_KEY': secrets.token_hex(32), 'PATHWARD_JOIN_TOKEN': secrets.token_hex(32),
         'PATHWARD_WEB_ADMIN_USER': 'reviewer', 'PATHWARD_WEB_ADMIN_PASSWORD': secrets.token_hex(32),

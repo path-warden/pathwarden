@@ -54,4 +54,7 @@ Dependencies below are **integration prerequisites**, not a requirement to seria
 
   [WI11 candidate results and release decision](../../test/native-workload-issuer/evidence.md#wi11-release-candidate-qualification). Component verifier and socket results are not a substitute for the distinct-ServiceAccount Kubernetes release gate.
 
+- **WI12 — Enable issuer bootstrap on fresh installs.** Depends: WI11. Trace: REQ-001, REQ-002, REQ-004, REQ-005; design: [Fresh-install default](../../canon/native-workload-issuer/design.md#fresh-install-default-req-001-req-002-req-004-req-005). Record the issuer choice before initializing cluster authority; fence conflicting replicas and preserve opt-out, trust and drains on retained storage. Separate issuer initialization from Kubernetes enrollment in the installer. Qualify a domain-only install, explicit opt-out, missing/invalid domain, unprovisioned denial and scoped issuance against the changed build; the earlier WI11 result is not evidence for these defaults.
+  [WI12 qualification results](../../test/native-workload-issuer/evidence.md#wi12-fresh-install-default).
+
 **First review checkpoint:** WI01 compatibility evidence or named blocker, and WI02 concurrent uniqueness, admin scope and legacy-role denial. **Authorization checkpoint:** WI06 signed result and denied result with their redacted audit evidence, including failure during release. **Release decision:** WI11 evidence for each advertised profile and the unaffected TCP lane; package completion, lint or chart rendering alone does not authorize enablement.

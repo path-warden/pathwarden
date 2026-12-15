@@ -19,7 +19,13 @@ tls:
 
 kubernetesJoin:
   existingConfigMap: ""
-# Set existingConfigMap to an operator-reviewed immutable Kubernetes join ConfigMap when enabled.
+# Set existingConfigMap to a reviewed immutable Kubernetes join ConfigMap only for Kubernetes join.
+
+# This workforce-only example explicitly opts out. On a new issuer installation,
+# remove the opt-out and set a reviewed trustDomain; enrollment bindings are separate.
+workloadIssuer:
+  enabled: false
+  trustDomain: ""
 backend:
   type: sqlite
 persistence:

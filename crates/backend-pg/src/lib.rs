@@ -21,6 +21,7 @@ use pw_errs::{Error, Result};
 use sqlx::postgres::{PgConnection, PgListener, PgPoolOptions};
 use sqlx::{pool::PoolConnection, PgPool, Postgres, Row};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +114,23 @@ pub struct PgBackend {
 }
 
 impl PgBackend {
+    /// Serialize CA initialization across Auth processes. A second initializer must not
+    /// interpret the first one's in-flight genesis operation as an interrupted effect.
+    pub async fn with_ca_bootstrap_lock<T>(
+        &self,
+        initialize: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut guard = PgTransaction::begin(&self.pool).await?;
+        // Database-local key, distinct from the schema migration lock.
+        sqlx::query("SELECT pg_advisory_xact_lock(810355262216)")
+            .execute(&mut *guard)
+            .await
+            .map_err(map_db)?;
+        let result = initialize.await;
+        guard.commit().await?;
+        result
+    }
+
     /// Connect and initialize durable history before accepting subscribers.
     pub async fn connect(url: &str) -> Result<Arc<Self>> {
         let pool = PgPoolOptions::new()

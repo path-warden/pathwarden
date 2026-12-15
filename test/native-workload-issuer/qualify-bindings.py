@@ -47,7 +47,7 @@ def recipient(lab, name, uid, service_account=None):
 
 def qualify(args, work, stack):
     lab = cluster.Lab(args, work, stack)
-    lab.prepare(client_bridge=False)
+    lab.prepare(client_bridge=False, workload_trust_domain='wi11.test')
     payments_uid, payments = recipient(lab, 'payments-api', 10001)
     ledger_uid, ledger = recipient(lab, 'ledger', 10002)
     if payments_uid == ledger_uid:
@@ -61,13 +61,40 @@ def qualify(args, work, stack):
                 for name, uid in [('payments-api', payments_uid), ('ledger', ledger_uid)]]
     profile = dict(issuer=issuer, existingConfigMap='jwks', profiles=profiles, maxFreshnessSecs=600)
     values = work / 'workload.json'
-    values.write_text(json.dumps({'workloadIssuer': {'enabled': True, 'trustDomain': 'wi11.test', 'kubernetes': profile}}))
-    cluster.run('helm', '-n', lab.ns, 'upgrade', 'control', TOOLS.parent.parent / 'helm/pathwarden-cluster',
-                '--reuse-values', '-f', values, '--wait', '--timeout=120s', timeout=125)
+    initial_issuer = {'trustDomain': 'wi11.test'}
+    if args.lane != 'fresh-default':
+        initial_issuer['kubernetes'] = profile
+        values.write_text(json.dumps({'workloadIssuer': initial_issuer}))
+        cluster.run('helm', '-n', lab.ns, 'upgrade', 'control',
+                    TOOLS.parent.parent / 'helm/pathwarden-cluster',
+                    '--reuse-values', '-f', values, '--wait',
+                    '--timeout=120s', timeout=125)
+    else:
+        values.write_text(json.dumps({'workloadIssuer': initial_issuer}))
     a, b = [lab.pod(r) for r in ('a', 'b')]
     lab.a, port_b = [lab.forward(p['metadata']['name'], 8443) for p in (a, b)]
     access = Access(lab)
     access.login_admin(lab.a)
+
+    def enroll(port, payload):
+        code, raw = access.request(port, 'pathward-auth', '/auth/v1/workload/enroll', payload)
+        if code != 200 and (b'-----BEGIN CERTIFICATE-----' in raw or b'"cert_pem"' in raw):
+            raise RuntimeError(f'credential material present in HTTP {code} enrollment error')
+        return code, json.loads(raw) if code == 200 else None
+    if args.lane == 'fresh-default':
+        for port in (lab.a, port_b):
+            for payload in (payments, ledger):
+                code, body = enroll(port, payload)
+                if code != 403 or body is not None:
+                    raise RuntimeError(f'fresh default granted an unprovisioned workload: HTTP {code}')
+        values.write_text(json.dumps({'workloadIssuer': {
+            'trustDomain': 'wi11.test', 'kubernetes': profile}}))
+        cluster.run('helm', '-n', lab.ns, 'upgrade', 'control',
+                    TOOLS.parent.parent / 'helm/pathwarden-cluster',
+                    '--reuse-values', '-f', values, '--wait',
+                    '--timeout=120s', timeout=125)
+        a, b = [lab.pod(r) for r in ('a', 'b')]
+        lab.a, port_b = [lab.forward(p['metadata']['name'], 8443) for p in (a, b)]
     for p in profiles:
         role = {'name': p['role'], 'allow': [
             {'resources': ['workload_identity'], 'actions': ['read', 'issue'],
@@ -78,12 +105,17 @@ def qualify(args, work, stack):
         access.manage('/admin/v1/roles', role)
     # Enrollment records the RBAC authority revision. Finish policy changes before testing replay.
     provision_manager(access, edit_payments=args.lane in ('stream', 'role', 'policy'))
-
-    def enroll(port, payload):
-        code, raw = access.request(port, 'pathward-auth', '/auth/v1/workload/enroll', payload)
-        if code != 200 and (b'-----BEGIN CERTIFICATE-----' in raw or b'"cert_pem"' in raw):
-            raise RuntimeError(f'credential material present in HTTP {code} enrollment error')
-        return code, json.loads(raw) if code == 200 else None
+    if args.lane == 'fresh-default':
+        published = json.loads(access.success(lab.a, 'pathward-auth',
+                                              '/auth/v1/workload/bundles/wi11.test',
+                                              identity=access.device['wi11-manager']))
+        replica_bundle = json.loads(access.success(port_b, 'pathward-auth',
+                                                    '/auth/v1/workload/bundles/wi11.test',
+                                                    identity=access.device['wi11-manager']))
+        if published != replica_bundle:
+            raise RuntimeError('fresh replicas disagreed on pinned workload bundle')
+        if {key.get('use') for key in published.get('keys', [])} != {'x509-svid', 'jwt-svid'}:
+            raise RuntimeError('fresh bundle did not publish both workload signing purposes')
 
     def sql(statement, *variables):
         return lab.k('exec', '-i', 'pg', '--', 'psql', '-XAtq', '-U', 'postgres', '-v', 'ON_ERROR_STOP=1',
@@ -100,6 +132,22 @@ def qualify(args, work, stack):
     code, accepted = enroll(lab.a, payments)
     if code != 200 or not accepted.get('cert_pem') or not accepted.get('instance_id'):
         raise RuntimeError(f'configured binding failed positive control: HTTP {code}')
+    if args.lane == 'fresh-default':
+        code, second = enroll(port_b, ledger)
+        if code != 200 or second['instance_id'] == accepted['instance_id']:
+            raise RuntimeError(f'independent reviewed workload failed enrollment: HTTP {code}')
+        _, unbound = recipient(lab, 'unprovisioned', 10003)
+        for port in (lab.a, port_b):
+            if enroll(port, unbound)[0] != 403:
+                raise RuntimeError('an unprovisioned workload gained authority after provisioning')
+        revisions = deploy_apps(lab, access, args.connector, args.probe)
+        exercise_apps(lab)
+        print(json.dumps({'lane': 'fresh-default', 'domain': 'wi11.test',
+                          'auth_images': [p['status']['containerStatuses'][0]['imageID'] for p in (a, b)],
+                          'denied_before_provisioning': True, 'unbound_after_provisioning_http': 403,
+                          'definition_revisions': revisions, 'published_purposes': ['x509-svid', 'jwt-svid'],
+                          'authorized_exchange': 'verified'}, sort_keys=True))
+        return 0
     _, audit_probe = recipient(lab, 'audit-probe', 10001, service_account='payments-api')
     # Fail the actual durable publication. A prepared intent or provisional
     # state must not be confused with an accepted event or a returned credential.
@@ -192,7 +240,7 @@ if __name__ == '__main__':
     for key in ('server', 'connector', 'probe', 'python'):
         parser.add_argument('--' + key, required=True)
     parser.add_argument('--postgres', default='postgres:16-alpine')
-    parser.add_argument('--lane', choices=('bindings', 'crash', 'rotate', 'restore', 'stream', 'expiry', 'replace', 'foreign', 'peer', 'lock', 'role', 'policy'), default='bindings')
+    parser.add_argument('--lane', choices=('bindings', 'fresh-default', 'crash', 'rotate', 'restore', 'stream', 'expiry', 'replace', 'foreign', 'peer', 'lock', 'role', 'policy'), default='bindings')
     args = parser.parse_args()
     args.relay = None  # No relay is installed for direct workload qualification.
     if not Path(os.environ.get('KUBECONFIG', '')).is_file():

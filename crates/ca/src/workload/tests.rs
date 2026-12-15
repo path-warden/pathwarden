@@ -10,6 +10,8 @@ use std::{
 
 async fn authority() -> TestResult<(CertAuthority, Arc<MemoryBackend>)> {
     let backend = MemoryBackend::new();
+    let enabled = Item::new("/workload_identity/enabled", b"\"pending\"".to_vec());
+    backend.create(enabled).await?;
     let pin = Item::new("/workload_identity/trust_domain", b"example.test".to_vec());
     backend.create(pin).await?;
     let audit: Arc<dyn pw_audit::Log> = Arc::new(BackendLog::new(backend.clone()));
@@ -46,6 +48,12 @@ async fn concurrent_bootstrap_and_restart_preserve_keys() -> TestResult {
             Err(pw_errs::Error::NotFound(_))
         ));
     }
+    backend
+        .create(Item::new(
+            "/workload_identity/enabled",
+            b"\"pending\"".to_vec(),
+        ))
+        .await?;
     backend
         .create(Item::new(
             "/workload_identity/trust_domain",
@@ -127,6 +135,33 @@ async fn partial_loss_and_tampering_fail_closed() -> TestResult {
         .delete("/workload/signers/example.test/manifest")
         .await?;
     assert!(ca2.init_workload_signers("example.test").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_issuer_never_rekeys_and_suspension_fences_stale_signers() -> TestResult {
+    let (ca, backend) = authority().await?;
+    let domain = "example.test";
+    ca.init_workload_signers(domain).await?;
+    let bundle = ca.workload_bundle(domain).await?;
+    let old = ca.active_workload_signer(domain, Purpose::Jwt).await?;
+    backend
+        .put(Item::new(super::ENABLED, br#""suspended""#))
+        .await?;
+    assert_eq!(ca.workload_bundle(domain).await?, bundle);
+    assert!(backend.watermark(old.authority_conditions()).await.is_err());
+    for purpose in [Purpose::X509, Purpose::Jwt] {
+        assert!(ca.active_workload_signer(domain, purpose).await.is_err());
+    }
+    backend
+        .delete_range("/workload/signers/", "/workload/signers0")
+        .await?;
+    backend.delete(super::BOOTSTRAPPED).await?;
+    backend
+        .put(Item::new(super::ENABLED, br#""active""#))
+        .await?;
+    assert!(ca.init_workload_signers(domain).await.is_err());
+    assert!(backend.get(&super::manifest_key(domain)).await.is_err());
     Ok(())
 }
 
