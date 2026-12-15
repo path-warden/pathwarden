@@ -480,7 +480,8 @@ pub(super) async fn admit_child(state: &AuthState, child: &AuthContext) -> Resul
     })
 }
 
-pub async fn issue<F>(
+#[cfg(test)]
+pub(super) async fn issue<F>(
     state: &AuthState,
     child: &AuthContext,
     input: WorkloadIssue<'_>,

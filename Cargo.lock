@@ -2867,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "pathward"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "clap",
  "hex",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "pathward-server"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "pathwardctl"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "pathway-agent"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "pathways-host"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -3419,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "pw-adminops"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3456,7 +3456,7 @@ dependencies = [
 
 [[package]]
 name = "pw-app"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "pw-audit"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "pw-auth"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "pw-authclient"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "hex",
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "pw-backend"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3618,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "pw-backend-pg"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -3635,11 +3635,11 @@ dependencies = [
 
 [[package]]
 name = "pw-backend-sql"
-version = "0.1.3"
+version = "0.2.1"
 
 [[package]]
 name = "pw-backend-sqlite"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -3663,7 +3663,7 @@ dependencies = [
 
 [[package]]
 name = "pw-ca"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "pw-config"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "pw-connector"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3754,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "pw-connector-bin"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "pw-credentials"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "http",
@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "pw-database"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-audit",
@@ -3833,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "pw-database-client"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "pw-errs",
@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "pw-debug"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "pw-errs"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "http",
  "thiserror 2.0.18",
@@ -3868,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "pw-federation"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "pw-identity"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3920,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "pw-inventory"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-backend",
@@ -3934,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "pw-join"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3957,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "pw-kube"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "pw-lifecycle"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "pw-errs",
  "serde",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "pw-locks"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-audit",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "pw-metrics"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-errs",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "pw-mock-bin"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "clap",
  "pw-config",
@@ -4044,11 +4044,11 @@ dependencies = [
 
 [[package]]
 name = "pw-mux"
-version = "0.1.3"
+version = "0.2.1"
 
 [[package]]
 name = "pw-okta-client"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "jiff",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-cloud-hypervisor"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-errs",
@@ -4108,7 +4108,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-egress"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-io",
  "async-trait",
@@ -4136,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-firecracker"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-io",
  "async-trait",
@@ -4169,7 +4169,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-kata"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-errs",
@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-qemu"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-errs",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-remote"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4225,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "pw-pathways-svc"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4262,7 +4262,7 @@ dependencies = [
 
 [[package]]
 name = "pw-proxy"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "pw-rbac"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "pw-recording"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "pw-relay-bin"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4376,7 +4376,7 @@ dependencies = [
 
 [[package]]
 name = "pw-scim"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "pw-audit",
  "pw-backend",
@@ -4390,7 +4390,7 @@ dependencies = [
 
 [[package]]
 name = "pw-session"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "pw-ssh"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "nix",
@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "pw-sso"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4474,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "pw-supervisor"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-errs",
@@ -4487,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "pw-test-support"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "pw-audit",
@@ -4506,7 +4506,7 @@ dependencies = [
 
 [[package]]
 name = "pw-tls"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "pw-errs",
  "pw-test-support",
@@ -4520,7 +4520,7 @@ dependencies = [
 
 [[package]]
 name = "pw-tunnel"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4551,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "pw-upgrade"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "hex",
  "jsonwebtoken",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "pw-webadmin"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4621,7 +4621,7 @@ dependencies = [
 
 [[package]]
 name = "pw-webauthn"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "pw-websession"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -4663,7 +4663,7 @@ dependencies = [
 
 [[package]]
 name = "pw-webuser"
-version = "0.1.3"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bcrypt",
