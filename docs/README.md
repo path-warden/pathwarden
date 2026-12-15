@@ -6,6 +6,7 @@ Start with the installation or migration guide below. For a deployment decision,
 |---|---|
 | [Install from scratch](./quickstart.md) | Install the standalone control plane, verify trust, enroll an app relay and check access. No Teleport deployment or IdP is required. |
 | [Install a TCP connector](../deploy/helm/pathwarden-connector/README.md) | Connect selected consumer pods to multiple relay-hosted applications, or use a loopback-only sidecar. |
+| [Issue a workload identity](./admin-guide.md#native-workload-issuer-migration) | Enroll a Kubernetes workload, authorize a direct mTLS or JWT request, and verify a denial before cutover. Separate from connector TCP forwarding. |
 | [Install with Okta SAML](./wp9-fresh-install.md) | Add a new named SAML registration, verify recovery and test an allowed app and a denied app with the same identity. |
 | [Admin guide](./admin-guide.md) | Server configuration, roles, join methods, SSO, recording, session controls. |
 | [PathWarden vs Teleport](./pathwarden-vs-teleport.md) | Honest, verified capability comparison for teams evaluating a switch. |

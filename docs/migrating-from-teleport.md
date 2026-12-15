@@ -209,11 +209,13 @@ Connector reports never enable SSO and never retain client secrets. Treat every 
 equivalent translation as a candidate inventory row until destination enforcement and
 denial evidence are recorded.
 
+For workload identities, use the separate [native issuer migration and verifier cutover](admin-guide.md#native-workload-issuer-migration). The general importer above does not migrate issuer permissions, CA trust or bot state.
+
 ## Boundaries
 
 PathWarden is not a drop-in Teleport catalogue replacement. This guide does not claim
 Teleport archive/key import, app-body recording parity, database or desktop access,
 SFTP/file-transfer enforcement, dynamic discovery, generic Teleport governance/plugins,
-SPIFFE/HSM/KMS custody, SCIM synchronization, unsolicited Okta login, or qualified HA.
+SPIFFE federation, node-wide Workload API delivery, HSM/KMS custody, SCIM synchronization, unsolicited Okta login, or qualified HA.
 Keep each excluded dependency on Teleport or obtain its own implementation, owner, and
 acceptance evidence before moving that cohort.

@@ -1,0 +1,15 @@
+# Qualification overlay for one canary cohort; replace all example names and pins.
+# Applying this overlay opts in; do so only after matching reviewed server, CLI,
+# connector and verifier artifacts pass. Do not reuse identity state for restore or rollback.
+workloadSidecar:
+  enabled: true
+  proxyAddr: access.example.com:443
+  caConfigMap: native-ca-v1
+  configMap: payments-workload-v1
+  serviceAccount: payments
+  binding: payments
+  trustDomain: workloads.example.com
+  delegatedRole: payments-issuer
+  peerUID: 10001
+  peerQueryName: payments-api
+  validateAudiences: [ledger]

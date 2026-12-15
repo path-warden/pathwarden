@@ -83,9 +83,7 @@ healthy tunnel, parsed role map, or successful local login.
 
 ## SPIFFE, HSM and hardware custody
 
-- **SPIFFE/SVID:** unsupported. Connector mTLS and native CA trust are not
-  SPIFFE Workload API output. Prerequisites are a Workload API, issuer/subject
-  validation, rotation, wrong-workload denial, and a real consumer test.
+- **SPIFFE/SVID:** The [WI11 candidate](../test/native-workload-issuer/evidence.md#wi11-release-candidate-qualification) qualified X.509-SVID and JWT-SVID delivery in one trust domain through a Linux Kubernetes pod's private Workload API socket. This opt-in [native issuer](admin-guide.md#native-workload-issuer-migration) is separate from the TCP connector's mTLS files. It does not provide a node-wide agent, federated trust or drop-in `tbot` outputs.
 - **HSM/KMS CA keys:** unsupported. Current CA custody is sealed-at-rest, not
   HSM/KMS-backed. Do not add a PKCS#11 path or infer hardware custody from a
   Secret/PVC. Prerequisites are provider-specific key operations, rotation,

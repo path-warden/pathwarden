@@ -53,7 +53,7 @@ Verify the cluster CA fingerprint through a trusted administrative channel befor
 
 ### Prerequisites
 
-Building from source requires Rust 1.96 or newer and a Unix-like system with a C toolchain for native dependencies. The SAML integration tests also use the `openssl` executable. For Kubernetes, the [installation walkthrough](docs/quickstart.md) lists the Helm 3, storage, DNS, and TLS requirements.
+Building from source requires Rust 1.96 or newer, a Unix-like system and a C toolchain. The connector build also requires `protoc` with the standard Protobuf includes (`protobuf-compiler` on Debian/Ubuntu); installed release binaries do not. The SAML integration tests use the `openssl` executable. For Kubernetes, the [installation walkthrough](docs/quickstart.md) lists the Helm 3, storage, DNS, and TLS requirements.
 
 ### Install a published release
 
@@ -75,7 +75,7 @@ The binaries are written to `target/release/` unless `CARGO_TARGET_DIR` is set. 
 |---|---|
 | [`pathwarden-cluster`](deploy/helm/pathwarden-cluster/README.md) | Auth and Proxy in one server, with persistent storage. |
 | [`pathwarden-kube-agent`](deploy/helm/pathwarden-kube-agent/README.md) | An app relay using an operator-owned ConfigMap. It does **not** install a caller-side connector or grant Kubernetes API access. |
-| [`pathwarden-connector`](deploy/helm/pathwarden-connector/README.md) | A caller-side TCP connector with one restricted Service port per application, including applications on different relays. |
+| [`pathwarden-connector`](deploy/helm/pathwarden-connector/README.md) | A caller-side TCP connector, or an opt-in configuration for an application-owned Workload API sidecar. The sidecar exposes a private Unix socket, not a Service. |
 
 > [!IMPORTANT]
 > Start with a fresh database and volume. The supported standalone chart runs one server; the [two-pod profile](docs/wp7-availability.md) is for qualification. `deploy/helm/pathwarden` is an integration fixture, not the operator install chart.
@@ -95,6 +95,7 @@ The binaries are written to `target/release/` unless `CARGO_TARGET_DIR` is set. 
 | Task | Starting point |
 |---|---|
 | Configure the server, relay, or SAML resource | [Annotated configuration examples](examples/config/README.md) and [admin guide](docs/admin-guide.md) |
+| Issue a workload identity | [Kubernetes enrollment, verifier canary and cutover](docs/admin-guide.md#native-workload-issuer-migration) for direct X.509 or JWT authentication; see the [qualified candidate](test/native-workload-issuer/evidence.md#wi11-release-candidate-qualification). |
 | Enroll an app relay | `pathwardctl relay create --config <relay.yaml> --role <role>`; use the same reviewed file when starting the relay |
 | Authenticate a user | `pathward login --browser --auth <name> --ca <native-ca.pem>`; see [client profiles](docs/wp6-clients.md) |
 | Revoke a user’s access | `pathwardctl lock create --user <user>` with an authenticated operator profile |
