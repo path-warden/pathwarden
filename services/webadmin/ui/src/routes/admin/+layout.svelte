@@ -2,7 +2,8 @@
 	import { onMount } from 'svelte';
 	import { base } from '$app/paths';
 	import { page } from '$app/state';
-	import { getSession, AuthError, type Session } from '$lib/api/client';
+	import { api, getSession, AuthError, type Session } from '$lib/api/client';
+	import type { TrustedCluster } from '$lib/api/types';
 	import { logout } from '$lib/api/auth';
 	import { goto } from '$app/navigation';
 	import { Button } from '$lib/components/ui/button/index.js';
@@ -17,20 +18,42 @@
 	type State = 'loading' | 'ok' | 'forbidden';
 	let status = $state<State>('loading');
 	let session = $state<Session | null>(null);
+	// A cluster is a "leaf" once it trusts at least one root; a root/default cluster trusts none.
+	// This drives which federation view is offered: leaves manage the roots they trust, roots/default
+	// clusters manage the leaves connected to them.
+	let isLeaf = $state(false);
 
-	const nav = [
+	type NavLeaf = { href: string; label: string };
+	type NavGroup = { label: string; href: string; children: NavLeaf[] };
+	type NavItem = NavLeaf | NavGroup;
+
+	// The infrastructure resources are grouped under "Resources" (a summary page + four children).
+	// The 4th child is role-specific: a leaf cluster manages the roots it trusts ("Trusted clusters");
+	// a root/default cluster manages the leaves connected to it ("Remote clusters").
+	const nav = $derived<NavItem[]>([
 		{ href: '', label: 'Dashboard' },
-		{ href: '/relays', label: 'Relays' },
+		{
+			label: 'Resources',
+			href: '/resources',
+			children: [
+				{ href: '/relays', label: 'Relays' },
+				{ href: '/connector-agents', label: 'Connectors' },
+				{ href: '/pathways', label: 'Pathways' },
+				isLeaf
+					? { href: '/trusted-clusters', label: 'Trusted clusters' }
+					: { href: '/remote-clusters', label: 'Remote clusters' }
+			]
+		},
 		{ href: '/hosts', label: 'Host agents' },
-		{ href: '/pathways', label: 'Pathways' },
-		{ href: '/connectors', label: 'Connectors' },
-		{ href: '/roles', label: 'Roles' },
+		{ href: '/connectors', label: 'SSO connectors' },
+		{ href: '/identity-security', label: 'Identity security' },
 		{ href: '/webusers', label: 'Web users' },
 		{ href: '/users', label: 'Users / groups' },
 		{ href: '/config', label: 'Configuration' },
 		{ href: '/audit', label: 'Audit log' },
+		{ href: '/recordings', label: 'Session recordings' },
 		{ href: '/locks', label: 'Locks' }
-	];
+	]);
 
 	function isActive(href: string): boolean {
 		const full = `${base}/admin${href}`;
@@ -40,31 +63,51 @@
 	onMount(async () => {
 		try {
 			session = await getSession();
+			// Classify this cluster's federation role. Any failure (e.g. federation disabled on a
+			// non-durable cluster) leaves it as a root/default cluster, which is the safe default.
+			try {
+				const trusted = await api.get<TrustedCluster[]>('/federation/trusted');
+				isLeaf = trusted.length > 0;
+			} catch {
+				isLeaf = false;
+			}
 			status = 'ok';
 		} catch (e) {
 			if (e instanceof AuthError && e.status === 403) status = 'forbidden';
-			else await goto(`${base}/login`);
+			else await goto(`${base}/login?return_to=${encodeURIComponent(page.url.pathname)}`);
 		}
 	});
 
 	async function doLogout() {
-		await logout();
-		await goto(`${base}/login`);
+		await logout(`${base}/login`);
 	}
 </script>
 
+{#snippet navLink(href: string, label: string)}
+	<a
+		href={`${base}/admin${href}`}
+		class="block rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-muted {isActive(
+			href
+		)
+			? 'bg-muted text-foreground'
+			: 'text-muted-foreground'}"
+	>
+		{label}
+	</a>
+{/snippet}
+
 {#snippet navLinks()}
-	{#each nav as item (item.href)}
-		<a
-			href={`${base}/admin${item.href}`}
-			class="block rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-muted {isActive(
-				item.href
-			)
-				? 'bg-muted text-foreground'
-				: 'text-muted-foreground'}"
-		>
-			{item.label}
-		</a>
+	{#each nav as item (item.label)}
+		{#if 'children' in item}
+			{@render navLink(item.href, item.label)}
+			<div class="ml-3 space-y-1 border-l pl-2">
+				{#each item.children as child (child.href)}
+					{@render navLink(child.href, child.label)}
+				{/each}
+			</div>
+		{:else}
+			{@render navLink(item.href, item.label)}
+		{/if}
 	{/each}
 {/snippet}
 

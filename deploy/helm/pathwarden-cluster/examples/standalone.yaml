@@ -1,0 +1,32 @@
+# Edit the address, image reference and names before installing.
+clusterName: workforce
+chartMode: standalone
+publicAddr: access.example.com:443
+service:
+  type: LoadBalancer
+  port: 443
+image:
+  ref: pathwarden/pathward-server:0.1.3
+credentials:
+  existingSecret: workforce-authority
+tls:
+  existingSecret: workforce-browser-tls
+
+# Optional managed v2 SAML candidate material. The pre-existing Secret must
+# contain exactly the fixed keys documented in the chart README.
+# saml:
+#   existingSecret: workforce-saml-v1
+
+kubernetesJoin:
+  existingConfigMap: ""
+# Set existingConfigMap to a reviewed immutable Kubernetes join ConfigMap only for Kubernetes join.
+
+# This workforce-only example explicitly opts out. On a new issuer installation,
+# remove the opt-out and set a reviewed trustDomain; enrollment bindings are separate.
+workloadIssuer:
+  enabled: false
+  trustDomain: ""
+backend:
+  type: sqlite
+persistence:
+  size: 10Gi

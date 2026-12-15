@@ -1,0 +1,12 @@
+# Pinned toolchain for reproducible builds (Phase 3 #14, specs/supply-chain-hardening; REQ-225).
+# Everyone — CI, developers, and the release build — compiles with the same channel, so behavior is
+# consistent and a published binary can be reproduced.
+#
+# We pin the `stable` channel (currently rustc 1.96.0, matching `rust-version` in the workspace
+# Cargo.toml) rather than a hard version string, so a checkout uses its already-installed stable
+# toolchain instead of forcing a fresh per-version download. For HASH-LEVEL reproducibility the
+# release build must additionally pin the exact rustc version and OS/linker — do that by building in a
+# fixed release container (see RELEASING.md "known residual non-determinism").
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

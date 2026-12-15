@@ -17,7 +17,7 @@ key-value backend so it survives auth-service restarts.
   - `async fn register(&self, resource: Resource, ttl: Duration) -> Result<()>`
   - `async fn deregister(&self, kind: &str, name: &str) -> Result<()>`
   - `async fn list(&self, kind: &str) -> Result<Vec<Resource>>`
-  - `async fn watch(&self, kind: &str) -> Result<Box<dyn Watcher>>`
+  - `async fn subscribe_after(&self, kind: &str, cursor: Option<ChangeCursor>) -> Result<PositionedWatch>`
 - `pub struct BackendRegistry` with `pub fn new(backend: Arc<dyn Backend>) -> Self`.
 
 ## Architecture & Implementation
@@ -40,9 +40,10 @@ other errors propagate. This is the explicit graceful-shutdown path.
 JSON-decode each item into `Resource`. A decode failure aborts the whole list with `Error::internal`.
 Because the range is bounded by the `default0` sentinel, listing one kind never bleeds into another.
 
-`watch`: delegates to `backend.watch(kind_prefix(kind))`, returning the backend's `Box<dyn Watcher>`;
-callers stream `Event`s (e.g. `Put` on register, `Delete`/expiry on departure) to drive live UIs or
-routing tables.
+`subscribe_after`: delegates to `backend.subscribe_after(kind_prefix(kind), cursor)`. With `None`,
+the returned snapshot and tail position are atomic. With a cursor, the stream replays exact committed
+`WatchEvent::Change` records; excluded keys advance watermarks. Continuity loss terminates the stream
+and requires a fresh snapshot rather than treating an incomplete routing view as current.
 
 ## Key Design Decisions & Rationale
 - **TTL presence with heartbeat-by-re-register**: liveness needs no separate health protocol — a fresh
@@ -68,5 +69,5 @@ routing tables.
 Inline tests over `MemoryBackend`: register two nodes and list them (with `addr` preserved);
 `list` is scoped by kind (registering a node and an app, each kind lists exactly its own, unknown kinds
 list empty); `deregister` removes a resource and is idempotent for a missing one; TTL expiry removes
-presence (register with a 50ms TTL, sleep past it, confirm the listing is empty); `watch` observes a
-registration as `Event::Put`.
+presence (register with a 50ms TTL, sleep past it, confirm the listing is empty); `subscribe_after`
+returns an empty reset snapshot followed by registration as `WatchEvent::Change` carrying `Event::Put`.

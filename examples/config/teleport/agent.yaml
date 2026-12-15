@@ -1,0 +1,21 @@
+# Teleport reference only. Provision the token file separately.
+version: v3
+teleport:
+  nodename: app-agent-1
+  proxy_server: "localhost:18443"
+  join_params:
+    method: token
+    token_name: /run/secrets/teleport-join-token
+auth_service:
+  enabled: false
+proxy_service:
+  enabled: false
+ssh_service:
+  enabled: false
+app_service:
+  enabled: true
+  apps:
+    - name: web
+      uri: "http://127.0.0.1:8080"
+    - name: metrics
+      uri: "http://127.0.0.1:9090"

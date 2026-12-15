@@ -1,119 +1,160 @@
-//! Application relay: the runnable reverse-tunnel relay (design.md §2.4, §3.10; Requirement 10, 13).
-//!
-//! The relay dials the proxy over `pathward-tunnel-tls` (mTLS) and runs the inner SSH server
-//! ([`pw_tunnel::serve_relay`]). Each channel's app-certificate header is verified against the
-//! cluster CA ([`AppCertVerifier`]) and bridged to the configured upstream ([`AppDialer`]). The
-//! reconnect loop re-establishes the tunnel with backoff.
+//! Application reverse relay. The inner SSH client receives channels from an authenticated
+//! proxy TLS connection. Each channel carries possession-backed source identity and a monitored
+//! authority lease; stopped acknowledgement follows joined application I/O cleanup.
 
-use crate::http_proxy::serve_http;
+use crate::http_proxy::{HttpProxy, UpstreamConnector};
 use crate::{pick_dial_target, AppSpec};
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
-use pw_identity::RouteToApp;
-use pw_tunnel::{ChannelBridge, ChannelVerifier, RelayConfig, RwStream};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use pw_identity::{
+    forwarded::{ForwardedChannel, ForwardedHandler},
+    RouteToApp,
+};
+use pw_session::app::ForwardedAssertion;
+use pw_session::guard::SessionRuntime;
+use pw_tunnel::connection::{RelayDialDeadlines, RelayEndpointDialer, RelaySession};
+use pw_tunnel::identity::RelayIdentity;
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_util::sync::CancellationToken;
 
 const ALPN_TUNNEL_TLS: &[u8] = b"pathward-tunnel-tls";
-
-/// Verifies a forwarded app certificate against the cluster CA and extracts its route.
-pub struct AppCertVerifier {
-    /// Cluster CA certificates in DER form.
-    ca_der: Vec<Vec<u8>>,
-}
-
-impl AppCertVerifier {
-    /// Build from cluster CA certificates in PEM form.
-    pub fn from_pem(ca_pems: &[String]) -> Result<Self> {
-        let mut ca_der = Vec::new();
-        for pem in ca_pems {
-            ca_der.push(pem_to_der(pem)?);
-        }
-        Ok(AppCertVerifier { ca_der })
-    }
-}
-
-#[async_trait]
-impl ChannelVerifier for AppCertVerifier {
-    async fn verify(&self, cert_der: &[u8]) -> Result<RouteToApp> {
-        use x509_parser::prelude::*;
-
-        let (_, leaf) = X509Certificate::from_der(cert_der)
-            .map_err(|e| Error::bad_parameter(format!("app cert parse: {e}")))?;
-
-        // Must be signed by one of the cluster CAs (defense-in-depth: the cert already traveled
-        // inside the proxy's verified mTLS tunnel).
-        let signed_by_ca = self.ca_der.iter().any(|ca| {
-            X509Certificate::from_der(ca)
-                .ok()
-                .map(|(_, ca_cert)| leaf.verify_signature(Some(ca_cert.public_key())).is_ok())
-                .unwrap_or(false)
-        });
-        if !signed_by_ca {
-            return Err(Error::access_denied("app cert not signed by cluster CA"));
-        }
-        if !leaf.validity().is_valid() {
-            return Err(Error::access_denied("app cert expired"));
-        }
-
-        pw_identity::parse_cert_der(cert_der)?
-            .route_to_app
-            .ok_or_else(|| Error::bad_parameter("app cert missing route"))
-    }
-}
 
 /// Bridges a verified channel to the configured app upstream: a raw TCP copy for `tcp://` apps, or
 /// an HTTP reverse-proxy (with JWT injection) for `http(s)://` apps.
 pub struct AppBridge {
-    apps: BTreeMap<String, AppSpec>,
-    /// JWT injected into HTTP upstream requests; production fetches a per-session token from auth.
-    app_jwt: String,
+    apps: Arc<BTreeMap<String, PreparedApp>>,
+    runtime: SessionRuntime,
 }
 
 impl AppBridge {
-    pub fn new(apps: BTreeMap<String, AppSpec>) -> Self {
-        AppBridge {
-            apps,
-            app_jwt: String::new(),
-        }
-    }
-
-    /// Set the app JWT injected into HTTP upstream requests.
-    pub fn with_jwt(mut self, jwt: impl Into<String>) -> Self {
-        self.app_jwt = jwt.into();
-        self
+    pub fn new(apps: BTreeMap<String, AppSpec>) -> Result<Self> {
+        Ok(Self {
+            apps: prepare_apps(apps)?,
+            runtime: SessionRuntime::forwarded(),
+        })
     }
 }
 
-#[async_trait]
-impl ChannelBridge for AppBridge {
-    async fn bridge(&self, mut stream: Box<dyn RwStream>, route: RouteToApp) -> Result<()> {
-        let spec = self
+struct PreparedApp {
+    spec: AppSpec,
+    http: Option<Arc<UpstreamConnector>>,
+}
+
+fn prepare_apps(apps: BTreeMap<String, AppSpec>) -> Result<Arc<BTreeMap<String, PreparedApp>>> {
+    apps.into_iter()
+        .map(|(name, spec)| {
+            let http = if spec.uri.starts_with("http://") || spec.uri.starts_with("https://") {
+                Some(Arc::new(UpstreamConnector::new(
+                    &spec.uri,
+                    &spec.tls_ca_pems,
+                )?))
+            } else {
+                None
+            };
+            Ok((name, PreparedApp { spec, http }))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()
+        .map(Arc::new)
+}
+
+impl AppBridge {
+    fn bridge_tcp<S>(
+        &self,
+        mut stream: S,
+        route: RouteToApp,
+    ) -> impl Future<Output = Result<()>> + Send + 'static
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let target = self
+            .apps
+            .get(&route.name)
+            .ok_or_else(|| Error::not_found(format!("unknown app: {}", route.name)))
+            .and_then(|app| pick_dial_target(&app.spec, route.target_port));
+        async move {
+            let target = target?;
+            if !target.starts_with("tcp://") {
+                return Err(Error::bad_parameter(
+                    "raw application bridge requires a TCP target",
+                ));
+            }
+            let mut upstream = TcpStream::connect(authority_of(&target))
+                .await
+                .map_err(Error::unavailable)?;
+            tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+                .await
+                .map_err(Error::unavailable)?;
+            Ok(())
+        }
+    }
+}
+
+impl ForwardedHandler for AppBridge {
+    async fn handle(&self, channel: ForwardedChannel) -> Result<()> {
+        let route = channel
+            .context()
+            .certificate()
+            .and_then(|cert| cert.route_to_app.clone())
+            .ok_or_else(|| Error::access_denied("authenticated application source has no route"))?;
+        let app = self
             .apps
             .get(&route.name)
             .ok_or_else(|| Error::not_found(format!("unknown app: {}", route.name)))?;
-        let target = pick_dial_target(spec, route.target_port)?;
-        let addr = authority_of(&target);
+        let target = pick_dial_target(&app.spec, route.target_port)?;
+        pw_session::forwarded::serve(
+            &self.runtime,
+            channel,
+            |guard, stream, request| async move {
+                if request.protocol == pw_session::forwarded::Protocol::Kubernetes
+                    || (app.http.is_some()
+                        && request.protocol != pw_session::forwarded::Protocol::App)
+                {
+                    return Err(Error::access_denied(
+                        "protocol does not match the app target",
+                    ));
+                }
+                if let Some(connector) = &app.http {
+                    let assertion = request.app_assertion.ok_or_else(|| {
+                        Error::access_denied("HTTP request has no authenticated assertion")
+                    })?;
+                    let connector = if target == app.spec.uri {
+                        connector.clone()
+                    } else {
+                        Arc::new(connector.with_uri(&target)?)
+                    };
+                    HttpProxy::new(
+                        &target,
+                        Arc::new(ForwardedAssertion::new(assertion)),
+                        connector,
+                    )?
+                    .single_request()
+                    .serve(&self.runtime, guard, stream)
+                    .await
+                } else {
+                    if request.app_assertion.is_some() {
+                        return Err(Error::access_denied(
+                            "TCP channel cannot consume an HTTP assertion",
+                        ));
+                    }
+                    guard
+                        .run_until_cancelled(self.bridge_tcp(stream, route))
+                        .await
+                }
+            },
+        )
+        .await
+    }
 
-        if spec.uri.starts_with("http://") || spec.uri.starts_with("https://") {
-            // HTTP app: terminate HTTP/1.1 and inject the app JWT on every request.
-            serve_http(&mut *stream, &addr, &self.app_jwt, &route.name).await
-        } else {
-            // TCP app: raw bidirectional copy.
-            let mut upstream = TcpStream::connect(&addr)
-                .await
-                .map_err(|e| Error::unavailable(format!("dial upstream {addr}: {e}")))?;
-            tokio::io::copy_bidirectional(&mut *stream, &mut upstream)
-                .await
-                .map_err(|e| Error::unavailable(format!("tcp bridge: {e}")))?;
-            Ok(())
-        }
+    async fn shutdown(&self) -> Result<()> {
+        self.runtime.shutdown().await
     }
 }
 
@@ -123,180 +164,94 @@ fn authority_of(uri: &str) -> String {
     rest.split('/').next().unwrap_or(rest).to_string()
 }
 
-fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
-    let mut reader = std::io::BufReader::new(pem.as_bytes());
-    let cert = rustls_pemfile::certs(&mut reader)
-        .next()
-        .ok_or_else(|| Error::bad_parameter("ca pem: no certificate"))?
-        .map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
-    Ok(cert.as_ref().to_vec())
-}
-
 /// Build the relay's mTLS client config for dialing the proxy tunnel listener.
 fn tunnel_client_config(
     relay_cert_pem: &str,
     relay_key_pem: &str,
     ca_pems: &[String],
 ) -> Result<ClientConfig> {
-    let mut chain_reader = std::io::BufReader::new(relay_cert_pem.as_bytes());
-    let mut chain: Vec<CertificateDer<'static>> = Vec::new();
-    for cert in rustls_pemfile::certs(&mut chain_reader) {
-        chain.push(cert.map_err(|e| Error::bad_parameter(format!("relay cert pem: {e}")))?);
-    }
-    let mut key_reader = std::io::BufReader::new(relay_key_pem.as_bytes());
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| Error::bad_parameter(format!("relay key pem: {e}")))?
-        .ok_or_else(|| Error::bad_parameter("relay key pem: no key"))?;
-
-    let mut roots = RootCertStore::empty();
-    for pem in ca_pems {
-        let mut reader = std::io::BufReader::new(pem.as_bytes());
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert = cert.map_err(|e| Error::bad_parameter(format!("ca pem: {e}")))?;
-            roots
-                .add(cert)
-                .map_err(|e| Error::bad_parameter(format!("ca add: {e}")))?;
-        }
-    }
-
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::internal(format!("tls versions: {e}")))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| Error::internal(format!("client auth cert: {e}")))?;
-    config.alpn_protocols = vec![ALPN_TUNNEL_TLS.to_vec()];
-    Ok(config)
+    // The shared client-config builder (fail-closed on empty roots / missing key).
+    pw_tls::client_config(
+        ca_pems,
+        Some((relay_cert_pem, relay_key_pem)),
+        &[ALPN_TUNNEL_TLS],
+    )
 }
 
-/// Dial the proxy once and serve the relay's SSH transport until the tunnel closes.
-pub async fn connect_and_serve(
-    proxy_addr: &str,
-    proxy_sni: &str,
-    relay_cert_pem: &str,
-    relay_key_pem: &str,
-    ca_pems: &[String],
-    apps: BTreeMap<String, AppSpec>,
-) -> Result<()> {
-    let config = tunnel_client_config(relay_cert_pem, relay_key_pem, ca_pems)?;
-    let connector = TlsConnector::from(Arc::new(config));
-    let server_name = ServerName::try_from(proxy_sni.to_string())
-        .map_err(|e| Error::bad_parameter(format!("proxy sni {proxy_sni}: {e}")))?;
-    let tcp = TcpStream::connect(proxy_addr)
+async fn bounded_stage<T, F>(deadline: Duration, name: &'static str, stage: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::time::timeout(deadline, stage)
         .await
-        .map_err(|e| Error::unavailable(format!("dial proxy {proxy_addr}: {e}")))?;
-    let tls = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| Error::unavailable(format!("tunnel tls: {e}")))?;
-
-    let relay_cfg = Arc::new(RelayConfig {
-        verifier: Arc::new(AppCertVerifier::from_pem(ca_pems)?),
-        bridge: Arc::new(AppBridge::new(apps)),
-    });
-    let host_key = pw_tunnel::generate_host_key()?;
-    pw_tunnel::serve_relay(tls, host_key, relay_cfg).await
+        .map_err(|_| Error::unavailable(format!("relay {name} timed out")))?
 }
 
-/// Run the relay with a reconnect loop (backoff 1s→60s) until `shutdown` fires.
-pub async fn run_relay(
-    proxy_addr: String,
+/// Production dialer for one resolved relay endpoint.
+pub struct AppRelayDialer {
     proxy_sni: String,
-    relay_cert_pem: String,
-    relay_key_pem: String,
-    ca_pems: Vec<String>,
-    apps: BTreeMap<String, AppSpec>,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    let mut backoff = Duration::from_secs(1);
-    let max_backoff = Duration::from_secs(60);
-    loop {
-        if shutdown.is_cancelled() {
-            return Ok(());
-        }
-        match connect_and_serve(
-            &proxy_addr,
-            &proxy_sni,
-            &relay_cert_pem,
-            &relay_key_pem,
-            &ca_pems,
-            apps.clone(),
+    apps: Arc<BTreeMap<String, PreparedApp>>,
+}
+
+impl AppRelayDialer {
+    pub fn new(proxy_sni: String, apps: BTreeMap<String, AppSpec>) -> Result<Self> {
+        Ok(Self {
+            proxy_sni,
+            apps: prepare_apps(apps)?,
+        })
+    }
+}
+
+#[async_trait]
+impl RelayEndpointDialer for AppRelayDialer {
+    async fn dial(
+        &self,
+        _endpoint: &str,
+        address: SocketAddr,
+        identity: Arc<RelayIdentity>,
+        deadlines: RelayDialDeadlines,
+    ) -> Result<Box<dyn RelaySession>> {
+        let trust = identity.live_trust(SystemTime::now())?;
+        let trust_pems = trust.public_keys().to_vec();
+        let config = tunnel_client_config(&identity.cert_pem, &identity.key_pem, &trust_pems)?;
+        let connector = TlsConnector::from(Arc::new(config));
+        let server_name = ServerName::try_from(self.proxy_sni.clone())
+            .map_err(|error| Error::bad_parameter(format!("proxy sni: {error}")))?;
+        let tcp = bounded_stage(deadlines.tcp, "TCP connect", async {
+            TcpStream::connect(address)
+                .await
+                .map_err(|error| Error::unavailable(format!("dial proxy {address}: {error}")))
+        })
+        .await?;
+        let tls = bounded_stage(deadlines.tls, "TLS handshake", async {
+            connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(pw_tls::transport_error)
+        })
+        .await?;
+        let handler = Arc::new(AppBridge {
+            apps: self.apps.clone(),
+            runtime: SessionRuntime::forwarded(),
+        });
+        let ssh_key = pw_tunnel::generate_host_key()?;
+        let session = bounded_stage(
+            deadlines.ssh,
+            "SSH handshake",
+            pw_identity::forwarded::establish(tls, ssh_key, &trust_pems, handler),
         )
-        .await
-        {
-            Ok(()) => {
-                tracing::info!("relay tunnel closed; reconnecting");
-                backoff = Duration::from_secs(1);
-            }
-            Err(e) => {
-                tracing::warn!("relay tunnel error: {e}; backing off {:?}", backoff);
-            }
-        }
-        tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(backoff) => {}
-        }
-        backoff = (backoff * 2).min(max_backoff);
+        .await?;
+        Ok(Box::new(session))
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
+    use pw_test_support::TestResult;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    async fn ca_and_app_cert(
-        route_port: u16,
-    ) -> (CertAuthority, String, Vec<u8>) {
-        let ca = CertAuthority::new("test", Encryptor::from_master(b"k").unwrap()).unwrap();
-        let pair = ca
-            .issue_tls(TlsCertReq {
-                username: "alice".into(),
-                roles: vec!["viewer".into()],
-                traits: Default::default(),
-                cluster: "test".into(),
-                ttl: Duration::from_secs(3600),
-                renewable: false,
-                bot_name: None,
-                pinned_ip: None,
-                route_to_app: Some(RouteToApp {
-                    name: "echo".into(),
-                    session_id: "s".into(),
-                    target_port: route_port,
-                    cluster: "test".into(),
-                }),
-            })
-            .await
-            .unwrap();
-        let der = pw_ca::pem_to_der(&pair.cert_pem).unwrap();
-        let ca_pem = ca.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        (ca, ca_pem, der)
-    }
-
-    #[tokio::test]
-    async fn verifier_accepts_ca_signed_cert_and_extracts_route() {
-        let (_ca, ca_pem, app_der) = ca_and_app_cert(0).await;
-        let verifier = AppCertVerifier::from_pem(&[ca_pem]).unwrap();
-        let route = verifier.verify(&app_der).await.unwrap();
-        assert_eq!(route.name, "echo");
-    }
-
-    #[tokio::test]
-    async fn verifier_rejects_cert_from_other_ca() {
-        let (_ca, _ca_pem, app_der) = ca_and_app_cert(0).await;
-        // A verifier trusting a *different* CA must reject the cert.
-        let other = CertAuthority::new("other", Encryptor::from_master(b"x").unwrap()).unwrap();
-        let other_ca_pem = other.ca_certs(CaType::Tls).await.unwrap()[0].clone();
-        let verifier = AppCertVerifier::from_pem(&[other_ca_pem]).unwrap();
-        assert!(matches!(
-            verifier.verify(&app_der).await,
-            Err(Error::AccessDenied(_))
-        ));
-    }
 
     fn route(name: &str) -> RouteToApp {
         RouteToApp {
@@ -308,16 +263,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_tcp_app_to_upstream() {
+    async fn bridge_tcp_app_to_upstream() -> TestResult {
         // Upstream echo on a fixed port.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
+            let result: TestResult = async {
+                let (mut sock, _) = listener.accept().await?;
                 let mut buf = [0u8; 16];
-                if let Ok(n) = sock.read(&mut buf).await {
-                    let _ = sock.write_all(&buf[..n]).await;
-                }
+                let n = sock.read(&mut buf).await?;
+                sock.write_all(&buf[..n]).await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "app relay echo fixture stopped");
             }
         });
 
@@ -327,29 +287,50 @@ mod tests {
             AppSpec {
                 uri: format!("tcp://127.0.0.1:{port}"),
                 tcp_ports: Vec::new(),
+                tls_ca_pems: Vec::new(),
             },
         );
-        let bridge = AppBridge::new(apps);
+        let bridge = AppBridge::new(apps)?;
 
         // The channel side is one end of a duplex; bridge the other end to the upstream.
         let (mut client, server) = tokio::io::duplex(1024);
-        let handle = tokio::spawn(async move { bridge.bridge(Box::new(server), route("echo")).await });
-        client.write_all(b"ping").await.unwrap();
+        let handle =
+            tokio::spawn(async move { bridge.bridge_tcp(Box::new(server), route("echo")).await });
+        client.write_all(b"ping").await?;
         let mut buf = [0u8; 4];
-        client.read_exact(&mut buf).await.unwrap();
+        client.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"ping");
         drop(client);
-        let _ = handle.await;
+        handle.await??;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bridge_rejects_unknown_app() {
-        let bridge = AppBridge::new(BTreeMap::new());
+    async fn bridge_rejects_unknown_app() -> TestResult {
+        let bridge = AppBridge::new(BTreeMap::new())?;
         let (_client, server) = tokio::io::duplex(64);
         assert!(matches!(
-            bridge.bridge(Box::new(server), route("nope")).await,
+            bridge.bridge_tcp(Box::new(server), route("nope")).await,
             Err(Error::NotFound(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_production_dial_stage_has_a_finite_deadline() -> TestResult {
+        for name in ["TCP connect", "TLS handshake", "SSH handshake"] {
+            let error = bounded_stage(
+                Duration::from_secs(1),
+                name,
+                std::future::pending::<Result<()>>(),
+            )
+            .await
+            .err()
+            .ok_or_else(|| Error::internal("stalled stage unexpectedly completed"))?;
+            assert!(error.to_string().contains(name));
+            assert!(error.to_string().contains("timed out"));
+        }
+        Ok(())
     }
 
     #[test]

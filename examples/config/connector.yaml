@@ -1,0 +1,32 @@
+# Example connector (machine-identity agent) configuration.
+#
+# Run with:  connector --config connector.yaml
+# The join token is a secret and is NOT read from this file — pass it via --token or the
+# PATHWARD_JOIN_TOKEN environment variable. CLI flags override any field set here.
+
+# Proxy address (host:port) and the SNI presented on the forward path (must match the proxy cert).
+proxy_addr: "pathwarden.example.com:443"
+proxy_sni: "pathwarden.example.com"
+# Provision this trust anchor out of band before enrollment; it is never fetched unverified.
+ca_pem: "/etc/pathwarden/ca-cert.pem"
+# Bot identity to join as (required).
+bot_name: "bot-1"
+# Directory the connector writes short-lived credentials into.
+destination_dir: "/var/run/pathwarden"
+# Credential renewal interval, seconds.
+renew_secs: 1800
+
+# Apps to serve: each is impersonated with the listed roles, then issued an app certificate written
+# under <destination_dir>/<name>/. App names must be [A-Za-z0-9_-].
+apps:
+  - name: grafana
+    roles: [app]
+  - name: db
+    roles: [app, reader]
+
+# Local-forward listeners: each binds 0.0.0.0:<port> and bridges plain-TCP connections through the
+# cluster (proxy-app) using that app's certificate, so a service in front of the connector reaches
+# the relay-hosted resource with no TLS awareness. The referenced app must also appear in `apps`.
+forwards:
+  - app: grafana
+    port: 9100

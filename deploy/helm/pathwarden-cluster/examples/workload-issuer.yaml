@@ -1,0 +1,26 @@
+# Qualification overlay only: replace every example value from the reviewed cluster.
+# Applying this overlay opts in; do so only after the pinned server/CLI/connector
+# cohort has passed its gates. Do not use it to restore an issuer or publish a cluster-admin token.
+workloadIssuer:
+  enabled: true
+  trustDomain: workloads.example.com
+  kubernetes:
+    existingConfigMap: payments-jwks-v1
+    jwksKey: jwks.json
+    issuer: https://kubernetes.default.svc.cluster.local
+    profiles:
+      - name: payments
+        revision: '1'
+        namespace: payments
+        serviceAccount: payments
+        serviceAccountUID: d60106be-58ca-4ab2-b8a1-22bf61ab4ece
+        bot: payments
+        role: payments-issuer
+      - name: ledger
+        revision: '1'
+        namespace: ledger
+        serviceAccount: ledger
+        serviceAccountUID: fd701746-e7ca-455f-9357-9d68c2e1e042
+        bot: ledger
+        role: ledger-issuer
+    maxFreshnessSecs: 600

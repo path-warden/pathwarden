@@ -1,0 +1,18 @@
+[package]
+name = "pw-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+rcgen = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }

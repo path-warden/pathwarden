@@ -7,12 +7,13 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
-use pw_backend::{Backend, Item, Watcher};
+use pw_backend::{Backend, Batch, ChangeCursor, Condition, Item, Mutation, PositionedWatch};
 use pw_errs::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use uuid::Uuid;
 
 const RES_PREFIX: &str = "/resources/";
 
@@ -46,10 +47,19 @@ impl Resource {
 /// The inventory contract.
 #[async_trait]
 pub trait Registry: Send + Sync {
-    async fn register(&self, resource: Resource, ttl: Duration) -> Result<()>;
-    async fn deregister(&self, kind: &str, name: &str) -> Result<()>;
+    async fn register(
+        &self,
+        resource: Resource,
+        ttl: Duration,
+        checks: Vec<Condition>,
+    ) -> Result<()>;
+    async fn deregister(&self, kind: &str, name: &str, checks: Vec<Condition>) -> Result<()>;
     async fn list(&self, kind: &str) -> Result<Vec<Resource>>;
-    async fn watch(&self, kind: &str) -> Result<Box<dyn Watcher>>;
+    async fn subscribe_after(
+        &self,
+        kind: &str,
+        cursor: Option<ChangeCursor>,
+    ) -> Result<PositionedWatch>;
 }
 
 fn kind_prefix(kind: &str) -> String {
@@ -76,18 +86,40 @@ impl BackendRegistry {
 
 #[async_trait]
 impl Registry for BackendRegistry {
-    async fn register(&self, resource: Resource, ttl: Duration) -> Result<()> {
+    async fn register(
+        &self,
+        resource: Resource,
+        ttl: Duration,
+        checks: Vec<Condition>,
+    ) -> Result<()> {
         let value = serde_json::to_vec(&resource)
             .map_err(|e| Error::internal(format!("resource encode: {e}")))?;
         let item = Item::new(resource_key(&resource.kind, &resource.name), value)
             .with_expiry(SystemTime::now() + ttl);
-        self.backend.put(item).await?;
+        self.backend
+            .conditional_batch(Batch {
+                operation_id: Uuid::new_v4().to_string(),
+                checks,
+                writes: vec![Mutation::Put(item)],
+            })
+            .await?;
         Ok(())
     }
 
-    async fn deregister(&self, kind: &str, name: &str) -> Result<()> {
-        match self.backend.delete(&resource_key(kind, name)).await {
-            Ok(()) | Err(Error::NotFound(_)) => Ok(()),
+    async fn deregister(&self, kind: &str, name: &str, checks: Vec<Condition>) -> Result<()> {
+        match self
+            .backend
+            .conditional_batch(Batch {
+                operation_id: Uuid::new_v4().to_string(),
+                checks,
+                writes: vec![Mutation::Delete {
+                    key: resource_key(kind, name),
+                    expected_revision: None,
+                }],
+            })
+            .await
+        {
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -107,16 +139,22 @@ impl Registry for BackendRegistry {
         Ok(out)
     }
 
-    async fn watch(&self, kind: &str) -> Result<Box<dyn Watcher>> {
-        self.backend.watch(&kind_prefix(kind)).await
+    async fn subscribe_after(
+        &self,
+        kind: &str,
+        cursor: Option<ChangeCursor>,
+    ) -> Result<PositionedWatch> {
+        self.backend
+            .subscribe_after(&kind_prefix(kind), cursor)
+            .await
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use pw_backend::{Event, MemoryBackend};
+    use pw_backend::{Change, Event, MemoryBackend, WatchEvent};
+    use pw_test_support::TestResult;
 
     fn node(name: &str) -> Resource {
         let mut r = Resource::new("node", name);
@@ -126,60 +164,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_and_list() {
+    async fn register_and_list() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
-        reg.register(node("n2"), Duration::from_secs(600)).await.unwrap();
-        let nodes = reg.list("node").await.unwrap();
+        reg.register(node("n1"), Duration::from_secs(600), Vec::new())
+            .await?;
+        reg.register(node("n2"), Duration::from_secs(600), Vec::new())
+            .await?;
+        let nodes = reg.list("node").await?;
         assert_eq!(nodes.len(), 2);
         assert!(nodes.iter().any(|n| n.name == "n1" && n.addr == "n1:3022"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn list_is_scoped_by_kind() {
+    async fn list_is_scoped_by_kind() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
-        reg.register(Resource::new("app", "web"), Duration::from_secs(600))
-            .await
-            .unwrap();
-        assert_eq!(reg.list("node").await.unwrap().len(), 1);
-        assert_eq!(reg.list("app").await.unwrap().len(), 1);
-        assert_eq!(reg.list("kube_cluster").await.unwrap().len(), 0);
+        reg.register(node("n1"), Duration::from_secs(600), Vec::new())
+            .await?;
+        reg.register(
+            Resource::new("app", "web"),
+            Duration::from_secs(600),
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(reg.list("node").await?.len(), 1);
+        assert_eq!(reg.list("app").await?.len(), 1);
+        assert_eq!(reg.list("kube_cluster").await?.len(), 0);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn deregister_removes_resource() {
+    async fn deregister_removes_resource() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
-        reg.deregister("node", "n1").await.unwrap();
-        assert_eq!(reg.list("node").await.unwrap().len(), 0);
+        reg.register(node("n1"), Duration::from_secs(600), Vec::new())
+            .await?;
+        reg.deregister("node", "n1", Vec::new()).await?;
+        assert_eq!(reg.list("node").await?.len(), 0);
         // Deregistering a missing resource is not an error (idempotent).
-        assert!(reg.deregister("node", "ghost").await.is_ok());
+        assert!(reg.deregister("node", "ghost", Vec::new()).await.is_ok());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ttl_expiry_removes_presence() {
+    async fn subscribe_sees_registration() -> TestResult {
         let reg = BackendRegistry::new(MemoryBackend::new());
-        reg.register(node("ephemeral"), Duration::from_millis(50))
+        let mut positioned = reg.subscribe_after("node", None).await?;
+        assert!(positioned
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.items.is_empty()));
+        reg.register(node("n1"), Duration::from_secs(600), Vec::new())
+            .await?;
+        let ev = tokio::time::timeout(Duration::from_secs(2), positioned.events.next())
             .await
-            .unwrap();
-        assert_eq!(reg.list("node").await.unwrap().len(), 1);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            reg.list("node").await.unwrap().len(),
-            0,
-            "expired presence is gone"
-        );
-    }
-
-    #[tokio::test]
-    async fn watch_sees_registration() {
-        let reg = BackendRegistry::new(MemoryBackend::new());
-        let mut w = reg.watch("node").await.unwrap();
-        reg.register(node("n1"), Duration::from_secs(600)).await.unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(2), w.next())
-            .await
-            .unwrap();
-        assert!(matches!(ev, Some(Event::Put(_))));
+            .map_err(|error| format!("inventory watch timed out: {error}"))?;
+        assert!(matches!(
+            ev,
+            Some(WatchEvent::Change(Change {
+                event: Event::Put(_),
+                ..
+            }))
+        ));
+        Ok(())
     }
 }

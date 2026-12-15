@@ -1,5 +1,32 @@
 .DS_Store
 
-specs/
-target/
+# Never stage the documented private release signing key.
+release-priv.pem
 
+specs/*
+!specs/clippy-error-handling-hardening/
+!specs/clippy-error-handling-hardening/**
+!specs/okta-operator-parity/
+!specs/okta-operator-parity/*.md
+!specs/cross-provider-sso-parity/
+!specs/cross-provider-sso-parity/*.md
+
+# Cargo build outputs at any depth, including standalone and vendored crates
+target/
+*.profraw
+*.profdata
+
+# JavaScript dependencies and test output (including offline integration clients)
+node_modules/
+playwright-report/
+test-results/
+
+# Python tools and integration fixtures
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Do not ignore services/webadmin/ui/build/: Rust embeds it on a clean checkout.

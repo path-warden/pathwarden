@@ -1,0 +1,33 @@
+[Unit]
+Description=Pathwarden catalog-configured Pathways host
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pathways-host
+Group=pathways-host
+SupplementaryGroups=kvm
+EnvironmentFile=/etc/pathwarden/pathways-host.env
+ExecStart=/usr/local/bin/pathways-host --backend firecracker --firecracker-config /etc/pathwarden/firecracker.json --profile /etc/pathwarden/host-profile.json --state-dir /var/lib/pathwarden-pathways --ca /etc/pathwarden/root-ca.pem --proxy-addr ${PATHWARD_PROXY_ADDR} --proxy-sni ${PATHWARD_PROXY_SNI} --node-name ${PATHWARD_HOST_ID}
+StateDirectory=pathwarden-pathways
+StateDirectoryMode=0700
+Delegate=yes
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+BindReadOnlyPaths=/var/lib/pathwarden/catalog
+ReadOnlyPaths=/etc/pathwarden
+ReadWritePaths=/var/lib/pathwarden-pathways
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+TimeoutStopSec=35s
+
+[Install]
+WantedBy=multi-user.target

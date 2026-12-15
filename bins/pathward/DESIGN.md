@@ -12,88 +12,90 @@ Built with `clap` (derive). Top-level `Cli`:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--auth-addr <host:port>` | `127.0.0.1:3025` | Auth service address |
-| `--cluster <name>` | `pathwarden` | Cluster name; selects the key directory `~/.pathward/keys/<cluster>/` |
+| `--proxy-addr <host:port>` | `127.0.0.1:443` | Verified proxy ingress; also `PATHWARD_PROXY_ADDR` |
+| `--cluster <name>` | `pathwarden` | Key directory `~/.pathward/keys/<cluster>/` |
+| `--operation-id <ID>` | optional | Resume a persisted, request-bound operation |
 
-Base URL is `http://{auth_addr}/auth/v1`. There are no environment variables
-specific to this CLI (`HOME` is read to locate the key directory).
+Enrollment requires `login --ca <PEM>` or `PATHWARD_ROOT_CA`. Authenticated commands
+use stored CA roots and a client certificate/private key through `pw-authclient`.
+There is no plaintext standalone Auth address or certificate-as-bearer fallback.
 
 Subcommands (`Command`):
 
-- `login [--token <t>] [--node-name <n>] [--browser]`
-  - `--token` defaults to empty, `--node-name` defaults to `cli`.
-  - Without `--browser`: `POST /join` with `{"token", "node_name"}`; on success
-    writes `tls-cert.pem` (0644), `tls-key.pem` (0600), `tls-ca-cert.pem` (0644).
-  - `--browser` (default false): browser SSO flow (see below).
-- `whoami` — reads the stored `tls-cert.pem`, decodes it via `pw_ca::pem_to_der`
-  + `pw_identity::parse_cert_der`, and prints `user`, `roles`, and `cluster`.
-- `app --name <name>` — `POST /issue/jwt/app` with `{"app_name": name}` using the
-  stored cert as bearer; prints the returned `token`.
-- `ssh <USER@NODE>` — splits the positional `target` on `@`; `POST /issue/ssh`
-  with `{"principals": [user]}`; writes `ssh-cert` (0644) and `ssh-key` (0600),
-  then prints an `ssh -i … -o CertificateFile=… user@node` hint.
-- `kube` — `POST /issue/tls` with `{}`; writes `kube-cert.pem` (0644) and
-  `kube-key.pem` (0600) for Kubernetes client auth.
-- `pathway` — manage ephemeral Pathways for the calling user (`PathwayAction`).
-  Every action authenticates with the stored cert via `bearer()` and targets the
-  Auth Service's `/auth/v1/pathways*` routes:
-  - `pathway create [--backend <b>] [--image <ref>] [--vcpus <n>] [--mem-mib <n>]
-    [--disk-mib <n>] [--network <mode>] [--egress <mode>] [--ttl-secs <n>]` —
-    `--backend` defaults to `mock`, `--image` to `demo`, `--vcpus` to `1`,
-    `--mem-mib` to `256`, `--disk-mib` to `512`, `--network` to `in_memory`
-    (one of `in_memory | tap | vsock | user_mode`), `--egress` to `unrestricted`
-    (`unrestricted | restricted`), `--ttl-secs` to `600`. `POST /pathways` with
-    `{"spec": {backend, image: {oci: image}, vcpus, mem_mib, disk_mib, network,
-    egress: {mode, allowed: []}, ttl_secs}, "roles": []}`; prints the new
-    Pathway's `id`, `status`, and `backend`.
-  - `pathway list` — `GET /pathways`; prints one `id  status  backend` line per
-    owned Pathway (or `no pathways`).
-  - `pathway get <ID>` — `GET /pathways/{id}`; pretty-prints the Pathway JSON.
-  - `pathway delete <ID>` — `DELETE /pathways/{id}`; prints `deleted pathway <id>`.
-  - `pathway ssh <ID>` — prints how to SSH into the Pathway: connect through the
-    proxy on the `pathward-proxy-ssh` ALPN with a certificate routed to the
-    `pathway/<id>` tunnel, where the in-VM agent serves the SSH session. This is
-    an informational command; it makes no network request itself.
+- `login --ca <PEM> [--token <t>] [--node-name <n>] [--browser]`
+  - Token enrollment validates `JoinCtx`, persists the operation identity, and posts
+    `/auth/v1/join` over verified TLS.
+  - Success writes `tls-cert.pem` (0644), `tls-key.pem` (0600) and `tls-ca-cert.pem` (0644).
+  - `--browser` selects browser approval through a pollable login token.
+- `logout` and `profile cleanup` — remove the selected local key directory. Neither command revokes a server session or an issued certificate.
+- `whoami` — parses the stored certificate and prints user, roles and cluster.
+- `app --name <name>` — mTLS `POST /auth/v1/issue/jwt/app`; prints the operation ID and JWT.
+- `ssh <USER@NODE>` — mTLS `POST /auth/v1/issue/ssh` for the requested login; writes
+  `ssh-cert` (0644) and `ssh-key` (0600), then prints connection instructions.
+- `kube` — mTLS `POST /kube/v1/kubeconfig`; writes a private `kubeconfig` (0600).
+  `kube --proxy` instead runs the local proxy through the authenticated proxy tunnel.
+- `cluster --cluster <name> --app <name> [--target-port <port>]` — requests
+  `/auth/v1/issue/tls/cluster` for exactly one destination application and port
+  (port defaults to `0`), then writes the returned non-renewable certificate and private key.
+  Unscoped cluster credentials and cross-cluster SSH/Kubernetes requests are not supported.
+- `pathway` — manage ephemeral Pathways for the calling user through verified mTLS to
+  `/auth/v1/pathways*`. Create and delete persist a client operation identity before sending
+  and transmit it as `Idempotency-Key`. Global `--operation-id` resumes the same request after
+  an ambiguous transport result; changed action or request content is rejected locally.
+  - `pathway create` — submits the selected backend, image, resources, network, egress and
+    lease; prints the returned ID, status and backend. CLI help defines the resource options.
+  - `pathway list` — lists owned Pathways.
+  - `pathway get <ID>` — prints one Pathway's JSON.
+  - `pathway get <ID> --headless` — for a role requiring delegated `Pathway:Read`, approve the
+    displayed target and action digests in the originating browser session. The ephemeral
+    requester key signs one read. The result is the Pathway JSON, not a reusable credential.
+    Starting, polling and retrieving the result share a two-minute local deadline; an
+    earlier server expiry shortens it. Ctrl-C while waiting requests cancellation.
+    A timed-out result is not retried: the read may already have consumed the approval.
+  - `pathway delete <ID>` — uses the durable delete operation and prints the acknowledged result.
+-  `pathway ssh <ID> --route-cert <PEM> --route-key <PEM> [--login <user>] [--exec <command>]`
+   opens an interactive, session-scoped approved SSH channel. It validates that the separately
+   operator-issued certificate routes to exactly `pathway/<ID>`, performs nested verified TLS
+   (`pathward-proxy-ssh-device` then `pathward-ssh-device-v1`), and starts OpenSSH with strict
+   host-key checking. Shell and one exact exec request receive independent native approval
+   bindings; no private key, proof, or command is placed on a command line or logged.
 
 ## Architecture & Implementation
 `main()` runs `run().await`, printing the success message or `error: …` to
 stderr, mapping to `ExitCode`.
 
-`run()` parses the CLI, computes `base` and `keys_dir(cluster)`
-(`$HOME/.pathward/keys/<cluster>`), builds a `reqwest::Client`, and dispatches:
+`run()` parses the CLI, selects the per-cluster key directory, and constructs the
+appropriate verified bootstrap or user-authenticated client for each command:
 
 - **login (token):** posts the join token, parses `cert_pem`/`key_pem`/
   `ca_cert_pem` from the JSON, creates the key dir, and writes the three TLS
   files with the permissions above.
-- **login (browser):** `browser_login` — `POST /login_tokens` to create a login
-  token, prints a `https://<proxy>/web/login?login_token=<id>` URL for the user
-  to open, then polls `GET /login_tokens/{id}` every 2s for up to 5 minutes
-  (150 iterations). A 404 means the token expired; a `status == "fulfilled"`
-  response carries the issued cert/key/CA which are written like the token flow.
+- **login (browser):** `browser_login` creates `/auth/v1/login_tokens` and prints the chooser URL
+  or the named `--auth` connector URL. The CLI sends a signed PKCS#10 request, holds the private
+  key in memory, and polls with a separate secret. Before installing the certificate and trust
+  bundle it verifies that the public key matches. The private key does not travel through the browser.
 - **whoami:** reads and parses the stored cert; prints the decoded identity.
-- **app / ssh / kube:** each builds an `Authorization: Bearer <base64(DER)>`
-  header from the stored `tls-cert.pem` (`bearer()`), posts the relevant
-  issuance request, and writes/prints the result.
-- **pathway:** `pathway_command` builds the bearer header once, then dispatches
-  the action. `create`/`list`/`get`/`delete` go through `pathway_request`, a
-  small helper that issues an authenticated request to a `/pathways*` route and
-  returns the parsed JSON body (or `Value::Null` for an empty 2xx, e.g. the
-  `delete` response). `ssh` returns a static instructional string and performs no
-  request.
+- **app / ssh / kube / cluster issuance:** verified mTLS requests use a persisted
+  operation ID and `Idempotency-Key`; successful responses are printed or written
+  to the per-cluster credential directory.
+- **pathway:** `pathway_command` uses the verified `user_client` with stored certificate,
+  private key and CA roots. Reads call `authed_json`; create/delete call `prepare_operation`
+  before `authed_json_operation`. The request-bound operation file and its held lock preserve
+  retry identity across process/response loss. Empty successful delete responses become
+  `Value::Null`; `ssh` returns instructions without making a network request.
 
-Helpers: `field` extracts a required string from JSON; `read_cert` reads
-`tls-cert.pem` (error hints to run `login` first); `bearer` builds the bearer
-header; `write_file` writes content and, on Unix, `chmod`s to the given mode.
+Helpers extract typed response fields, read stored credentials with actionable errors,
+and publish files by syncing an exclusively created temporary file, renaming it,
+then syncing the parent directory.
 
 ## Key Design Decisions & Rationale
 - **Per-cluster key directory.** `~/.pathward/keys/<cluster>/` lets one user hold
   credentials for multiple clusters side-by-side, keyed by `--cluster`.
-- **Strict key permissions.** Private keys (`tls-key.pem`, `ssh-key`,
-  `kube-key.pem`) are written `0600`; public certs/CA are `0644`. The Unix-only
-  `chmod` is applied after write to enforce this.
-- **Cert-as-bearer for issuance.** Like `pathwardctl`, the stored client cert is
-  base64-DER-encoded into a bearer header instead of mutual TLS, keeping the
-  client simple while letting the Auth Service authorize each issuance.
+- **Private files from creation.** Keys and kubeconfig are created with mode 0600
+  before content is written; public certificates use 0644. Publication uses the
+  synced temporary-file/rename path rather than write-then-chmod.
+- **Verified transport.** Bootstrap pins explicit roots; authenticated requests also
+  present the stored client certificate and key. A certificate alone is not a bearer secret.
 - **Two login modes.** Token join is the simple/dev/automation path; `--browser`
   drives the production SSO/webauthn flow via a pollable login token, decoupling
   the CLI from the browser without a local callback server.
@@ -102,14 +104,31 @@ header; `write_file` writes content and, on Unix, `chmod`s to the given mode.
 - **Hardened lints.** `#![deny(clippy::unwrap_used, expect_used, panic)]` and
   `#![forbid(unsafe_code)]`.
 
+## Desktop client
+`bins/pathward-desktop` uses the `pathward` executable on `PATH` for device login,
+logout, and profile cleanup. Build in a separate directory with
+`qmake6 /path/to/bins/pathward-desktop/pathward-desktop.pro && make`.
+Configure the HTTPS server and CA, then enter the cluster profile. Review an action
+ID in the same browser session used for sign-in; compare the fingerprints with the
+requesting client before approving. The desktop does not receive a credential from
+an approval link or store a second copy of the CLI's key.
+
 ## Dependencies
-Internal: `pw-errs`, `pw-ca` (`pem_to_der`), `pw-identity` (`parse_cert_der`).
-External: `clap` (derive + env), `reqwest`, `tokio`, `base64`, `serde_json`.
+The crate manifest is authoritative. `pw-authclient` owns the verified transport boundary;
+`pw-join` owns enrollment types and target validation.
 
 ## Testing
-Smoke-tested live via `test/e2e.sh`: `pathward --auth-addr $AUTH login --token …
---node-name laptop`, then `whoami` (asserts `user: laptop`), `app --name grafana`
-(asserts a JWT beginning `eyJ`), and `ssh laptop@node-1` (asserts the `ssh -i`
-hint). The `--browser`, `kube`, and multi-cluster paths are exercised manually.
-Underlying credential issuance is covered by the Auth Service and `pw-ca`/
-`pw-identity` tests.
+
+## Protected SSH smoke steps
+
+1. Log in with the native profile: `pathward login --ca <root.pem> --browser`.
+2. Run `pathward ssh <user>@<ID>` to write the SSH key and certificate for that login.
+3. Obtain a routed TLS certificate/key for `pathway/<ID>`. Verify the guest host key out of band and install it in OpenSSH's known-hosts file under `<ID>`; the client requires strict host verification.
+4. Run `pathward pathway ssh <ID> --route-cert <routed.pem> --route-key <routed.key> --login <user>`.
+5. Approve the exact shell request in the originating browser session; verify the guest prompt.
+6. Repeat with `--exec 'printf smoke'` and approve only that exact command; reject a changed command.
+7. Confirm a route certificate for another Pathway is rejected before any proxy connection.
+Unit coverage includes durable operation reuse and mismatched-request rejection.
+Auth's Pathways roundtrip and service concurrency/fault tests cover the server contract.
+T23 smoke evidence includes HTTPS admin create/retry/delete and browser Ready/termination
+rendering. Development mock results do not qualify real host isolation.

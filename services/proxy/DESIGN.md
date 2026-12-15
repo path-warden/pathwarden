@@ -91,7 +91,7 @@ solution is `tokio_rustls::LazyConfigAcceptor`:
 ### Two prebuilt `ServerConfig`s (`Ingress::new`)
 
 Both share the proxy's server cert chain/key and the cluster `RootCertStore`,
-built once with the `rustls` ring provider:
+built once with the shared hybrid crypto provider (`pw_tls::crypto_provider()`):
 
 - **`tunnel_cfg`** — `WebPkiClientVerifier::builder_with_provider(roots, provider)
   .build()` (require **and** verify a client cert), `.with_single_cert(...)`,
@@ -161,34 +161,29 @@ exactly the prior `register_relay` logic, so existing relays register unchanged.
 
 ### `route_relay` — user → channel → relay/pathway → upstream
 
-Requires the caller's client cert (`peer_cert_der()`). It parses the cert and
-computes an optional `pathway_target = cert.route_to_app.name` filtered to names
-starting with `pathway/`. Routing then forks:
+Requires a possession-derived `TransportContext` with a client-certificate `AuthContext`.
+Pathway-scoped certificates select their exact `pathway/<id>` pool key. Other app targets
+are resolved through the configured catalog and mapped to a serving relay; Kubernetes
+access requires a Kubernetes relay and rejects app/pathway routing scope.
 
-- **Pathway-routed cert.** If `pathway_target` is `Some(name)`, the pool must hold
-  a live tunnel for it (`pool.contains(name)` else `Error::unavailable("no live
-  tunnel for {name}")`); `relay_id = name`. For **SSH into a pathway**
-  (`route == Route::ProxySsh`) it opens a header-free channel via
-  `pool.open_raw(&relay_id)` — the user's SSH client cert is the in-VM credential,
-  validated in-guest, so no proxy cert header is written. For **app** access it
-  keeps the cert-header path (`pool.open(&relay_id, &der)`) for relay-side
-  re-verification.
-- **No pathway route (plain app fallback, retained).** `relay_id = pool.any()`
-  (interim single-relay routing; `Error::unavailable` if none) and `pool.open(
-  &relay_id, &der)` carries the caller's cert DER as the length-prefixed header.
+Admission combines current locks and the applicable resource/RBAC checks, commits the
+admission audit against the same authority backend, and enrolls a `SessionGuard` before
+opening the remote channel. Missing authority, audit, runtime, or required catalog state
+fails closed.
 
-Either way it converts the channel to a stream (`channel.into_stream()`) and
-`tokio::io::copy_bidirectional(&mut accepted.stream, &mut chan_stream)` to splice
-the user's TLS stream to the channel. The relay/pathway side then bridges (or, for
-pathway SSH, terminates the in-VM SSH session) to the real upstream.
+Every user channel uses `pool.open(relay_id, cert_der)`, including pathway SSH. The relay
+authenticates that header on its verified proxy transport before accepting guarded
+`START`/freshness framing. `pw_session::forwarded::relay` owns the user's TLS stream and
+the remote channel. Source cancellation sends `STOP`; cleanup requires remote `STOPPED`
+before durable acknowledgement. Inner SSH authentication remains mandatory in the guest,
+but does not replace source identity or revocation ownership.
 
-### `auth_proxy.rs` — plaintext forward to the auth service
+### `auth_proxy.rs` — provenance-preserving Auth router bridge
 
-The auth service runs no TLS of its own. `handle_auth_conn` dials `auth_addr`
-(`TcpStream::connect`, `Error::unavailable` on failure) and
-`copy_bidirectional`s the already-terminated TLS stream to it until either side
-closes. The proxy is a pure L4 splice here; HTTP semantics live in the auth
-service.
+`handle_auth_conn` takes the terminated stream, in-process Auth router, and verified
+`TransportContext`. The HTTP bridge removes client-controlled forwarding identity
+headers and supplies trusted provenance through request extensions. It does not dial
+an unauthenticated plaintext Auth listener.
 
 ### `web.rs` — browser ingress bridge into the Axum web app
 
@@ -220,23 +215,14 @@ paths and carries no SSO or HTML logic.
 
 ## Data / Control Flow
 
-```
-                     ┌── ClientHello (ALPN) ──┐
- TCP :443 ──> LazyConfigAcceptor ──> offers tunnel ALPN?
-                                       │yes → tunnel_cfg (require+verify mTLS)
-                                       │no  → open_cfg  (optional client cert)
-                                       ▼
-                            handshake → Accepted{stream, alpn}
-                                       ▼  route_for(alpn)
-   ┌───────────────┬───────────────────┬──────────────────────┬───────────────┐
- Auth            Tunnel        ProxyApp/Ssh/Kube              Web            None
-   │               │                   │                       │             │
- dial auth   parse cert, dispatch:     pathway route? →        serve_web   log
- + copy      host role→host registry   contains(key); ssh→     (bridge     drop
- bi-dir      pathway/<id>→pool key      open_raw, app→open;     into axum
-             else CN→pool.register     else pool.any()→open;    web app)
-                                       copy_bidirectional
-                                       user.stream <-> channel
+```text
+TLS handshake → TransportContext → ALPN dispatch
+  Auth                  → in-process Auth router with transport provenance
+  Tunnel                → verified role/route → host registry or relay pool
+  ProxyApp/ProxySsh/Kube → target + authority checks → audited admission
+                        → SessionGuard → authenticated channel + guarded frames
+                        → remote service and joined STOPPED acknowledgement
+  Web                   → browser router bridge
 ```
 
 End-to-end (the join, then a user reaching an app):
@@ -248,15 +234,12 @@ End-to-end (the join, then a user reaching an app):
    `pathways-host` role goes to the `HostRegistry`; a `pathway/<id>` route registers
    in the pool under that key; a plain relay registers under its CN. Each non-host
    case runs `connect_proxy` (inner SSH client) → `pool.register(key, handle)`.
-2. **User reaches an app or a pathway.** User connects with ALPN
-   `pathward-proxy-{app,ssh,kube}` and a client cert → `open_cfg` accepts →
-   `dispatch` → `route_relay`. If the cert carries a `pathway/<id>` route, the
-   proxy routes to that pathway's pool key (SSH uses `open_raw`; app keeps the
-   cert-header `open`); otherwise it falls back to `pool.any()` + `pool.open` with
-   the cert-DER header. Either way `copy_bidirectional` splices the user's TLS
-   stream to the channel; the relay/pathway bridges to the upstream both ways.
-3. **Auth requests** ride the same port on ALPN `pathward-auth` and are L4-spliced
-   to the auth service.
+2. **User reaches an app or a pathway.** The user presents a client certificate on
+   the appropriate access ALPN. Target resolution and fresh authority checks precede
+   guard enrollment. The selected channel carries the certificate header and guarded
+   framing before application bytes. The guest additionally authenticates inner SSH.
+3. **Auth requests** use ALPN `pathward-auth` and the in-process Auth router with the
+   verified transport context, not an unauthenticated L4 forwarding hop.
 
 ## Key Design Decisions & Rationale
 
@@ -270,10 +253,9 @@ End-to-end (the join, then a user reaching an app):
 - **mTLS is the trust boundary for tunnels.** Relays must present a CA-verified
   client cert; `Ingress::new` refuses to start without a cluster CA. The inner
   SSH transport then uses `none` auth (see `pw-tunnel`), avoiding redundant auth.
-- **Channel-stream bridge seam.** The proxy only `copy_bidirectional`s user ↔ SSH
-  channel and stays ignorant of app protocols; the relay's `ChannelVerifier`
-  resolves the target from the cert and `ChannelBridge` forwards. App/ssh/kube
-  share one code path because they differ only in what the relay does downstream.
+- **Guarded channel bridge.** The proxy owns source authority and byte forwarding,
+  while authenticated relay handlers own downstream protocols. Explicit remote stopped
+  proof connects the two lifetimes; EOF or a detached copy task is not cleanup proof.
 - **Browser ingress is a bridge, not a web server.** The proxy no longer hand-rolls
   HTML/SSO responses; it reads one HTTP/1.1 request off the terminated TLS stream and
   oneshots it into the unified `axum::Router` built in `pathward-server` (login +
@@ -291,25 +273,24 @@ End-to-end (the join, then a user reaching an app):
   the cluster CA at the mTLS handshake, so trusting its claims needs no second
   channel and cannot be spoofed by payload. Pathway tunnels reuse the same
   `RelayPool`, keyed by `pathway/<id>`, so no parallel registry is introduced.
-- **SSH-into-pathway uses `open_raw`; app keeps the cert header.** A pathway SSH
-  session is authenticated *in the guest* by the user's SSH client cert, so the
-  proxy must not prepend its app-cert header — it opens a raw channel and splices.
-  App access still writes the cert header for relay-side re-verification. Both are
-  additive on top of the unchanged plain-app `pool.any()` fallback.
+- **Pathway SSH retains source authority.** It uses the authenticated certificate-header
+  and guarded framing path just like app/Kubernetes access. The inner SSH certificate
+  proves additional key possession and narrows expiry; it does not bypass proxy revocation.
 
 ## Dependencies
 
-- **Internal:** `pw-errs` (`Error`/`Result`), `pw-mux` (ALPN constants, `Route`,
+- **Internal:** `pw-tls` (shared hybrid rustls crypto provider and client/server config
+  primitives), `pw-errs` (`Error`/`Result`), `pw-mux` (ALPN constants, `Route`,
   `route_for`, `is_tunnel`, `tunnel_alpns`/`open_alpns`), `pw-tunnel`
-  (`RelayPool`, `connect_proxy`, and the `ChannelVerifier`/`ChannelBridge`/
-  `RwStream` seams used by tests, plus `ChannelHandler`/`serve_relay_with` and
-  `RelayPool::{contains, open_raw}` for the pathway path), `pw-identity`
-  (`parse_cert_der`, `RouteToApp`, `OID_ROUTE_TO_APP`), `pw-pathways-remote`
+  (`RelayPool`, `connect_proxy`, authenticated certificate-header channel opening),
+  `pw-session` (`SessionGuard`, `SessionRuntime`, forwarded ownership protocol),
+  `pw-identity` (`TransportContext`, `AuthContext`, authenticated forwarded channels),
+  `pw-pathways-remote`
   (`HostRegistry`, `register_host` for the host-agent control tunnel). The stale
   `pw-sso` dependency was **dropped**: the OIDC/SSO flow now lives in `pw-webadmin`,
   reached through the injected web router, not in the proxy.
 - **External:** `rustls` (`ServerConfig`, `RootCertStore`, `WebPkiClientVerifier`,
-  `Acceptor`, ring crypto provider, `pki_types`), `tokio-rustls`
+  `Acceptor`, `pki_types`), `tokio-rustls`
   (`LazyConfigAcceptor`, `server::TlsStream`), `tokio` (TCP, `copy_bidirectional`,
   `select!`, `spawn`), `tokio-util` (`CancellationToken`), `rustls-pemfile`
   (PEM parsing), `axum`/`http`/`tower` (the injected web `Router` and the oneshot
@@ -318,46 +299,34 @@ End-to-end (the join, then a user reaching an app):
 
 ## Testing
 
-`auth_proxy.rs`:
-- `forwards_bytes_to_upstream_and_back` — request forwarded, canned response
-  returned (with the EOF/`shutdown` note explaining `copy_bidirectional`).
-- `unreachable_auth_is_unavailable` — dialing a dead port → `Error::Unavailable`.
-
 `web.rs` (the bridge): `bridges_request_into_router` (a GET is routed to the
 injected app and its HTML returned), `posts_body_through_to_router` (a POST body is
 forwarded intact), `oversized_content_length_is_rejected_without_allocating` (a huge
 `Content-Length` → 413 before any body read), `no_web_app_returns_503` (`None` web →
 minimal 503).
 
-`lib.rs` ingress/routing (using a `make_pki` CA→server+client cert helper, with a
-sentinel-byte success signal robust to TLS 1.2 vs 1.3 timing). For the pathway
-path, `Pki::cert_with_route(cn, route_name)` mints a CA-signed client cert carrying
-`OID_ROUTE_TO_APP` = a `pathway/<id>` route (mirroring how `pw_ca` encodes the
-extension as JSON under the custom OID), and a `RawEchoHandler` `ChannelHandler`
-stands in for the in-VM `serve_ssh` server so the proxy's pathway routing +
-`open_raw` path is exercised without the russh cert-auth round-trip (covered in
-`services/ssh`). The `serve` calls in these tests pass `None` for the host registry
-except where the host path is under test.
+`lib.rs` ingress/routing uses real CA-signed TLS connections. Pathway fixtures register
+two separately routed relays using `pw_identity::forwarded::establish` and a guarded
+handler. They exercise certificate-header authentication and source-authority framing,
+not a raw-channel bypass. Actual inner SSH authentication and process cleanup are
+qualified in `services/ssh`.
 - `empty_cluster_ca_is_rejected` — `Ingress::new(..., None)` → `BadParameter`.
 - `tunnel_alpn_without_client_cert_is_rejected` — tunnel ALPN, no cert → rejected.
 - `tunnel_alpn_with_valid_client_cert_succeeds` — tunnel ALPN + valid cert → ok.
-- `open_alpn_without_client_cert_succeeds` — browser h2, no cert → ok.
-- `serve_routes_pathward_auth_to_upstream` — end-to-end ALPN `pathward-auth`
-  forwarded to a stub auth upstream and the 200 returned.
-- **`full_relay_path_user_through_proxy_to_upstream` (capstone).** Spins up the
-  real `serve`, has a relay dial in over `pathward-tunnel-tls` (mTLS) running
-  `pw_tunnel::serve_relay` with an `AcceptAny` verifier + `EchoBridge`, waits for
-  pool registration, then a user connects over `pathward-proxy-app` and exchanges
-  `"hello through relay"` end-to-end through proxy → SSH channel → relay → echo
-  upstream and back. This is the cross-component integration of `pw-proxy` +
-  `pw-mux` + `pw-tunnel`.
-- **`proxy_ssh_routes_to_specific_pathway_tunnel` (pathway capstone).** Brings up
-  the real `serve`, then registers **two** in-VM agents over `pathward-tunnel-tls`
-  with certs routed to `pathway/pw-1` and `pathway/pw-2` (each running
-  `serve_relay_with(RawEchoHandler)`); asserts the pool keys them as `pathway/pw-1`
-  and `pathway/pw-2` via `pool.contains`. A user then connects over
-  `pathward-proxy-ssh` with a cert routed to `pathway/pw-1` and echoes
-  `"ssh-bytes-to-pw1"` end-to-end, proving the proxy routes to the *right* pathway
-  tunnel (not the other live one) and uses the header-free `open_raw` path.
+- `open_alpn_without_client_cert_succeeds` — browser HTTP/1.1, no cert → ok.
+- `serve_routes_anonymous_pathward_auth_in_process` exercises Auth ALPN dispatch through the
+  injected router over the ingress connection.
+- **`full_relay_path_user_through_proxy_to_upstream`.** Runs the real proxy, authenticated
+  forwarded relay, and `AppBridge`; application bytes reach the upstream. A second backend
+  replica locks the user, and successful lock completion requires upstream closure.
+- **`kube_upgrade_through_proxy_stops_before_cross_replica_lock_success`.** Uses the actual
+  `KubeChannelHandler` with an independent local authority backend, verifies impersonation and
+  upgraded bidirectional bytes, then requires upstream closure after a source-replica lock.
+- **`missing_remote_stopped_proof_errors_without_undoing_lock`.** Holds an upstream socket in
+  blocked remote cleanup. Administrative success stays pending; missing STOPPED eventually
+  produces an error, while fresh authoritative admission still rejects the locked user.
+- **`proxy_ssh_routes_to_specific_pathway_tunnel`.** Registers `pathway/pw-1` and
+  `pathway/pw-2` through authenticated forwarded handlers, then proves a user scoped to
+  `pathway/pw-1` reaches that relay through the guarded channel path.
 
 No `#[ignore]`d tests in this service.

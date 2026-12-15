@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "scope": "Disposable generic Keycloak OIDC and local Pathwarden replicas only; no remote tenant, production deployment or MFA qualification.",
+  "date_utc": "2026-11-26",
+  "issuer_image": "quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3",
+  "kubernetes": {
+    "api_server": "v1.36.4+k3s1",
+    "server_image_id": "sha256:44a3ad587f153f935ab69738f93b83cc5fdb055f829f3271f9457ad6d1328b77",
+    "topology": "Host controller process, namespace-bound service account against a real isolated Kubernetes API; no image rollout or pod scheduling tested.",
+    "cases_passed": ["inline credential denied at admission", "service account cannot list Secrets", "initial inactive draft", "publication denied before callback", "browser-tested activation", "unchanged head after observed no-op generation", "drift stages new candidate", "second browser-tested activation", "retain on delete", "import exact head", "final deletion"],
+    "cleanup": "CR absent, disposable Kubernetes control plane removed, fixture containers and credentials removed."
+  },
+  "terraform": {
+    "terraform_version": "1.11.4",
+    "provider_sdk": "github.com/hashicorp/terraform-plugin-sdk/v2 v2.35.0",
+    "server_image_id": "sha256:c735cd24bcf76af9359ac29833cae1de6d30aa0da9cd07a8403e181f81904fea",
+    "topology": "Locally built native provider installed from a temporary filesystem mirror, local state, live mTLS Pathwarden CLI and two real browser callbacks.",
+    "cases_passed": ["draft create", "exact-pin activation", "stable no-op plan", "independently staged drift detected with unchanged Terraform configuration", "draft reconciliation", "retest and publish", "import and restore local intent without advancing server revision", "no-op after import", "CAS destroy", "stale state cannot plan deletion of a same-name replacement"],
+    "cleanup": "Terraform work directory removed; fixture teardown verified."
+  },
+  "cli": {
+    "server_image_id": "sha256:c735cd24bcf76af9359ac29833cae1de6d30aa0da9cd07a8403e181f81904fea",
+    "cases_passed": ["typed plan detects drift", "real candidate callback", "wrong tester denied", "default deletion denied", "stale deletion denied", "explicit disable and retirement", "recreation uses a later revision", "rollback cannot resurrect retired history"],
+    "cleanup": "Fixture teardown verified no project containers, networks, volumes or local fixture files remained."
+  }
+}

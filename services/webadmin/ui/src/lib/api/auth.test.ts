@@ -5,7 +5,7 @@ function mockFetch(impl: (url: string, init?: RequestInit) => Partial<Response> 
 	vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => impl(url, init) as Response));
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('login', () => {
 	it('returns ok on 204', async () => {
@@ -46,22 +46,29 @@ describe('login', () => {
 });
 
 describe('logout', () => {
-	it('POSTs to /web/logout and never throws', async () => {
-		const spy = vi.fn(async () => ({ status: 204 }) as Response);
-		vi.stubGlobal('fetch', spy);
-		await expect(logout()).resolves.toBeUndefined();
-		expect(spy).toHaveBeenCalledWith('/web/auth/logout', expect.objectContaining({ method: 'POST' }));
+	it.each([
+		[204, '/web/login'],
+		[200, 'https://issuer.example/end-session']
+	] as const)('navigates the page after confirmed local revocation (%s)', async (status, destination) => {
+		const assign = vi.fn();
+		vi.stubGlobal('window', { location: { assign } });
+		mockFetch(() => ({ status, ok: true, json: async () => ({ redirect: destination }) }));
+		await logout('/web/login');
+		expect(assign.mock.calls).toEqual([[destination]]);
 	});
 
-	it('swallows network errors', async () => {
-		vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network'); }));
-		await expect(logout()).resolves.toBeUndefined();
+	it('stays on the page when local revocation fails', async () => {
+		const assign = vi.fn();
+		vi.stubGlobal('window', { location: { assign } });
+		mockFetch(() => ({ status: 503, ok: false }));
+		await expect(logout('/web/login')).rejects.toThrow();
+		expect(assign).not.toHaveBeenCalled();
 	});
 });
 
 describe('connectors', () => {
 	it('returns the list on 200', async () => {
-		mockFetch(() => ({ ok: true, json: async () => [{ name: 'okta', login_path: '/web/sso/oidc/okta/login' }] }));
+		mockFetch(() => ({ ok: true, json: async () => [{ name: 'okta', login_path: '/web/sso/okta/login' }] }));
 		const list = await connectors();
 		expect(list).toHaveLength(1);
 		expect(list[0].name).toBe('okta');

@@ -1,0 +1,5 @@
+/Users/chase.putnam/repo/pathwarden/specs
+Summarize-Mode: extractive
+Summarize-Algorithm: lsa
+Language: english
+2026-06-30T22:30:33Z - Initial bundle created with 35 concepts

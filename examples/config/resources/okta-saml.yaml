@@ -1,0 +1,23 @@
+# Destination registration, not a Teleport export. Authorize the references on every replica.
+kind: saml
+version: v2
+metadata:
+  name: okta
+spec:
+  issuer: https://idp.example.com/okta-workforce
+  entity_descriptor_url: https://example.okta.com/app/workforce/sso/saml/metadata
+  service_provider_issuer: https://pathwarden.example.com/saml
+  audience: https://pathwarden.example.com/saml
+  acs: https://pathwarden.example.com/web/sso/okta/callback
+  attributes_to_roles:
+    - name: groups
+      value: engineering
+      roles: [viewer]
+  pathwarden:
+    signing_certificates: ["env:OKTA_METADATA_SIGNER"]
+    sign_requests: true
+    signing_key: "env:OKTA_SP_KEY"
+    signing_certificate: "env:OKTA_SP_CERT"
+    require_signed_assertions: true
+    username_attribute: email
+    stable_subject_attribute: uid

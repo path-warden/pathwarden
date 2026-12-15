@@ -56,11 +56,15 @@ impl EffectiveLimits {
         check_ceiling("vcpus", spec.vcpus, self.max_vcpus)?;
         check_ceiling("mem_mib", spec.mem_mib, self.max_mem_mib)?;
         check_ceiling("disk_mib", spec.disk_mib, self.max_disk_mib)?;
+        self.check_egress(&spec.egress)
+    }
+
+    pub(crate) fn check_egress(&self, policy: &pw_pathways::EgressPolicy) -> Result<()> {
         if let Some(modes) = &self.allowed_egress {
-            if !modes.contains(&spec.egress.mode) {
+            if !modes.contains(&policy.mode) {
                 return Err(Error::bad_parameter(format!(
                     "egress mode {:?} not permitted by policy",
-                    spec.egress.mode
+                    policy.mode
                 )));
             }
         }
@@ -149,7 +153,10 @@ impl RoleLimits {
 }
 
 /// Widen an optional allow-set: `None` (any) on either side stays `None`; otherwise union.
-fn widen_set(acc: Option<HashSet<String>>, role: &Option<HashSet<String>>) -> Option<HashSet<String>> {
+fn widen_set(
+    acc: Option<HashSet<String>>,
+    role: &Option<HashSet<String>>,
+) -> Option<HashSet<String>> {
     match (acc, role) {
         (None, _) | (_, None) => None,
         (Some(mut a), Some(r)) => {
@@ -286,8 +293,14 @@ mod tests {
         let p = PathwayPolicy::from_config(&cfg()).unwrap();
         let eff = p.effective(&["small".into()]);
         assert!(eff.check_spec(&spec("mock", 2)).is_ok());
-        assert!(eff.check_spec(&spec("mock", 3)).is_err(), "over vcpu ceiling");
-        assert!(eff.check_spec(&spec("firecracker", 1)).is_err(), "backend not allowed");
+        assert!(
+            eff.check_spec(&spec("mock", 3)).is_err(),
+            "over vcpu ceiling"
+        );
+        assert!(
+            eff.check_spec(&spec("firecracker", 1)).is_err(),
+            "backend not allowed"
+        );
         assert!(eff.delegatable.contains("viewer"));
     }
 

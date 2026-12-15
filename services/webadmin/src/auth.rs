@@ -12,7 +12,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use http::{Method, StatusCode};
-use pw_identity::Identity;
+use pw_backend::authority::AdmissionChecks;
+use pw_identity::{AuthContext, Identity, TransportContext, BROWSER_BINDING_COOKIE};
 use std::sync::Arc;
 
 /// Cookie carrying the web-session token.
@@ -26,9 +27,11 @@ pub const CSRF_HEADER: &str = "x-csrf-token";
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub identity: Identity,
+    pub context: AuthContext,
     pub session_id: String,
+    /// Fresh session-policy authority, retained until the handler's conditional publication.
+    pub admission: AdmissionChecks,
 }
-
 impl Caller {
     pub fn is_admin(&self) -> bool {
         self.identity.roles.iter().any(|r| r == "admin")
@@ -41,7 +44,13 @@ fn deny(status: StatusCode, msg: &str) -> Response {
 
 /// Extract a cookie value from the `Cookie` header.
 fn cookie<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
-    let raw = headers.get(http::header::COOKIE)?.to_str().ok()?;
+    let raw = match headers.get(http::header::COOKIE)?.to_str() {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::debug!(%error, "admin cookie header is not valid text");
+            return None;
+        }
+    };
     raw.split(';').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         if k.trim() == name {
@@ -63,8 +72,20 @@ fn is_mutating(method: &Method) -> bool {
 /// Axum middleware enforcing session + admin role + CSRF. Registered with `from_fn_with_state`.
 pub async fn require_admin(
     State(state): State<Arc<AdminState>>,
-    mut req: Request,
+    req: Request,
     next: Next,
+) -> Response {
+    authenticate(&state.sessions, req, next, true).await
+}
+
+pub(crate) async fn require_portal(
+    State(state): State<Arc<crate::WebState>>, req: Request, next: Next,
+) -> Response {
+    authenticate(&state.sessions, req, next, false).await
+}
+
+async fn authenticate(
+    sessions: &Arc<dyn pw_websession::SessionManager>, mut req: Request, next: Next, admin_only: bool,
 ) -> Response {
     let headers = req.headers().clone();
 
@@ -73,35 +94,80 @@ pub async fn require_admin(
         Some(t) => t.to_string(),
         None => return deny(StatusCode::UNAUTHORIZED, "no session"),
     };
-    let validated = match state.sessions.validate(&token).await {
+    let validated = match sessions.validate(&token).await {
         Ok(v) => v,
         Err(_) => return deny(StatusCode::UNAUTHORIZED, "invalid or expired session"),
     };
     let session = validated.session;
+    let context = validated.context.clone();
+    let transport = match req.extensions().get::<TransportContext>() {
+        Some(transport) => transport,
+        None => return deny(StatusCode::UNAUTHORIZED, "missing transport context"),
+    };
+    let nonce = match cookie(&headers, BROWSER_BINDING_COOKIE) {
+        Some(nonce) => nonce,
+        None => return deny(StatusCode::UNAUTHORIZED, "no browser binding"),
+    };
+    let browser_binding = match transport.browser_binding(nonce) {
+        Ok(binding) => binding,
+        Err(_) => return deny(StatusCode::UNAUTHORIZED, "invalid browser binding"),
+    };
+    if browser_binding != context.source_binding() {
+        return deny(
+            StatusCode::UNAUTHORIZED,
+            "session transport binding mismatch",
+        );
+    }
 
     // 2. CSRF double-submit for mutating methods.
     if is_mutating(req.method()) {
-        let header_tok = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok());
+        let header_tok = match headers.get(CSRF_HEADER) {
+            Some(value) => match value.to_str() {
+                Ok(token) => Some(token),
+                Err(error) => {
+                    tracing::debug!(%error, "CSRF header is not valid text");
+                    None
+                }
+            },
+            None => None,
+        };
         let cookie_tok = cookie(&headers, CSRF_COOKIE);
         match (header_tok, cookie_tok) {
             (Some(h), Some(c)) if !h.is_empty() && h == c => {}
             _ => return deny(StatusCode::FORBIDDEN, "csrf check failed"),
         }
     }
-
-    // 3. Require the admin role (server-side; the SPA is never the gate).
-    let caller = Caller {
-        identity: Identity {
-            username: session.username.clone(),
-            roles: session.roles.clone(),
-            traits: session.traits.clone(),
-        },
-        session_id: session.id.clone(),
+    // Re-evaluate the session policy at request time. The resulting predicates must survive
+    // through the handler's own fresh RBAC proof and conditional publication.
+    let admission = match sessions
+        .authorize(&context, &context.identity().username)
+        .await
+    {
+        Ok(admission) => admission,
+        Err(_) => {
+            return deny(
+                StatusCode::FORBIDDEN,
+                "session authority is no longer valid",
+            )
+        }
     };
-    if !caller.is_admin() {
+    let caller = Caller {
+        identity: context.identity().clone(),
+        context,
+        session_id: session.id.clone(),
+        admission,
+    };
+    if admin_only && !caller.is_admin() {
         return deny(StatusCode::FORBIDDEN, "admin role required");
     }
 
     req.extensions_mut().insert(caller);
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if let Some(token) = validated.renewed_token {
+        let Ok(cookie) = http::HeaderValue::from_str(&crate::web::session_cookie(&token)) else {
+            return deny(StatusCode::INTERNAL_SERVER_ERROR, "invalid session cookie");
+        };
+        response.headers_mut().append(http::header::SET_COOKIE, cookie);
+    }
+    response
 }

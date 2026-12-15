@@ -20,6 +20,9 @@ RUN npm run build
 
 # Digest-pinned (multi-arch index) for reproducible builds.
 FROM --platform=$BUILDPLATFORM rust:1.96-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc AS builder
+# The repository's `stable` override is intentionally developer-facing and can advance beyond this
+# digest-pinned image. Keep release builds on the toolchain shipped by the builder image.
+ENV RUSTUP_TOOLCHAIN=1.96.0
 ARG BUILDARCH
 ARG TARGETARCH
 # Native-arch builds only. musl-tools provides musl-gcc for the BUILDER's architecture, so forcing a
@@ -31,7 +34,7 @@ RUN if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
     fi
 # musl-tools provides musl-gcc, the C compiler ring/rustls need to link statically against musl.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends musl-tools \
+ && apt-get install -y --no-install-recommends musl-tools protobuf-compiler \
  && rm -rf /var/lib/apt/lists/*
 # Map Docker's TARGETARCH to the Rust musl triple so the image matches the kind node architecture
 # (amd64 -> x86_64-unknown-linux-musl, arm64 -> aarch64-unknown-linux-musl).
@@ -50,16 +53,17 @@ COPY --from=frontend /ui/build services/webadmin/ui/build
 # RUN to make them part of the image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,id=pathwarden-cargo-target-rust-1.96-${TARGETARCH},target=/src/target \
     TRIPLE="$(cat /triple)" \
- && export CARGO_TARGET_"$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')"_LINKER=musl-gcc \
  && export CC_"$(echo "$TRIPLE" | tr '-' '_')"=musl-gcc \
- && cargo build --release --target "$TRIPLE" \
-      -p pathward-server -p pw-relay-bin -p pw-connector-bin \
+ && cargo build --locked --release --target "$TRIPLE" \
+      -p pathward-server -p pw-relay-bin -p pw-connector-bin -p pw-mock-bin -p pathwardctl \
  && mkdir -p /out \
  && cp "target/$TRIPLE/release/pathward-server" /out/ \
  && cp "target/$TRIPLE/release/relay" /out/ \
- && cp "target/$TRIPLE/release/connector" /out/
+ && cp "target/$TRIPLE/release/connector" /out/ \
+ && cp "target/$TRIPLE/release/pathward-mock" /out/ \
+ && cp "target/$TRIPLE/release/pathwardctl" /out/
 
 # --- Final images: one static binary each on distroless/static (no shell, no libc, nonroot). ---
 
@@ -77,3 +81,13 @@ FROM gcr.io/distroless/static-debian12:nonroot AS connector
 COPY --from=builder /out/connector /usr/local/bin/connector
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/connector"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS mock
+COPY --from=builder /out/pathward-mock /usr/local/bin/pathward-mock
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/pathward-mock"]
+
+FROM gcr.io/distroless/static-debian12:nonroot AS ctl
+COPY --from=builder /out/pathwardctl /usr/local/bin/pathwardctl
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/pathwardctl"]

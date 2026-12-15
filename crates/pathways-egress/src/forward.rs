@@ -1,149 +1,117 @@
-//! Forwarding an intercepted flow to its destination (design.md §3.7; Requirement 10.3, 10.4).
-//!
-//! Once a flow is classified, the interceptor terminates the guest's connection and forwards the
-//! bytes: an **internal-app** flow is dialed through a pathwarden app tunnel with credentials injected
-//! **proxy-side** (the guest holds no app secret — the connector impersonate→app chain and
-//! `services/app`'s JWT injection do this), and an allowed **external** flow is NAT'd to the host.
-//!
-//! The dial mechanism is abstracted by [`Dialer`] so the data-path copy is testable against a stub
-//! upstream without standing up the full proxy/app stack.
+//! Authorized transport adapters. UDP is never represented as an undelimited byte stream.
 
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
-use pw_pathways::EgressMode;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// Opens a connection to a forwarding target.
-#[async_trait]
-pub trait Dialer: Send + Sync {
-    /// Dial an internal pathwarden app `name` (through the app tunnel, creds injected proxy-side).
-    async fn dial_internal_app(&self, name: &str) -> Result<Box<dyn Upstream>>;
-    /// Dial an allowed external `host` (NAT to the host network).
-    async fn dial_external(&self, host: &str) -> Result<Box<dyn Upstream>>;
+pub const UDP_IDLE: Duration = Duration::from_secs(30);
+pub const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+pub const TCP_BUFFER: usize = 64 * 1024;
+pub const MAX_FLOWS: usize = 1024;
+pub const RUNTIME_BUDGET: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialTarget {
+    /// The numeric original destination is the connect target, never a second DNS lookup.
+    External { address: SocketAddr, name: Option<Arc<str>> },
+    /// Only a trusted app/proxy adapter may interpret this name or inject assertions.
+    InternalApp { name: Arc<str>, original: SocketAddr },
 }
 
-/// A bidirectional upstream connection.
 pub trait Upstream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Upstream for T {}
 
-/// Pump bytes between a terminated guest flow and its forwarded upstream until either side closes.
-pub async fn pump<G>(mut guest: G, mut upstream: Box<dyn Upstream>) -> Result<()>
-where
-    G: AsyncRead + AsyncWrite + Unpin,
-{
-    tokio::io::copy_bidirectional(&mut guest, &mut *upstream)
-        .await
-        .map_err(|e| Error::unavailable(format!("egress forward: {e}")))?;
-    Ok(())
+#[async_trait]
+pub trait Datagram: Send + Sync {
+    /// Receive exactly one datagram. Zero is a valid empty datagram, not EOF.
+    /// Callers supply MTU+1 storage and reject oversize data; never forward truncation.
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize>;
+    async fn send(&self, payload: &[u8]) -> io::Result<()>;
 }
 
-/// Forward a classified internal-app flow (Requirement 10.4).
-pub async fn forward_internal_app<G>(dialer: &dyn Dialer, name: &str, guest: G) -> Result<()>
-where
-    G: AsyncRead + AsyncWrite + Unpin,
-{
-    let upstream = dialer.dial_internal_app(name).await?;
-    pump(guest, upstream).await
+#[async_trait]
+pub trait Dialer: Send + Sync {
+    async fn dial_tcp(&self, target: &DialTarget) -> Result<Box<dyn Upstream>>;
+    async fn dial_udp(&self, target: &DialTarget) -> Result<Box<dyn Datagram>>;
 }
 
-/// Forward an allowed external flow, refusing if the mode does not permit it.
-pub async fn forward_external<G>(
-    dialer: &dyn Dialer,
-    host: &str,
-    mode: EgressMode,
-    guest: G,
-) -> Result<()>
-where
-    G: AsyncRead + AsyncWrite + Unpin,
-{
-    // `Restricted` callers must have already allow-list-checked; this is defense in depth.
-    if mode == EgressMode::Restricted {
-        // The classifier gates restricted external flows; reaching here means it was allowed.
+/// Host OS sockets are independent of the private bridge. Internal app traffic has no
+/// direct-socket fallback; production composes this adapter beneath its guarded app proxy.
+#[cfg(target_os = "linux")]
+pub struct SocketDialer;
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl Dialer for SocketDialer {
+    async fn dial_tcp(&self, target: &DialTarget) -> Result<Box<dyn Upstream>> {
+        let DialTarget::External { address, .. } = target else {
+            return Err(Error::access_denied("internal application requires its proxy adapter"));
+        };
+        let socket = if address.is_ipv4() { tokio::net::TcpSocket::new_v4() }
+            else { tokio::net::TcpSocket::new_v6() }.map_err(Error::unavailable)?;
+        // Explicit SO_*BUF disables unbounded-by-profile TCP autotuning. Linux doubles
+        // these requests; flow accounting reserves kernel and userspace capacity together.
+        socket.set_recv_buffer_size(16 * 1024).map_err(Error::unavailable)?;
+        socket.set_send_buffer_size(16 * 1024).map_err(Error::unavailable)?;
+        let stream = tokio::time::timeout(CONNECT_DEADLINE, socket.connect(*address)).await
+            .map_err(|_| Error::unavailable("egress TCP connection timed out"))?.map_err(Error::unavailable)?;
+        stream.set_nodelay(true).map_err(Error::unavailable)?;
+        Ok(Box::new(stream))
     }
-    let upstream = dialer.dial_external(host).await?;
-    pump(guest, upstream).await
+
+    async fn dial_udp(&self, target: &DialTarget) -> Result<Box<dyn Datagram>> {
+        let DialTarget::External { address, .. } = target else {
+            return Err(Error::access_denied("internal application requires a datagram proxy adapter"));
+        };
+        let local = SocketAddr::new(if address.is_ipv4() {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        }, 0);
+        let socket = tokio::net::UdpSocket::bind(local).await.map_err(Error::unavailable)?;
+        rustix::net::sockopt::set_socket_recv_buffer_size(&socket, 16 * 1024).map_err(Error::unavailable)?;
+        rustix::net::sockopt::set_socket_send_buffer_size(&socket, 16 * 1024).map_err(Error::unavailable)?;
+        socket.connect(*address).await.map_err(Error::unavailable)?;
+        Ok(Box::new(socket))
+    }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+#[async_trait]
+impl Datagram for tokio::net::UdpSocket {
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> { self.recv(buffer).await }
+    async fn send(&self, payload: &[u8]) -> io::Result<()> {
+        if self.send(payload).await? != payload.len() {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "partial UDP datagram"));
+        }
+        Ok(())
+    }
+}
 
-    async fn echo_server() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    loop {
-                        match sock.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if sock.write_all(&buf[..n]).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
+pub(crate) async fn pump_datagrams(guest: &dyn Datagram, upstream: &dyn Datagram, destination: SocketAddr) -> Result<()> {
+    let mut from_guest = [0u8; 1501];
+    let mut from_upstream = [0u8; 1501];
+    let payload_cap = if destination.is_ipv4() { 1472 } else { 1452 };
+    let mut idle = tokio::time::Instant::now() + UDP_IDLE;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(idle) => return Ok(()),
+            received = guest.recv(&mut from_guest) => {
+                let count = received.map_err(Error::unavailable)?;
+                if count > payload_cap { return Err(Error::access_denied("oversized guest UDP datagram")); }
+                tokio::time::timeout_at(idle, upstream.send(&from_guest[..count])).await
+                    .map_err(|_| Error::unavailable("UDP send exceeded association deadline"))?
+                    .map_err(Error::unavailable)?;
+                idle = tokio::time::Instant::now() + UDP_IDLE;
             }
-        });
-        addr
-    }
-
-    /// A stub dialer that connects every flow to a fixed echo server (stands in for the app tunnel).
-    struct StubDialer {
-        addr: std::net::SocketAddr,
-    }
-    #[async_trait]
-    impl Dialer for StubDialer {
-        async fn dial_internal_app(&self, _name: &str) -> Result<Box<dyn Upstream>> {
-            let s = TcpStream::connect(self.addr)
-                .await
-                .map_err(|e| Error::unavailable(format!("dial: {e}")))?;
-            Ok(Box::new(s))
+            received = upstream.recv(&mut from_upstream) => {
+                let count = received.map_err(Error::unavailable)?;
+                if count > payload_cap { return Err(Error::access_denied("oversized upstream UDP datagram")); }
+                tokio::time::timeout_at(idle, guest.send(&from_upstream[..count])).await
+                    .map_err(|_| Error::unavailable("UDP reply exceeded association deadline"))?
+                    .map_err(Error::unavailable)?;
+                idle = tokio::time::Instant::now() + UDP_IDLE;
+            }
         }
-        async fn dial_external(&self, _host: &str) -> Result<Box<dyn Upstream>> {
-            self.dial_internal_app("").await
-        }
-    }
-
-    #[tokio::test]
-    async fn internal_app_flow_is_pumped_to_upstream() {
-        let addr = echo_server().await;
-        let dialer = Arc::new(StubDialer { addr });
-        let (mut guest_client, guest_server) = tokio::io::duplex(4096);
-
-        let d = dialer.clone();
-        let task = tokio::spawn(async move {
-            forward_internal_app(&*d, "grafana", guest_server).await
-        });
-
-        guest_client.write_all(b"hello-app").await.unwrap();
-        let mut buf = [0u8; 9];
-        guest_client.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"hello-app");
-        drop(guest_client);
-        let _ = task.await;
-    }
-
-    #[tokio::test]
-    async fn external_flow_is_pumped_to_upstream() {
-        let addr = echo_server().await;
-        let dialer = StubDialer { addr };
-        let (mut guest_client, guest_server) = tokio::io::duplex(4096);
-        let task = tokio::spawn(async move {
-            forward_external(&dialer, "example.com", EgressMode::Unrestricted, guest_server).await
-        });
-        guest_client.write_all(b"ext").await.unwrap();
-        let mut buf = [0u8; 3];
-        guest_client.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"ext");
-        drop(guest_client);
-        let _ = task.await;
     }
 }

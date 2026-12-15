@@ -1,0 +1,4 @@
+configMap:
+  name: ""
+  key: relay.yaml
+relayYaml: ""

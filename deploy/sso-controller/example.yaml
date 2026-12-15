@@ -1,0 +1,15 @@
+apiVersion: sso.pathwarden.dev/v1alpha1
+kind: SSOConnector
+metadata:
+  name: example-oidc
+  namespace: pathwarden-system
+spec:
+  resource:
+    kind: oidc
+    issuer: https://idp.example.invalid
+    client_id: replace-me
+    client_secret: env:WORKFORCE_OIDC_SECRET
+    redirect_uri: https://console.example.invalid/web/sso/pathwarden_system-example-oidc/callback
+  # Activation is intentionally absent: a human must complete the test callback first.
+  # candidateRevision: 1
+  # testedBy: workforce-operator

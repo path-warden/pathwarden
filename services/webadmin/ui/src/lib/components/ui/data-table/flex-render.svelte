@@ -15,7 +15,7 @@
 		/** The result of the `getContext()` function of the header or cell */
 		context: TContext;
 
-		/** Used to pass attachments that can't be gotten through context */
+		/** Optional attachment forwarded to component cells. */
 		attach?: Attachment;
 	};
 
@@ -33,7 +33,7 @@
 		<Component {...props} {attach} />
 	{:else if result instanceof RenderSnippetConfig}
 		{@const { snippet, params } = result}
-		{@render snippet({ ...params, attach })}
+		{@render snippet(params)}
 	{:else}
 		{result}
 	{/if}

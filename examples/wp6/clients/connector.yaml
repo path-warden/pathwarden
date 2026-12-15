@@ -1,0 +1,13 @@
+# Fresh machine identity example. Keep this file non-secret.
+# The token must come from a bot-scoped enrollment mechanism. `pathwardctl relay create`
+# emits a node/relay token and is not interchangeable with this token.
+proxy_addr: "pathwarden.example.com:443"
+proxy_sni: "pathwarden.example.com"
+ca_pem: "/etc/pathwarden/ca-cert.pem"
+bot_name: "wp6-app-agent"
+destination_dir: "/var/lib/pathwarden/wp6-app-agent"
+renew_secs: 1800
+apps:
+  - name: web
+    roles: [web-client]
+    # Bind the local consumer explicitly with --forward web=127.0.0.1:9100.

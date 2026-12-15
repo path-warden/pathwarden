@@ -1,128 +1,88 @@
 # pw-backend-pg — Design
 
-## Purpose
-`pw-backend-pg` is the PostgreSQL implementation of `pw_backend::Backend` (design.md §3.2, §14;
-Requirement 18.3-4), for multi-instance production deployments. It mirrors the SQLite adapter's
-semantics in the Postgres dialect (`$N` placeholders, `BYTEA`, `BIGINT` millisecond expiry,
-`ON CONFLICT` upsert) over `sqlx`. Beyond the in-process broadcast that drives `Watcher` today, every
-change also fires `pg_notify`, so the watch path can be made cross-instance by layering
-`LISTEN`/`NOTIFY` on top. The adapter passes `pw_backend::backendtest::run_conformance`, gated behind
-a live database via the `PG_TEST_URL` env var.
+## Purpose and API
+PostgreSQL implementation of `pw_backend::Backend` for multi-instance deployments.
+`PgBackend::connect(url)` initializes the schema and returns `Arc<PgBackend>`. The adapter implements
+shared CRUD/CAS, atomic idempotent `conditional_batch`, positioned `subscribe_after`, and `close`.
 
-## Public API
+## Durable state and commit ordering
+`kv` stores values, opaque revisions, and optional Unix-millisecond expiry. A singleton
+`backend_revision_gate` persists the backend generation, commit counter, change sequence, history
+floor, and log-byte accounting. Operation receipts and exact serialized `backend_changes` records
+are committed with the state mutation.
 
-```rust
-pub struct PgBackend { /* PgPool, broadcast tx, rev counter, sweep handle */ }
+All writers acquire the transaction-held singleton row lock under serializable isolation. This
+intentionally serializes writes so cursor order is commit order, including legacy single-key methods,
+range deletion, and TTL maintenance. Revision allocation rolls back with a failed transaction;
+independent processes cannot mint the same committed revision. A logical batch or large deletion
+has one operation ID and commit revision, but each change has its own ordered cursor.
 
-impl PgBackend {
-    pub async fn connect(url: &str) -> Result<Arc<Self>>; // pool (max 5 conns) + schema init
-}
+Transactions use an owned connection guard rather than SQLx's transaction wrapper. The guard arms
+the connection before `BEGIN` is awaited and closes it if cancellation leaves the server-side
+transaction state indeterminate; successful `COMMIT` or `ROLLBACK` disarms it for pool reuse.
 
-#[async_trait]
-impl Backend for PgBackend { /* create, put, get, delete, delete_range,
-                               get_range, compare_and_swap, watch, close */ }
+Authority heartbeats read predicates and the committed cursor in one repeatable-read, read-only
+MVCC snapshot. They do not acquire the exclusive mutation gate: an uncommitted writer must not
+consume another replica's continuity deadline. Final admission still uses conditional mutation
+checks; a heartbeat neither grants authority nor extends the three-second freshness bound.
+
+Schema initialization takes an exclusive table lock on `backend_revision_gate` before acquiring
+its row lock. Taking the row lock first would deadlock a concurrent writer that already holds a
+relation lock while waiting for that row when initialization upgrades to an `ALTER TABLE` lock.
+
+Conditions inspect one transaction point. Exact operation retries return durable receipts; changed
+payloads under the same operation ID conflict. CAS checks a live row's expected revision. Changes
+include exact prior physical revisions, including expired rows that are replaced or deleted. Expiry
+is normalized to stored millisecond precision before returning or logging items.
+
+## Atomic snapshot and bounded replay
+`subscribe_after(prefix, None)` captures the prefix rows and tail cursor in one repeatable-read,
+read-only MVCC snapshot. It subscribes to wakeups before reading; durable replay after that cursor
+closes the snapshot/subscription gap even when a wakeup is lost. Like heartbeats and replay reads,
+snapshot creation does not wait for the exclusive mutation gate or expose uncommitted rows.
+`Some(cursor)` validates the backend generation and retention floor, then replays after the cursor.
+Invalid or unavailable history requires reset with `None`; it never returns a silently incomplete
+stream.
+
+Replay pages are selected in SQL before allocating payloads, bounded by 1,024 records and 1 MiB of
+encoded changes. Prefix watermarks advance only through examined history, never over an unreturned
+matching record. Durable retention is 24 hours or 1 GiB, whichever is reached first; pruning and
+floor/byte accounting update transactionally.
+
+## Notifications and failure semantics
+A dedicated listener subscribes to a generation-scoped PostgreSQL channel. Notifications contain
+wakeups, not authoritative event payloads. Watchers always retrieve exact committed changes from
+the durable log, never by rereading a later current row. Local broadcasts and periodic durable
+polling complement `LISTEN`/`NOTIFY`; a committed mutation remains recoverable when its wakeup is lost.
+
+Listener disconnect, malformed notification, local overflow, backend closure, generation change,
+and unavailable history invalidate stream continuity. A watcher reports one terminal
+`ContinuityLost`, then returns `None`. Reconnection does not silently bless an old subscription;
+consumers reset their authority view before continuing.
+
+## TTL and range deletion
+Reads filter expired values immediately. The 200 ms sweep uses one fixed cutoff and drains bounded
+metadata pages under the writer gate and a single transaction/revision. Selection and deletion are
+atomic, so a renewed row cannot produce a phantom expiry event. Large `delete_range` calls use the
+same bounded-page, one-logical-commit pattern. Oversized/corrupt physical metadata causes rollback,
+not silent stalling or partial deletion. Sweep failures also signal `OrderingUncertain` to watchers.
+Maintenance/listener tasks stop on close/drop.
+
+## Dependencies and verification
+Uses `sqlx` PostgreSQL transactions/listeners, Tokio tasks and broadcast wakeups, UUID generations,
+serde encoding, and the shared `pw-backend`/`pw-errs` contracts. Unsafe code and unwrap/expect/panic
+remain prohibited.
+
+Real database tests are ignored by default and require `PATHWARD_TEST_PG_URL`. They cover shared
+conformance, concurrent reconnect with queued writers, cross-handle delivery, independent-process
+commit ordering, exclusive CAS, real listener disconnection, lost wakeups, malformed notifications,
+terminal closure, retention/reopen, prefix paging, and large range/TTL changes with exact prior revisions. The oversized-row test verifies
+rollback of an earlier valid page as well as the failing page. The internal `pg_commit_worker` is a
+subprocess helper, not an independent acceptance test.
+
+Run the live contracts with:
+
+```sh
+PATHWARD_TEST_PG_URL=postgres://localhost/pathwarden_test \
+  cargo test -p pw-backend-pg --lib -- --ignored --test-threads=1 --skip pg_commit_worker
 ```
-
-`connect` opens a `PgPoolOptions::max_connections(5)` pool, creates the `kv` table idempotently, and
-spawns the TTL sweep. The watcher type is the private `PgWatcher` returned as `Box<dyn Watcher>`.
-
-## Architecture & Implementation
-
-### Schema
-```sql
-CREATE TABLE IF NOT EXISTS kv (
-    key      TEXT PRIMARY KEY,
-    value    BYTEA NOT NULL,
-    revision TEXT NOT NULL,
-    expires  BIGINT            -- unix milliseconds, NULL == no TTL
-);
-```
-
-### Revision / CAS semantics
-Revisions come from a process-local `AtomicU64` (`rev`, starts at 1) via
-`fetch_add(1, Relaxed).to_string()`. `compare_and_swap` forces `replace.key = expected.key`, assigns
-a fresh revision, then runs:
-```sql
-UPDATE kv SET value = $1, revision = $2, expires = $3
-WHERE key = $4 AND revision = $5 AND (expires IS NULL OR expires > $6)
-```
-`rows_affected() == 0` (revision mismatch or expired row) ⇒ `Error::AlreadyExists`; otherwise it
-emits `Event::Put(replace)`.
-
-### TTL handling
-Expiry is stored as **unix milliseconds** in a `BIGINT` (`now_ms`, `expiry_to_ms`, `ms_to_expiry`),
-matching the SQLite adapter and the in-memory `SystemTime` semantics for sub-second precision.
-Enforcement is twofold:
-1. **Lazy on read** — `get` checks `now >= expires` ⇒ `NotFound`; `get_range` filters
-   `(expires IS NULL OR expires > $3)`. `create` first runs
-   `DELETE FROM kv WHERE key = $1 AND expires IS NOT NULL AND expires <= $2` to reclaim an expired
-   key.
-2. **Periodic sweep** — `connect` spawns `sweep_loop`, ticking every `SWEEP_INTERVAL` (200 ms),
-   which `SELECT key`s expired rows, deletes them with
-   `DELETE FROM kv WHERE expires IS NOT NULL AND expires <= $1`, and broadcasts a `Delete` per key.
-   Tick-level DB errors are swallowed (`continue`). The `JoinHandle` is aborted on `close` and
-   `Drop`.
-
-### Method → SQL mapping
-- `create` — clear-expired delete, then
-  `INSERT INTO kv (...) VALUES ($1,$2,$3,$4) ON CONFLICT (key) DO NOTHING`; `rows_affected() == 0`
-  (a live row already exists) ⇒ `Error::AlreadyExists`. Postgres `ON CONFLICT DO NOTHING` provides
-  the atomic insert-if-absent rather than catching a unique violation.
-- `put` — `INSERT ... ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, revision = ...,
-  expires = ...` (upsert).
-- `get` — `SELECT value, revision, expires FROM kv WHERE key = $1` via `fetch_optional`; absent or
-  expired ⇒ `NotFound`.
-- `delete` — `DELETE FROM kv WHERE key = $1`; `rows_affected() == 0` ⇒ `NotFound`, else emit
-  `Delete`.
-- `delete_range` — `SELECT key`s in `[start, end)`, then `DELETE ... WHERE key >= $1 AND key < $2`,
-  emitting one `Delete` per removed key.
-- `get_range` — `SELECT ... WHERE key >= $1 AND key < $2 AND (expires IS NULL OR expires > $3)
-  ORDER BY key`, appending `LIMIT {limit}` when `limit != 0`. Sorted ascending; expired rows
-  excluded.
-
-### Watch mechanism
-A single `broadcast::Sender<Event>` (capacity 1024) drives in-process watchers. Every mutating
-method `.await`s `emit`, which is the one place that differs from SQLite: it **also** issues
-`SELECT pg_notify($1, $2)` on channel `pw_backend` (`NOTIFY_CHANNEL`) with a payload of `put:<key>`
-or `del:<key>` as a best-effort cross-instance signal, then `tx.send(event)` for the local fan-out.
-`PgWatcher` loops `recv().await`, filtering by `event.key().starts_with(prefix)`; `Lagged` ⇒ skip,
-`Closed` ⇒ `None`. The production multi-instance path is expected to consume the `pg_notify` channel
-via `LISTEN`/`NOTIFY` and re-inject events; the current `Watcher` only observes the local broadcast.
-
-## Key Design Decisions & Rationale
-- **`pg_notify` emitted but not yet consumed** — the notify is issued on every change so the
-  cross-instance watch path is a pure additive layer on top of the existing local broadcast; today's
-  `Watcher` stays in-process, keeping behavior identical to SQLite/memory while leaving the hook in
-  place.
-- **`ON CONFLICT DO NOTHING` + `rows_affected` for `create`** — Postgres' native atomic
-  insert-if-absent; cleaner than parsing a unique-violation error and races-free for single-use
-  token consumption.
-- **Millisecond `BIGINT` expiry** — same rationale as SQLite: faithful sub-second TTLs that match
-  the memory adapter; avoids timezone/`timestamptz` ambiguity by storing raw unix millis.
-- **Process-local atomic revision** — uniqueness and monotonicity within a process suffice for CAS;
-  no need for a DB sequence.
-- **CAS as a single conditional `UPDATE`** — the database enforces the revision match atomically,
-  avoiding a read-modify-write round trip.
-- **`max_connections(5)` pool** — modest fixed pool sized for the proxy's control-plane traffic.
-- Same gate as the core crate: `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]`,
-  `#![forbid(unsafe_code)]`; all `sqlx` errors funnel through `map_db` into `Error::Unavailable`.
-
-## Dependencies
-- **Internal:** `pw-errs` (`Error`/`Result`), `pw-backend` (`Backend`/`Watcher`/`Item`/`Event` and
-  the conformance suite).
-- **External:**
-  - `sqlx` 0.8 with `default-features = false, features = ["runtime-tokio", "postgres"]` — pool,
-    query execution, `pg_notify`, row decoding.
-  - `tokio` — `broadcast` watch channel, `task::JoinHandle` + `time::interval` for the sweep.
-  - `parking_lot` — `Mutex` guarding the sweep handle.
-  - `async-trait` — async trait impls.
-
-## Testing
-`#[tokio::test] pg_backend_passes_conformance_when_available` is **gated on a live database**: it
-reads `PG_TEST_URL` (e.g.
-`PG_TEST_URL=postgres://localhost/pathwarden_test cargo test -p pw-backend-pg`) and, if unset,
-prints a skip notice and returns — so the default `cargo test` pass does not require Postgres. When a
-URL is present it connects, clears the table with `delete_range("", "\u{10ffff}")` to start from a
-clean slate, then runs the full `pw_backend::backendtest::run_conformance` suite (CRUD, atomic
-create, not-found, range queries, delete-range, CAS, ordered watch, TTL including the ~450 ms sweep
-wait). The test module is `#[allow(clippy::unwrap_used)]`.

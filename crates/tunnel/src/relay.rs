@@ -11,12 +11,13 @@
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
 use pw_identity::RouteToApp;
-use russh::server::{Auth, Config as ServerConfig, Handler as ServerHandler, Msg, Session};
+use russh::client::{Handler as ClientHandler, Msg, Session};
 use russh::Channel;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-const MAX_CERT_LEN: usize = 4096;
+use crate::connection::RelaySession;
+use crate::MAX_CERT_LEN;
 
 /// A bidirectional byte stream (e.g. an SSH channel).
 pub trait RwStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -71,20 +72,23 @@ impl ChannelHandler for CertRoutedHandler {
     }
 }
 
-/// Relay-side SSH server handler (one instance per tunnel connection), generic over the per-channel
-/// [`ChannelHandler`].
-struct StreamRelayHandler {
+/// Relay-side inner SSH **client** handler (one per tunnel connection). To match Teleport, the proxy
+/// is the SSH server and opens channels *toward* the relay; each arrives via
+/// [`ClientHandler::server_channel_open_session`] and is dispatched to the per-channel
+/// [`ChannelHandler`] (teleport-parity-hardening Requirement 5).
+struct RelayClientHandler {
     handler: Arc<dyn ChannelHandler>,
 }
 
-impl StreamRelayHandler {
+impl RelayClientHandler {
     fn new(handler: Arc<dyn ChannelHandler>) -> Self {
-        StreamRelayHandler { handler }
+        RelayClientHandler { handler }
     }
 }
 
-/// Read a `[u32 big-endian len][len bytes cert]` header from `stream`.
-async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
+/// Read a `[u32 big-endian len][len bytes cert]` header from `stream`. The single implementation of
+/// the certificate channel framing, shared by the relay and the federation leaf bridge.
+pub async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -102,20 +106,27 @@ async fn read_cert_header<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8
     Ok(cert)
 }
 
-#[async_trait]
-impl ServerHandler for StreamRelayHandler {
+impl ClientHandler for RelayClientHandler {
     type Error = russh::Error;
 
-    async fn auth_none(&mut self, _user: &str) -> std::result::Result<Auth, Self::Error> {
-        // Trust boundary is the outer TLS mTLS; inner SSH auth is intentionally `none`.
-        Ok(Auth::Accept)
+    async fn check_server_key(
+        &mut self,
+        server_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, Self::Error> {
+        // The outer TLS mTLS authenticates the proxy; reject SSH certificates we do not validate.
+        Ok(matches!(
+            server_key,
+            russh::keys::PublicKeyOrCertificate::PublicKey { .. }
+        ))
     }
 
-    async fn channel_open_session(
+    async fn server_channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: russh::client::ChannelOpenHandle,
         _session: &mut Session,
-    ) -> std::result::Result<bool, Self::Error> {
+    ) -> std::result::Result<(), Self::Error> {
+        reply.accept().await;
         let handler = self.handler.clone();
         tokio::spawn(async move {
             let stream = channel.into_stream();
@@ -123,31 +134,140 @@ impl ServerHandler for StreamRelayHandler {
                 tracing::debug!("tunnel channel handler ended: {e}");
             }
         });
-        Ok(true)
+        Ok(())
     }
 }
 
-/// Run the relay's inner SSH server over `stream`, dispatching every channel to `handler`, until the
-/// session ends. This is the generic entry point; [`serve_relay`] is the app-relay specialization.
+/// Run the relay's inner SSH **client** over `stream`: authenticate to the proxy by publickey, then
+/// dispatch every channel the proxy opens to `handler` until the session ends. This is the generic
+/// entry point; [`serve_relay`] is the app-relay specialization. `ssh_key` is the relay's SSH auth
+/// key — the authoritative identity remains the outer mTLS peer, and the proxy accepts this key
+/// (teleport-parity-hardening Requirement 5, Option B: mTLS-authoritative).
 pub async fn serve_relay_with<R>(
     stream: R,
-    host_key: russh::keys::PrivateKey,
+    ssh_key: russh::keys::PrivateKey,
     handler: Arc<dyn ChannelHandler>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let config = ServerConfig {
-        keys: vec![host_key],
-        ..Default::default()
-    };
-    let running = russh::server::run_stream(Arc::new(config), stream, StreamRelayHandler::new(handler))
+    serve_relay_with_aux(stream, ssh_key, handler, None).await
+}
+
+/// A callback invoked once, after inner-SSH auth, with a channel the relay opens *toward* the proxy.
+/// Used by the Pathway agent to establish its recording channel (specs/session-recording §3.4).
+pub type AuxChannelCb = Box<dyn FnOnce(Box<dyn RwStream>) + Send>;
+
+/// Like [`serve_relay_with`], but after authenticating, opens one extra channel toward the proxy and
+/// hands its byte stream to `on_aux` (before entering the run loop). If opening the aux channel fails
+/// it is logged and the tunnel still runs (recording is best-effort at the transport level).
+pub async fn serve_relay_with_aux<R>(
+    stream: R,
+    ssh_key: russh::keys::PrivateKey,
+    handler: Arc<dyn ChannelHandler>,
+    on_aux: Option<AuxChannelCb>,
+) -> Result<()>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut session = establish_relay_with_aux(stream, ssh_key, handler, on_aux).await?;
+    session.wait_closed().await
+}
+
+/// An authenticated inner-SSH relay session.
+pub struct EstablishedRelay {
+    task: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+/// Establish and authenticate inner SSH, returning before the long-lived session closes.
+pub async fn establish_relay<R>(
+    stream: R,
+    ssh_key: russh::keys::PrivateKey,
+    handler: Arc<dyn ChannelHandler>,
+) -> Result<EstablishedRelay>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    establish_relay_with_aux(stream, ssh_key, handler, None).await
+}
+
+async fn establish_relay_with_aux<R>(
+    stream: R,
+    ssh_key: russh::keys::PrivateKey,
+    handler: Arc<dyn ChannelHandler>,
+    on_aux: Option<AuxChannelCb>,
+) -> Result<EstablishedRelay>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use russh::keys::key::PrivateKeyWithHashAlg;
+    let config = Arc::new(russh::client::Config::default());
+    let mut handle =
+        russh::client::connect_stream(config, stream, RelayClientHandler::new(handler))
+            .await
+            .map_err(|e| Error::unavailable(format!("relay ssh connect: {e}")))?;
+    let accepted = handle
+        .authenticate_publickey("relay", PrivateKeyWithHashAlg::new(Arc::new(ssh_key), None))
         .await
-        .map_err(|e| Error::unavailable(format!("relay ssh start: {e}")))?;
-    running
-        .await
-        .map_err(|e| Error::unavailable(format!("relay ssh session: {e}")))?;
-    Ok(())
+        .map_err(|e| Error::unavailable(format!("relay ssh auth: {e}")))?;
+    if !accepted.success() {
+        return Err(Error::access_denied("relay inner ssh auth rejected"));
+    }
+    if let Some(cb) = on_aux {
+        match handle.channel_open_session().await {
+            Ok(channel) => cb(Box::new(channel.into_stream())),
+            Err(e) => tracing::warn!("relay aux (recording) channel open failed: {e}"),
+        }
+    }
+    let task = tokio::spawn(async move {
+        handle
+            .await
+            .map_err(|e| Error::unavailable(format!("relay ssh session: {e}")))
+    });
+    Ok(EstablishedRelay { task: Some(task) })
+}
+
+#[async_trait]
+impl crate::connection::RelaySession for EstablishedRelay {
+    async fn wait_closed(&mut self) -> Result<()> {
+        let task = self
+            .task
+            .as_mut()
+            .ok_or_else(|| Error::internal("relay SSH task already consumed"))?;
+        let result = task.await;
+        self.task.take();
+        result.map_err(|error| {
+            Error::internal(if error.is_panic() {
+                "relay SSH session task panicked"
+            } else {
+                "relay SSH session task was aborted unexpectedly"
+            })
+        })?
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<()> {
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        task.abort();
+        match task.await {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(Error::internal(if error.is_panic() {
+                "relay SSH session task panicked while closing"
+            } else {
+                "relay SSH session task failed while closing"
+            })),
+        }
+    }
+}
+
+impl Drop for EstablishedRelay {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 /// Run the relay's inner SSH server with the cert-routed app-relay behavior (verify each channel's
@@ -160,6 +280,9 @@ pub async fn serve_relay<R>(
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let handler = Arc::new(CertRoutedHandler::new(cfg.verifier.clone(), cfg.bridge.clone()));
+    let handler = Arc::new(CertRoutedHandler::new(
+        cfg.verifier.clone(),
+        cfg.bridge.clone(),
+    ));
     serve_relay_with(stream, host_key, handler).await
 }

@@ -1,0 +1,7 @@
+safe: keep
+joinToken: <redacted>
+data:
+  join-token: <redacted>
+Authorization: <redacted>
+request: https://example.invalid/path?token=<redacted>&mode=test
+message contains <redacted>

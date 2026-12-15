@@ -1,0 +1,35 @@
+image:
+  ref: ghcr.io/path-warden/connector:0.1.3
+  pullPolicy: IfNotPresent
+
+proxyAddr: ""
+proxySNI: ""
+botName: ""
+tokenSecret:
+  name: ""
+  key: token
+caConfigMap:
+  name: ""
+  key: ca.pem
+
+workloadSidecar:
+  enabled: false
+  proxyAddr: ""
+  caConfigMap: ""
+  configMap: ""
+  serviceAccount: ""
+  binding: ""
+  trustDomain: ""
+  delegatedRole: ""
+  peerUID: 0
+  peerQueryName: ""
+  validateAudiences: []
+
+persistence:
+  existingClaim: ""
+  size: 1Gi
+
+# Each application gets one native TCP forward and one same-namespace ingress policy.
+apps: []
+
+resources: {}

@@ -1,0 +1,34 @@
+{{- if .Values.connector.enabled }}
+# Connector configuration file, mounted into the connector pod and passed via `--config`. The join
+# token is the only secret and stays in the Secret (env); everything else lives here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pathwarden.fullname" . }}-connector-config
+  labels:
+    {{- include "pathwarden.labels" . | nindent 4 }}
+    app.kubernetes.io/component: connector
+data:
+  connector.yaml: |
+    # Dial host and forward-path SNI both use the proxy hostname so the proxy server cert validates.
+    proxy_addr: {{ include "pathwarden.proxyHostPort" . | quote }}
+    proxy_sni: {{ include "pathwarden.proxyHost" . | quote }}
+    ca_pem: "/admin/bootstrap-ca.pem"
+    bot_name: {{ .Values.connector.botName | quote }}
+    destination_dir: {{ .Values.connector.destDir | quote }}
+    renew_secs: {{ .Values.connector.renewSecs }}
+    apps:{{ if not .Values.connector.apps }} []{{ end }}
+    {{- range .Values.connector.apps }}
+    {{- $parts := splitn ":" 2 . }}
+      - name: {{ $parts._0 | quote }}
+        roles:{{ if not $parts._1 }} []{{ end }}
+        {{- range (splitList "," $parts._1) }}
+          - {{ . | quote }}
+        {{- end }}
+    {{- end }}
+    forwards:{{ if not .Values.connector.forwards }} []{{ end }}
+    {{- range .Values.connector.forwards }}
+      - app: {{ .app | quote }}
+        port: {{ .port }}
+    {{- end }}
+{{- end }}

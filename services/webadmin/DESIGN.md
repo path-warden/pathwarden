@@ -35,17 +35,23 @@ console subtree when `console` is `Some` (i.e. `admin_ui_enabled`). Browser-hard
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| GET | `/web/login` | public | Render the login page (`LOGIN_PAGE`), listing any configured SSO connectors as "Sign in with …" links. |
-| POST | `/web/login` | public | Verify local credentials against `WebUserStore`, throttle failed attempts per-username, and on success `issue` a `SessionManager` session → set the `HttpOnly; Secure; SameSite=Lax` `pathward_session` cookie and 302 to `/web/admin`. |
-| POST | `/web/logout` | session | Best-effort `validate`→`revoke` the current session, clear the cookie (`Max-Age=0`), 302 to `/web/login`. POST-only so link prefetch can't trigger it. |
-| GET | `/web/sso/oidc/:name/login` | public | Start OIDC: mint a single-use `(state, nonce)` via `LoginStateStore`, 302 to the IdP authorization URL. Unknown connector → 404. |
-| GET | `/web/sso/oidc/:name/callback` | public | Verify+consume the returned `state` (must match this connector), drive `handle_callback` (code exchange + ID-token + nonce verification + claim→role mapping), then issue a session and 302 to `/web/admin`. Bad/expired state → 403. |
-| GET | `/web` , `/web/` | public | Post-login portal (`PORTAL_PAGE`): link to the console + a logout form. |
+| GET | `/web/login` | public | Serve the SPA login document. An HTML `200` is not an authenticated API result. |
+| POST | `/web/auth/login` | public | Verify JSON local credentials, throttle failed attempts, issue a real `SessionManager` session, set the `HttpOnly; Secure; SameSite=Lax` cookies, and return `204`. |
+| POST | `/web/auth/logout` | session | Revoke the current server-side session, clear the cookies, and return `204`. POST-only so link prefetch cannot trigger it. |
+| GET | `/web/sso/:name/login` | public | Start SSO: mint a single-use transaction, then redirect to the IdP. Unknown connector → 404. |
+| GET/POST | `/web/sso/:name/callback` | public | Verify and consume the transaction, complete SSO, issue a session, and redirect to `/web/admin`. Bad/expired state → 403. |
+| GET | `/web` , `/web/` | public | Serve the SPA portal document. |
 
-`POST /web/login` and the SSO callback share `issue_session_redirect`, which stamps a `username`
-trait, issues via `sessions.issue(.., login_ttl, connector_id)` (`"local"` vs `"sso"`), and returns
-the 302 + cookie. A session-establishment failure renders the login page with an error (503), never a
-partial login.
+The SPA's explicit backend actions use `/web/auth/*`; `/web/login` is an asset route, not a
+form-post endpoint. Local login returns `204` rather than a redirect; the SPA then bootstraps
+`GET /admin/v1/session`. The console API is mounted only when the restored `proxy.admin_ui_enabled`
+setting is true. `PATHWARD_PROXY_ADMIN_UI_ENABLED` overrides YAML in the startup base;
+accepted staged patches are then restored over that base before router assembly.
+`GET /web/admin` may serve the public SPA shell, but every data-bearing `/admin/v1/*` route still
+requires a live admin session.
+
+SSO callbacks share the session issuance path, stamp a `username` trait, and redirect to
+`/web/admin`. A session-establishment failure returns an error and never creates a partial login.
 
 #### WebState (shared state — `src/web.rs`)
 The state injected into the web-layer handlers. All handles are shared (`Arc`) with the running
@@ -77,9 +83,10 @@ acting admin, and never partially applies. Reads are secret-free projections.
 | GET | `/admin/v1/overview` | Dashboard counts (relays, hosts, pathways-by-status, connectors) plus live `auth_healthy`/`proxy_healthy` (`Option<bool>`, null = unknown) + health detail strings. |
 | GET | `/admin/v1/relays` | List connected relays (id, kind `cluster_node`/`pathway`, connected-at). |
 | GET | `/admin/v1/hosts` | List Pathways host agents (`HostInfo`). |
+| POST | `/admin/v1/pathways` | Atomically admit and provision a Pathway; requires `Idempotency-Key`. |
 | GET | `/admin/v1/pathways` | List all Pathways (`[]` if Pathways disabled). |
 | GET | `/admin/v1/pathways/:id` | Fetch one Pathway; 404 if Pathways disabled. |
-| DELETE | `/admin/v1/pathways/:id` | Admin-terminate a Pathway (`admin_terminate`); emit `pathway.admin_terminated`. |
+| DELETE | `/admin/v1/pathways/:id` | Admin-terminate a Pathway (`admin_terminate`); requires a client-supplied `Idempotency-Key` and emits `pathway.admin_terminated`. |
 | GET | `/admin/v1/connectors` | List secret-free SSO `ConnectorInfo`. |
 | GET | `/admin/v1/roles` | List roles with origin (`builtin`/`config`/`editable`) and `editable` flag. |
 | POST | `/admin/v1/roles` | Create an editable role; duplicate name → 409; emit `role.created`. |
@@ -185,8 +192,10 @@ Handlers are plain axum functions over `AdminState`. Patterns worth noting:
 - **One snapshot source.** `build_snapshot` assembles relay kinds, host utilization, pathway
   statuses, and connector count into a `MetricsSnapshot`; `/overview`, `/metrics`, and the
   `AdminMetricsSource` (the debug `/metrics` endpoint) all read it, so every surface is consistent.
-- **Audit on every mutation.** `crate::audit(state, event, actor)` emits the event tagged
-  `with("actor", &caller.identity.username)`, best-effort (never fails the request).
+  Host/usage read failures propagate rather than fabricating zero utilization or healthy metrics.
+- **Mandatory Pathway audit.** Admission and final ownership transitions use the mandatory
+  audit boundary. Publication outage may stage restrictive cleanup, but cannot grant capacity
+  or silently release an uncertain reservation.
 - **Immediate-effect deletes.** `delete_webuser` also calls `sessions.revoke_all(name)` so a deleted
   user's live sessions end at once.
 
@@ -223,13 +232,14 @@ on a sentinel key proves the store answered; any other error marks auth unhealth
 detail). `proxy_healthy` is `Some(true)` because this code only runs while the proxy is serving.
 
 ### `assets.rs` — embedded SPA
-The compiled frontend in `ui/dist` is baked into the binary with `rust_embed` (`#[folder =
-"ui/dist"]`), so the console ships in the single executable with no external web server (the UI is a
-dependency-free hand-authored bundle — `index.html`/`app.js`/`app.css`/`util.js`; see
-`ui/README.md`). `console_router` is a `fallback` that strips the `/web/admin` prefix, serves the
-matching asset with a content-type-by-extension and cache policy (hashed assets `immutable`,
-`index.html` `no-cache`), and falls back to `index.html` for any unmatched path so client-side
-routing works.
+The SvelteKit adapter-static output in `ui/build` is embedded by `rust-embed`. The single
+executable serves login, portal and admin routes under `/web`, with `index.html` fallback.
+Content-hashed `_app/immutable/*` assets are cached as immutable; the entry document is
+served `no-cache`. Build-time commands are `npm run check` and `npm run build`.
+
+Pathway mutations carry client operation keys, and generation identifiers remain strings.
+The shared table renderer passes snippet parameters intact: scalar status values must not
+be spread into objects. Browser smoke verified the Ready badge and acknowledged termination.
 
 ### `error.rs` — uniform error mapping
 `AdminError(pw_errs::Error)` implements `IntoResponse`, rendering `Error::http_status`
@@ -243,39 +253,41 @@ result alias. `From<Error>` lets handlers use `?` over the domain crates.
                           h2 / http/1.1  ──>  web_app(WebState, console?)
                                                  │ security_headers (CSP, nosniff, …)
         ┌────────────────────────────────────────┼───────────────────────────────────────┐
-   /web/login (GET/POST)   /web/sso/oidc/:name/*   /web /web/      merged console (admin_ui_enabled)
+   /web/login (GET SPA)      /web/auth/* + SSO       /web /web/      merged console (admin_ui_enabled)
         │                       │                    │                       │
-   POST: rate-limit         login: state/nonce    portal           ┌─────────┴──────────┐
-   → WebUserStore.verify    → 302 IdP          page               /web/admin/*      /admin/v1/*
-   → sessions.issue         callback:                              (rust-embed SPA,   (require_admin)
-   → Set-Cookie +302        consume state →                         SPA fallback)          │
-        /web/admin          handle_callback →                                       1. session cookie →
-                            sessions.issue                                             sessions.validate
-                                                                                    2. CSRF (mutations)
-                                                                                    3. admin role
-                                                                                       → Caller in ext
-                                                                                          │
-                                                                              handler over AdminState
-                                                                              (project / mutate+audit)
+   SPA document              POST /web/auth/login   portal           ┌─────────┴──────────┐
+                            → 204 + Set-Cookie                       /web/admin/*      /admin/v1/*
+                            logout → 204                            (rust-embed SPA,   (require_admin)
+                            SSO: 302 IdP                             SPA fallback)          │
+                                                                      1. session cookie →
+                                                                      sessions.validate
+                                                                   2. CSRF (mutations)
+                                                                   3. admin role
+                                                                      → Caller in ext
+                                                                         │
+                                                                     handler over AdminState
+                                                                     (project / mutate+audit)
 ```
 
 End-to-end (operator reaches the console):
-1. **Login.** Browser GETs `/web/login`; POSTs credentials. `web_app` throttles, verifies against
-   `WebUserStore`, and `sessions.issue` mints a session → `pathward_session` cookie, 302 to
-   `/web/admin`. (Or the SSO links 302 to the IdP and back through `/callback`.)
+1. **Login.** Browser GETs `/web/login` for the SPA; the SPA POSTs JSON credentials to
+   `/web/auth/login`. `web_app` throttles and verifies against `WebUserStore`, then
+   `sessions.issue` mints a session → `pathward_session` cookie and returns `204`. (Or the SSO
+   links redirect to the IdP and back through `/web/sso/:name/callback`.)
 2. **SPA boot.** The browser loads the embedded SPA from `/web/admin`, then calls
    `GET /admin/v1/session`. `require_admin` validates the cookie + admin role; the handler returns
    whoami and sets the `csrf` cookie the SPA reads.
 3. **Reads & mutations.** The SPA fetches `/admin/v1/overview` (polled), `/relays`, `/roles`, etc.
    Mutations send the `X-CSRF-Token` header; `require_admin` enforces session + CSRF + admin, the
    handler validates, applies (never partially), and audits with the acting admin.
-4. **Logout / revocation.** `POST /web/logout` (or web-user deletion) revokes the session server-side;
-   the next gated call fails validation → 401, and the SPA routes back to `/web/login`.
+4. **Logout / revocation.** `POST /web/auth/logout` (or web-user deletion) revokes the session
+   server-side; the next gated call fails validation → 401, and the SPA routes back to `/web/login`.
 
 ## Key Design Decisions & Rationale
 - **Login always works; the console is additive.** `web_app` serves login/SSO unconditionally and
-  merges the console only when `admin_ui_enabled`. An operator can always authenticate, and disabling
-  the UI removes the data surface (`/admin/v1`, `/web/admin`) without breaking the login path.
+  merges the console only when `admin_ui_enabled`. Disabling it removes the authenticated admin API,
+  not the login routes. The public SPA shell can still be served at admin-looking paths; HTML `200`
+  is not proof that authenticated admin data is available.
 - **Server-side session resolution, never the SPA.** `require_admin` resolves the cookie against the
   live `SessionManager` and re-checks the `admin` role on every request. The SPA is never the
   security boundary, so logout, lockout, and web-user deletion take effect immediately — proven by
@@ -300,7 +312,7 @@ End-to-end (operator reaches the console):
   consumed (delete-on-read) at callback, and the nonce is verified inside the ID token — closing
   replay and token-injection. A connector that fails endpoint resolution (bounded by a 5s timeout) is
   skipped, so one misconfigured IdP can't break login or stall startup.
-- **Embedded SPA, single binary.** `rust-embed` bakes `ui/dist` into the executable with SPA
+- **Embedded SPA, single binary.** `rust-embed` bakes `ui/build` into the executable with SPA
   fallback, so the console ships with no Node toolchain and no external web server; the shell is
   public because it carries no cluster data.
 - **Plain HTTP, fronted by the proxy.** Like the auth service, webadmin does no TLS itself and binds
@@ -361,3 +373,22 @@ without leaking the secret, `login_redirect` builds the authorization URL, and `
 single-use and rejects unknown/replayed state. `src/assets.rs` tests assert `index.html` is embedded,
 the SPA serves at `/web/admin`, an unknown client route falls back to `index.html`, and a JS asset is
 served with the right content type.
+
+## Resources console & unified command cores (specs/resources-console)
+
+The console groups infrastructure under a single **Resources** sidebar item: a summary page
+(`GET /admin/v1/resources/summary` — counts of relays, connector agents, pathways, remote clusters)
+plus four children — Relays, Connectors (connector *agents* / bots, `GET /admin/v1/connector_agents`),
+Pathways, and Remote/Trusted clusters. The summary's relay count and the Relays page both reflect
+**direct-cluster relays only** (`ClusterNode` kind); pathway tunnels are represented on the Pathways
+page (status) and leaf tunnels on the Remote clusters page (tunnel online state), so the counts agree.
+Creation flows: **Add Relay** (`POST /admin/v1/relays`) mints a
+single-use, expiring node-join token and returns a generated relay YAML (token shown once, never in
+the YAML); **Add Pathway** (`POST /admin/v1/pathways`) shapes a friendly form into the orchestrator's
+`CreateReq`; the **Remote clusters** mint flow returns the enriched `{token, cluster_name, root_addr,
+tunnel_addr}` so the UI assembles a full leaf-join config (Helm values + `pathwardctl federation join`).
+
+Every operation that is also exposed by the CLI (roles, locks, audit, federation, relay provisioning)
+delegates to `pw-adminops` so the two doors share one implementation; the handlers here keep only
+authn/CSRF and DTO projection (e.g. the relay/remote-cluster `online` flag and `RoleDto`). Secrets are
+never placed in a ConfigMap or in any generated YAML.

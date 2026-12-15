@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "snake_case")]
 pub enum ImageSource {
     /// A microVM kernel + root filesystem (Firecracker, Cloud Hypervisor, QEMU).
+    /// Production Firecracker accepts only owner-authorized `sha256:<lowercase digest>` catalog
+    /// references. Mock backends keep opaque image inputs; they do not disable production checks.
     KernelRootfs { kernel: String, rootfs: String },
     /// An OCI image reference (Kata Containers and similar).
     Oci(String),
@@ -70,6 +72,63 @@ pub struct EgressPolicy {
     pub allowed: Vec<String>,
 }
 
+/// Control-plane policy and catalog snapshot delivered only over trusted host control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressPolicySnapshot {
+    pub revision: String,
+    pub policy: EgressPolicy,
+    /// Canonical guest DNS hostname → exact application catalog identity.
+    pub internal_apps: std::collections::BTreeMap<String, String>,
+}
+
+impl EgressPolicySnapshot {
+    pub const MAX_INTERNAL_APPS: usize = 256;
+    pub const MAX_DESTINATIONS: usize = 1024;
+    /// Leaves room for bounded runtime identities in the 64 KiB authority request.
+    pub const MAX_WIRE_BYTES: usize = 48 * 1024;
+
+    pub fn validate(&self) -> pw_errs::Result<()> {
+        use pw_errs::Error;
+        if self.revision.is_empty() || self.revision.len() > 128 {
+            return Err(Error::bad_parameter("invalid egress policy revision"));
+        }
+        if self.internal_apps.len() > Self::MAX_INTERNAL_APPS
+            || self.internal_apps.iter().any(|(hostname, app)| {
+                hostname.is_empty() || hostname.len() > 253 || app.trim().is_empty()
+                    || app.len() > 1024 || app.chars().any(char::is_control)
+            })
+            || self.policy.allowed.len() > Self::MAX_DESTINATIONS
+            || self.policy.allowed.iter().any(|name| name.is_empty() || name.len() > 253)
+        {
+            return Err(Error::bad_parameter("egress snapshot exceeds destination bounds"));
+        }
+        struct Remaining(usize);
+        impl std::io::Write for Remaining {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > self.0 {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                self.0 -= bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        serde_json::to_writer(Remaining(Self::MAX_WIRE_BYTES), self)
+            .map_err(|_| Error::bad_parameter("egress snapshot exceeds authority wire bound"))
+    }
+}
+
+/// Engine acknowledgement: a revision is ready only after revoked I/O has joined.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressStatus {
+    pub generation: u64,
+    pub revision: String,
+    pub ready: bool,
+    pub stopped: bool,
+}
+
 impl EgressPolicy {
     /// An open egress policy with no allow-list.
     pub fn unrestricted() -> Self {
@@ -88,18 +147,37 @@ impl EgressPolicy {
     }
 }
 
-/// The short-lived delegated identity + tunnel coordinates injected into the guest at provision.
+/// The short-lived delegated identity + finite trust enrollment + tunnel coordinates injected
+/// into the guest at provision.
 ///
-/// Filled in by the orchestrator; never settable by an API client (the field is `#[serde(skip)]` on
-/// [`PathwaySpec`]). The guest holds this only for the Pathway's lifetime — no durable secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Filled in by the orchestrator, which discards any API-supplied value. The field serializes
+/// for authenticated host transport; operation records exclude it and retain no guest secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InjectedIdentity {
     pub cert_pem: String,
     pub key_pem: String,
-    pub ca_pem: String,
+    pub trust: pw_authclient::TrustEnrollment,
     pub proxy_addr: String,
     pub proxy_sni: String,
     pub pathway_id: String,
+    pub operation_id: String,
+    pub generation: String,
+}
+
+impl std::fmt::Debug for InjectedIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InjectedIdentity")
+            .field("cert_pem", &"[redacted]")
+            .field("key_pem", &"[redacted]")
+            .field("trust", &"[redacted]")
+            .field("proxy_addr", &self.proxy_addr)
+            .field("proxy_sni", &self.proxy_sni)
+            .field("pathway_id", &self.pathway_id)
+            .field("operation_id", &self.operation_id)
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 
 /// The backend-agnostic request to materialize a runtime (Requirement 2.2).
@@ -210,7 +288,6 @@ impl PathwaySpec {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use pw_errs::Error;

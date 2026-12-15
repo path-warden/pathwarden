@@ -46,7 +46,8 @@ fn decode_handle(h: &VmHandle) -> Result<(String, String, u32)> {
         [id, socket, pid] => Ok((
             id.to_string(),
             socket.to_string(),
-            pid.parse().unwrap_or(0),
+            pid.parse()
+                .map_err(|error| Error::bad_parameter(format!("malformed qemu pid: {error}")))?,
         )),
         _ => Err(Error::bad_parameter("malformed qemu handle")),
     }
@@ -76,13 +77,21 @@ async fn qmp(socket: &str, command: &str) -> Result<String> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     // Greeting.
-    let _ = lines.next_line().await;
+    lines
+        .next_line()
+        .await
+        .map_err(|e| Error::unavailable(format!("qmp greeting: {e}")))?
+        .ok_or_else(|| Error::unavailable("qmp: no greeting"))?;
     // Negotiate.
     write
         .write_all(b"{\"execute\":\"qmp_capabilities\"}\n")
         .await
         .map_err(|e| Error::unavailable(format!("qmp caps: {e}")))?;
-    let _ = lines.next_line().await;
+    lines
+        .next_line()
+        .await
+        .map_err(|e| Error::unavailable(format!("qmp capabilities reply: {e}")))?
+        .ok_or_else(|| Error::unavailable("qmp: no capabilities reply"))?;
     // The actual command.
     write
         .write_all(format!("{command}\n").as_bytes())
@@ -120,26 +129,46 @@ impl VmBackend for QemuBackend {
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
         let id = format!("qemu-{n}");
         let socket = format!("{}/{id}.qmp", self.config.run_dir);
-        let _ = tokio::fs::remove_file(&socket).await;
+        match tokio::fs::remove_file(&socket).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::unavailable(format!(
+                    "remove stale qmp socket: {error}"
+                )))
+            }
+        }
 
         // Configure the whole VM via launch args; QMP socket for control. `-S` starts paused so
         // `start` (cont) boots it.
         let child = Command::new(&self.config.binary)
             .args([
-                "-machine", "accel=kvm",
-                "-smp", &spec.vcpus.max(1).to_string(),
-                "-m", &spec.mem_mib.max(128).to_string(),
-                "-kernel", &kernel,
-                "-drive", &format!("file={rootfs},if=virtio,format=raw"),
-                "-append", "console=ttyS0 reboot=k panic=1",
-                "-netdev", &format!("tap,id=net0,ifname=qemu{n}tap,script=no,downscript=no"),
-                "-device", "virtio-net,netdev=net0",
-                "-qmp", &format!("unix:{socket},server,nowait"),
-                "-nographic", "-S",
+                "-machine",
+                "accel=kvm",
+                "-smp",
+                &spec.vcpus.max(1).to_string(),
+                "-m",
+                &spec.mem_mib.max(128).to_string(),
+                "-kernel",
+                &kernel,
+                "-drive",
+                &format!("file={rootfs},if=virtio,format=raw"),
+                "-append",
+                "console=ttyS0 reboot=k panic=1",
+                "-netdev",
+                &format!("tap,id=net0,ifname=qemu{n}tap,script=no,downscript=no"),
+                "-device",
+                "virtio-net,netdev=net0",
+                "-qmp",
+                &format!("unix:{socket},server,nowait"),
+                "-nographic",
+                "-S",
             ])
             .spawn()
             .map_err(|e| Error::unavailable(format!("spawn qemu: {e}")))?;
-        let pid = child.id().unwrap_or(0);
+        let pid = child
+            .id()
+            .ok_or_else(|| Error::internal("qemu child has no process id"))?;
         // Detach without leaking the Child (tokio does not kill on drop).
         drop(child);
 
@@ -216,33 +245,41 @@ fn pid_alive(pid: u32) -> bool {
 
 async fn kill_pid(pid: u32) -> Result<()> {
     if pid != 0 {
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status().await;
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .await;
     }
     Ok(())
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
 
     #[test]
-    fn capabilities_and_handle() {
+    fn capabilities_and_handle() -> TestResult {
         let be = QemuBackend::new(QemuConfig::default());
         assert_eq!(be.name(), "qemu");
-        assert!(be.capabilities().network_modes.contains(&NetworkMode::UserMode));
+        assert!(be
+            .capabilities()
+            .network_modes
+            .contains(&NetworkMode::UserMode));
         let h = encode_handle("qemu-3", "/run/x.qmp", 99);
-        let (id, sock, pid) = decode_handle(&h).unwrap();
-        assert_eq!((id.as_str(), sock.as_str(), pid), ("qemu-3", "/run/x.qmp", 99));
+        let (id, sock, pid) = decode_handle(&h)?;
+        assert_eq!(
+            (id.as_str(), sock.as_str(), pid),
+            ("qemu-3", "/run/x.qmp", 99)
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn qemu_conformance_gated() {
-        if std::env::var("PATHWAYS_QEMU_TEST").is_err() {
-            eprintln!("skipping qemu conformance (set PATHWAYS_QEMU_TEST=1)");
-            return;
-        }
+    #[ignore = "requires QEMU and KVM; owned by the Task 16 runtime runner"]
+    async fn qemu_conformance_gated() -> TestResult {
         let be = QemuBackend::new(QemuConfig::default());
-        pw_pathways::run_conformance(&be).await.unwrap();
+        pw_pathways::run_conformance(&be).await?;
+        Ok(())
     }
 }

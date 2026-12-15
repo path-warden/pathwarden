@@ -1,0 +1,23 @@
+{
+  "name": "management-read",
+  "allow": [
+    {
+      "resources": ["role"],
+      "actions": ["read", "list"],
+      "labels": {"scope": "{{external.scope}}"}
+    },
+    {
+      "resources": ["role"],
+      "actions": ["read"],
+      "labels": {"scope": "engineering"}
+    }
+  ],
+  "deny": [
+    {
+      "resources": ["role"],
+      "actions": ["read", "list"],
+      "labels": {"scope": "production"}
+    }
+  ],
+  "session_ttl": 3600
+}

@@ -2,8 +2,8 @@
 
 ## Purpose
 `pw-ca` is pathwarden's certificate authority. It issues the three credential classes the cluster
-needs — TLS client/leaf certificates, SSH user/host certificates, and application JWTs — from a
-single in-memory authority. CA private keys are never held in plaintext at rest: they are sealed
+needs — TLS client/leaf certificates, SSH user/host certificates, and application JWTs — from
+accepted backend authority snapshots. CA private keys are never held in plaintext at rest: they are sealed
 with AES-256-GCM (`seal::Encryptor`). The authority supports graceful key rotation: when a key is
 rotated, the previous key stays active so verifiers continue to accept signatures from both the old
 and new CA during a grace period.
@@ -13,8 +13,8 @@ and new CA during a grace period.
 Types and trait (all in `lib.rs` unless noted):
 
 - `enum CaType { Ssh, Tls, Jwt }` — the three CA classes the authority manages.
-- `struct CertPair { pub cert_pem: String, pub key_pem: String }` — a PEM/OpenSSH-encoded
-  certificate and its private key.
+- `struct CertPair { pub cert_pem: String, pub key_pem: String, pub release_ref: ReleaseRef }` —
+  the credential, private key, and accepted issuance outcome reference.
 - `struct TlsCertReq` — request for a TLS leaf: `username`, `roles: Vec<String>`, `traits: Traits`,
   `cluster`, `ttl: Duration`, `renewable: bool`, `bot_name: Option<String>`,
   `pinned_ip: Option<std::net::IpAddr>`, `route_to_app: Option<RouteToApp>`.
@@ -36,24 +36,29 @@ pub trait Issuer: Send + Sync {
     /// All active CA public certs/keys for `t`, newest first (rotation grace).
     async fn ca_certs(&self, t: CaType) -> Result<Vec<String>>;
     /// Begin a rotation: a new key is added while the old remains active.
-    async fn rotate(&self, t: CaType) -> Result<()>;
+    async fn rotate(&self, t: CaType, operation_id: &str, actor: &str) -> Result<()>;
+    async fn jwt_signer(&self) -> Result<JwtSigner>;
 }
 ```
 
 The concrete authority:
 
 - `struct CertAuthority` — implements `Issuer`.
-  - `pub fn new(cluster: impl Into<String>, enc: Encryptor) -> Result<Self>` — generates one key of
-    each class on construction; `enc` seals all private material.
-  - `pub fn jwt_signing_material(&self) -> Result<(String, Vec<String>)>` — returns the newest JWT
-    CA private key PEM plus all active public key PEMs (used for browser web-session JWT
-    issuance/verification, supporting rotation).
+  - `CertAuthority::load_or_init(cluster, enc, backend, audit).await` — loads or initializes
+    persistent CA class state; `enc` seals private material and `audit` must use the same backend.
+  - `Issuer::jwt_signer(&self) -> Result<JwtSigner>` — asynchronously pins an opaque JWT signer.
+    Private key material stays inside the authority. Signing requires an exact-input, one-shot
+    authorization and accepted audit outcome; verification uses `Issuer::ca_certs(CaType::Jwt)`.
 
 Free helpers:
 
 - `pub fn pem_to_der(pem: &str) -> Result<Vec<u8>>` — decode the DER of the first cert in a PEM.
 - `pub fn identity_of(req: &TlsCertReq) -> Identity` — build a `pw_identity::Identity` from a TLS
   request's principal fields.
+- `credential_origin(backend, audit, fingerprint)` — resolves a verified TLS leaf's SHA-256 DER
+  fingerprint to its accepted original operation, credential ID, and expiry. Its
+  `authority_conditions()` fence both the index and original operation row at child publication.
+  Unknown, rewritten, unaccepted, or mismatched public certificates are rejected.
 
 Sealing (re-exported from `seal`):
 
@@ -65,35 +70,35 @@ Sealing (re-exported from `seal`):
 
 ## Architecture & Implementation
 
-### CertAuthority structure
-`CertAuthority` holds the cluster name, an `Encryptor`, and three `RwLock<Vec<_>>` lists — one per
-CA class — that hold active keys newest-last:
+### Accepted authority and credential provenance
+`CertAuthority` pins accepted TLS, SSH, and JWT class snapshots from its backend and retains
+continuity leases while signing. Private material remains sealed in those snapshots; mutation,
+signer claims, and outcomes use conditional backend/audit publication.
 
-```rust
-pub struct CertAuthority {
-    cluster: String,
-    enc: Encryptor,
-    tls: RwLock<Vec<TlsCa>>,
-    jwt: RwLock<Vec<JwtCa>>,
-    ssh: RwLock<Vec<SshCa>>,
-}
-```
+A typed TLS outcome publishes `/ca/credential-origins/<sha256(leaf DER)>` in the same accepted
+batch and revision as its original `/ca/operations/` row. The index references the actual
+operation, credential ID, bounded expiry, and outcome release. `credential_origin` checks the
+accepted release, both row revisions, committed operation state, and exact public leaf DER.
+Both rows remain downstream publication predicates. SSH certificate-looking text is not a
+TLS issuance and cannot create this index.
 
-The three private structs each store the public material in the clear and the private key sealed:
-- `TlsCa { cert_pem: String, key_sealed: Vec<u8> }`
-- `JwtCa { kid: String, public_pem: String, private_sealed: Vec<u8> }`
-- `SshCa { private_sealed: Vec<u8>, public_openssh: String }` (OpenSSH authorized_keys-line form)
+`pw_credentials` consumes this provenance before authorizing a child. The index is not inferred
+from caller claims, a fabricated parent operation ID, or CA key-rotation state.
 
-`RwLock` is `parking_lot`'s. There is no persistent backend — the authority is entirely in-memory
-("in-backend-less CA used by the auth service").
+### Durable clock observations
+Clock observers serialize locally and conditionally publish an audited cluster-wide high-water
+mark. A concurrent authority winning that conditional write is not a clock anomaly: the loser
+re-reads and verifies the committed mark, then samples local time after the read. Up to eight
+attempts retain the original genesis fence and any already-observed backward-clock anomaly;
+contention exhaustion remains unavailable. A changed genesis, lost continuity, invalid audit
+release, or a local clock behind the durable mark never becomes a successful observation.
+These retries do not extend certificate, overlap, or trust-view deadlines.
 
 ### TLS CA (rcgen)
-- CA key: `KeyPair::generate()` (rcgen's default — ECDSA P-256). Self-signed with CN
+- CA key: ML-DSA-87. Self-signed with CN
   `pathwarden <cluster> TLS CA`, `IsCa::Ca(BasicConstraints::Unconstrained)` (`generate_tls_ca`).
-- Leaf issuance (`issue_tls`): the CA cert/key are reconstructed from the stored PEM
-  (`KeyPair::from_pem` + `CertificateParams::from_ca_cert_pem(...).self_signed(...)`), a fresh leaf
-  `KeyPair::generate()` is created, and the leaf is signed via `params.signed_by(&leaf_key,
-  &ca_cert, &ca_key)`.
+- Leaf issuance uses the stored issuer and a fresh ML-DSA-87 key, or the verified subject public
+  key from a caller's CSR. In both cases the issuer signs with ML-DSA-87.
 - Subject DN: CN = `username`; cluster is carried in StreetAddress (`DnType::CustomDnType(vec![2,5,
   4,9])`, i.e. OID 2.5.4.9 — rcgen has no named variant); the first role is also placed in
   `OrganizationName` best-effort. A `SanType::DnsName(username)` SAN is added.
@@ -113,6 +118,12 @@ The three private structs each store the public material in the clear and the pr
   node_name), and each `valid_principal`, then `sign`s with the CA key. Both the cert and subject
   key are returned in OpenSSH text form inside `CertPair` (`cert_pem` actually holds the OpenSSH
   certificate text here).
+- User certificates include the CA-signed `authority@pathwarden` extension: JSON-encoded
+  original `SshUserReq.checks`, not the signer's temporary CA-snapshot checks. Direct SSH
+  admission requires nonempty signed source conditions and combines them with fresh
+  subject-lock checks before enrolling its session guard. Host certificates do not carry
+  this user-admission extension. Older user credentials without it are refused by the
+  guarded direct SSH entry point rather than admitted without live source revocation.
 
 ### JWT CA (jsonwebtoken)
 - CA key: `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)` (rcgen). The public key PEM is kept; the
@@ -144,9 +155,9 @@ last); the old key is never removed by this crate. Issuance always uses `.last()
 both old and new CA material and accept signatures from either during the grace window.
 
 ### Key sealing (`seal.rs`)
-`Encryptor` derives a 32-byte AES-256-GCM key from a master secret using HKDF-SHA256 (via `ring`):
-- `HKDF_SALT = b"pathwarden-static-salt"`, `HKDF_INFO = b"pathwarden ca key sealing v1"`.
-- `from_master` runs `Salt::new(HKDF_SHA256, SALT).extract(master).expand([INFO], AES_256_GCM)` and
+`Encryptor` derives a 32-byte AES-256-GCM key from a master secret using HKDF-SHA384 (via `ring`):
+- `HKDF_SALT = b"pathwarden-static-salt"`, `HKDF_INFO = b"pathwarden ca key sealing v2"`.
+- `from_master` runs `Salt::new(HKDF_SHA384, SALT).extract(master).expand([INFO], AES_256_GCM)` and
   fills 32 key bytes into a `LessSafeKey`.
 - `from_env` reads `PATHWARD_ENCRYPTION_KEY`; if unset/empty it generates a random 32-byte master
   with `SystemRandom` and sets `ephemeral = true` (caller is expected to warn — cluster state
@@ -170,8 +181,8 @@ both old and new CA material and accept signatures from either during the grace 
   prior CA, avoiding a hard cutover.
 - **Ephemeral-key trade-off is explicit.** Missing env key does not fail startup; it yields a
   random key and an `ephemeral` flag, accepting that sealed state is lost on restart.
-- **ES256 / P-256 / Ed25519 chosen per class.** TLS and JWT use ECDSA P-256 (small, widely
-  supported, fast verify); SSH uses Ed25519 (the modern OpenSSH default).
+- **Per-protocol signatures.** The private TLS and recovery authorities use ML-DSA-87. JWTs retain
+  ES256 and SSH retains Ed25519 for interoperability with their existing verifiers.
 
 ## Dependencies
 
@@ -181,7 +192,7 @@ Internal:
   certs (single source of truth shared with verifiers).
 
 External:
-- `ring` — HKDF-SHA256 key derivation, AES-256-GCM AEAD, SHA-256 for the JWT `kid`, and
+- `ring` — HKDF-SHA384 key derivation, AES-256-GCM AEAD, SHA-256 for the JWT `kid`, and
   `SystemRandom`.
 - `rcgen` (feature `x509-parser`) — TLS CA + leaf generation/signing; also the ECDSA P-256 keypair
   for the JWT CA.

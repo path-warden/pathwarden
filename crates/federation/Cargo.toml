@@ -1,0 +1,28 @@
+[package]
+name = "pw-federation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pw-errs = { path = "../errs" }
+pw-audit = { path = "../audit" }
+pw-backend = { path = "../backend" }
+pw-rbac = { path = "../rbac" }
+pw-identity = { path = "../identity" }
+pw-ca = { path = "../ca" }
+pw-sso = { path = "../sso" }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ring = { workspace = true }
+hex = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+pw-test-support = { path = "../test-support" }
+tokio = { workspace = true }
+rcgen = { workspace = true }

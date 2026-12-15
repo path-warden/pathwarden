@@ -1,347 +1,286 @@
-//! `pw-pathways-firecracker` — the Firecracker reference [`VmBackend`] (specs/pathways §3.4;
-//! Requirement 4, 8).
-//!
-//! Drives the Firecracker REST API over a per-VM Unix socket: spawn the process, configure the guest
-//! (machine config, boot source, rootfs drive, tap network interface), inject the delegated identity
-//! via MMDS, and start the instance. Teardown kills the process and releases the socket + tap
-//! idempotently. Compiles on all platforms; runs on Linux with KVM. Conformance is env-gated
-//! (`PATHWAYS_FC_TEST=1`).
+//! Firecracker owns a private userspace-egress link, sandbox, and source-authorized lifetime.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod http;
-mod net;
+mod layers;
+mod lease;
+mod recovery;
+mod runtime;
+mod sandbox;
+mod self_test;
+pub use catalog::CatalogConfig;
+pub use sandbox::run_helper as run_sandbox_helper;
+pub use sandbox::run_exec_helper as run_sandbox_exec_helper;
+pub use self_test::FirecrackerSelfTest;
 
 use async_trait::async_trait;
 use pw_errs::{Error, Result};
-use pw_pathways::{
-    Capabilities, ComputeStatus, ConnectInfo, ImageKind, ImageSource, NetworkMode, PathwaySpec,
-    VmBackend, VmHandle,
-};
+use pw_pathways::{Capabilities, ComputeStatus, ConnectInfo, EffectFence, EgressPolicySnapshot,
+    EgressStatus, ImageKind, NetworkMode, PathwaySpec, Placement, RuntimeIdentity, VmBackend, VmHandle};
+use pw_pathways_egress::RuntimeAuthority;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-use tokio::process::Command;
+use std::{collections::HashMap, path::Path, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
-/// Static configuration for the Firecracker backend (paths + a host networking base).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirecrackerConfig {
-    /// Path to the `firecracker` binary.
     pub binary: String,
-    /// Directory for per-VM API sockets.
+    pub bubblewrap: String,
+    /// A delegated cgroup-v2 subtree with cpu, memory, and pids controllers enabled.
+    pub cgroup_root: String,
+    /// Protected private images, ownership receipts, and per-allocation API directories.
     pub run_dir: String,
-    /// Host CIDR template assigned to each VM's tap (the host side), e.g. `172.16.0.1/30`.
-    pub host_cidr: String,
+    pub catalog: CatalogConfig,
 }
 
-impl Default for FirecrackerConfig {
-    fn default() -> Self {
-        FirecrackerConfig {
-            binary: "firecracker".into(),
-            run_dir: "/run/pathways".into(),
-            host_cidr: "172.16.0.1/30".into(),
-        }
-    }
-}
-
-/// The per-VM handle, serialized into [`VmHandle`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FcHandle {
     id: String,
     socket: String,
-    tap: String,
     pid: u32,
+    process_start: String,
+    layer: layers::LayerHandle,
+    runtime: RuntimeIdentity,
+    operation_id: String,
 }
-
 impl FcHandle {
     fn encode(&self) -> Result<VmHandle> {
-        let json = serde_json::to_string(self)
-            .map_err(|e| Error::internal(format!("fc handle encode: {e}")))?;
-        Ok(VmHandle::new(json))
+        serde_json::to_string(self).map(VmHandle::new).map_err(Error::internal)
     }
-    fn decode(h: &VmHandle) -> Result<FcHandle> {
-        serde_json::from_str(h.as_str())
-            .map_err(|e| Error::bad_parameter(format!("fc handle decode: {e}")))
+    fn decode(handle: &VmHandle) -> Result<Self> {
+        serde_json::from_str(handle.as_str()).map_err(|_| Error::access_denied("invalid Firecracker runtime handle"))
     }
 }
 
-/// The Firecracker backend.
+struct Instance {
+    identity: pw_pathways::RecoveryIdentity,
+    lease: lease::RuntimeLease,
+    ready: OnceLock<runtime::Ready>,
+    bootstrap_cleared: tokio::sync::Mutex<bool>,
+}
+type Instances = Arc<Mutex<HashMap<String, Arc<Instance>>>>;
+
 pub struct FirecrackerBackend {
-    config: FirecrackerConfig,
-    counter: AtomicU64,
+    config: Arc<FirecrackerConfig>,
+    catalog: Arc<catalog::Catalog>,
+    layers: Arc<layers::Layers>,
+    authority: Arc<dyn RuntimeAuthority>,
+    instances: Instances,
+    fence: Option<Arc<dyn EffectFence>>,
 }
-
 impl FirecrackerBackend {
-    pub fn new(config: FirecrackerConfig) -> Self {
-        FirecrackerBackend {
-            config,
-            counter: AtomicU64::new(0),
+    pub fn new(config: FirecrackerConfig, authority: Arc<dyn RuntimeAuthority>) -> Result<Self> {
+        let catalog = Arc::new(catalog::Catalog::load(&config.catalog)?);
+        let layers = Arc::new(layers::Layers::open(Path::new(&config.run_dir))?);
+        Ok(Self { config: Arc::new(config), catalog, layers, authority,
+            instances: Arc::new(Mutex::new(HashMap::new())), fence: None })
+    }
+    fn fence(&self) -> Result<&dyn EffectFence> {
+        self.fence.as_deref().ok_or_else(|| Error::access_denied("Firecracker requires a host operation fence"))
+    }
+    fn check_fence(&self) -> Result<()> { self.fence()?.check() }
+    fn bound_handle(&self, handle: &VmHandle) -> Result<FcHandle> {
+        let handle = FcHandle::decode(handle)?;
+        if handle.id != handle.layer.id || handle.socket != self.layers.socket(&handle.layer)?
+            || handle.runtime.generation != handle.layer.generation {
+            return Err(Error::access_denied("runtime handle does not match its private allocation"));
         }
+        Ok(handle)
+    }
+    fn instance(&self, handle: &FcHandle) -> Result<Arc<Instance>> {
+        let instances = self.instances.lock().map_err(|_| Error::unavailable("runtime ownership registry poisoned"))?;
+        let instance = instances.get(&handle.runtime.pathway_id)
+            .ok_or_else(|| Error::unavailable("runtime has no live owner; reconciliation is required"))?;
+        if instance.ready.get().is_none_or(|ready| ready.handle != *handle) {
+            return Err(Error::access_denied("runtime handle differs from its retained owner"));
+        }
+        Ok(instance.clone())
+    }
+    fn live(&self, instance: &Instance) -> Result<()> {
+        self.check_fence()?;
+        if !instance.lease.is_live() || instance.ready.get().is_none_or(|ready| !ready.engine.status().ready) {
+            return Err(Error::unavailable("runtime root or packet engine is not live"));
+        }
+        Ok(())
+    }
+    async fn registered(&self, handle: &FcHandle, instance: &Instance) -> Result<bool> {
+        self.live(instance)?;
+        let (ok, body) = http::get(&handle.socket, "/", self.fence()?).await?;
+        if !ok { return Err(Error::unavailable("Firecracker instance state request failed")); }
+        let state: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| Error::unavailable("invalid Firecracker instance state"))?;
+        if state.get("state").and_then(serde_json::Value::as_str) != Some("Running") { return Ok(false); }
+        let ready = instance.ready.get().ok_or_else(|| Error::unavailable("runtime preparation is incomplete"))?;
+        let revision = ready.engine.status().revision;
+        match self.authority.guest_registered(&handle.runtime, &handle.operation_id, &revision).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let mut cleared = instance.bootstrap_cleared.lock().await;
+        if !*cleared {
+            self.live(instance)?;
+            http::put(&handle.socket, "/mmds", b"{}", self.fence()?).await?;
+            *cleared = true;
+        }
+        self.live(instance)?;
+        Ok(ready.engine.status().revision == revision)
     }
 }
 
 #[async_trait]
 impl VmBackend for FirecrackerBackend {
-    fn name(&self) -> &str {
-        "firecracker"
+    fn with_fence(&self, fence: Arc<dyn EffectFence>) -> Result<Arc<dyn VmBackend>> {
+        Ok(Arc::new(Self { config: self.config.clone(), catalog: self.catalog.clone(), layers: self.layers.clone(),
+            authority: self.authority.clone(), instances: self.instances.clone(),
+            fence: Some(fence) }))
     }
-
+    fn recovery(&self) -> Option<&dyn pw_pathways::recovery::RuntimeRecovery> {
+        Some(self)
+    }
+    fn name(&self) -> &str { "firecracker" }
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            image_kinds: vec![ImageKind::KernelRootfs],
-            network_modes: vec![NetworkMode::Tap],
-            max_vcpus: 32,
-            max_mem_mib: 131_072,
-            max_disk_mib: 1_048_576,
-            supports_restricted_egress: true,
-            supports_snapshot: false,
-        }
+        Capabilities { image_kinds: vec![ImageKind::KernelRootfs], network_modes: vec![NetworkMode::Tap],
+            max_vcpus: 32, max_mem_mib: 131_072, max_disk_mib: 1_048_576,
+            supports_restricted_egress: true, supports_snapshot: false }
     }
-
-    async fn provision(&self, spec: &PathwaySpec) -> Result<VmHandle> {
-        let (kernel, rootfs) = match &spec.image {
-            ImageSource::KernelRootfs { kernel, rootfs } => (kernel.clone(), rootfs.clone()),
-            ImageSource::Oci(_) => {
-                return Err(Error::bad_parameter("firecracker requires a kernel+rootfs image"))
-            }
+    async fn provision(&self, _spec: &PathwaySpec) -> Result<VmHandle> {
+        Err(Error::access_denied("Firecracker requires an audit-released policy snapshot"))
+    }
+    async fn provision_released(&self, spec: &PathwaySpec, _placement: &Placement,
+        snapshot: &EgressPolicySnapshot, release: &pw_audit::ReleaseRef, audit: &dyn pw_audit::Log) -> Result<VmHandle> {
+        audit.check_release(release).await?;
+        self.check_fence()?;
+        snapshot.validate()?;
+        if snapshot.policy != spec.egress || !(1..=32).contains(&spec.vcpus)
+            || !(128..=131_072).contains(&spec.mem_mib) || spec.network != NetworkMode::Tap {
+            return Err(Error::access_denied("runtime resources or released egress policy mismatch"));
+        }
+        let identity = RuntimeIdentity::from_spec(spec)?;
+        let injected = spec.identity.as_ref().ok_or_else(|| Error::access_denied("missing guest identity"))?;
+        if injected.operation_id != release.operation_id {
+            return Err(Error::access_denied("guest delegation does not belong to the released operation"));
+        }
+        // Validate the capsule before allocating any process or namespace.
+        let mut capsule = injected.clone();
+        capsule.proxy_addr = format!("{}:{}", pw_pathways::runtime::GUEST_GATEWAY_V4, pw_pathways::runtime::GUEST_CONTROL_PORT);
+        pw_pathways::GuestBootstrap::from_identity(capsule)?;
+        let operation = self.fence.as_ref().ok_or_else(|| Error::access_denied("missing operation fence"))?.clone();
+        let (guard, authority) = self.authority.acquire(&identity, &injected.operation_id, &snapshot.revision).await?;
+        let root = guard.cancellation_token();
+        let attempt = root.clone().drop_guard();
+        let id = identity.pathway_id.clone();
+        let recovery_identity = pw_pathways::RecoveryIdentity {
+            runtime: identity.clone(), provision_operation_id: injected.operation_id.clone(),
         };
-        let n = self.counter.fetch_add(1, Ordering::SeqCst);
-        let id = format!("fc-{n}");
-        let socket = format!("{}/{id}.sock", self.config.run_dir);
-        let tap = format!("fc{n}tap");
-
-        // Networking first so a failure tears down before we spawn anything (Requirement 8.4).
-        if let Err(e) = net::create_tap(&tap, &self.config.host_cidr).await {
-            let _ = net::delete_tap(&tap).await;
-            return Err(e);
-        }
-
-        // Spawn the Firecracker process bound to a fresh API socket.
-        let _ = tokio::fs::remove_file(&socket).await;
-        let child = Command::new(&self.config.binary)
-            .args(["--api-sock", &socket])
-            .spawn()
-            .map_err(|e| {
-                Error::unavailable(format!("spawn firecracker: {e}"))
-            })?;
-        let pid = child.id().unwrap_or(0);
-        // Detach: tokio does not kill the process on drop (kill_on_drop is false), so dropping
-        // the handle leaves the VM running; teardown reaps it by pid.
-        drop(child);
-
-        if let Err(e) = self.configure(&socket, &tap, spec, &kernel, &rootfs).await {
-            let _ = net::delete_tap(&tap).await;
-            let _ = kill_pid(pid).await;
-            let _ = tokio::fs::remove_file(&socket).await;
-            return Err(e);
-        }
-
-        FcHandle {
-            id,
-            socket,
-            tap,
-            pid,
-        }
-        .encode()
+        let boot = runtime::Boot { config: self.config.clone(), layers: self.layers.clone(),
+            catalog: self.catalog.clone(), fence: runtime::Fence { operation, root },
+            identity, operation_id: injected.operation_id.clone() };
+        let (ready, result) = tokio::sync::oneshot::channel();
+        let instance = {
+            let mut instances = self.instances.lock().map_err(|_| Error::unavailable("runtime ownership registry poisoned"))?;
+            if instances.contains_key(&id) { return Err(Error::access_denied("runtime allocation already has an owner")); }
+            let lease = lease::RuntimeLease::start(guard, boot.run(spec.clone(), snapshot.clone(), authority, ready));
+            let instance = Arc::new(Instance { identity: recovery_identity, lease,
+                ready: OnceLock::new(), bootstrap_cleared: tokio::sync::Mutex::new(false) });
+            instances.insert(id, instance.clone());
+            instance
+        };
+        let ready = result.await.map_err(|_| Error::unavailable("runtime preparation exited without a result"))??;
+        let handle = ready.handle.encode()?;
+        instance.ready.set(ready).map_err(|_| Error::internal("runtime preparation completed twice"))?;
+        self.live(&instance)?;
+        attempt.disarm();
+        Ok(handle)
     }
-
     async fn start(&self, handle: &VmHandle) -> Result<()> {
-        let h = FcHandle::decode(handle)?;
-        http::put(
-            &h.socket,
-            "/actions",
-            br#"{"action_type":"InstanceStart"}"#,
-        )
-        .await
+        let handle = self.bound_handle(handle)?;
+        let instance = self.instance(&handle)?;
+        self.live(&instance)?;
+        http::put(&handle.socket, "/actions", br#"{"action_type":"InstanceStart"}"#, self.fence()?).await?;
+        self.live(&instance)
     }
-
     async fn wait_ready(&self, handle: &VmHandle, deadline: Instant) -> Result<()> {
-        // Boot/process liveness only; tunnel-registration readiness is composed by the orchestrator.
-        let h = FcHandle::decode(handle)?;
+        let handle = self.bound_handle(handle)?;
+        let instance = self.instance(&handle)?;
         loop {
-            if pid_alive(h.pid) {
-                // The instance-info endpoint returning 2xx means the API (and thus the VM) is up.
-                if let Ok((true, _)) = http::get(&h.socket, "/").await {
-                    return Ok(());
-                }
-            } else {
-                return Err(Error::unavailable("firecracker process exited"));
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::unavailable("firecracker readiness deadline elapsed"));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if Instant::now() >= deadline { return Err(Error::unavailable("authenticated guest readiness deadline elapsed")); }
+            if tokio::time::timeout_at(deadline.into(), self.registered(&handle, &instance)).await
+                .map_err(|_| Error::unavailable("authenticated guest readiness deadline elapsed"))?? { return Ok(()); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-
     async fn connect_info(&self, handle: &VmHandle) -> Result<ConnectInfo> {
-        let h = FcHandle::decode(handle)?;
-        Ok(ConnectInfo {
-            tunnel_key: format!("pathway/{}", h.id),
-        })
+        let handle = self.bound_handle(handle)?;
+        let instance = self.instance(&handle)?;
+        if !self.registered(&handle, &instance).await? { return Err(Error::unavailable("guest tunnel is not registered")); }
+        Ok(ConnectInfo { tunnel_key: format!("pathway/{}", handle.runtime.pathway_id) })
     }
-
     async fn status(&self, handle: &VmHandle) -> Result<ComputeStatus> {
-        let h = FcHandle::decode(handle)?;
-        if !pid_alive(h.pid) {
-            return Ok(ComputeStatus::Failed);
-        }
-        match http::get(&h.socket, "/").await {
-            Ok((true, _)) => Ok(ComputeStatus::Ready),
-            _ => Ok(ComputeStatus::Failed),
-        }
+        let handle = self.bound_handle(handle)?;
+        let instance = self.instance(&handle)?;
+        if !instance.lease.is_live() { return Ok(ComputeStatus::Terminating); }
+        Ok(if self.registered(&handle, &instance).await? { ComputeStatus::Ready } else { ComputeStatus::Provisioning })
     }
-
+    async fn update_egress_released(&self, handle: &VmHandle, expected: &str, snapshot: &EgressPolicySnapshot,
+        release: &pw_audit::ReleaseRef, audit: &dyn pw_audit::Log) -> Result<EgressStatus> {
+        audit.check_release(release).await?;
+        let handle = self.bound_handle(handle)?;
+        let instance = self.instance(&handle)?;
+        self.live(&instance)?;
+        let ready = instance.ready.get().ok_or_else(|| Error::unavailable("runtime preparation is incomplete"))?;
+        let status = ready.engine.update(expected.to_owned(), snapshot.clone()).await?;
+        self.live(&instance)?;
+        Ok(status)
+    }
     async fn destroy(&self, handle: &VmHandle) -> Result<()> {
-        // Idempotent: kill the process (if any), release the tap, remove the socket.
-        let h = FcHandle::decode(handle)?;
-        let _ = kill_pid(h.pid).await;
-        let _ = net::delete_tap(&h.tap).await;
-        let _ = tokio::fs::remove_file(&h.socket).await;
-        Ok(())
+        // Destruction is deny-only and must remain possible after an operation fence expires.
+        let handle = self.bound_handle(handle)?;
+        self.instance(&handle)?.lease.stop().await
     }
 }
 
-impl FirecrackerBackend {
-    async fn configure(
-        &self,
-        socket: &str,
-        tap: &str,
-        spec: &PathwaySpec,
-        kernel: &str,
-        rootfs: &str,
-    ) -> Result<()> {
-        // Wait briefly for the API socket to appear.
-        for _ in 0..50 {
-            if tokio::fs::metadata(socket).await.is_ok() {
+async fn configure(socket: &str, spec: &PathwaySpec, fence: &dyn EffectFence) -> Result<()> {
+    fence.check()?;
+    let mut identity = spec.identity.clone().ok_or_else(|| Error::access_denied("guest bootstrap identity is required"))?;
+    identity.proxy_addr = format!("{}:{}", pw_pathways::runtime::GUEST_GATEWAY_V4, pw_pathways::runtime::GUEST_CONTROL_PORT);
+    let bootstrap = pw_pathways::GuestBootstrap::from_identity(identity)?;
+    let digest = pw_pathways::GuestBootstrap::digest(&bootstrap.serialize()?)?;
+    let link = pw_pathways_egress::packet::LinkConfig::default();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        fence.check()?;
+        match tokio::fs::symlink_metadata(socket).await {
+            Ok(metadata) => {
+                use std::os::unix::fs::FileTypeExt;
+                if !metadata.file_type().is_socket() { return Err(Error::access_denied("runtime API path is not a socket")); }
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline =>
+                tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(error) => return Err(Error::unavailable(format!("runtime API socket unavailable: {error}"))),
         }
-
-        let machine = serde_json::json!({
-            "vcpu_count": spec.vcpus.max(1),
-            "mem_size_mib": spec.mem_mib.max(128),
-        });
-        http::put(socket, "/machine-config", machine.to_string().as_bytes()).await?;
-
-        let boot = serde_json::json!({
-            "kernel_image_path": kernel,
-            "boot_args": "console=ttyS0 reboot=k panic=1 pci=off",
-        });
-        http::put(socket, "/boot-source", boot.to_string().as_bytes()).await?;
-
-        let drive = serde_json::json!({
-            "drive_id": "rootfs",
-            "path_on_host": rootfs,
-            "is_root_device": true,
-            "is_read_only": false,
-        });
-        http::put(socket, "/drives/rootfs", drive.to_string().as_bytes()).await?;
-
-        let netif = serde_json::json!({
-            "iface_id": "eth0",
-            "host_dev_name": tap,
-        });
-        http::put(socket, "/network-interfaces/eth0", netif.to_string().as_bytes()).await?;
-
-        // Inject the delegated identity + agent config via MMDS (no static secret on disk).
-        if let Some(identity) = &spec.identity {
-            let mmds = serde_json::json!({
-                "pathways": {
-                    "cert_pem": identity.cert_pem,
-                    "key_pem": identity.key_pem,
-                    "ca_pem": identity.ca_pem,
-                    "proxy_addr": identity.proxy_addr,
-                    "proxy_sni": identity.proxy_sni,
-                    "pathway_id": identity.pathway_id,
-                }
-            });
-            http::put(socket, "/mmds", mmds.to_string().as_bytes()).await?;
-        }
-        Ok(())
     }
-}
-
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // `kill -0` probes existence without signaling.
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-async fn kill_pid(pid: u32) -> Result<()> {
-    if pid == 0 {
-        return Ok(());
-    }
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .await;
-    Ok(())
+    let machine = serde_json::json!({"vcpu_count": spec.vcpus, "mem_size_mib": spec.mem_mib});
+    http::put(socket, "/machine-config", &serde_json::to_vec(&machine).map_err(Error::internal)?, fence).await?;
+    let boot = serde_json::json!({"kernel_image_path": sandbox::KERNEL_PATH,
+        "boot_args": format!("console=ttyS0 reboot=k panic=1 pci=off ip={}::{}:255.255.255.0::eth0:off pathwarden.bootstrap_sha256={} pathwarden.pathway_id={} pathwarden.generation={}",
+            link.guest_v4, link.gateway_v4, digest, bootstrap.identity.pathway_id, bootstrap.identity.generation)});
+    http::put(socket, "/boot-source", &serde_json::to_vec(&boot).map_err(Error::internal)?, fence).await?;
+    let drive = serde_json::json!({"drive_id":"rootfs", "path_on_host":sandbox::ROOTFS_PATH,
+        "is_root_device":true, "is_read_only":false});
+    http::put(socket, "/drives/rootfs", &serde_json::to_vec(&drive).map_err(Error::internal)?, fence).await?;
+    let net = serde_json::json!({"iface_id":"eth0", "host_dev_name":"tap-fc", "guest_mac":
+        format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", link.guest_mac[0], link.guest_mac[1],
+            link.guest_mac[2], link.guest_mac[3], link.guest_mac[4], link.guest_mac[5])});
+    http::put(socket, "/network-interfaces/eth0", &serde_json::to_vec(&net).map_err(Error::internal)?, fence).await?;
+    http::put(socket, "/mmds/config", br#"{"version":"V2","network_interfaces":["eth0"],"ipv4_address":"169.254.169.254"}"#, fence).await?;
+    let document = serde_json::json!({"pathways": bootstrap});
+    http::put(socket, "/mmds", &serde_json::to_vec(&document).map_err(Error::internal)?, fence).await
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn handle_roundtrips() {
-        let h = FcHandle {
-            id: "fc-1".into(),
-            socket: "/run/x.sock".into(),
-            tap: "fc1tap".into(),
-            pid: 1234,
-        };
-        let encoded = h.encode().unwrap();
-        let decoded = FcHandle::decode(&encoded).unwrap();
-        assert_eq!(decoded.id, "fc-1");
-        assert_eq!(decoded.pid, 1234);
-    }
-
-    #[test]
-    fn capabilities_declare_kernel_rootfs_and_tap() {
-        let be = FirecrackerBackend::new(FirecrackerConfig::default());
-        let caps = be.capabilities();
-        assert!(caps.image_kinds.contains(&ImageKind::KernelRootfs));
-        assert!(caps.network_modes.contains(&NetworkMode::Tap));
-        assert!(caps.supports_restricted_egress);
-    }
-
-    #[test]
-    fn oci_image_rejected_by_capability() {
-        use pw_pathways::EgressPolicy;
-        let be = FirecrackerBackend::new(FirecrackerConfig::default());
-        let spec = PathwaySpec {
-            backend: "firecracker".into(),
-            image: ImageSource::Oci("img".into()),
-            vcpus: 1,
-            mem_mib: 256,
-            disk_mib: 512,
-            network: NetworkMode::Tap,
-            egress: EgressPolicy::unrestricted(),
-            labels: Default::default(),
-            ttl_secs: 60,
-            identity: None,
-        };
-        assert!(spec.validate_against(&be.capabilities()).is_err());
-    }
-
-    /// Env-gated live conformance (needs a real `firecracker` binary, KVM, and a kernel+rootfs).
-    /// Mirrors how `backend-pg`/`backend-dynamo` gate their live suites.
-    #[tokio::test]
-    async fn firecracker_conformance_gated() {
-        if std::env::var("PATHWAYS_FC_TEST").is_err() {
-            eprintln!("skipping firecracker conformance (set PATHWAYS_FC_TEST=1 to run)");
-            return;
-        }
-        let be = FirecrackerBackend::new(FirecrackerConfig::default());
-        pw_pathways::run_conformance(&be).await.unwrap();
-    }
-}
+mod catalog_tests;

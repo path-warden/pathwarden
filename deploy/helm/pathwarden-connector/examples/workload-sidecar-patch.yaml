@@ -1,0 +1,50 @@
+# Apply to the consumer Deployment after installing the chart's agent ConfigMap.
+# The consumer container (UID 10001 here) receives only SPIFFE_ENDPOINT_SOCKET.
+spec:
+  template:
+    metadata:
+      labels: {pathwarden.io/workload-consumer: "true"}
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: prepare-workload-runtime
+          image: ${CONNECTOR_IMAGE}
+          command: ["/bin/sh", "-ec", "mkdir -p /run/pathwarden/private /var/lib/pathwarden/identity; chmod 2750 /run/pathwarden/private; chmod 700 /var/lib/pathwarden/identity"]
+          securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: workload-socket, mountPath: /run}
+            - {name: connector-identity, mountPath: /var/lib/pathwarden}
+      securityContext: {runAsNonRoot: true, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      serviceAccountName: ${WORKLOAD_SERVICE_ACCOUNT}
+      containers:
+        - name: pathwarden-connector
+          image: ${CONNECTOR_IMAGE}
+          args: [workload, --config, /etc/pathwarden/workload/config.yaml]
+          volumeMounts:
+            - {name: workload-config, mountPath: /etc/pathwarden/workload, readOnly: true}
+            - {name: connector-ca, mountPath: /etc/pathwarden/ca, readOnly: true}
+            - {name: connector-identity, mountPath: /var/lib/pathwarden}
+            - {name: workload-tokens, mountPath: /var/run/pathwarden-agent/tokens, readOnly: true}
+            - {name: workload-socket, mountPath: /run/pathwarden, subPath: pathwarden}
+          securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        - name: consumer
+          securityContext: {runAsNonRoot: true, runAsUser: ${PEER_UID}, runAsGroup: ${PEER_UID}, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          env:
+            - {name: SPIFFE_ENDPOINT_SOCKET, value: unix:///run/pathwarden/private/spiffe.sock}
+          volumeMounts:
+            - {name: workload-socket, mountPath: /run/pathwarden, subPath: pathwarden, readOnly: true}
+      volumes:
+        - name: workload-config
+          configMap: {name: ${WORKLOAD_CONFIGMAP}, defaultMode: 0444}
+        - name: connector-ca
+          configMap: {name: ${CA_CONFIGMAP}, items: [{key: ca.pem, path: ca.pem}]}
+        - name: connector-identity
+          emptyDir: {sizeLimit: 16Mi}
+        - name: workload-socket
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: workload-tokens
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken: {path: join.jwt, audience: pathwarden-workload-enroll-v1, expirationSeconds: 600}
+              - serviceAccountToken: {path: issue.jwt, audience: pathwarden-workload-issue-v1, expirationSeconds: 600}
