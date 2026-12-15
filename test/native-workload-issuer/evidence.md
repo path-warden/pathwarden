@@ -142,11 +142,64 @@ The separate signing-crash lane passed all four X.509/JWT × precommit/postcommi
 | Original probe OCI index (`1.lock-040f6d629218`) | `1938187cc8fa2c384c12754dbe0e5dbd6fe2a1977a6cb54860e3bf16a7dafc52` |
 | Recovery probe OCI index (`1.recovery-865a7a6a915b`) | `9aaae38e75eb507de43f6e0882d874b0fdfc4722f6485212d0e255b6c0c369c9` |
 
+
 The earlier stream 503 was traced to Ledger's fresh JWT bundle fetch reaching a withdrawn Unix socket. Ledger now waits up to eight seconds for transport readiness on that request, without using a cached bundle or retrying a denial. The earlier bindings and rotation 503s did not independently establish that cause. Restore previously saw a TCP refusal; the fixture now waits for each Service's sole endpoint to target its new, ready, non-terminating pod before sending traffic. Two fixture installs aborted under node disk pressure before exercising stream or restore and are not counted as passes. Earlier decisions below apply only to their named candidates.
 
-### Replacement policy checks — both passed; other WI11 criteria remain open
+### Candidate versus published-artifact mapping
 
-[Current candidate and per-operation evidence](wi11-policy-rerun.json). Both replicas ran the same candidate (`localhost/wi11-pathward-server:1.policy-2c8ce9b7a008`); the binary extracted from the image matched the stripped build byte for byte.
+The digest table above is the retained **candidate** record, not a publication
+record. The tested server is a local `localhost/wi11-pathward-server` candidate;
+the connector and probe entries are local candidate OCI indexes. No release tag,
+GitHub Release asset, public GHCR image index, chart package, or CLI archive is
+recorded as an immutable match for these digests. In particular, this evidence
+does not provide a published CLI digest, and it does not establish that any
+published server, connector, or chart contains this candidate. The current
+checkout's release metadata is separate: application/appVersion `0.1.3`,
+cluster chart `0.4.3`, kube-agent chart `0.1.3`, and connector chart `0.1.0`;
+those version strings are not a claim that the WI11 candidate was shipped
+under them.
+
+The release owner registers the mapping only after a successful tag workflow:
+
+1. On the exact reviewed public commit, run `scripts/release-version.py TAG`;
+   the tag, workspace version, and all three chart `appVersion` values must
+   agree. The Release workflow then publishes release assets
+   `pathwarden-VERSION-linux-{amd64,arm64}.tar.gz` containing the signed
+   binaries and `MANIFEST.txt` with each binary's SHA-256 and ES256
+   signature. Record each archive SHA-256 and the CLI row from that manifest;
+   this is the CLI/server archive mapping.
+2. From those exact, checksum-verified archives, the package workflow pushes
+   `ghcr.io/path-warden/{pathward-server,relay,connector}:VERSION` as
+   multi-architecture indexes. Record each resolved index digest and verify
+   its raw manifest has exactly the expected Linux amd64 and arm64 child
+   digests. Do not substitute a local tag or a mutable `latest` reference.
+   Index existence does not extend this WI11 qualification to arm64.
+3. For each proposed published Linux/amd64 server and connector image, extract
+   the executable and runtime contents and compare them with the qualified
+   candidate: executable hashes, release revision/archive provenance, image
+   labels, configuration and relevant runtime files. A matching binary hash
+   alone does not bind the runtime image to the candidate. If that identity
+   cannot be established for the proposed published images and chart rendering,
+   rerun the applicable WI11 lanes, including crash qualification, against
+   those exact images and rendered chart.
+4. Record each published chart's OCI digest and chart `version` from
+   `oci://ghcr.io/path-warden/charts`; pull by that chart version, inspect its
+   values, and verify its default image reference is the corresponding
+   `repository@sha256:<index-digest>`. The chart package is the mapping for
+   the chart version; `appVersion` alone is insufficient.
+5. Add the release tag/commit, archive checksums, three image index digests,
+   three chart versions/digests, and the verification command output to the
+   retained release record. Until those independently observable values exist,
+   keep this WI11 result labeled candidate-only and do not advertise it as a
+   public release.
+
+This procedure follows the repository's tag-gated workflows: branch builds and
+local `localhost/*` images do not publish, and a failed/partial package job is
+not a valid installation target.
+
+### Earlier policy candidate: both revision checks passed; other criteria were open
+
+[Policy candidate and per-operation evidence](wi11-policy-rerun.json). Both replicas ran the same candidate (`localhost/wi11-pathward-server:1.policy-2c8ce9b7a008`); the binary extracted from the image matched the stripped build byte for byte.
 
 - **Sequential deployment: 56/56 passed.** The first request, a payments JWT on replica A, returned HTTP 200 without retry. All 40 authorized requests returned the expected identity with one release event and one result each. All eight payments denials (403) and eight stale-ledger conflicts (409) returned no credential and had zero release events and results. After each role write a new ledger enrollment under the unchanged binding obtained both profiles from both replicas. Each stale ledger operation matched a timestamped `admission` / `already_exists` diagnostic and the PostgreSQL role-generation conflict. This tests fresh enrollment, not uninterrupted use of an old grant.
 - **Inert PostgreSQL boundary: 4/4 cases passed.** For both profiles, the callback witnessed definition revision `124` before edit `385`, and role revision `66` before edit `386`. The stale operations published nothing. These are signing-revision witnesses in separate test databases; the deployment revisions are observations of committed policy, not live signing witnesses.

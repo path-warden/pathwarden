@@ -115,6 +115,18 @@ kubernetesJoin:
 
 `jwks.json` is mounted read-only. The remaining keys supply environment values: for example `subjects: workload:app-agent` and `relayBindings: '{"workload:app-agent":"edge-app"}'`, with `issuer` equal to the exact `iss` and `audiences` containing the projected audience. Every allowlisted account needs its own binding. Register `edge-app` with the reviewed config and `node,app` grants before enrollment. The chart creates no ConfigMap, ServiceAccount or RBAC resources. See [signer overlap and retirement](../../../docs/wp7-enrollment.md).
 
+### Native workload issuer (opt-in)
+
+The native issuer defaults to off. For a qualification deployment, pin `workloadIssuer.trustDomain`, the Kubernetes `issuer` and its reviewed JWKS `existingConfigMap`. List each independently reviewed recipient under `workloadIssuer.kubernetes.profiles`; each entry specifies `name`, `revision`, `namespace`, `serviceAccount`, `serviceAccountUID`, `bot` and `role` (see [two-binding values](examples/workload-issuer.yaml)). Every Auth replica receives the same list. A single legacy `profile` and its scalar fields remain valid **instead of** the list. For a drain, retain the configured bindings and trust domain when setting `enabled: false`. The chart mounts only public JWKS; it does not create ServiceAccounts or grant Kubernetes or issuer roles.
+
+The pinned Linux/amd64 WI11 candidate is qualified for the tested X.509/JWT lanes, but this is an opt-in candidate qualification, not a production-wide, federation, registry-image, tbot or multi-architecture claim. Keep `enabled: false` until the exact server, CLI, connector, SDK and verifier artifacts have been reviewed for your cohort.
+
+Set the server image to the reviewed build. Copy the [issuer overlay](examples/workload-issuer.yaml), replace its example fields using the enrolled cluster's **actual** public issuer, immutable JWKS and ServiceAccount UID, then add it after your standalone values with `helm upgrade ... -f standalone.yaml -f workload-issuer.yaml`. Use the exact issuer advertised by the Kubernetes API and pin the JWKS out of band. A deleted and recreated ServiceAccount has a different UID: review it as a new binding, not as a transparent restart. Do not publish or project a cluster admin token.
+
+The [consumer-side chart](../pathwarden-connector/README.md#native-workload-api-sidecar-opt-in) projects separate enrollment and issuance audiences, exposes only a pod-private socket and never shares agent state across replicas.
+
+**Drain before rollback:** upgrade every serving replica before enabling. To stop further enrollment/issuance, retain `trustDomain` and every current binding and revision (including the scalar fields on a legacy deployment), and set `enabled: false`. This sends a revision-checked disable; simply removing an entry does not revoke its durable authority. Keep public bundles available until all issued credentials expire plus skew and verifier refresh time. Retire verifier trust before downgrading to an unaware binary. Do not roll back a database snapshot to re-enable an older issuer. For an actual restore, keep the issuer drained and use the separately retained checkpoint and reviewed resume operation; never infer restore safety from a newly generated database status response.
+
 ## Qualification-only two-instance mode
 
 This mode is disabled for production releases and is rendered only when

@@ -85,3 +85,30 @@ kubectl -n "$NS" rollout status deploy/worker
 ```
 
 From the worker container, send the real application request to `127.0.0.1:9100` and verify the expected receiver response. A different pod must not be able to connect to the worker’s pod IP on that port. For additional applications, add one `--app` and one `--forward app-name=127.0.0.1:port` pair per app; bind each to a different port. **Do not use the standalone wildcard listener config in a sidecar.** Multi-replica consumers need independent grants, identities and durable storage per replica; increasing `replicas` on this example is not supported.
+## Native Workload API sidecar (opt-in)
+
+Use [workload-values.yaml](examples/workload-values.yaml) with a matching server and connector build. Unlike standalone TCP, this chart mode installs **only an immutable agent ConfigMap**. The application owner applies the [pod patch](examples/workload-sidecar-patch.yaml); Helm does not grant issuance, change another Deployment, or publish a socket Service. Pre-provision the ServiceAccount, native public CA ConfigMap, reviewed identity and scoped issuer role. Keep only `validateAudiences` and omit `peerQueryName` for a validation-only consumer.
+
+The pinned Linux/amd64 WI11 candidate qualified the tested sidecar lanes, but this remains opt-in and does not establish production-wide, federation, tbot or multi-architecture parity. Pin matching reviewed server, CLI and connector artifacts; do not enable a cohort from a floating or mixed-version image.
+
+```bash
+# Copy and review the example first. Use the chart pulled for your release, or its matching checkout.
+chart=./pathwarden-connector
+values=./payments-workload-values.yaml
+export CONNECTOR_IMAGE='ghcr.io/path-warden/connector@sha256:REPLACE_WITH_REVIEWED_DIGEST'
+helm upgrade --install payments-config "$chart" -n "$NS" -f "$values" --set-string image.ref="$CONNECTOR_IMAGE"
+export WORKLOAD_CONFIGMAP=$(yq -er .workloadSidecar.configMap "$values")
+export CA_CONFIGMAP=$(yq -er .workloadSidecar.caConfigMap "$values")
+export WORKLOAD_SERVICE_ACCOUNT=$(yq -er .workloadSidecar.serviceAccount "$values")
+export PEER_UID=$(yq -er .workloadSidecar.peerUID "$values")
+envsubst < "$chart/examples/workload-sidecar-patch.yaml" > payments-sidecar.yaml
+# Review container name, shared group, consumer UID, and all existing mounts. Do not merge
+# into a privileged pod or one with host namespaces, hostPath mounts, or untrusted init containers.
+kubectl -n "$NS" patch deploy payments --type strategic --patch-file payments-sidecar.yaml --dry-run=server -o yaml
+kubectl -n "$NS" patch deploy payments --type strategic --patch-file payments-sidecar.yaml
+kubectl -n "$NS" rollout status deploy/payments
+```
+
+Each replica gets independent agent state, pod-bound enrollment and issuance projections, and a memory-backed Unix socket. Only the connector mounts the projections and identity state. Only the designated consumer mounts the socket read-only and receives `SPIFFE_ENDPOINT_SOCKET`. An additional process with the same UID **and** socket access is indistinguishable from that consumer. Restrict pod mutation, exec, ephemeral containers, privileged workloads, ServiceAccount impersonation and token requests.
+
+For a config change create a new ConfigMap name under a separate release, roll the consumer to it, verify, then remove the old release. Pair 600-second projections with the cluster chart's 600-second freshness limit. Keep existing standalone TCP releases separate; never convert one in-place as a sidecar install. For a restore or rollback, drain issuance first and follow the cluster runbook's retained-checkpoint procedure; do not reuse an identity directory or infer safety from a restored status response.

@@ -28,6 +28,24 @@ requires a positioned snapshot and validated changes, not just a reconnected soc
 backend heartbeats and the three-second dead-peer deadline detect monitor loss; they never permit
 three seconds of cached authorization.
 
+### Native workload identity definitions
+
+The definition registry is off by default. To enable it, set `auth_service.workload_trust_domain`
+in a `v2` file (`auth.workload_trust_domain` in `v1`) and restart Auth. Use the same lowercase
+domain on every replica. The first enabled start pins it in the cluster backend; disabling the
+registry does not release the domain. A later start with a different domain fails.
+
+On the authenticated Auth transport, `pw_authclient::Client` exposes `create_workload_definition`,
+`get_workload_definition`, `list_workload_definitions`, `replace_workload_definition` and
+`delete_workload_definition`. Use the [v1 definition example](../canon/native-workload-issuer/design.md#resource-permission-and-recipient-req-002).
+Save the opaque revision returned by Auth: replacement and deletion require it. On a conflict,
+fetch again and review the current definition rather than retrying a stale edit. The resource
+name and SPIFFE ID cannot be changed in place.
+
+Creating a definition does **not** create a signer, issue a credential or provision a socket.
+The connector TCP path does not use this registry. The [implementation plan](../specs/native-workload-issuer/tasks.md)
+tracks issuance, local delivery and release qualification separately.
+
 ### Core server variables
 
 | Variable | Purpose |
@@ -145,6 +163,155 @@ All join requests hit `POST /auth/v1/join`. See
 [PathWarden vs Teleport](./pathwarden-vs-teleport.md) for how this compares to Teleport's delegated
 joins.
 
+### Kubernetes workload projection profile
+
+Set `auth.workload_trust_domain` to the canonical DNS name relying parties will trust. Auth
+pins this name and provisions two independent workload signing keys; leaving it unset on a
+fresh cluster provisions neither. Upgrade every Auth replica before enabling this feature.
+Set `PATHWARD_WORKLOAD_K8S_ENABLED=true` to enroll workload bots. This profile never reuses
+relay join configuration or audiences. Set `PATHWARD_WORKLOAD_K8S_ISSUER`, `PATHWARD_WORKLOAD_K8S_JWKS` (inline public JSON or a file), and `PATHWARD_WORKLOAD_K8S_PROFILES` (a JSON array with the same entries as the [Helm example](../deploy/helm/pathwarden-cluster/examples/workload-issuer.yaml)). Pin an independent, monotonically increasing numeric-string revision per binding. Alternatively, for one binding use the existing `PATHWARD_WORKLOAD_K8S_` scalar fields `PROFILE`, `REVISION`, `NAMESPACE`, `SERVICE_ACCOUNT`, `SERVICE_ACCOUNT_UID`, `BOT`, and `ROLE` **instead of** `PROFILES`. Optional
+`PATHWARD_WORKLOAD_K8S_MAX_FRESHNESS_SECS` defaults to 300 seconds.
+
+The first enabled startup creates the named `BotRecord` with that permitted role in one audited
+transaction. The RBAC role itself must already exist before enrollment. A durable
+bootstrap marker prevents restart or stale replicas from recreating a removed/revoked bot. If the
+marker or bot record is absent after revocation, operator review must choose a new profile name (and
+bot name) rather than deleting the marker to force resurrection.
+
+Enrollment pins the pod UID from the signed projection, not from the connector configuration.
+To drain, set `PATHWARD_WORKLOAD_K8S_ENABLED=false` with the current list of bindings and revisions (or the legacy single profile name and revision). This writes revision-checked disable tombstones. Re-enabling requires an operator-reviewed **higher** revision; a stale replica or
+old revision cannot reactivate a disabled profile. Do not remove the variables to change authority:
+absence leaves the durable profile untouched. Rotate JWKS or bindings by publishing a new reviewed
+revision, then restart all Auth replicas.
+
+Run `connector workload --config /etc/pathwarden/connector.yaml` with `proxy_addr`,
+`ca_pem` (root CA file), and an agent-private `destination_dir`. Under `workload_enrollment`,
+set `binding`, `join_token_file`, and `issue_token_file`. Mount distinct pod-bound projections in
+the connector only: `pathwarden-workload-enroll-v1` for enrollment/renewal and
+`pathwarden-workload-issue-v1` for issuance. Set `expirationSeconds` and the Auth freshness
+limit together so the kubelet rotates the token before it becomes too old. Never share
+the destination volume across pods or mount either token in the consuming application.
+Verification is offline: pod deletion alone does not invalidate a signed token before expiry.
+Revoking the instance or binding stops new admissions. Without `api`, this command only
+maintains enrollment. To serve the Workload API in the application pod, add:
+
+```yaml
+workload_enrollment:
+  binding: payments
+  join_token_file: /run/pathwarden/proof/enroll
+  issue_token_file: /run/pathwarden/proof/issue
+  api:
+    socket: /run/spiffe/workload.sock
+    trust_domain: prod.example.org
+    delegated_role: payments-issuer
+    peers:
+      - uid: 10001
+        query: {name: payments-api}
+        bundles: true
+      - uid: 10002
+        bundles: true
+        validate_audiences: [ledger]
+```
+
+Pre-create `/run/spiffe` on a **pod-private** volume separate from `destination_dir`.
+Give the connector ownership and the consumer group search access (for example `2750`,
+with a shared GID). Do not give consumers directory write access. Mount only this
+volume in the application and set `SPIFFE_ENDPOINT_SOCKET=unix:///run/spiffe/workload.sock`.
+The socket is `0660`. Assign distinct nonroot UIDs: processes with the same UID and access
+to the same socket are indistinguishable. There is no TCP workload endpoint.
+
+The SDK supplies `workload.spiffe.io: true`. Auth verifies the current pod-bound
+issuance projection; the connector uses the UID from the Unix connection, not request
+metadata. `query` enables issuance only for identities allowed by the delegated role
+and definitions. Omitting `query` makes the second peer validation-only; accepting its
+token still requires the application's own subject and action authorization. Private
+leaf keys are returned on the socket, not written to the enrollment directory.
+
+### Workload credentials and public trust
+
+An enrolled parent can renew or delegate; it cannot issue an SVID directly. With the
+nonrenewable issuer child, use `pw_authclient::Client::issue_workload_svid`
+(`POST /auth/v1/workload/issue`). Supply a unique operation ID, an absolute expiry, the
+fresh issuance assertion, the trusted agent's kernel-observed nonroot peer UID, and either
+`{"name":"payments-api"}` or `{"labels":{"team":"payments"}}` as `query`. For `profile`, use
+`{"jwt":{"audiences":["ledger"]}}` (sorted unique audiences) or
+`{"x509":{"csr_pem":"<ML-DSA-87 CSR PEM>"}}`. Keep the CSR private key at the recipient.
+An exact retry while authorization is live returns the original result; do not reuse an
+operation ID after changing the request or refreshing the proof. Selectors return at most
+16 authorized identities, all or none. The JWT ceiling is five minutes; X.509 is fifteen.
+Both can expire earlier with the proof, grant, definition or signer.
+
+Export `GET /auth/v1/workload/bundles/{domain}` over authenticated Auth transport
+(`Client::workload_bundle`); bind the returned public SPIFFE bundle to the **expected**
+local domain through your verifier's trusted configuration. For mTLS verify the chain,
+time and expected peer SPIFFE ID against the `x509-svid` authority. For a JWT select the
+`jwt-svid` key by `kid`, pin ES256 and check the subject, time and receiver audience.
+Do not add these authorities to the cluster TLS or app JWT trust stores. Disabling
+enrollment does not revoke previously delivered SVIDs at offline verifiers.
+
+### Managed signer rotation
+
+Use a direct, unscoped local administrator certificate with CertAuthority privileges
+on `POST /auth/v1/workload/control`; the delegated issuer cannot operate these controls.
+Use an `idempotency-key` for the administrative request. Select `purpose: x509` or
+`purpose: jwt`; a registration binds a real enrolled bot **instance ID**, not a pod name.
+
+1. Register each managed observer against its exact enrollment binding: `{"action":"register","purpose":"jwt","binding":"payments","instance_id":"<instance-id>"}`.
+2. Publish: `{"action":"publish","purpose":"jwt","rotation":"roll-1"}`. Poll
+   `{"action":"status","purpose":"jwt"}`. Distribute the overlap bundle to external
+   verifiers and confirm refresh; they are not covered by managed acknowledgements.
+3. With all managed instances acknowledged, submit `switch` with the same purpose and
+   rotation. `retire` removes the old public key only after `retire_after`.
+4. For a compromise use `{"action":"distrust","purpose":"jwt"}` instead of ordinary
+   overlap. Push the replacement bundle, remove the compromised key at every external
+   verifier and terminate affected application sessions. Publish and switch a fresh key.
+
+`GET /auth/v1/workload/readiness` reports workload issuer readiness separately from TCP.
+It returns the public bundle revision, backend cursor, earliest active signer expiry and
+freshness deadline. A planned overlap is ready; a drained or emergency-fenced issuer
+is not. Managed clients close streams on observed authority loss and require a fresh
+snapshot; an undetected partition has a 30-second lease. This does not erase credentials
+or terminate TLS connections that a consumer already established.
+`{"action":"drain"}` stops new signing while keeping public trust readable. Keep
+bundle distribution running through the last credential expiry and verifier clock skew.
+
+### Workload issuer restart and offline restore
+
+An ordinary restart is not a restore: start the same binary against the same backend and
+encryption key, with workload issuance still fenced only when the durable control state says so.
+To recover an explicitly restored workload-enabled backend, keep a **separate retained drained
+checkpoint** from before the backup. Set `PATHWARD_WORKLOAD_RESTORE_ENV_FILE` to an operator-owned
+JSON file containing the checkpoint's `domain`, `drain_revision`, `drain_operation`, backend
+`checkpoint` cursor (generation and high-water sequence), and `bundle_sha256`. The server performs
+a pre-listen check: the configured domain must match the durable pin; the drain marker
+must exist with the same revision and operation; the restored backend must be at or beyond the
+checkpoint in the same generation; and the current public bundle digest must match. A missing,
+malformed, or foreign checkpoint, marker, or digest fails startup. Restore never creates missing
+keys and never implicitly resumes issuance; leave the drain marker in place and use the reviewed
+workload control resume operation only after independent verification.
+POST `{"action":"resume", "drain_operation":…, "drain_revision":…, "checkpoint":…, "bundle_sha256":…}`
+with those four values from the independently retained file. After an authorized resume,
+remove the explicit restore setting before the next ordinary restart. If the checkpoint
+cannot be established, keep signing fenced, replace trust and re-enroll; never substitute
+a freshly generated status response from the restored database.
+
+The checkpoint is a separate authority from the restored database. No database can detect a
+complete offline rollback on its own: retain the checkpoint outside the backup and protect it
+against rollback with the deployment's independent custody process. The status evidence needed to
+produce it is `domain`, `drain_revision`, `drain_operation`, `checkpoint` (the backend cursor with
+generation/high-water sequence), and `bundle_sha256`; do not substitute a current database row for
+the retained checkpoint.
+
+During mixed-version rollout, upgrade every serving replica before enabling workload issuance.
+The rotation-aware manifest is not readable by the pre-rotation issuer. This
+implementation also rejects an existing legacy signer manifest rather than replacing
+its keys. Do not delete signer rows to force startup or run old and new issuers against
+the same trust domain. Keep a legacy deployment fenced until its trust is migrated.
+Before downgrading, disable issuance, drain it, remove relying-party trust, and keep it fenced;
+never restore an old issuer/generation snapshot and resume signing. External verifiers must refresh
+the public bundle within their documented cache lifetime (and reject credentials after that
+freshness window); Auth cannot force disconnected verifiers to refresh.
+
 ## 4. SSO
 
 SSO login uses versioned connector resources for generic OIDC, Okta OIDC, GitHub OAuth, and SAML.
@@ -245,3 +412,50 @@ authenticated ownership migration or explicit, evidenced cleanup remains require
 
 Mock and loopback development checks are not host-isolation qualification. Public ingress
 remains closed until the full hardening qualification and T30 cutover gates pass.
+
+## Native workload issuer migration
+
+**Release status: opt-in qualification passed for the pinned Linux/amd64 WI11 candidate; this is not a blanket production, federation or tbot-parity claim.** The chart remains disabled by default. Give each application a separate reviewed entry under `workloadIssuer.kubernetes.profiles`, a dedicated ServiceAccount and a narrowly scoped bot role. Install the same binding list on every Auth replica; never share a ServiceAccount to satisfy a two-recipient test. See the [WI11 deployment results](../test/native-workload-issuer/evidence.md#wi11-release-candidate-qualification) for the tested candidate and explicit boundaries.
+
+This opt-in workflow is separate from connector TCP forwarding, browser SSO and relay enrollment. Use a matching server, CLI and connector build, and pin the reviewed Linux/amd64 candidate image; an older release image cannot implement a new chart option. Qualify your SDK, verifier and deployment before enabling a production cohort. WI11 does not qualify federated trust, arbitrary registries, external verifier revocation, tbot compatibility, or untested architectures.
+
+1. **Inventory relying parties before changing trust.** Record the exact SPIFFE IDs each verifier permits, JWT audiences, trust domain, SDK/TLS provider, maximum credential/session lifetime, bundle owner and refresh interval. Prefer a new domain. With a shared domain, *either issuer can assert every ID in that domain*. A label selector does not restrict what an external verifier trusts. Do not merge roots unless both issuers and all verifiers are controlled and the overlap has a deadline.
+2. **Translate offline.** Copy the [migration workbook](../bins/pathwardctl/examples/workload-preflight.yaml). `source` takes public, unscoped `workload_identity/v1` and `role/v7` or `role/v8` resources. `destinations` supplies native profiles, non-root UID, TTL and audiences. One exact conjunction is supported; disjunctions, expressions, role predicates/options, multi-value selectors, wildcard verbs/labels and unknown fields block the entire plan. Never paste source tokens, CA material or bot state. An imported reader stays read-only. `new_issuers` is a **new grant**, not a translation: it requires a distinct name, the imported label/deny scope and explicit positive and negative probes. Leave it empty for inventory/read-only migration.
+
+   ```sh
+   pathwardctl workload preflight --file payments.yaml > reviewed.json
+   jq -e '.blockers == [] and .plan != null' reviewed.json
+   jq '.simulations, .plan.roles, .plan.definitions' reviewed.json
+   ```
+
+3. **Apply one reviewed resource at a time.** Authenticate directly as a dedicated human security administrator. The built-in `admin` role alone intentionally has no workload-definition scope. Assign that administrator a separate role with `workload_identity` actions `create,read,list,write,delete` limited to the reviewed labels (for example `team: payments`), in addition to `admin`; sign in again to acquire the new roles. Never give the issuer these management permissions. `role create` and definition creation must not replace existing objects. For an existing definition, inspect it, compare the proposed change and use its **observed registry revision**; do not refresh-and-retry a stale write without review. Recreate credentials and trust independently of the source.
+
+   ```sh
+   jq '.plan.roles["payments-issuer"]' reviewed.json > issuer-role.json
+   pathwardctl role create --file issuer-role.json
+   jq '.plan.definitions[] | select(.metadata.name=="payments-api")' reviewed.json > identity.json
+   pathwardctl workload identity apply --file identity.json
+   pathwardctl workload identity inspect --name payments-api
+   # Replacement only: pathwardctl workload identity apply --file identity.json --revision "$REVIEWED_REV"
+   ```
+
+4. **Canary both decisions.** Configure the [cluster profile](../deploy/helm/pathwarden-cluster/README.md#native-workload-issuer-opt-in) and [consumer-owned sidecar](../deploy/helm/pathwarden-connector/README.md#native-workload-api-sidecar-opt-in). Enroll a fresh pod, not a restored identity directory. Export the public workload bundle through authenticated administration and distribute it over an independent pinned channel; the Kubernetes JWKS and proxy TLS CA are **not** verifier bundles. Verify the expected ID at each TLS peer and exact caller and audience for JWT. Reject an unlisted caller, a wrong audience and an unmounted sibling before moving traffic. Start with one cohort and retain the previous cohort's trust until its bounded overlap expires.
+5. **Cut over and retire.** Move one cohort; observe renewals, issuer readiness and bundle revision on every verifier. Stop old issuance. Wait the maximum old credential lifetime plus skew and verifier refresh delay, remove the old root/JWT signer explicitly, then prove an old credential is rejected. If a signer is compromised, remove it immediately and distribute replacement trust; do not wait the normal overlap. Locks and revocation prevent new delivery, not use of already released keys at an offline verifier. Bound or close existing application sessions independently. Do not restore an old generation counter or issuer database to roll back. For an actual restore, keep issuance drained, use the retained external checkpoint and the reviewed resume operation; a fresh status response from the restored database is not a checkpoint.
+
+For a lost or suspect workload pod, inspect the enrolled instance before deleting the pod:
+
+```sh
+pathwardctl workload bot provision --name payments --binding payments --role payments-issuer
+pathwardctl workload bot inspect --name payments
+pathwardctl workload bot reenroll --name payments --binding payments --instance-id "$OLD_INSTANCE"
+kubectl -n payments delete pod "$OLD_POD"
+pathwardctl workload bot inspect --name payments
+```
+
+Provisioning verifies the configured bot and role; it cannot broaden the role or resurrect a deleted bot. `reenroll` (also available as `revoke`) permanently retires that instance. The replacement pod needs a fresh UID, matching service account and empty private state. Its instance starts at generation one; the retired instance and its last generation remain visible. To stop **all** instances, use `pathwardctl workload bot lock --name payments --reason incident`; remove the subject lock with `pathwardctl lock delete --user payments` only after investigation. Unlocking does not remove an instance's retirement.
+
+For a canary, export `pathwardctl workload bundle --domain "$DOMAIN"` over the pinned administration connection. `workload diagnostics signer --domain "$DOMAIN"` and `workload diagnostics expiry --domain "$DOMAIN"` describe the authority, not the lifetime of a specific application's open session. `workload diagnostics freshness` checks whether Auth can currently serve the issuer. An old successful result is not a readiness signal after a partition.
+
+Use `pathwardctl workload diagnostics audit --correlation "$OPERATION_ID"` for a bot claim, or supply `--kind` for another exact workload audit event type. The lookup matches event ID, operation ID or committed revision within the latest 256 events **of that kind**. An empty result is not proof that an operation never occurred; consult retained audit history for older events. Output excludes credential material and free-text fields.
+
+For an independent JWT receiver, successful signature and audience validation is not sufficient. With `go-spiffe/v2` v2.10.0, WI11 observed that `jwtsvid.ParseAndValidate` still accepted a validly signed JWT just after `exp`. After successful validation, require `time.Now().Before(svid.Expiry)` **and** the exact allowed `svid.ID` before serving the request. Check on each new authorization decision; neither an expired SVID nor a locked bot automatically closes an already established application session.

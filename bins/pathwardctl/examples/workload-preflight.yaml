@@ -1,0 +1,40 @@
+# Public exports only. No source keys, tokens, bundles or bot state.
+# Review this as a migration plan for one canary cohort; it is not a production grant
+# and must not be used to restore an issuer or widen trust automatically.
+trust_domain: workloads.example.com
+source:
+  - kind: workload_identity
+    version: v1
+    metadata: {name: payments-api, labels: {team: payments, stage: canary}}
+    spec:
+      spiffe: {id: /payments/api}
+      rules:
+        allow:
+          - conditions:
+              - {attribute: workload.kubernetes.namespace, eq: {value: payments}}
+              - {attribute: workload.kubernetes.service_account, eq: {value: payments}}
+  - kind: role
+    version: v7
+    metadata: {name: payments-reader}
+    spec:
+      allow:
+        rules: [{resources: [workload_identity], verbs: [read]}]
+        workload_identity_labels: {team: [payments]}
+      deny:
+        workload_identity_labels: {stage: [retired]}
+# Native choices reviewed independently of the source export. Keep this plan read-only
+# unless the issuer grant and both positive/negative probes are approved for the canary.
+# A later cohort or restore requires a fresh review; this file is not durable authority.
+destinations:
+  payments-api:
+    issuer_profile: payments
+    unix_uid: 10001
+    x509: {max_ttl: 15m}
+    jwt: {max_ttl: 5m, audiences: [ledger]}
+# Explicit new delegated grant for the canary. Remove this block (and its probes) for
+# read-only migration; it does not authorize production-wide issuance by itself.
+new_issuers: {payments-issuer: payments-reader}
+probes:
+  - {role: payments-reader, identity: payments-api, unix_uid: 10001, expect: deny}
+  - {role: payments-issuer, identity: payments-api, unix_uid: 10001, expect: allow}
+  - {role: payments-issuer, identity: payments-api, unix_uid: 10002, expect: deny}
