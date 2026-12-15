@@ -7,10 +7,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
+mod egress;
 mod leaf_tunnel;
 mod normal_identity;
 mod public_ca;
-mod egress;
+mod recovery;
 use pw_auth::ssh_policy;
 
 use async_trait::async_trait;
@@ -19,23 +20,22 @@ use pw_backend::authority::{
     AdmissionChecks, AuthorityStatus, AuthorityTask, AuthorityWatch, CacheState,
     CONTINUITY_DEADLINE,
 };
-use pw_backend::{Backend, Condition, Event, Item, MemoryBackend};
-use pw_ca::{CertAuthority, Encryptor};
-use pw_ca::{Issuer, TlsCertReq};
-use pw_credentials::{CredentialAuthority, CredentialAuthorityDeps, TtlCaps};
+use pw_backend::{Backend, Batch, Condition, Event, Item, MemoryBackend, Mutation};
+use pw_ca::{CertAuthority, Encryptor, Issuer, TlsCertReq};
+use pw_credentials::{bot_key, BotRecord, CredentialAuthority, CredentialAuthorityDeps, TtlCaps};
 use pw_debug::DebugState;
 use pw_errs::{Error, Result};
 use pw_inventory::{BackendRegistry, Registry};
-use pw_join::{AllowedToken, K8sJoinToken, RateLimiter, TokenValidator};
-use serde::de::{MapAccess, Visitor};
-use serde::Deserializer;
-use std::fmt;
+use pw_join::{AllowedToken, K8sBotProfile, K8sJoinToken, RateLimiter, TokenValidator};
 use pw_locks::{BackendLockStore, LockStore};
 use pw_pathways_remote::HostRegistry;
 use pw_pathways_svc::{
     AdmissionPolicy, ImmediateReadiness, Orchestrator, OrchestratorDeps, PathwayPolicy,
     PathwayStore, PathwaysSvc, PoolReadiness, ReadinessProbe,
 };
+use serde::de::{MapAccess, Visitor};
+use serde::Deserializer;
+use std::fmt;
 fn qualification_path(key: &str) -> Result<std::path::PathBuf> {
     let value = std::env::var(key)
         .map_err(|_| Error::bad_parameter(format!("{key} is required for this admission mode")))?;
@@ -540,6 +540,267 @@ fn build_k8s_join() -> pw_errs::Result<Option<K8sJoinToken>> {
     Ok(Some(token))
 }
 
+/// Load the dedicated workload projection profile. This namespace is intentionally separate from
+/// `PATHWARD_JOIN_K8S_*`: relay configuration can never select or configure a workload audience.
+/// The returned profile is bound to the durable backend by Auth startup before it is admitted.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadK8sProfileConfig {
+    name: String,
+    revision: String,
+    namespace: String,
+    #[serde(rename = "serviceAccount")]
+    service_account: String,
+    #[serde(rename = "serviceAccountUID")]
+    service_account_uid: String,
+    bot: String,
+    role: String,
+}
+
+// The old scalar configuration is accepted only at this boundary. Never combine it
+// with an explicit profile list (including while draining).
+fn workload_profile_entries() -> Result<Option<Vec<WorkloadK8sProfileConfig>>> {
+    let Some(raw) = configured_value("PATHWARD_WORKLOAD_K8S_PROFILES")? else {
+        return Ok(None);
+    };
+    for key in [
+        "PROFILE",
+        "REVISION",
+        "NAMESPACE",
+        "SERVICE_ACCOUNT",
+        "SERVICE_ACCOUNT_UID",
+        "BOT",
+        "ROLE",
+    ] {
+        if configured_value(&format!("PATHWARD_WORKLOAD_K8S_{key}"))?.is_some() {
+            return Err(Error::bad_parameter(
+                "workload Kubernetes profiles conflict with single-binding settings",
+            ));
+        }
+    }
+    let entries: Vec<WorkloadK8sProfileConfig> = serde_json::from_str(&raw).map_err(|_| {
+        Error::bad_parameter("expected a JSON array of exact workload Kubernetes bindings")
+    })?;
+    if entries.is_empty() {
+        return Err(Error::bad_parameter(
+            "workload Kubernetes profile list is empty",
+        ));
+    }
+    Ok(Some(entries))
+}
+
+fn build_k8s_workload_profiles() -> pw_errs::Result<Vec<K8sBotProfile>> {
+    let enabled = configured_value("PATHWARD_WORKLOAD_K8S_ENABLED")?
+        .map(|value| {
+            value.parse::<bool>().map_err(|_| {
+                Error::bad_parameter("PATHWARD_WORKLOAD_K8S_ENABLED must be true or false")
+            })
+        })
+        .transpose()?
+        .unwrap_or(false);
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let get = |key: &str| {
+        configured_value(key)?.ok_or_else(|| {
+            Error::bad_parameter(format!(
+                "{key} is required when workload Kubernetes issuer is enabled"
+            ))
+        })
+    };
+    let issuer = get("PATHWARD_WORKLOAD_K8S_ISSUER")?;
+    let jwks_src = get("PATHWARD_WORKLOAD_K8S_JWKS")?;
+    let jwks_json = if jwks_src.trim_start().starts_with('{') {
+        jwks_src
+    } else {
+        std::fs::read_to_string(&jwks_src).map_err(|e| {
+            Error::bad_parameter(format!(
+                "read workload Kubernetes JWKS file {jwks_src}: {e}"
+            ))
+        })?
+    };
+    let freshness = configured_value("PATHWARD_WORKLOAD_K8S_MAX_FRESHNESS_SECS")?
+        .unwrap_or_else(|| "300".into())
+        .parse::<u64>()
+        .map_err(|_| {
+            Error::bad_parameter("PATHWARD_WORKLOAD_K8S_MAX_FRESHNESS_SECS must be an integer")
+        })?;
+    if freshness == 0 {
+        return Err(Error::bad_parameter(
+            "PATHWARD_WORKLOAD_K8S_MAX_FRESHNESS_SECS must be positive",
+        ));
+    }
+    let entries = match workload_profile_entries()? {
+        Some(entries) => entries,
+        None => vec![WorkloadK8sProfileConfig {
+            name: get("PATHWARD_WORKLOAD_K8S_PROFILE")?,
+            revision: get("PATHWARD_WORKLOAD_K8S_REVISION")?,
+            namespace: get("PATHWARD_WORKLOAD_K8S_NAMESPACE")?,
+            service_account: get("PATHWARD_WORKLOAD_K8S_SERVICE_ACCOUNT")?,
+            service_account_uid: get("PATHWARD_WORKLOAD_K8S_SERVICE_ACCOUNT_UID")?,
+            bot: get("PATHWARD_WORKLOAD_K8S_BOT")?,
+            role: get("PATHWARD_WORKLOAD_K8S_ROLE")?,
+        }],
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut bots = std::collections::BTreeSet::new();
+    let mut recipients = std::collections::BTreeSet::new();
+    let mut profiles = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !names.insert(entry.name.clone()) {
+            return Err(Error::bad_parameter(
+                "duplicate workload Kubernetes profile name",
+            ));
+        }
+        if !bots.insert(entry.bot.clone()) {
+            return Err(Error::bad_parameter(
+                "duplicate workload Kubernetes bot owner",
+            ));
+        }
+        if !recipients.insert((entry.namespace.clone(), entry.service_account_uid.clone())) {
+            return Err(Error::bad_parameter(
+                "duplicate workload Kubernetes recipient",
+            ));
+        }
+        profiles.push(
+            K8sBotProfile::from_jwks_json(
+                entry.name,
+                entry.revision,
+                issuer.clone(),
+                &jwks_json,
+                entry.namespace,
+                entry.service_account,
+                entry.service_account_uid,
+                Duration::from_secs(freshness),
+            )?
+            .with_bot(entry.bot, entry.role),
+        );
+    }
+    Ok(profiles)
+}
+
+async fn bootstrap_workload_bot(
+    backend: Arc<dyn Backend>,
+    audit: Arc<dyn pw_audit::Log>,
+    profile: &K8sBotProfile,
+) -> Result<()> {
+    let marker_key = format!(
+        "/workload_identity/k8s_profiles/{}/bot-bootstrap",
+        profile.name
+    );
+    let operation = format!("workload-bot-bootstrap:{}", profile.name);
+    let release = pw_audit::ReleaseRef {
+        operation_id: operation.clone(),
+        phase: "workload-profile".into(),
+    };
+    match backend.get(&marker_key).await {
+        Ok(item) => {
+            let marker: serde_json::Value = serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid workload bot bootstrap marker"))?;
+            let matches = marker.get("profile").and_then(serde_json::Value::as_str)
+                == Some(profile.name.as_str())
+                && marker.get("bot").and_then(serde_json::Value::as_str)
+                    == Some(profile.bot_name())
+                && marker.get("role").and_then(serde_json::Value::as_str) == Some(profile.role());
+            let accepted = audit.check_release(&release).await?;
+            if !matches || accepted.committed_revision != item.revision {
+                return Err(Error::access_denied(
+                    "workload bot bootstrap marker does not match profile",
+                ));
+            }
+            return Ok(());
+        }
+        Err(Error::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let bot_key_name = bot_key(profile.bot_name());
+    let (bot_check, bot_write) = match backend.get(&bot_key_name).await {
+        Ok(item) => {
+            let bot: BotRecord = serde_json::from_slice(&item.value)
+                .map_err(|_| Error::access_denied("invalid workload bot record"))?;
+            if bot.name != profile.bot_name()
+                || !bot.permitted_roles.iter().any(|r| r == profile.role())
+            {
+                return Err(Error::access_denied(
+                    "workload bot record does not permit profile role",
+                ));
+            }
+            (
+                Condition::Revision {
+                    key: item.key,
+                    revision: item.revision,
+                },
+                None,
+            )
+        }
+        Err(Error::NotFound(_)) => {
+            let bot = BotRecord {
+                name: profile.bot_name().to_string(),
+                permitted_roles: vec![profile.role().to_string()],
+                last_join_time: SystemTime::now(),
+            };
+            let value = serde_json::to_vec(&bot)
+                .map_err(|_| Error::internal("workload bot bootstrap encoding"))?;
+            (
+                Condition::Absent {
+                    key: bot_key_name.clone(),
+                },
+                Some(Mutation::Put(Item::new(bot_key_name.clone(), value))),
+            )
+        }
+        Err(error) => return Err(error),
+    };
+    let marker = serde_json::json!({
+        "profile": profile.name,
+        "revision": profile.revision,
+        "bot": profile.bot_name(),
+        "role": profile.role(),
+    });
+    let marker_value = serde_json::to_vec(&marker)
+        .map_err(|_| Error::internal("workload bot bootstrap marker"))?;
+    let mut writes = vec![Mutation::Put(Item::new(marker_key.clone(), marker_value))];
+    if let Some(write) = bot_write {
+        writes.push(write);
+    }
+    let result = audit
+        .commit(
+            pw_audit::AuditIntent::new(
+                pw_audit::AuditEvent::new("workload.bot.bootstrapped")
+                    .for_operation(&operation, &release.phase)
+                    .with("profile", profile.name.as_str())
+                    .with("revision", &profile.revision)
+                    .with("bot", profile.bot_name()),
+                vec![],
+                None,
+            ),
+            Batch {
+                operation_id: operation,
+                checks: vec![
+                    profile.authority_condition().await?,
+                    Condition::Absent {
+                        key: marker_key.clone(),
+                    },
+                    bot_check,
+                ],
+                writes,
+            },
+        )
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(Error::AlreadyExists(_)) => {
+            // An equivalent startup on another replica may win after our initial read.
+            let marker = backend.get(&marker_key).await?;
+            if audit.check_release(&release).await?.committed_revision == marker.revision {
+                Ok(())
+            } else {
+                Err(Error::access_denied("unaccepted workload bootstrap marker"))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn port_of(addr: &str) -> String {
     addr.rsplit_once(':')
         .map(|(_, p)| p.to_string())
@@ -796,6 +1057,22 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     let enc = Arc::new(Encryptor::from_env_strict(dev)?);
     // Enforce the production safety gate and learn whether the CA is durable (Requirement 14).
     let persistent_ca = resolve_storage(dev, enc.ephemeral, kind)?;
+    let retained_checkpoint = recovery::retained_checkpoint()?;
+    let workload_trust_domain = if retained_checkpoint.is_some() {
+        let domain = effective_root
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.workload_trust_domain.as_deref())
+            .ok_or_else(|| {
+                Error::access_denied("workload restore requires configured trust domain")
+            })?;
+        recovery::validate_domain_pin(backend.as_ref(), domain).await?;
+        Some(domain.to_string())
+    } else {
+        effective_root
+            .pin_workload_trust_domain(backend.as_ref())
+            .await?
+    };
     if !persistent_ca {
         tracing::warn!(
             "running with an EPHEMERAL CA (dev mode): cluster state will not survive a restart and \
@@ -813,6 +1090,17 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         )
         .await?,
     );
+    if let Some(domain) = workload_trust_domain.as_deref() {
+        // An explicit restore must validate existing signer state before normal initialization;
+        // otherwise init_workload_signers could create keys in a malformed restore.
+        if let Some(checkpoint) = retained_checkpoint {
+            let (bundle, checks) = ca.workload_bundle_guarded(domain).await?;
+            recovery::validate_restore(backend.as_ref(), domain, &bundle, &checkpoint, checks)
+                .await?;
+        } else {
+            ca.init_workload_signers(domain).await?;
+        }
+    }
     supervisor.register_started(Box::new(AuthoritySvc::Ca(ca.clone())));
 
     // Optional bootstrap: write an admin certificate for pathwardctl to a directory.
@@ -950,6 +1238,60 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
             )
             .await?;
             None
+        }
+    };
+    let workload_bot_profiles = match build_k8s_workload_profiles()? {
+        profiles if !profiles.is_empty() => {
+            if workload_trust_domain.is_none() {
+                return Err(Error::bad_parameter(
+                    "auth.workload_trust_domain is required for workload enrollment",
+                ));
+            }
+            let mut bound = std::collections::BTreeMap::new();
+            for profile in profiles {
+                let profile = profile
+                    .bind(
+                        backend.clone(),
+                        audit.clone(),
+                        &uuid::Uuid::new_v4().to_string(),
+                        "system:startup",
+                    )
+                    .await?;
+                bootstrap_workload_bot(backend.clone(), audit.clone(), &profile).await?;
+                bound.insert(profile.name.clone(), Arc::new(profile));
+            }
+            bound
+        }
+        _ => {
+            if configured_value("PATHWARD_WORKLOAD_K8S_ENABLED")?
+                .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+            {
+                let bindings: Vec<_> = if let Some(entries) = workload_profile_entries()? {
+                    entries.into_iter().map(|p| (p.name, p.revision)).collect()
+                } else if let Some(name) = configured_value("PATHWARD_WORKLOAD_K8S_PROFILE")? {
+                    let revision =
+                        configured_value("PATHWARD_WORKLOAD_K8S_REVISION")?.ok_or_else(|| {
+                            Error::bad_parameter(
+                                "drain requires the current workload profile revision",
+                            )
+                        })?;
+                    vec![(name, revision)]
+                } else {
+                    Vec::new()
+                };
+                for (name, revision) in bindings {
+                    K8sBotProfile::disable_if_revision(
+                        backend.clone(),
+                        audit.clone(),
+                        &name,
+                        Some(&revision),
+                        &uuid::Uuid::new_v4().to_string(),
+                        "system:startup",
+                    )
+                    .await?;
+                }
+            }
+            std::collections::BTreeMap::new()
         }
     };
 
@@ -1422,6 +1764,8 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
     }
     let auth_state = Arc::new(AuthState {
         ca: ca.clone(),
+        workload_trust_domain,
+        workload_bot_profiles,
         app_proxy_peers: Some(proxy_peers),
         recovery_peers: Some(recovery),
         validator,
@@ -3110,6 +3454,40 @@ impl Service for DebugSvc {
 mod tests {
     use super::*;
     use pw_test_support::{required, TestResult};
+
+    #[tokio::test]
+    async fn workload_bootstrap_does_not_resurrect_a_revoked_bot() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
+        let profile = K8sBotProfile::from_jwks_json(
+            "binding",
+            "1",
+            "issuer",
+            r#"{"keys":[]}"#,
+            "ns",
+            "sa",
+            "uid",
+            Duration::from_secs(60),
+        )?
+        .with_bot("test-bot", "test-role")
+        .bind(backend.clone(), audit.clone(), "setup", "operator")
+        .await?;
+        bootstrap_workload_bot(backend.clone(), audit.clone(), &profile).await?;
+        let key = bot_key(profile.bot_name());
+        let bot: BotRecord = serde_json::from_slice(&backend.get(&key).await?.value)?;
+        assert_eq!(bot.permitted_roles, ["test-role"]);
+        backend.delete(&key).await?;
+        bootstrap_workload_bot(backend.clone(), audit.clone(), &profile).await?;
+        assert!(matches!(backend.get(&key).await, Err(Error::NotFound(_))));
+        assert_eq!(
+            audit
+                .search(Some("workload.bot.bootstrapped".into()), 10)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn configuration_advertises_external_port_not_bind_port() -> TestResult {

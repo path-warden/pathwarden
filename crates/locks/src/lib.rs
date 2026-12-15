@@ -12,7 +12,7 @@ pub mod revocation;
 use async_trait::async_trait;
 use pw_audit::{AuditIntent, AuditReceipt, Log};
 use pw_backend::authority::{
-    AdmissionChecks, AuthorityStatus, AuthorityTask, AuthorityWatch, CacheState,
+    AdmissionChecks, AuthorityStatus, AuthorityTask, AuthorityWatch, CacheState, ContinuityLease,
 };
 use pw_backend::{Backend, ChangeCursor, Condition, Event, Item, PositionedWatch, Snapshot};
 use pw_errs::{Error, Result};
@@ -53,6 +53,9 @@ impl Lock {
 pub trait LockStore: Send + Sync {
     /// Establish continuity, then read the current lock and return its conditional authority.
     async fn check_guarded(&self, principal: &str) -> Result<AdmissionChecks>;
+    /// For authority bound to one named subject: fence its lock, account and revocation epoch
+    /// without making the credential depend on mutations to unrelated subjects.
+    async fn check_subject_guarded(&self, principal: &str) -> Result<AdmissionChecks>;
     fn cache_state(&self) -> CacheState;
     async fn create_audited(
         &self,
@@ -213,10 +216,7 @@ impl BackendLockStore {
         self.monitor.supervise(shutdown).await
     }
 
-    async fn generation_condition(
-        &self,
-        lease: &pw_backend::authority::ContinuityLease,
-    ) -> Result<Condition> {
+    async fn generation_condition(&self, lease: &ContinuityLease) -> Result<Condition> {
         lease.check()?;
         match lease.guard(self.backend.get(GENERATION_KEY)).await {
             Ok(item) => Ok(Condition::Revision {
@@ -232,16 +232,11 @@ impl BackendLockStore {
         }
     }
 
-    fn generation_item() -> Item {
-        Item::new(GENERATION_KEY, Vec::new())
-    }
-}
-
-#[async_trait]
-impl LockStore for BackendLockStore {
-    async fn check_guarded(&self, principal: &str) -> Result<AdmissionChecks> {
-        let lease = self.status.lease()?;
-        let generation = self.generation_condition(&lease).await?;
+    async fn subject_conditions(
+        &self,
+        principal: &str,
+        lease: &ContinuityLease,
+    ) -> Result<Vec<Condition>> {
         let mut conditions = revocation::subject_conditions(&self.backend, principal).await?;
         let key = lock_key(principal);
         match lease.guard(self.backend.get(&key)).await {
@@ -263,7 +258,27 @@ impl LockStore for BackendLockStore {
                 )))
             }
         }
+        Ok(conditions)
+    }
+
+    fn generation_item() -> Item {
+        Item::new(GENERATION_KEY, Vec::new())
+    }
+}
+
+#[async_trait]
+impl LockStore for BackendLockStore {
+    async fn check_guarded(&self, principal: &str) -> Result<AdmissionChecks> {
+        let lease = self.status.lease()?;
+        let generation = self.generation_condition(&lease).await?;
+        let mut conditions = self.subject_conditions(principal, &lease).await?;
         conditions.push(generation);
+        Ok(AdmissionChecks::new(conditions, lease))
+    }
+
+    async fn check_subject_guarded(&self, principal: &str) -> Result<AdmissionChecks> {
+        let lease = self.status.lease()?;
+        let conditions = self.subject_conditions(principal, &lease).await?;
         Ok(AdmissionChecks::new(conditions, lease))
     }
 
@@ -456,6 +471,38 @@ mod tests {
             result.is_err(),
             "namespace generation update must fence stale admissions"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subject_grant_survives_only_unrelated_lock_cycles() -> TestResult {
+        let backend: Arc<dyn Backend> = MemoryBackend::new();
+        let store = BackendLockStore::new(backend.clone()).await?;
+        let audit: Arc<dyn Log> = Arc::new(BackendLog::new(backend.clone()));
+        let ledger = store.check_subject_guarded("ledger").await?;
+        let payments = store.check_subject_guarded("payments").await?;
+        let intent = |kind: &str| {
+            AuditIntent::new(
+                AuditEvent::new(kind).for_operation(kind, "commit"),
+                vec![],
+                None,
+            )
+        };
+        store
+            .create_audited(
+                Lock::new("payments", "incident"),
+                audit.clone(),
+                intent("lock.created"),
+            )
+            .await?;
+        backend.watermark(ledger.conditions()).await?;
+        assert!(backend.watermark(payments.conditions()).await.is_err());
+        store
+            .delete_audited("payments", audit, intent("lock.deleted"))
+            .await?;
+        // The lock is absent again, but the old payments epoch must never be usable.
+        assert!(backend.watermark(payments.conditions()).await.is_err());
+        backend.watermark(ledger.conditions()).await?;
         Ok(())
     }
 

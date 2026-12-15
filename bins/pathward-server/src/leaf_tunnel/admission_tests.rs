@@ -126,6 +126,14 @@ struct Cluster {
 
 impl Cluster {
     async fn new(name: &str, role: Role) -> TestResult<Self> {
+        Self::with_workload_domain(name, role, None).await
+    }
+
+    async fn with_workload_domain(
+        name: &str,
+        role: Role,
+        domain: Option<&str>,
+    ) -> TestResult<Self> {
         let backend: Arc<dyn Backend> = MemoryBackend::new();
         let reject_audit = Arc::new(AtomicBool::new(false));
         let audit: Arc<dyn Log> = Arc::new(FaultAudit {
@@ -217,6 +225,8 @@ impl Cluster {
             .with_dial_address(address),
         )));
         let auth = Arc::new(pw_auth::AuthState {
+            workload_trust_domain: domain.map(str::to_owned),
+            workload_bot_profiles: std::collections::BTreeMap::new(),
             ca: ca.clone(),
             validator: Arc::new(pw_join::TokenValidator::new(Vec::new(), backend.clone())),
             rate: Arc::new(pw_join::RateLimiter::new(0, Duration::from_secs(60))),
@@ -308,31 +318,37 @@ impl Cluster {
                 .into_iter()
                 .map(|trusted| trusted.root_recovery_ca_pem),
         );
-        let recovery = self
-            .ca
-            .issue_recovery_tls(pw_ca::RecoveryTlsReq {
-                operation_id: uuid::Uuid::new_v4().to_string(),
-                actor: "fixture".into(),
-                name: "localhost".into(),
-                dns_names: vec!["localhost".into()],
-                ttl: Duration::from_secs(120),
-                checks: Vec::new(),
-            })
-            .await?;
-        self.ingress.reload_recovery(
-            &recovery.cert_pem,
-            &recovery.key_pem,
-            &recovery_roots,
-            Vec::new(),
-            SystemTime::now() + Duration::from_secs(120),
-        )?;
-        let recovery_router = pw_auth::ca_recovery::router(pw_auth::ca_recovery::RecoveryState {
-            ca: self.ca.clone(),
-            trust: self.trust.clone(),
-            locks: self.auth.locks.clone(),
-            backend: self.backend.clone(),
-            cluster: self.name.clone(),
-        });
+        let recovery_router = if recovery_roots.is_empty() {
+            None
+        } else {
+            let recovery = self
+                .ca
+                .issue_recovery_tls(pw_ca::RecoveryTlsReq {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    actor: "fixture".into(),
+                    name: "localhost".into(),
+                    dns_names: vec!["localhost".into()],
+                    ttl: Duration::from_secs(120),
+                    checks: Vec::new(),
+                })
+                .await?;
+            self.ingress.reload_recovery(
+                &recovery.cert_pem,
+                &recovery.key_pem,
+                &recovery_roots,
+                Vec::new(),
+                SystemTime::now() + Duration::from_secs(120),
+            )?;
+            Some(pw_auth::ca_recovery::router(
+                pw_auth::ca_recovery::RecoveryState {
+                    ca: self.ca.clone(),
+                    trust: self.trust.clone(),
+                    locks: self.auth.locks.clone(),
+                    backend: self.backend.clone(),
+                    cluster: self.name.clone(),
+                },
+            ))
+        };
         let (ingress, pool, enforcement, router, address) = (
             self.ingress.clone(),
             self.pool.clone(),
@@ -345,7 +361,7 @@ impl Cluster {
                 ingress,
                 &address.to_string(),
                 router,
-                Some(recovery_router),
+                recovery_router,
                 pool,
                 None,
                 None,
@@ -382,6 +398,93 @@ impl Cluster {
             .connect(ServerName::try_from("localhost")?, tcp)
             .await?)
     }
+}
+
+#[tokio::test]
+async fn workload_registry_over_authenticated_ingress() -> TestResult {
+    use pw_authclient::workload::{DeleteDefinition, ReplaceDefinition};
+
+    let mut admin = role("workload-security", ResourceKind::WorkloadIdentity, false);
+    admin.allow[0].actions = vec![
+        Action::Create,
+        Action::Read,
+        Action::Write,
+        Action::List,
+        Action::Delete,
+    ];
+    let cluster = Cluster::with_workload_domain("root", admin, Some("prod.example.org")).await?;
+    let pair = cluster
+        .ca
+        .issue_tls(certificate_request(
+            "root",
+            "operator",
+            &["admin", "workload-security"],
+        ))
+        .await?;
+    let client = pw_authclient::Client::with_trust_identity(
+        format!("localhost:{}", cluster.address.port()),
+        &pair.cert_pem,
+        &pair.key_pem,
+        cluster.ca.trust_view(CaType::Tls).await?,
+    )?
+    .with_dial_address(cluster.address);
+    let stop = CancellationToken::new();
+    let _stop = stop.clone().drop_guard();
+    let _server = cluster.start(stop).await?;
+    let definition = serde_json::from_value(serde_json::json!({
+        "kind": "workload_identity", "version": "v1",
+        "metadata": {"name": "payments-api", "labels": {"team": "payments"}},
+        "spec": {"spiffe_id": "spiffe://prod.example.org/payments/api",
+            "recipient": {"kubernetes": {"issuer_profile":"prod-k8s", "namespace":"payments",
+                                         "service_account":"api"}, "unix_uid":10001},
+            "jwt": {"max_ttl":"5m", "audiences":["ledger"]}}
+    }))?;
+    cluster.reject_audit.store(true, Ordering::Release);
+    assert!(client
+        .create_workload_definition(&definition)
+        .await
+        .is_err());
+    cluster.reject_audit.store(false, Ordering::Release);
+    assert!(client.list_workload_definitions().await?.is_empty());
+    let created = client.create_workload_definition(&definition).await?;
+    let mut fetched = client.get_workload_definition("payments-api").await?;
+    assert_eq!(created.revision, fetched.revision);
+    fetched
+        .definition
+        .metadata
+        .labels
+        .insert("tier".into(), "backend".into());
+    let replacement = ReplaceDefinition {
+        expected_revision: fetched.revision,
+        definition: fetched.definition,
+    };
+    let changed = client
+        .replace_workload_definition("payments-api", &replacement)
+        .await?;
+    assert_ne!(changed.revision, created.revision);
+    let list = client.list_workload_definitions().await?;
+    assert!(
+        matches!(list.as_slice(), [item] if item.revision == changed.revision && item.definition.metadata.labels.get("tier").map(String::as_str) == Some("backend"))
+    );
+    assert!(client
+        .delete_workload_definition(
+            "payments-api",
+            &DeleteDefinition {
+                expected_revision: created.revision
+            }
+        )
+        .await
+        .is_err());
+    client
+        .delete_workload_definition(
+            "payments-api",
+            &DeleteDefinition {
+                expected_revision: changed.revision,
+            },
+        )
+        .await?;
+    assert!(client.list_workload_definitions().await?.is_empty());
+    Ok(())
 }
 
 async fn routed_user(

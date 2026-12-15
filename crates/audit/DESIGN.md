@@ -41,6 +41,7 @@ async fn stage(&self, intent: AuditIntent, batch: Batch) -> Result<BatchReceipt>
 async fn accept(&self, release: &ReleaseRef) -> Result<AuditReceipt>;
 async fn commit(&self, intent: AuditIntent, batch: Batch) -> Result<AuditReceipt>;
 async fn check_release(&self, release: &ReleaseRef) -> Result<AuditReceipt>;
+async fn verify_committed_state(&self, release: &ReleaseRef, revision: &str, scope_hash: &str) -> Result<()>;
 fn is_bound_to(&self, backend: &dyn Backend) -> bool;
 async fn search(&self, kind: Option<String>, limit: usize) -> Result<Vec<AuditEvent>>;
 ```
@@ -49,6 +50,9 @@ publishes an intent's event with its state batch. `stage` commits pending state 
 success event or release authority. `accept` publishes the staged event only when staged bindings,
 checks, revisions, and expiry still hold. `check_release` verifies that accepted, non-observation
 evidence is still live and returns its receipt.
+`verify_committed_state` verifies an existing state's revision and digest against its accepted
+atomic commit. The switch's expiry guard must be live at commit, not for the lifetime of the
+state it published. This proof does not authorize a new release or replace its live checks.
 
 **`BackendLog`**: `BackendLog::new(backend: Arc<dyn Backend>) -> Self`; durable `Log`
 implementation. **`MetricsLog`**: `MetricsLog::new(inner: Arc<dyn Log>, metrics:

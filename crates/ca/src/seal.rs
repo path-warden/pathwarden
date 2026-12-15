@@ -17,6 +17,9 @@ const HKDF_SALT: &[u8] = b"pathwarden-static-salt";
 /// Seals and opens secrets with a derived AES-256-GCM key.
 pub struct Encryptor {
     key: LessSafeKey,
+    workload_results: LessSafeKey,
+    workload_x509: LessSafeKey,
+    workload_jwt: LessSafeKey,
     rng: SystemRandom,
     /// True when the underlying master key was randomly generated (no env key present).
     pub ephemeral: bool,
@@ -27,16 +30,22 @@ impl Encryptor {
     pub fn from_master(master: &[u8]) -> Result<Self> {
         let salt = hkdf::Salt::new(HKDF_SHA384, HKDF_SALT);
         let prk = salt.extract(master);
-        let okm = prk
-            .expand(&[HKDF_INFO], &AES_256_GCM)
-            .map_err(|_| Error::internal("hkdf expand failed"))?;
-        let mut key_bytes = [0u8; 32];
-        okm.fill(&mut key_bytes)
-            .map_err(|_| Error::internal("hkdf fill failed"))?;
-        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
-            .map_err(|_| Error::internal("aead key init failed"))?;
+        let derive = |info: &[u8]| -> Result<LessSafeKey> {
+            let mut bytes = [0u8; 32];
+            prk.expand(&[info], &AES_256_GCM)
+                .map_err(|_| Error::internal("HKDF expand failed"))?
+                .fill(&mut bytes)
+                .map_err(|_| Error::internal("HKDF fill failed"))?;
+            Ok(LessSafeKey::new(
+                UnboundKey::new(&AES_256_GCM, &bytes)
+                    .map_err(|_| Error::internal("AEAD key init failed"))?,
+            ))
+        };
         Ok(Encryptor {
-            key: LessSafeKey::new(unbound),
+            key: derive(HKDF_INFO)?,
+            workload_results: derive(b"pathwarden workload result sealing v1")?,
+            workload_x509: derive(b"pathwarden workload x509 key sealing v1")?,
+            workload_jwt: derive(b"pathwarden workload jwt key sealing v1")?,
             rng: SystemRandom::new(),
             ephemeral: false,
         })
@@ -85,14 +94,50 @@ impl Encryptor {
 
     /// Seal `plaintext`, returning `nonce || ciphertext || tag`.
     pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.seal_with(&self.key, &[], plaintext)
+    }
+
+    /// Authenticate the durable operation identity and decision digest as associated data.
+    pub fn seal_workload_result(&self, binding: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        if binding.is_empty() {
+            return Err(Error::bad_parameter("missing workload result binding"));
+        }
+        self.seal_with(&self.workload_results, binding, plaintext)
+    }
+
+    fn workload_key(&self, purpose: crate::workload::Purpose) -> &LessSafeKey {
+        match purpose {
+            crate::workload::Purpose::X509 => &self.workload_x509,
+            crate::workload::Purpose::Jwt => &self.workload_jwt,
+        }
+    }
+
+    pub(super) fn seal_workload_key(
+        &self,
+        purpose: crate::workload::Purpose,
+        aad: &[u8],
+        pkcs8: &[u8],
+    ) -> Result<Vec<u8>> {
+        self.seal_with(self.workload_key(purpose), aad, pkcs8)
+    }
+
+    pub(super) fn open_workload_key(
+        &self,
+        purpose: crate::workload::Purpose,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>> {
+        Self::open_with(self.workload_key(purpose), aad, sealed)
+    }
+
+    fn seal_with(&self, key: &LessSafeKey, binding: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
             .map_err(|_| Error::internal("rng failure generating nonce"))?;
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = plaintext.to_vec();
-        self.key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        key.seal_in_place_append_tag(nonce, Aad::from(binding), &mut in_out)
             .map_err(|_| Error::internal("aead seal failed"))?;
         let mut out = Vec::with_capacity(NONCE_LEN + in_out.len());
         out.extend_from_slice(&nonce_bytes);
@@ -102,6 +147,17 @@ impl Encryptor {
 
     /// Open a blob produced by [`Encryptor::seal`].
     pub fn open(&self, blob: &[u8]) -> Result<Vec<u8>> {
+        Self::open_with(&self.key, &[], blob)
+    }
+
+    pub fn open_workload_result(&self, binding: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
+        if binding.is_empty() {
+            return Err(Error::bad_parameter("missing workload result binding"));
+        }
+        Self::open_with(&self.workload_results, binding, blob)
+    }
+
+    fn open_with(key: &LessSafeKey, binding: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
         if blob.len() < NONCE_LEN + aead::AES_256_GCM.tag_len() {
             return Err(Error::bad_parameter("sealed blob too short"));
         }
@@ -110,11 +166,12 @@ impl Encryptor {
         nonce_arr.copy_from_slice(nonce_bytes);
         let nonce = Nonce::assume_unique_for_key(nonce_arr);
         let mut in_out = ciphertext.to_vec();
-        let plaintext = self
-            .key
-            .open_in_place(nonce, Aad::empty(), &mut in_out)
+        let plaintext = key
+            .open_in_place(nonce, Aad::from(binding), &mut in_out)
             .map_err(|_| Error::access_denied("aead open failed (wrong key or tampered)"))?;
-        Ok(plaintext.to_vec())
+        let len = plaintext.len();
+        in_out.truncate(len);
+        Ok(in_out)
     }
 }
 
@@ -131,6 +188,33 @@ mod tests {
         let legacy = hex::decode("000102030405060708090a0b670c5b5b7e6b779547455d910e58400c22486afe7d6ce9f8764ba5f08df93f")?;
         assert_eq!(enc.open(&current)?, b"test CA payload");
         assert!(matches!(enc.open(&legacy), Err(Error::AccessDenied(_))));
+        let result = enc.seal_workload_result(b"op A", b"signed payload")?;
+        assert_eq!(
+            enc.open_workload_result(b"op A", &result)?,
+            b"signed payload"
+        );
+        assert!(enc.open_workload_result(b"op B", &result).is_err());
+        assert!(enc.open(&result).is_err());
+        assert!(enc.open_workload_result(b"op A", &current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn signer_custody_isolated_from_results_cluster_and_other_purpose() -> TestResult {
+        use crate::workload::Purpose::{Jwt, X509};
+        let enc = Encryptor::from_master(b"test-master")?;
+        let result = enc.seal_workload_result(b"binding", b"output")?;
+        for (purpose, wrong) in [(Jwt, X509), (X509, Jwt)] {
+            let sealed = enc.seal_workload_key(purpose, b"binding", b"der")?;
+            assert_eq!(enc.open_workload_key(purpose, b"binding", &sealed)?, b"der");
+            assert!(enc.open_workload_key(wrong, b"binding", &sealed).is_err());
+            assert!(enc
+                .open_workload_key(purpose, b"different domain", &sealed)
+                .is_err());
+            assert!(enc.open_workload_result(b"binding", &sealed).is_err());
+            assert!(enc.open(&sealed).is_err());
+            assert!(enc.open_workload_key(purpose, b"binding", &result).is_err());
+        }
         Ok(())
     }
 

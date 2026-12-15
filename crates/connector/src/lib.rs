@@ -15,6 +15,8 @@ pub mod applications;
 pub mod forward;
 pub mod identity;
 pub mod supervisor;
+pub mod workload_enrollment;
+pub mod workload_socket;
 
 use pw_errs::{Error, Result};
 use std::fs::OpenOptions;
@@ -200,6 +202,38 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    #[test]
+    fn workload_restart_recovers_same_csr_and_rereads_rotating_projections() -> TestResult {
+        use crate::workload_enrollment::WorkloadEnrollmentStore;
+        let dir = temp_dir("workload-restart")?;
+        let store = WorkloadEnrollmentStore::new(&dir);
+        let join = dir.join("join").to_string_lossy().into_owned();
+        let issue = dir.join("issue").to_string_lossy().into_owned();
+        let original = store.load_or_generate("binding", &join, &issue)?;
+        let loaded =
+            WorkloadEnrollmentStore::new(&dir).load_or_generate("binding", &join, &issue)?;
+        assert!(
+            loaded.csr_pem == original.csr_pem
+                && loaded.private_key_pem == original.private_key_pem
+        );
+        assert!(store
+            .load_or_generate("another-binding", &join, &issue)
+            .is_err());
+        assert!(store.load_or_generate("binding", &join, &join).is_err());
+        std::fs::write(&join, "enrollment")?;
+        std::fs::write(&issue, "issuance")?;
+        assert_eq!(
+            WorkloadEnrollmentStore::read_token(&loaded, true)?,
+            "issuance"
+        );
+        std::fs::write(&join, "rotated")?;
+        assert_eq!(
+            WorkloadEnrollmentStore::read_token(&loaded, false)?,
+            "rotated"
+        );
+        cleanup(&dir)
     }
 
     async fn issue_cert(

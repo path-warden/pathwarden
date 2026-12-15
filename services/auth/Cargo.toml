@@ -48,6 +48,7 @@ pw-upgrade = { path = "../../crates/upgrade" }
 
 pw-session = { path = "../../crates/session" }
 [dev-dependencies]
+pw-backend-pg = { path = "../../crates/backend-pg" }
 pw-backend-sqlite = { path = "../../crates/backend-sqlite" }
 pw-kube = { path = "../kube" }
 tempfile = { workspace = true }

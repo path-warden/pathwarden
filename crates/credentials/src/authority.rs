@@ -84,6 +84,19 @@ impl<'a> CredentialDerivation<'a> {
         parent: &'a AuthContext,
     ) -> Result<Self> {
         if parent
+            .identity()
+            .roles
+            .iter()
+            .any(|role| role == pw_identity::WORKLOAD_ISSUER_ROLE)
+            || parent
+                .certificate()
+                .is_some_and(CertIdentity::is_workload_parent)
+        {
+            return Err(Error::access_denied(
+                "workload issuer credentials require the issuer admission path",
+            ));
+        }
+        if parent
             .certificate()
             .is_some_and(|certificate| certificate.cluster != state.cluster)
             || parent.expires_at() <= SystemTime::now()
@@ -974,10 +987,7 @@ impl<'a> CredentialDerivation<'a> {
         ))
         .map_err(|_| Error::internal("credential admission encode"))?;
         let request_hash = format!("{:x}", Sha256::digest(&request_bytes));
-        let key = format!(
-            "/auth/derivations/{:x}",
-            Sha256::digest(operation_id.as_bytes())
-        );
+        let key = crate::derivation_key(operation_id);
         let admission: Admission = match self.state.backend.get(&key).await {
             Ok(item) => serde_json::from_slice(&item.value)
                 .map_err(|_| Error::access_denied("invalid credential admission"))?,

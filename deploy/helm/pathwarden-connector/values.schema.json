@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "proxyAddr", "proxySNI", "botName", "tokenSecret", "caConfigMap", "persistence", "apps"],
+  "required": ["image", "proxyAddr", "proxySNI", "botName", "tokenSecret", "caConfigMap", "workloadSidecar", "persistence", "apps"],
   "properties": {
     "image": {
       "type": "object", "additionalProperties": false, "required": ["ref", "pullPolicy"],
@@ -11,21 +11,33 @@
         "pullPolicy": {"type": "string", "enum": ["IfNotPresent", "Always", "Never"]}
       }
     },
-    "proxyAddr": {"type": "string", "minLength": 3, "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"},
-    "proxySNI": {"type": "string", "minLength": 1},
-    "botName": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9_-]+$"},
+    "proxyAddr": {"type":"string"},
+    "proxySNI": {"type":"string"},
+    "botName": {"type":"string"},
     "tokenSecret": {
       "type": "object", "additionalProperties": false, "required": ["name", "key"],
       "properties": {
-        "name": {"type": "string", "minLength": 1},
+        "name": {"type": "string"},
         "key": {"type": "string", "minLength": 1}
       }
     },
     "caConfigMap": {
       "type": "object", "additionalProperties": false, "required": ["name", "key"],
       "properties": {
-        "name": {"type": "string", "minLength": 1},
+        "name": {"type": "string"},
         "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "workloadSidecar": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled","proxyAddr","caConfigMap","configMap","serviceAccount","binding","trustDomain","delegatedRole","peerUID","peerQueryName","validateAudiences"],
+      "properties": {
+        "enabled": {"type":"boolean"}, "proxyAddr": {"type":"string"},
+        "caConfigMap": {"type":"string"}, "configMap": {"type":"string"},
+        "serviceAccount": {"type":"string"}, "binding": {"type":"string"}, "trustDomain": {"type":"string"},
+        "delegatedRole": {"type":"string"}, "peerUID": {"type":"integer","minimum":0,"maximum":4294967294,"not":{"const":65532}},
+        "peerQueryName": {"type":"string","pattern":"^$|^[A-Za-z0-9._-]{1,128}$"},
+        "validateAudiences": {"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":255,"pattern":"^[^\\s*?]+$"}}
       }
     },
     "persistence": {
@@ -36,7 +48,7 @@
       }
     },
     "apps": {
-      "type": "array", "minItems": 1,
+      "type": "array", "minItems": 0,
       "items": {
         "type": "object", "additionalProperties": false,
         "required": ["name", "roles", "port", "consumerMatchLabels"],
@@ -53,5 +65,12 @@
       }
     },
     "resources": {"type": "object"}
+  },
+  "allOf": [
+    {"if":{"properties":{"workloadSidecar":{"properties":{"enabled":{"const":false}}}}},"then":{"properties":{"proxyAddr":{"$ref":"#/definitions/endpoint"},"proxySNI":{"minLength":1},"botName":{"pattern":"^[A-Za-z0-9_-]+$"},"tokenSecret":{"properties":{"name":{"minLength":1}}},"caConfigMap":{"properties":{"name":{"minLength":1}}},"apps":{"minItems":1}}},"else":{"properties":{"apps":{"maxItems":0},"workloadSidecar":{"properties":{"peerUID":{"minimum":1},"proxyAddr":{"$ref":"#/definitions/endpoint"},"configMap":{"$ref":"#/definitions/name"},"caConfigMap":{"$ref":"#/definitions/name"},"serviceAccount":{"$ref":"#/definitions/name"}}}}}}
+  ],
+  "definitions": {
+    "endpoint":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9.-]*:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"},
+    "name":{"type":"string","maxLength":63,"pattern":"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}
   }
 }

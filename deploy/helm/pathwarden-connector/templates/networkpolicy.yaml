@@ -1,3 +1,4 @@
+{{- if not .Values.workloadSidecar.enabled }}
 {{- range .Values.apps }}
 {{- if not .consumerMatchLabels }}{{ fail (printf "consumerMatchLabels must not be empty for application %s" .name) }}{{ end }}
 apiVersion: networking.k8s.io/v1
@@ -22,4 +23,5 @@ spec:
         - protocol: TCP
           port: {{ .port }}
 ---
+{{- end }}
 {{- end }}

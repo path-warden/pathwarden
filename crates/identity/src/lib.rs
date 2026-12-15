@@ -22,6 +22,10 @@ pub const HEADER_CLIENT_IP: &str = "x-pathward-client-ip";
 /// Cookie used to bind browser authentication flows to the browser that started them.
 pub const BROWSER_BINDING_COOKIE: &str = "__Host-pathward_browser";
 
+/// Negative transport marker only: possession never confers issue authority. Workload admission
+/// must independently recover the accepted child grant by its verified certificate fingerprint.
+pub const WORKLOAD_ISSUER_ROLE: &str = "pathwarden:workload-issuer";
+
 /// Custom X.509 extension OIDs, on pathwarden's IANA Private-Enterprise arc `1.3.6.1.4.1.66208.1.x`.
 /// These encode pathwarden identity facts that have no standard slot.
 ///
@@ -226,6 +230,20 @@ pub struct CertIdentity {
 }
 
 impl CertIdentity {
+    /// Workload instances occupy a disjoint, server-generated namespace. Only a
+    /// negative restriction: authorization also requires accepted CA and enrollment records.
+    pub fn is_workload_parent(&self) -> bool {
+        self.bot_instance
+            .as_deref()
+            .is_some_and(|id| id.starts_with("wi-"))
+    }
+    pub fn is_workload_issuer(&self) -> bool {
+        self.identity
+            .roles
+            .iter()
+            .any(|role| role == WORKLOAD_ISSUER_ROLE)
+    }
+
     /// Whether the certificate is expired relative to `now`.
     pub fn is_expired(&self, now: SystemTime) -> bool {
         now >= self.not_after

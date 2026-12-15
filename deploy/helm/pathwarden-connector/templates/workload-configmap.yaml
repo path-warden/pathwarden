@@ -1,0 +1,31 @@
+{{- if .Values.workloadSidecar.enabled }}
+{{- $w := .Values.workloadSidecar }}
+{{- if or (not $w.proxyAddr) (not $w.caConfigMap) (not $w.configMap) (not $w.serviceAccount) (not $w.binding) (not $w.trustDomain) (not $w.delegatedRole) (not $w.peerUID) }}{{ fail "workloadSidecar requires explicit endpoint, trust, binding, role and peer UID" }}{{ end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $w.configMap | quote }}
+immutable: true
+data:
+  config.yaml: |
+    proxy_addr: {{ $w.proxyAddr | quote }}
+    ca_pem: /etc/pathwarden/ca/ca.pem
+    destination_dir: /var/lib/pathwarden/identity
+    workload_enrollment:
+      binding: {{ $w.binding | quote }}
+      join_token_file: /var/run/pathwarden-agent/tokens/join.jwt
+      issue_token_file: /var/run/pathwarden-agent/tokens/issue.jwt
+      api:
+        socket: /run/pathwarden/private/spiffe.sock
+        trust_domain: {{ $w.trustDomain | quote }}
+        delegated_role: {{ $w.delegatedRole | quote }}
+        peers:
+          - uid: {{ $w.peerUID }}
+            {{- if $w.peerQueryName }}
+            query: {name: {{ $w.peerQueryName | quote }}}
+            {{- end }}
+            bundles: true
+            {{- if $w.validateAudiences }}
+            validate_audiences: {{ $w.validateAudiences | toJson }}
+            {{- end }}
+{{- end }}

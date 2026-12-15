@@ -581,6 +581,45 @@ async fn accepted_scope_is_immutable_and_survives_reopen() -> TestResult {
 }
 
 #[tokio::test]
+async fn committed_state_proof_is_not_a_live_release() -> TestResult {
+    let backend = MemoryBackend::new();
+    let log = BackendLog::new(backend.clone());
+    let mut switch = intent(
+        "rotation",
+        "switch",
+        Some(SystemTime::now() + Duration::from_secs(30)),
+    );
+    let scope = "a".repeat(64);
+    switch
+        .event
+        .fields
+        .insert("scope_hash".into(), scope.clone());
+    let release = switch.release_ref();
+    let receipt = log
+        .commit(switch, state_batch("rotate", "/manifest", "generation-2"))
+        .await?;
+    let guards = backend
+        .get_range("/audit/guards/", "/audit/guards0", 0)
+        .await?;
+    let [guard] = guards.as_slice() else {
+        return Err("expected one switch guard".into());
+    };
+    backend.delete(&guard.key).await?;
+    assert!(log.check_release(&release).await.is_err());
+    log.verify_committed_state(&release, &receipt.committed_revision, &scope)
+        .await?;
+    assert!(log
+        .verify_committed_state(&release, "another-revision", &scope)
+        .await
+        .is_err());
+    assert!(log
+        .verify_committed_state(&release, &receipt.committed_revision, "other")
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn diagnostic_capacity_cannot_exceed_hard_event_limit() -> TestResult {
     let log = BufferLog::new(usize::MAX);
     for index in 0..1025 {

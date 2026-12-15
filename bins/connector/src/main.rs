@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
+use pw_authclient::workload_enrollment::{WorkloadEnrollmentRequest, WorkloadRenewalRequest};
 use pw_connector::applications::ApplicationTarget;
 use pw_connector::identity::IdentityClient;
 use pw_connector::supervisor::{
     validate_initial_bot_credentials, CredentialPublisher, CredentialSupervisor,
     CredentialSupervisorConfig, ForwardBinding, HealthPublisher, RenewalPolicy, SupervisorExit,
 };
+use pw_connector::workload_enrollment::WorkloadEnrollmentStore;
 use pw_connector::{CredentialStore, StartupAction};
 use pw_errs::{Error, Result};
 use pw_lifecycle::{ConnectionState, CredentialState, LifecycleStatus, ReadinessReason};
@@ -22,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 mod config;
+mod workload;
 use config::{load_connector_config, resolve_connector, ConnectorConfig, ConnectorOverrides};
 
 #[derive(Parser)]
@@ -38,7 +41,7 @@ struct Cli {
     ca: Option<String>,
     /// Join token (secret — never read from the config file).
     #[arg(long, env = "PATHWARD_JOIN_TOKEN")]
-    token: String,
+    token: Option<String>,
     /// Bot identity to join as. Overrides config `bot_name`.
     #[arg(long)]
     bot_name: Option<String>,
@@ -66,6 +69,31 @@ struct Cli {
     /// Run a single join+save then exit (for testing).
     #[arg(long, default_value_t = false)]
     once: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Opt-in Kubernetes workload bot enrollment; leaves the legacy TCP join untouched.
+    Workload {
+        #[arg(long)]
+        config: Option<String>,
+        #[arg(long)]
+        proxy_addr: Option<String>,
+        #[arg(long)]
+        ca: Option<String>,
+        #[arg(long)]
+        dest_dir: Option<String>,
+        #[arg(long)]
+        binding: Option<String>,
+        #[arg(long)]
+        join_token_file: Option<String>,
+        #[arg(long)]
+        issue_token_file: Option<String>,
+        #[arg(long, default_value_t = false)]
+        once: bool,
+    },
 }
 
 #[tokio::main]
@@ -95,10 +123,63 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Workload {
+        config,
+        proxy_addr,
+        ca,
+        dest_dir,
+        binding,
+        join_token_file,
+        issue_token_file,
+        once,
+    }) = cli.command
+    {
+        let file = config.as_deref().map(load_connector_config).transpose()?;
+        let workload = file
+            .as_ref()
+            .and_then(|value| value.workload_enrollment.as_ref());
+        let proxy_addr = proxy_addr
+            .or_else(|| file.as_ref().and_then(|value| value.proxy_addr.clone()))
+            .ok_or_else(|| Error::bad_parameter("workload proxy_addr is required"))?;
+        let ca = ca
+            .or_else(|| file.as_ref().and_then(|value| value.ca_pem.clone()))
+            .ok_or_else(|| Error::bad_parameter("workload ca is required"))?;
+        let dest_dir = dest_dir
+            .or_else(|| {
+                file.as_ref()
+                    .and_then(|value| value.destination_dir.clone())
+            })
+            .ok_or_else(|| Error::bad_parameter("workload destination_dir is required"))?;
+        let binding = binding
+            .or_else(|| workload.map(|value| value.binding.clone()))
+            .ok_or_else(|| Error::bad_parameter("workload binding is required"))?;
+        let join_token_file = join_token_file
+            .or_else(|| workload.map(|value| value.join_token_file.clone()))
+            .ok_or_else(|| Error::bad_parameter("workload join_token_file is required"))?;
+        let issue_token_file = issue_token_file
+            .or_else(|| workload.map(|value| value.issue_token_file.clone()))
+            .ok_or_else(|| Error::bad_parameter("workload issue_token_file is required"))?;
+        let enrollment = config::WorkloadEnrollmentConfig {
+            binding,
+            join_token_file,
+            issue_token_file,
+            api: workload.and_then(|w| w.api.clone()),
+        };
+        return run_workload(proxy_addr, ca, dest_dir, enrollment, once).await;
+    }
     let file = match &cli.config {
         Some(path) => load_connector_config(path)?,
         None => ConnectorConfig::default(),
     };
+    if file
+        .workload_enrollment
+        .as_ref()
+        .is_some_and(|w| w.api.is_some())
+    {
+        return Err(Error::bad_parameter(
+            "workload_enrollment.api requires the workload subcommand",
+        ));
+    }
     let cfg = resolve_connector(
         file,
         ConnectorOverrides {
@@ -118,11 +199,14 @@ async fn run() -> Result<()> {
         .map_err(|e| Error::not_found(format!("read CA {}: {e}", cfg.ca_pem)))?;
     let identity = IdentityClient::new(&cfg.proxy_addr, ca_pem);
     let store = CredentialStore::new(&cfg.dest_dir);
-    let token_hash = hex_sha256(&cli.token);
+    let token = cli.token.ok_or_else(|| {
+        Error::bad_parameter("--token or PATHWARD_JOIN_TOKEN is required for TCP mode")
+    })?;
+    let token_hash = hex_sha256(&token);
     let credentials = match store.startup_action(&token_hash, SystemTime::now())? {
         StartupAction::Join => {
             tracing::info!(bot = %cfg.bot_name, "joining");
-            let joined = identity.join(&cli.token, &cfg.bot_name).await?;
+            let joined = identity.join(&token, &cfg.bot_name).await?;
             validate_initial_bot_credentials(&joined, &cfg.bot_name, SystemTime::now())?;
             store.save(&joined)?;
             joined
@@ -251,6 +335,154 @@ async fn run() -> Result<()> {
             format!("{operation:?} terminated: {failure:?}"),
         )),
     }
+}
+
+async fn run_workload(
+    proxy_addr: String,
+    ca_path: String,
+    dest_dir: String,
+    enrollment: config::WorkloadEnrollmentConfig,
+    once: bool,
+) -> Result<()> {
+    let ca_pem = std::fs::read(&ca_path)
+        .map_err(|error| Error::not_found(format!("read CA {ca_path}: {error}")))?;
+    let store = WorkloadEnrollmentStore::new(&dest_dir);
+    if let Some(api) = &enrollment.api {
+        if once {
+            return Err(Error::bad_parameter(
+                "--once cannot supervise a Workload API",
+            ));
+        }
+        workload::validate_config(api)?;
+    }
+    let mut state = store.load_or_generate(
+        &enrollment.binding,
+        &enrollment.join_token_file,
+        &enrollment.issue_token_file,
+    )?;
+    loop {
+        let client = match &state.cert_pem {
+            Some(cert) => pw_authclient::Client::new_with_identity_pem(
+                &proxy_addr,
+                cert,
+                &state.private_key_pem,
+                &ca_pem,
+            )?,
+            None => pw_authclient::Client::new(&proxy_addr, None, &ca_pem)?,
+        };
+        let generation = state.generation.unwrap_or_default().to_be_bytes();
+        let operation_id = pw_authclient::operation_key(
+            "pathwarden.workload.enrollment",
+            &[
+                state.binding.as_bytes(),
+                state.csr_pem.as_bytes(),
+                &generation,
+            ],
+        );
+        let response = match (&state.instance_id, state.generation) {
+            (Some(instance_id), Some(generation)) => {
+                let assertion_jwt = WorkloadEnrollmentStore::read_token(&state, false)?;
+                client
+                    .renew_workload(&WorkloadRenewalRequest {
+                        binding: state.binding.clone(),
+                        operation_id: operation_id.clone(),
+                        assertion_jwt,
+                        csr_pem: state.csr_pem.clone(),
+                        instance_id: instance_id.clone(),
+                        generation,
+                        pod_uid: state.pod_uid.clone().ok_or_else(|| {
+                            Error::bad_parameter("workload state missing pod UID")
+                        })?,
+                    })
+                    .await
+                    .map_err(|failure| {
+                        Error::unavailable(format!("workload renewal: {failure:?}"))
+                    })?
+            }
+            (None, None) => {
+                let assertion_jwt = WorkloadEnrollmentStore::read_token(&state, false)?;
+                client
+                    .enroll_workload(&WorkloadEnrollmentRequest {
+                        binding: state.binding.clone(),
+                        operation_id: operation_id.clone(),
+                        assertion_jwt,
+                        csr_pem: state.csr_pem.clone(),
+                    })
+                    .await
+                    .map_err(|failure| {
+                        Error::unavailable(format!("workload enrollment: {failure:?}"))
+                    })?
+            }
+            _ => return Err(Error::bad_parameter("incomplete workload enrollment state")),
+        };
+        validate_workload_response(&response, &state, &operation_id)?;
+        state.instance_id = Some(response.instance_id);
+        state.generation = Some(response.generation);
+        state.pod_uid = Some(response.pod_uid);
+        state.cert_pem = Some(response.cert_pem);
+        state.expires_at = Some(response.expires_at);
+        store.save(&state)?;
+        if once {
+            return Ok(());
+        }
+        let wait = state
+            .expires_at
+            .and_then(|expires| expires.duration_since(SystemTime::now()).ok())
+            .unwrap_or_default()
+            / 2;
+        if let Some(api) = &enrollment.api {
+            workload::serve_generation(
+                &proxy_addr,
+                &ca_pem,
+                &state,
+                api,
+                wait,
+                std::path::Path::new(&dest_dir),
+            )
+            .await?;
+        } else {
+            tokio::time::sleep(wait.max(Duration::from_secs(1))).await;
+        }
+    }
+}
+
+fn validate_workload_response(
+    response: &pw_authclient::workload_enrollment::WorkloadEnrollmentResponse,
+    state: &pw_connector::workload_enrollment::WorkloadEnrollmentState,
+    operation_id: &str,
+) -> Result<()> {
+    if response.accepted_operation != operation_id
+        || response.binding != state.binding
+        || response.instance_id.trim().is_empty()
+        || response.pod_uid.trim().is_empty()
+        || response.cert_pem.trim().is_empty()
+        || response.expires_at <= SystemTime::now()
+        || state
+            .instance_id
+            .as_ref()
+            .is_some_and(|current| current != &response.instance_id)
+        || state
+            .pod_uid
+            .as_ref()
+            .is_some_and(|current| current != &response.pod_uid)
+        || state.generation.unwrap_or_default().checked_add(1) != Some(response.generation)
+    {
+        return Err(Error::access_denied("invalid workload enrollment response"));
+    }
+    let cert_der = pw_ca::pem_to_der(&response.cert_pem)?;
+    let identity = pw_identity::parse_cert_der(&cert_der)?;
+    if !identity.is_workload_parent()
+        || !identity.renewable
+        || identity.identity.roles != ["bot"]
+        || identity.bot_instance.as_deref() != Some(response.instance_id.as_str())
+        || identity.generation != Some(response.generation)
+        || identity.not_after <= SystemTime::now()
+    {
+        return Err(Error::unauthenticated(
+            "workload certificate does not match enrollment",
+        ));
+    }
+    Ok(())
 }
 
 fn hex_sha256(s: &str) -> String {

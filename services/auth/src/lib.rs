@@ -15,6 +15,11 @@ mod dto;
 pub mod entra_workforce;
 pub mod generic_scim;
 mod handlers;
+pub mod workload_enrollment;
+mod workload_issuer;
+mod workload_monitor;
+mod workload_registry;
+mod workload_svid;
 pub use handlers::issue_app_for_egress;
 mod scim;
 pub use scim::ScimCredentials;
@@ -29,7 +34,6 @@ pub use session_policy::ControlPlaneSessionPolicy;
 
 use pw_audit::Log;
 use pw_backend::Backend;
-use pw_ca::Issuer;
 use pw_credentials::CredentialAuthority;
 use pw_inventory::Registry;
 use pw_join::{RateLimiter, Validator};
@@ -100,7 +104,12 @@ pub struct KubeEndpoint {
 
 /// Shared dependencies for all auth handlers.
 pub struct AuthState {
-    pub ca: Arc<dyn Issuer>,
+    /// Kubernetes workload issuer profiles keyed by their exact enrollment binding.
+    /// Empty when workload enrollment is disabled.
+    pub workload_bot_profiles: std::collections::BTreeMap<String, Arc<pw_join::K8sBotProfile>>,
+    /// Absent unless the operator has enabled and pinned a workload trust domain.
+    pub workload_trust_domain: Option<String>,
+    pub ca: Arc<pw_ca::CertAuthority>,
     pub validator: Arc<dyn Validator>,
     pub rate: Arc<RateLimiter>,
     pub locks: Arc<dyn LockStore>,
@@ -167,6 +176,45 @@ pub struct AuthState {
 pub fn workforce_scim_router(state: Arc<AuthState>) -> axum::Router {
     scim::router(state.clone()).merge(generic_scim::router(state))
 }
+// Issuer children and renewable parents have disjoint route allowlists. The handlers
+// still validate their live authority; reaching this router is not authorization.
+async fn enforce_workload_purpose(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, ApiError> {
+    if let Some(cert) = request
+        .extensions()
+        .get::<pw_identity::TransportContext>()
+        .and_then(|t| t.auth_context())
+        .and_then(|c| c.certificate())
+    {
+        let path = request.uri().path();
+        let bundle = request.method() == http::Method::GET
+            && path
+                .strip_prefix("/auth/v1/workload/bundles/")
+                .is_some_and(|domain| !domain.is_empty() && !domain.contains('/'));
+        let snapshot = request.method() == http::Method::POST
+            && path
+                .strip_prefix("/auth/v1/workload/snapshot/")
+                .is_some_and(|domain| !domain.is_empty() && !domain.contains('/'))
+            || path == "/auth/v1/workload/readiness"
+            || (path == "/auth/v1/workload/observers/ack"
+                && request.method() == http::Method::POST);
+        if (cert.is_workload_issuer() && !bundle && !snapshot && path != "/auth/v1/workload/issue")
+            || (cert.is_workload_parent()
+                && !matches!(
+                    path,
+                    "/auth/v1/workload/renew" | "/auth/v1/workload/delegate"
+                ))
+        {
+            return Err(pw_errs::Error::access_denied(
+                "credential purpose does not permit this Auth route",
+            )
+            .into());
+        }
+    }
+    Ok(next.run(request).await)
+}
 
 
 /// Build the auth API router.
@@ -175,6 +223,40 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
     axum::Router::new()
         .route("/auth/v1/sso/health", get(handlers::sso_health))
         .route("/auth/v1/join", post(handlers::join))
+        .route(
+            "/auth/v1/workload/enroll",
+            post(workload_enrollment::enroll),
+        )
+        .route("/auth/v1/workload/renew", post(workload_enrollment::renew))
+        .route(
+            "/auth/v1/workload/delegate",
+            post(workload_issuer::delegate),
+        )
+        .route(
+            "/auth/v1/workload/issue",
+            post(workload_svid::issue).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/auth/v1/workload/bundles/:domain",
+            get(workload_svid::bundle),
+        )
+        .route(
+            "/auth/v1/workload/snapshot/:domain",
+            post(workload_monitor::snapshot),
+        )
+        .route(
+            "/auth/v1/workload/readiness",
+            get(workload_monitor::readiness),
+        )
+        .route(
+            "/auth/v1/workload/observers/ack",
+            post(workload_monitor::acknowledge),
+        )
+        .route(
+            "/auth/v1/workload/control",
+            post(handlers::workload_control::apply)
+                .layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/auth/v1/hosts/enroll", post(handlers::enroll_host))
         .route("/auth/v1/hosts/renew", post(handlers::renew_host))
         .route("/auth/v1/hosts/lease", post(handlers::renew_host_lease))
@@ -229,6 +311,15 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
         .route("/auth/v1/issue/jwt/app", post(handlers::issue_jwt_app))
         .route("/kube/v1/kubeconfig", post(handlers::kube_kubeconfig))
         .route("/auth/v1/bots/:name", get(handlers::get_bot))
+        .route("/auth/v1/bots", post(handlers::provision_workload_bot))
+        .route(
+            "/auth/v1/admin/bots/:name",
+            get(handlers::inspect_workload_bot),
+        )
+        .route(
+            "/auth/v1/admin/bots/:name/reenroll",
+            post(handlers::reenroll_workload_bot),
+        )
         .route(
             "/auth/v1/web_sessions",
             post(handlers::create_web_session).delete(handlers::revoke_web_sessions),
@@ -275,6 +366,16 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
             post(handlers::create_role).get(handlers::list_roles),
         )
         .route("/auth/v1/roles/:name", delete(handlers::delete_role))
+        .route(
+            pw_authclient::workload::COLLECTION,
+            get(workload_registry::list).post(workload_registry::create),
+        )
+        .route(
+            "/auth/v1/workload/identities/:name",
+            get(workload_registry::get)
+                .put(workload_registry::update)
+                .delete(workload_registry::delete),
+        )
         // Relay provisioning (the CLI door; shares adminops::relays with the web console).
         .route("/auth/v1/relays", post(handlers::provision_relay))
         .route("/auth/v1/relays/defs", get(handlers::list_relay_defs))
@@ -386,6 +487,7 @@ pub fn router(state: Arc<AuthState>) -> axum::Router {
             "/auth/v1/federation/trusted/:name",
             delete(handlers::delete_trusted_cluster),
         )
+        .layer(axum::middleware::from_fn(enforce_workload_purpose))
         .with_state(state)
 }
 
@@ -402,10 +504,10 @@ mod tests {
     use super::*;
     mod generic_workforce;
     mod workforce_acceptance;
+    use base64::Engine;
     use pw_backend::MemoryBackend;
     use pw_ca::{CaType, CertAuthority, Encryptor, Issuer, TlsCertReq};
     use pw_credentials::{BotInstance, BotRecord, CredentialAuthorityDeps, TtlCaps};
-    use base64::Engine;
     use pw_identity::parse_cert_der;
     use pw_inventory::BackendRegistry;
     use pw_join::{AllowedToken, TokenValidator};
@@ -418,13 +520,18 @@ mod tests {
 
     mod accounts;
     mod app_action;
-    mod kube_action;
+    mod direct_ssh;
     mod egress;
     mod headless;
-    mod direct_ssh;
     mod hosts;
     mod join;
+    mod kube_action;
     mod mfa;
+    mod workload_control;
+    mod workload_enrollment;
+    mod workload_live;
+    mod workload_registry;
+    mod workload_release;
 
     fn viewer_role() -> pw_rbac::Role {
         pw_rbac::Role {
@@ -513,6 +620,7 @@ mod tests {
         .collect()
     }
     async fn build_state_webauthn_inner(
+        backend: Arc<dyn Backend>,
         persistent_ca: bool,
         webauthn_override: Option<Arc<dyn pw_webauthn::Manager>>,
         k8s_join: Option<Arc<pw_join::K8sJoinToken>>,
@@ -521,7 +629,6 @@ mod tests {
         Arc<CertAuthority>,
         Arc<pw_websession::Manager>,
     )> {
-        let backend = MemoryBackend::new();
         let audit: Arc<dyn pw_audit::Log> = Arc::new(pw_audit::BackendLog::new(backend.clone()));
         let k8s_join = match k8s_join {
             Some(token) => Some(Arc::new(
@@ -630,6 +737,8 @@ mod tests {
             caps: TtlCaps::default(),
         })?);
         let state = Arc::new(AuthState {
+            workload_bot_profiles: std::collections::BTreeMap::new(),
+            workload_trust_domain: None,
             ca: ca.clone(),
             trust,
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
@@ -683,8 +792,13 @@ mod tests {
         webauthn_override: Option<Arc<dyn pw_webauthn::Manager>>,
         k8s_join: Option<Arc<pw_join::K8sJoinToken>>,
     ) -> TestResult<(Arc<AuthState>, Arc<CertAuthority>)> {
-        let (state, ca, _) =
-            build_state_webauthn_inner(persistent_ca, webauthn_override, k8s_join).await?;
+        let (state, ca, _) = build_state_webauthn_inner(
+            MemoryBackend::new(),
+            persistent_ca,
+            webauthn_override,
+            k8s_join,
+        )
+        .await?;
         Ok((state, ca))
     }
 
@@ -888,6 +1002,8 @@ mod tests {
 
         let validator = Arc::new(TokenValidator::new(vec![], backend.clone()));
         let state = Arc::new(AuthState {
+            workload_bot_profiles: std::collections::BTreeMap::new(),
+            workload_trust_domain: None,
             ca: ca.clone(),
             trust,
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),
@@ -1492,6 +1608,8 @@ mod tests {
             caps: TtlCaps::default(),
         })?);
         let state = Arc::new(AuthState {
+            workload_bot_profiles: std::collections::BTreeMap::new(),
+            workload_trust_domain: None,
             ca: ca.clone(),
             trust,
             fed_tokens: Arc::new(pw_federation::FederationTokens::new(backend.clone())),

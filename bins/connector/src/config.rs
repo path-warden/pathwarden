@@ -30,6 +30,51 @@ pub struct ForwardEntry {
     pub app: String,
     pub port: u16,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadEnrollmentConfig {
+    pub binding: String,
+    pub join_token_file: String,
+    pub issue_token_file: String,
+    pub api: Option<WorkloadApiConfig>,
+}
+
+/// Only the workload subcommand consumes this configuration. No default socket or UID.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadApiConfig {
+    pub socket: std::path::PathBuf,
+    pub trust_domain: String,
+    pub delegated_role: String,
+    pub peers: Vec<WorkloadPeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadPeer {
+    pub uid: u32,
+    pub query: Option<PeerQuery>,
+    #[serde(default)]
+    pub bundles: bool,
+    #[serde(default)]
+    pub validate_audiences: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PeerQuery {
+    Name { name: String },
+    Labels { labels: pw_rbac::Labels },
+}
+
+impl From<PeerQuery> for pw_rbac::workload::IssuanceQuery {
+    fn from(value: PeerQuery) -> Self {
+        match value {
+            PeerQuery::Name { name } => Self::Named(name),
+            PeerQuery::Labels { labels } => Self::Labels(labels),
+        }
+    }
+}
 
 /// Connector config file schema (non-secret settings only).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
@@ -46,6 +91,7 @@ pub struct ConnectorConfig {
     pub apps: Vec<AppEntry>,
     #[serde(default)]
     pub forwards: Vec<ForwardEntry>,
+    pub workload_enrollment: Option<WorkloadEnrollmentConfig>,
 }
 
 /// CLI flag overrides (scalars `None` when unset; the list flags are empty when unset).

@@ -12,6 +12,19 @@ caConfigMap:
   name: ""
   key: ca.pem
 
+workloadSidecar:
+  enabled: false
+  proxyAddr: ""
+  caConfigMap: ""
+  configMap: ""
+  serviceAccount: ""
+  binding: ""
+  trustDomain: ""
+  delegatedRole: ""
+  peerUID: 0
+  peerQueryName: ""
+  validateAudiences: []
+
 persistence:
   existingClaim: ""
   size: 1Gi
