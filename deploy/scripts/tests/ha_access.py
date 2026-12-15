@@ -34,7 +34,7 @@ class Access:
 
     @contextlib.contextmanager
     def stream(self, port, alpn, identity=None):
-        tls = ssl.create_default_context(cafile=self.lab.ca)
+        tls = ssl.create_default_context(cafile=self.lab.web_ca if alpn == 'http/1.1' else self.lab.ca)
         tls.set_alpn_protocols([alpn])
         if identity:
             tls.load_cert_chain(*identity)
@@ -44,7 +44,7 @@ class Access:
                     raise RuntimeError('native ALPN not negotiated: ' + alpn)
                 yield conn
 
-    def request(self, port, alpn, path, payload=None, *, identity=None, admin=False, headers=None):
+    def request(self, port, alpn, path, payload=None, *, identity=None, admin=False, headers=None, method=None):
         hdr = {'Content-Type': 'application/json', 'Idempotency-Key': str(uuid.uuid4()), **(headers or {})}
         if admin:
             hdr['Cookie'] = '; '.join(k+'='+v.value for k,v in self.cookies.items())
@@ -54,7 +54,8 @@ class Access:
             # Device fulfillment includes a password hash; it is outside the recovery interval.
             stream.settimeout(15)
             client.sock = stream
-            client.request('GET' if payload is None else 'POST', path, None if payload is None else json.dumps(payload), hdr)
+            client.request(method or ('GET' if payload is None else 'POST'), path,
+                           None if payload is None else json.dumps(payload), hdr)
             res = client.getresponse()
             if admin:
                 for k,v in res.getheaders():
@@ -68,12 +69,18 @@ class Access:
             raise RuntimeError(f'{args[1]} request failed: {status}')  # Never log token URLs or bodies.
         return body
 
+    def login_admin(self, port):
+        self.cookies.clear()
+        self.success(port, 'http/1.1', '/web/auth/login',
+                     {'username': 'admin', 'password': self.lab.password.read_text()}, admin=True)
+        self.success(port, 'http/1.1', '/admin/v1/session', admin=True)
+
     def manage(self, path, payload=None):
         return self.success(self.lab.a, 'http/1.1', path, payload, admin=True)
 
-    def enroll(self, user):
+    def enroll(self, user, *, roles=('wp7-access',)):
         password = secrets.token_hex(24)
-        self.manage('/admin/v1/webusers', {'username': user, 'password': password, 'roles': ['wp7-access']})
+        self.manage('/admin/v1/webusers', {'username': user, 'password': password, 'roles': list(roles)})
         key, csr, cert = (self.lab.work/(user+ext) for ext in ('.key','.csr','.crt'))
         subprocess.run(['openssl','req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-subj','/CN=device',
                         '-keyout',key,'-out',csr], check=True, stderr=subprocess.DEVNULL)
@@ -96,7 +103,7 @@ class Access:
                               'containers':[{'name':'echo','image':lab.python_image,'command':['python3','-c',ORIGIN],
                                              'readinessProbe':{'tcpSocket':{'port':8080},'periodSeconds':1}}]}})
         lab.k('expose','pod','origin','--port=8080')
-        lab.k('wait','--for=condition=Ready','pod/origin','--timeout=45s')
+        lab.k('wait','--for=condition=Ready','pod/origin','--timeout=120s',timeout=125)
         apps = [{'name':'wp7-app','uri':'tcp://origin.'+lab.ns+'.svc.cluster.local:8080'}]
         config = {'version':'v2','pathwarden':{'nodename':'wp7-relay','proxy_server':lab.host+':443','proxy_sni':lab.host},
                   'app_service':{'apps':apps}}
@@ -121,8 +128,7 @@ class Access:
             yield marker, response
 
     def start(self):
-        self.manage('/web/auth/login',{'username':'admin','password':self.lab.password.read_text()})
-        self.manage('/admin/v1/session')
+        self.login_admin(self.lab.a)
         self.manage('/admin/v1/roles',{'name':'wp7-access','allow':[{'resources':['app'],'actions':['read','connect']}]})
         self.provision_relay()
         for user in ('allowed','revoked'):

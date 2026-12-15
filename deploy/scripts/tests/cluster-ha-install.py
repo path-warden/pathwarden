@@ -50,6 +50,7 @@ class Lab:
         self.relay_image, self.python_image = images.relay, images.python
         self.server_image, self.pg_image = images.server, images.postgres
         self.ca, self.password = work/'native-ca.pem', work/'admin-password'
+        self.web_ca = work/'web.crt'
 
     def k(self, *args, input=None, timeout=60):
         return run('kubectl', '-n', self.ns, *args, input=input, timeout=timeout)
@@ -85,7 +86,7 @@ class Lab:
             time.sleep(.08)
         raise RuntimeError('port-forward failed for '+pod)
 
-    def prepare(self):
+    def prepare(self, *, client_bridge=True):
         run('kubectl','create','namespace',self.ns)
         self.stack.callback(run,'kubectl','delete','namespace',self.ns,'--wait=false')
         for field in ('sealing-key','join-token','admin-password','pg-password'):
@@ -104,12 +105,21 @@ class Lab:
             config.update(listen_addr='0.0.0.0:3025',cert_pem='/run/pathwarden/peer/tls.crt',key_pem='/run/pathwarden/peer/tls.key',ca_pem='/run/pathwarden/peer/ca.crt')
             config['peers'][other]['address']=f'control-peer-{other}.{self.ns}.svc.cluster.local:3025'
             path.write_text(json.dumps(config)); self.secret('peer-'+me,{'peer.json':path,'tls.crt':self.work/(me+'.pem'),'tls.key':self.work/(me+'.key'),'ca.crt':self.work/'peer-ca.pem'})
+        # Kubelet's HTTPS probe and the browser listener need a conventional TLS
+        # certificate. Native ALPN continues to authenticate against the native CA.
+        subprocess.run(['openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes',
+                        '-subj','/CN='+self.host,'-addext','subjectAltName=DNS:'+self.host,'-days','1',
+                        '-keyout',self.work/'web.key','-out',self.web_ca],check=True,stderr=subprocess.DEVNULL)
+        self.secret('web-tls',{'tls.crt':self.web_ca,'tls.key':self.work/'web.key'})
         run('helm','-n',self.ns,'install','control',ROOT/'deploy/helm/pathwarden-cluster','--wait','--timeout=3m',
             '--set-string','image.ref='+self.server_image,'--set','clusterName=wp7','--set-string','publicAddr='+self.host+':443',
+            '--set','tls.existingSecret=web-tls',
             '--set','credentials.existingSecret=authority,backend.type=postgres,backend.existingSecret=pg,qualification.twoPod.enabled=true,qualification.twoPod.peerSecrets.a.existingSecret=peer-a,qualification.twoPod.peerSecrets.b.existingSecret=peer-b',timeout=190)
         self.ca.write_text(self.k('exec','deploy/control-a','--','/usr/local/bin/pathward-server','--print-public-ca'))
         if self.ca.read_text()!=self.k('exec','deploy/control-b','--','/usr/local/bin/pathward-server','--print-public-ca'):
             raise RuntimeError('replicas disagree on native CA')
+        if not client_bridge:
+            return
         self.manifest({'apiVersion':'v1','kind':'Pod','metadata':{'name':'tcp-client'},'spec':{'automountServiceAccountToken':False,
             'securityContext':{'runAsNonRoot':True,'runAsUser':65532},'containers':[{'name':'client','image':self.python_image,
             'securityContext':{'allowPrivilegeEscalation':False,'readOnlyRootFilesystem':True,'capabilities':{'drop':['ALL']}},
