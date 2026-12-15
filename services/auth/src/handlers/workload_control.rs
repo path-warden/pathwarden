@@ -247,9 +247,22 @@ async fn apply_checked(
             checkpoint,
             bundle_sha256,
         } => {
+            if !state.workload_issuer_requested {
+                return Err(Error::access_denied(
+                    "local workload issuer configuration is disabled",
+                ));
+            }
+            let choice_key = "/workload_identity/enabled";
+            let choice = state.backend.get(choice_key).await?;
+            if choice.value != br#""active""# && choice.value != br#""suspended""# {
+                return Err(Error::history_unavailable(
+                    "workload issuer is not suspended with a resumable authority",
+                ));
+            }
             let drain = state.backend.get(&drain_key).await?;
             let (bundle, view) = ca.workload_bundle_guarded(domain).await?;
             checks.extend(view);
+            checks.push(condition(&choice));
             checks.push(condition(&drain));
             if drain.revision != drain_revision
                 || drain.value != drain_operation.as_bytes()
@@ -263,6 +276,10 @@ async fn apply_checked(
             {
                 return Err(Error::history_unavailable("cannot establish current workload authority; keep fenced, replace trust and re-enroll"));
             }
+            writes.push(Mutation::Put(Item::new(
+                choice_key,
+                br#""active""#.to_vec(),
+            )));
             writes.push(Mutation::Delete {
                 key: drain_key,
                 expected_revision: None,

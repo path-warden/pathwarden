@@ -66,7 +66,7 @@ Service's port 443. `publicAddr` is `host:port`, not a URL.
 
 ## 3. Install the standalone chart
 
-Create `cluster-values.yaml`. The `image` block below is **only for a local preloaded build**. Remove it entirely for a published chart, or provide a verified digest if using your own registry.
+Create `cluster-values.yaml`. Choose your own stable SPIFFE trust domain; it is independent of `publicAddr`. For a cluster without workload signers, use `workloadIssuer: {enabled: false}` instead. The `image` block below is **only for a local preloaded build**. Remove it entirely for a published chart, or provide a verified digest if using your own registry.
 
 ```yaml
 image:
@@ -75,6 +75,8 @@ image:
 clusterName: pathwarden
 chartMode: standalone
 publicAddr: access.example.test:443
+workloadIssuer:
+  trustDomain: workloads.example.test  # Replace with the domain you control.
 service:
   type: LoadBalancer
   port: 443

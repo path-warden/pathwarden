@@ -48,7 +48,7 @@ if [[ -n $projected ]]; then
 fi
 phase='control plane installation'
 helm -n "$control" install control "$root/deploy/helm/pathwarden-cluster" --set-string "image.ref=$1" \
-  --set-string "publicAddr=$host:443" --set clusterName=wp5 --set credentials.existingSecret=authority "${cluster_values[@]}" --wait --timeout=2m
+  --set-string "publicAddr=$host:443" --set clusterName=wp5 --set credentials.existingSecret=authority --set workloadIssuer.enabled=false "${cluster_values[@]}" --wait --timeout=2m
 "${c[@]}" exec deploy/control -- /usr/local/bin/pathward-server --print-public-ca >"$work/ca.pem"
 "${c[@]}" port-forward --address=127.0.0.1 svc/control :443 >"$work/forward" 2>&1 & pf=$!
 port=''

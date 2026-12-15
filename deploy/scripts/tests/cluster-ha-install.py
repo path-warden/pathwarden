@@ -43,8 +43,9 @@ def run(*args, input=None, timeout=60):
 
 
 class Lab:
-    def __init__(self, images, work, stack):
+    def __init__(self, images, work, stack, workload_trust_domain=None):
         self.work, self.stack = work, stack
+        self.workload_trust_domain = workload_trust_domain
         self.ns = 'wp7-ha-' + secrets.token_hex(5)
         self.host = 'control.' + self.ns + '.svc.cluster.local'
         self.relay_image, self.python_image = images.relay, images.python
@@ -86,7 +87,7 @@ class Lab:
             time.sleep(.08)
         raise RuntimeError('port-forward failed for '+pod)
 
-    def prepare(self, *, client_bridge=True):
+    def prepare(self, *, client_bridge=True, workload_trust_domain=None):
         run('kubectl','create','namespace',self.ns)
         self.stack.callback(run,'kubectl','delete','namespace',self.ns,'--wait=false')
         for field in ('sealing-key','join-token','admin-password','pg-password'):
@@ -111,9 +112,13 @@ class Lab:
                         '-subj','/CN='+self.host,'-addext','subjectAltName=DNS:'+self.host,'-days','1',
                         '-keyout',self.work/'web.key','-out',self.web_ca],check=True,stderr=subprocess.DEVNULL)
         self.secret('web-tls',{'tls.crt':self.web_ca,'tls.key':self.work/'web.key'})
+        domain = self.workload_trust_domain if workload_trust_domain is None else workload_trust_domain
+        issuer_args = (['--set-string', 'workloadIssuer.trustDomain='+domain]
+                       if domain is not None
+                       else ['--set', 'workloadIssuer.enabled=false'])
         run('helm','-n',self.ns,'install','control',ROOT/'deploy/helm/pathwarden-cluster','--wait','--timeout=3m',
             '--set-string','image.ref='+self.server_image,'--set','clusterName=wp7','--set-string','publicAddr='+self.host+':443',
-            '--set','tls.existingSecret=web-tls',
+            '--set','tls.existingSecret=web-tls',*issuer_args,
             '--set','credentials.existingSecret=authority,backend.type=postgres,backend.existingSecret=pg,qualification.twoPod.enabled=true,qualification.twoPod.peerSecrets.a.existingSecret=peer-a,qualification.twoPod.peerSecrets.b.existingSecret=peer-b',timeout=190)
         self.ca.write_text(self.k('exec','deploy/control-a','--','/usr/local/bin/pathward-server','--print-public-ca'))
         if self.ca.read_text()!=self.k('exec','deploy/control-b','--','/usr/local/bin/pathward-server','--print-public-ca'):
@@ -200,9 +205,10 @@ if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
     for key in ('server','relay','python'): cli.add_argument('--'+key,required=True)
     cli.add_argument('--postgres',default='postgres:16-alpine')
+    cli.add_argument('--workload-trust-domain', help='enable the native workload issuer with this pinned trust domain')
     args=cli.parse_args()
     if not os.environ.get('KUBECONFIG') or not Path(os.environ['KUBECONFIG']).is_file():
         cli.error('select a disposable cluster with an explicit KUBECONFIG file')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='wp7-two-pod-') as directory, contextlib.ExitStack() as stack:
-        Lab(args,Path(directory),stack).qualify()
+        Lab(args,Path(directory),stack,args.workload_trust_domain).qualify()

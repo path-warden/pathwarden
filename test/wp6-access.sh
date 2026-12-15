@@ -49,6 +49,7 @@ PY
 )
 clean=(env -i "PATH=$PATH" "HOME=$work")
 "${clean[@]}" PATHWARD_BOOTSTRAP_ADMIN_DIR="$work/admin" PATHWARD_JOIN_TOKEN="$(openssl rand -hex 32)" \
+  PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED=false \
   PATHWARD_PROXY_LISTEN_ADDR="127.0.0.1:$proxy" PATHWARD_PROXY_PUBLIC_ADDR="localhost:$proxy" \
   PATHWARD_DEBUG_LISTEN_ADDR="127.0.0.1:$debug" "$bin/pathward-server" --dev >"$work/server.log" 2>&1 & server=$!
 for ((i=0; i<100; i++)); do

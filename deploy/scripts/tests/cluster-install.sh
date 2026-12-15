@@ -30,7 +30,7 @@ openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout "$work/tls.ke
 printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' "$host" >"$work/extensions"
 openssl x509 -req -in "$work/web.csr" -CA "$work/web-ca.pem" -CAkey "$work/ca.key" -CAcreateserial -days 1 -extfile "$work/extensions" -out "$work/tls.crt" 2>/dev/null
 "${k[@]}" create secret tls browser --cert="$work/tls.crt" --key="$work/tls.key"
-values=(--set-string "image.ref=$image" --set-string "publicAddr=$host:443" --set service.port=443 --set clusterName=wp4 --set credentials.existingSecret=authority)
+values=(--set-string "image.ref=$image" --set-string "publicAddr=$host:443" --set service.port=443 --set clusterName=wp4 --set credentials.existingSecret=authority --set workloadIssuer.enabled=false)
 "${h[@]}" install "$release" "$chart" "${values[@]}" --set tls.existingSecret=browser --wait --timeout=3m
 "${k[@]}" run client --image="$client_image" --restart=Never --overrides='{"spec":{"automountServiceAccountToken":false}}' --command -- sleep 1800
 "${k[@]}" wait --for=condition=Ready pod/client --timeout=2m

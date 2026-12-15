@@ -97,6 +97,7 @@ def qualify(d, bins, namespace, first, second):
         ('post-retirement', 'wp7-retired'))}
     env = {'PATH': os.environ['PATH'], 'HOME': str(d)}
     server_env = {**env, 'PATHWARD_CLUSTER_NAME': 'wp7', 'PATHWARD_PROXY_DATA_DIR': str(d / 'data'),
+                  'PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED': 'false',
                   'PATHWARD_PROXY_LISTEN_ADDR': f'127.0.0.1:{port}', 'PATHWARD_PROXY_PUBLIC_ADDR': f'localhost:{port}',
                   'PATHWARD_DEBUG_LISTEN_ADDR': f'127.0.0.1:{debug}', 'PATHWARD_BOOTSTRAP_ADMIN_DIR': str(admin),
                   'PATHWARD_ENCRYPTION_KEY': secrets.token_hex(32), 'PATHWARD_JOIN_TOKEN': secrets.token_hex(32),

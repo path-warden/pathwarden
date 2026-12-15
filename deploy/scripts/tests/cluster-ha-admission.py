@@ -29,7 +29,7 @@ def probe(binary, work, pg_url):
               'backend.type=postgres,backend.existingSecret=pg,qualification.twoPod.enabled=true,'
               'qualification.twoPod.peerSecrets.a.existingSecret=pa,qualification.twoPod.peerSecrets.b.existingSecret=pb,'
               'qualification.twoPod.admission.enabled=true,qualification.twoPod.admission.a.existingConfigMap=qa-v1,'
-              'qualification.twoPod.admission.b.existingConfigMap=qb-v1')
+              'qualification.twoPod.admission.b.existingConfigMap=qb-v1,workloadIssuer.enabled=false')
     manifests = [m for m in yaml.safe_load_all(run('helm', 'template', 'probe', ROOT / 'deploy/helm/pathwarden-cluster', '--set', values)) if m]
     config = work / 'server.yaml'
     config.write_text(next(m['data']['server.yaml'] for m in manifests if m['kind'] == 'ConfigMap'))

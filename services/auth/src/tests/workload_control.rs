@@ -6,13 +6,21 @@ use serde_json::{json, Value};
 #[tokio::test]
 async fn workload_control_drain_requires_admin_and_independent_checkpoint() -> TestResult {
     let (mut state, ca) = build_state(true).await?;
-    required(Arc::get_mut(&mut state), "unique test authority")?.workload_trust_domain =
-        Some("test".into());
+    let local = required(Arc::get_mut(&mut state), "unique test authority")?;
+    local.workload_trust_domain = Some("test".into());
+    local.workload_issuer_requested = true;
     state
         .backend
         .create(pw_backend::Item::new(
             "/workload_identity/trust_domain",
             b"test".to_vec(),
+        ))
+        .await?;
+    state
+        .backend
+        .create(pw_backend::Item::new(
+            "/workload_identity/enabled",
+            br#""pending""#,
         ))
         .await?;
     ca.init_workload_signers("test").await?;
@@ -53,8 +61,46 @@ async fn workload_control_drain_requires_admin_and_independent_checkpoint() -> T
         .active_workload_signer("test", Purpose::Jwt)
         .await
         .is_err());
+    state
+        .backend
+        .put(pw_backend::Item::new(
+            "/workload_identity/enabled",
+            br#""suspended""#.to_vec(),
+        ))
+        .await?;
     resume["bundle_sha256"] = pinned["bundle_sha256"].clone();
+    resume["drain_revision"] = "forged".into();
+    let s = send(&state, request(&admin, resume.clone())?).await?.0;
+    assert!(
+        !s.is_success(),
+        "forged suspended marker resume unexpectedly succeeded"
+    );
+    resume["drain_revision"] = pinned["drain_revision"].clone();
     let (s, b) = send(&state, request(&admin, resume)?).await?;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    ca.active_workload_signer("test", Purpose::Jwt).await?;
+
+    let (s, b) = send(&state, request(&admin, json!({"action":"drain"}))?).await?;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let (s, b) = send(
+        &state,
+        request(&admin, json!({"action":"status","purpose":"jwt"}))?,
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let disabled_pinned: Value = serde_json::from_slice(&b)?;
+    required(Arc::get_mut(&mut state), "unique test authority")?.workload_issuer_requested = false;
+    let disabled_resume = json!({"action":"resume","drain_operation":disabled_pinned["drain_operation"],"drain_revision":disabled_pinned["drain_revision"],"checkpoint":disabled_pinned["checkpoint"],"bundle_sha256":disabled_pinned["bundle_sha256"]});
+    let s = send(&state, request(&admin, disabled_resume.clone())?)
+        .await?
+        .0;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(ca
+        .active_workload_signer("test", Purpose::Jwt)
+        .await
+        .is_err());
+    required(Arc::get_mut(&mut state), "unique test authority")?.workload_issuer_requested = true;
+    let (s, b) = send(&state, request(&admin, disabled_resume)?).await?;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     ca.active_workload_signer("test", Purpose::Jwt).await?;
     Ok(())

@@ -226,6 +226,7 @@ impl Cluster {
         )));
         let auth = Arc::new(pw_auth::AuthState {
             workload_trust_domain: domain.map(str::to_owned),
+            workload_issuer_requested: domain.is_some(),
             workload_bot_profiles: std::collections::BTreeMap::new(),
             ca: ca.clone(),
             validator: Arc::new(pw_join::TokenValidator::new(Vec::new(), backend.clone())),

@@ -15,6 +15,10 @@ def restart_apps(lab):
         previous = pods[0]['metadata']['uid']
         lab.k('rollout', 'restart', 'deploy/'+name)
         lab.k('rollout', 'status', 'deploy/'+name, '--timeout=100s', timeout=105)
+        # Rollout completion does not wait for the old Pod's termination grace
+        # period. Start the EndpointSlice propagation deadline after its removal.
+        lab.k('wait', '--for=delete', 'pod/'+pods[0]['metadata']['name'],
+              '--timeout=90s', timeout=95)
         pods = json.loads(lab.k('get', 'pods', '-l', 'app='+name, '-o', 'json'))['items']
         ready = [p for p in pods if not p['metadata'].get('deletionTimestamp')
                  and p.get('status', {}).get('containerStatuses')

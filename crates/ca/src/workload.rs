@@ -16,6 +16,7 @@ mod profiles;
 mod tests;
 
 const PIN: &str = "/workload_identity/trust_domain";
+const ENABLED: &str = "/workload_identity/enabled";
 // Outside the signer subtree: losing that subtree must not silently replace verifier trust.
 const BOOTSTRAPPED: &str = "/workload_identity/signer_bootstrap";
 const DRAIN_PREFIX: &str = "/workload/control/";
@@ -152,6 +153,7 @@ struct Snapshot {
     public: Manifest,
     x509: Item,
     jwt: Item,
+    signing_enabled: bool,
     checks: Vec<Condition>,
 }
 
@@ -209,10 +211,10 @@ impl CertAuthority {
 
     pub async fn init_workload_signers(&self, domain: &str) -> Result<()> {
         let pin = self.workload_pin(domain).await?;
-        let manifest_key = manifest_key(domain);
-        match self.state.backend.get(&manifest_key).await {
-            Ok(_) => (),
-            Err(Error::NotFound(_)) => {
+        let bootstrap = self.state.backend.get(ENABLED).await?;
+        match bootstrap.value.as_slice() {
+            br#""active""# | br#""suspended""# => (),
+            br#""pending""# => {
                 let expiry = self
                     .state
                     .observe_time()
@@ -262,10 +264,10 @@ impl CertAuthority {
                     jkey,
                     xrotation,
                     jrotation,
-                    Item::new(manifest_key, bytes),
+                    Item::new(manifest_key(domain), bytes),
                     Item::new(BOOTSTRAPPED, operation_id.as_bytes().to_vec()),
                 ];
-                let batch = Batch {
+                let mut batch = Batch {
                     operation_id,
                     checks: items
                         .iter()
@@ -275,6 +277,10 @@ impl CertAuthority {
                         .collect(),
                     writes: items.into_iter().map(Mutation::Put).collect(),
                 };
+                // Completion and the two sealed keys are indivisible. Once active, even total
+                // loss of the signer subtree cannot turn this branch back into bootstrap.
+                batch.checks.push(revision(&bootstrap));
+                batch.writes.push(Mutation::Put(Item::new(ENABLED, br#""active""#)));
                 // Concurrent candidates use separate audit operations. Only the winning
                 // transaction can publish; a loser must authenticate the winner below.
                 match self
@@ -287,7 +293,7 @@ impl CertAuthority {
                     Err(error) => return Err(error),
                 }
             }
-            Err(error) => return Err(error),
+            _ => return Err(inconsistent()),
         }
         let snapshot = self.workload_snapshot(domain, pin).await?;
         for (purpose, item, jwk) in [
@@ -303,6 +309,12 @@ impl CertAuthority {
 
     async fn workload_snapshot(&self, domain: &str, pin: Item) -> Result<Snapshot> {
         let backend = &self.state.backend;
+        let choice = backend.get(ENABLED).await?;
+        let signing_enabled = match choice.value.as_slice() {
+            br#""active""# => true,
+            br#""suspended""# => false,
+            _ => return Err(inconsistent()),
+        };
         let row = backend.get(&manifest_key(domain)).await?;
         let public: Manifest = serde_json::from_slice(&row.value).map_err(|_| inconsistent())?;
         let anchor = backend.get(BOOTSTRAPPED).await?;
@@ -334,7 +346,7 @@ impl CertAuthority {
         {
             return Err(inconsistent());
         }
-        let checks = [&pin, &row, &anchor, &x509, &jwt]
+        let checks = [&choice, &pin, &row, &anchor, &x509, &jwt]
             .into_iter()
             .map(revision)
             .chain(std::iter::once(drain))
@@ -344,6 +356,7 @@ impl CertAuthority {
             public,
             x509,
             jwt,
+            signing_enabled,
             checks,
         })
     }
@@ -356,10 +369,11 @@ impl CertAuthority {
         let snapshot = self
             .workload_snapshot(domain, self.workload_pin(domain).await?)
             .await?;
-        if snapshot
-            .checks
-            .iter()
-            .any(|c| matches!(c,Condition::Revision{key,..} if key==&drain_key(domain)))
+        if !snapshot.signing_enabled
+            || snapshot
+                .checks
+                .iter()
+                .any(|c| matches!(c,Condition::Revision{key,..} if key==&drain_key(domain)))
         {
             return Err(Error::unavailable("workload signer is draining"));
         }

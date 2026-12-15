@@ -4,7 +4,8 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 chart="$root/deploy/helm/pathwarden-cluster"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-base=(--set credentials.existingSecret=cluster-credentials --set tls.existingSecret=cluster-tls --set publicAddr=demo.pathwarden.test:443)
+fresh=(--set credentials.existingSecret=cluster-credentials --set tls.existingSecret=cluster-tls --set publicAddr=demo.pathwarden.test:443)
+base=("${fresh[@]}" --set workloadIssuer.enabled=false)
 helm lint "$chart" "${base[@]}" >/dev/null
 helm template demo "$chart" "${base[@]}" >"$work/all.yaml"
 grep -q 'type: Recreate' "$work/all.yaml"
@@ -94,7 +95,20 @@ workloads=(-f "$chart/examples/workload-issuer.yaml")
 for bad in 'profile=ambiguous' 'profiles[1].name=payments' 'profiles[0].serviceAccountUID='; do
   if helm template demo "$chart" "${base[@]}" "${workloads[@]}" --set-string "workloadIssuer.kubernetes.$bad" >/dev/null 2>&1; then exit 1; fi
 done
-helm template demo "$chart" "${base[@]}" "${workloads[@]}" --set workloadIssuer.enabled=false >"$work/drain.yaml"
+if helm template demo "$chart" "${fresh[@]}" >/dev/null 2>&1; then exit 1; fi
+if helm template demo "$chart" "${base[@]}" --set workloadIssuer.enabled=true --set workloadIssuer.trustDomain=workloads.example.com --set workloadIssuer.kubernetes.profile=partial >/dev/null 2>&1; then exit 1; fi
+if helm template demo "$chart" "${base[@]}" --set workloadIssuer.enabled=true --set workloadIssuer.trustDomain=workloads.example.com --set workloadIssuer.kubernetes.issuer=https://kubernetes.default.svc >/dev/null 2>&1; then exit 1; fi
+if helm template demo "$chart" "${base[@]}" --set workloadIssuer.enabled=true --set workloadIssuer.trustDomain=workloads.example.com --set workloadIssuer.kubernetes.existingConfigMap=workload-jwks >/dev/null 2>&1; then exit 1; fi
+helm template default-off "$chart" "${base[@]}" --set workloadIssuer.enabled=false >"$work/off.yaml"
+grep -q 'workload_issuer_enabled: false' "$work/off.yaml"
+if grep -q 'PATHWARD_WORKLOAD_K8S_ENABLED' "$work/off.yaml"; then exit 1; fi
+helm template enabled-empty "$chart" "${fresh[@]}" --set workloadIssuer.trustDomain=workloads.example.com >"$work/enabled-empty.yaml"
+grep -q 'workload_issuer_enabled: true' "$work/enabled-empty.yaml"
+if grep -q 'PATHWARD_WORKLOAD_K8S_\|workload-kubernetes' "$work/enabled-empty.yaml"; then exit 1; fi
+helm template enabled-bound "$chart" "${base[@]}" --set workloadIssuer.enabled=true --set workloadIssuer.trustDomain=workloads.example.com --set workloadIssuer.kubernetes.existingConfigMap=workload-jwks --set workloadIssuer.kubernetes.issuer=https://kubernetes.default.svc --set workloadIssuer.kubernetes.profile=payments --set workloadIssuer.kubernetes.revision=v1 --set workloadIssuer.kubernetes.namespace=payments --set workloadIssuer.kubernetes.serviceAccount=issuer --set workloadIssuer.kubernetes.serviceAccountUID=uid --set workloadIssuer.kubernetes.bot=payments --set workloadIssuer.kubernetes.role=payments >"$work/enabled-bound.yaml"
+grep -q 'PATHWARD_WORKLOAD_K8S_JWKS' "$work/enabled-bound.yaml"
+grep -q 'name: "workload-jwks"' "$work/enabled-bound.yaml"
+helm template drain "$chart" "${base[@]}" "${workloads[@]}" --set workloadIssuer.enabled=false >"$work/drain.yaml"
 grep -q PATHWARD_WORKLOAD_K8S_PROFILES "$work/drain.yaml"
 if grep -q PATHWARD_WORKLOAD_K8S_JWKS "$work/drain.yaml"; then exit 1; fi
 helm template demo "$chart" "${base[@]}" --set-string tls.existingSecret= --set saml.existingSecret=workforce-saml-v1 >"$work/saml.yaml"

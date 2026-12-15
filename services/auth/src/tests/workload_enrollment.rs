@@ -163,6 +163,7 @@ async fn workload_real_projection() -> TestResult {
     let replica_b_name = replica_b_profile.name.clone();
     let replica_b_state = Arc::new(AuthState {
         workload_trust_domain: state.workload_trust_domain.clone(),
+        workload_issuer_requested: state.workload_issuer_requested,
         workload_bot_profiles: [(replica_b_name, Arc::new(replica_b_profile))]
             .into_iter()
             .collect(),

@@ -40,6 +40,7 @@ PY
 # admin identity for this drill; it never goes into the database container or B's directory.
 pg_url="postgres://postgres:$pass@127.0.0.1:$port/postgres"
 shared=(env -i "PATH=$PATH" "HOME=$work" PATHWARD_CLUSTER_NAME=wp7 PATHWARD_MULTI_INSTANCE=true
+  PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED=false
   "PATHWARD_PROXY_ADMIN_UI_ENABLED=true"
   "PATHWARD_PG_URL=$pg_url"
   "PATHWARD_ENCRYPTION_KEY=$(openssl rand -hex 32)" "PATHWARD_JOIN_TOKEN=$(openssl rand -hex 32)"

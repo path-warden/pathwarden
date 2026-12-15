@@ -425,6 +425,9 @@ mod tests {
                 b"example.test".to_vec(),
             ))
             .await?;
+        backend
+            .create(Item::new("/workload_identity/enabled", br#""pending""#))
+            .await?;
         let ca = pw_ca::CertAuthority::load_or_init(
             "test",
             Encryptor::from_master(b"test-result")?,

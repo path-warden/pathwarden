@@ -122,6 +122,7 @@ boot_instances() {
         auth="$(auth_addr "$i")"; proxy="127.0.0.1:$(proxy_port "$i")"; debug="$(debug_addr "$i")"
         env $backend_env \
             PATHWARD_BOOTSTRAP_ADMIN_DIR="$WORK/admin" \
+            PATHWARD_AUTH_WORKLOAD_ISSUER_ENABLED=false \
             PATHWARD_DEV="$dev_mode" PATHWARD_ENCRYPTION_KEY="soak-stable-encryption-key" \
             PATHWARD_CLUSTER_NAME="pathwarden" \
             PATHWARD_PROXY_LISTEN_ADDR="$proxy" \

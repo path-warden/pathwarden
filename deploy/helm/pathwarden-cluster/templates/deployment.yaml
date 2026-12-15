@@ -13,6 +13,18 @@
 {{- if hasKey $names .name }}{{ fail (printf "workloadIssuer: duplicate profile %s" .name) }}{{ end }}
 {{- $_ := set $names .name true }}
 {{- end }}
+{{- else if or $wk.profile $wk.revision $wk.namespace $wk.serviceAccount $wk.serviceAccountUID $wk.bot $wk.role }}
+{{- if not (and $wk.profile $wk.revision $wk.namespace $wk.serviceAccount $wk.serviceAccountUID $wk.bot $wk.role) }}
+{{- fail "workloadIssuer: legacy single-binding fields must be complete" }}
+{{- end }}
+{{- end }}
+{{- if $root.Values.workloadIssuer.enabled }}
+{{- if or $wk.profiles $wk.profile }}
+{{- if not $wk.existingConfigMap }}{{ fail "workloadIssuer: enabled profiles require kubernetes.existingConfigMap" }}{{ end }}
+{{- if not $wk.issuer }}{{ fail "workloadIssuer: enabled profiles require kubernetes.issuer" }}{{ end }}
+{{- else if or $wk.existingConfigMap $wk.issuer }}
+{{- fail "workloadIssuer: enrollment fields require at least one profile" }}
+{{- end }}
 {{- end }}
 {{- if .Values.qualification.twoPod.enabled }}
 {{- if eq .Values.qualification.twoPod.peerSecrets.a.existingSecret .Values.qualification.twoPod.peerSecrets.b.existingSecret }}
@@ -91,13 +103,17 @@ spec:
             - {name: PATHWARD_JOIN_K8S_ROLES, value: "node,app"}
             - {name: PATHWARD_JOIN_K8S_RELAY_BINDINGS, valueFrom: {configMapKeyRef: {name: {{ $join | quote }}, key: relayBindings}}}
             {{- end }}
-            {{- if $root.Values.workloadIssuer.enabled }}
+            {{- if and $root.Values.workloadIssuer.enabled (or $wk.profiles $wk.profile) }}
             - {name: PATHWARD_WORKLOAD_K8S_ENABLED, value: "true"}
+            {{- if $wk.existingConfigMap }}
             - {name: PATHWARD_WORKLOAD_K8S_JWKS, value: /etc/pathwarden/workload-kubernetes/jwks.json}
+            {{- end }}
+            {{- if $wk.issuer }}
             - {name: PATHWARD_WORKLOAD_K8S_ISSUER, value: {{ $wk.issuer | quote }}}
+            {{- end }}
             {{- if $wk.profiles }}
             - {name: PATHWARD_WORKLOAD_K8S_PROFILES, value: {{ $wk.profiles | mustToJson | quote }}}
-            {{- else }}
+            {{- else if $wk.profile }}
             - {name: PATHWARD_WORKLOAD_K8S_PROFILE, value: {{ $root.Values.workloadIssuer.kubernetes.profile | quote }}}
             - {name: PATHWARD_WORKLOAD_K8S_REVISION, value: {{ $root.Values.workloadIssuer.kubernetes.revision | quote }}}
             - {name: PATHWARD_WORKLOAD_K8S_NAMESPACE, value: {{ $root.Values.workloadIssuer.kubernetes.namespace | quote }}}
@@ -143,7 +159,7 @@ spec:
             {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/signature.jwt, subPath: signature.jwt, readOnly: true}{{ end }}
             {{ if $admissionEnabled }}- {name: admission, mountPath: /etc/pathwarden-admission/public.pem, subPath: public.pem, readOnly: true}{{ end }}
             {{ if $join }}- {name: kubernetes-join, mountPath: /etc/pathwarden/kubernetes-join, readOnly: true}{{ end }}
-            {{- if $root.Values.workloadIssuer.enabled }}
+            {{- if and $root.Values.workloadIssuer.enabled $wk.existingConfigMap }}
             - {name: workload-kubernetes, mountPath: /etc/pathwarden/workload-kubernetes, readOnly: true}
             {{- end }}
             - {name: data, mountPath: /var/lib/pathwarden}
@@ -163,7 +179,7 @@ spec:
               - {key: {{ $admission.trustedKeyKey | quote }}, path: public.pem}
         {{- end }}
         {{ if $join }}- {name: kubernetes-join, configMap: {name: {{ $join | quote }}}}{{ end }}
-        {{- if $root.Values.workloadIssuer.enabled }}
+        {{- if and $root.Values.workloadIssuer.enabled $root.Values.workloadIssuer.kubernetes.existingConfigMap }}
         - name: workload-kubernetes
           configMap:
             name: {{ $root.Values.workloadIssuer.kubernetes.existingConfigMap | quote }}
