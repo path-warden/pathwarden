@@ -114,7 +114,7 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
 
 - [ ] 17. Write the rest of the Reference section, and settle capability status
   - References: REQ-391 to REQ-393, REQ-402, REQ-399 to REQ-401
-  - [ ] 17.1 Inspect `crates/database`, `crates/database-client` and `bins/pathward-desktop` and their tests. Record the database and desktop status with evidence, then write or label `databases.md` and any desktop content to match.
+  - [x] 17.1 Inspect `crates/database`, `crates/database-client` and `bins/pathward-desktop` and their tests. Record the database and desktop status with evidence, then write or label `databases.md` and any desktop content to match.
   - [ ] 17.2 Write `reference/resources/` (role, SSO connectors, workload identity), `config/` (the server, relay and connector YAML references and Helm values), `audit-event-reference.md`, `versioning-and-skew.md` and `release-notes.md`.
   - [ ] 17.3 Finish `reference/teleport-compatibility/` and `reference/evidence/`, including the `index.md` that explains evidence grades.
 

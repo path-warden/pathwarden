@@ -22,8 +22,8 @@ A label describes the state of the implementation. It does not promise that the 
 | Kubernetes API access | Available | [`services/kube`](../../services/kube/) | [Log in](../user-guides/log-in.md) |
 | HTTP and TCP application access | Available | [`services/app`](../../services/app/) | [Zero Trust Access](../zero-trust-access/index.md) |
 | Ephemeral compute (Pathways) | Available | [`crates/pathways`](../../crates/pathways/) | [Zero Trust Access](../zero-trust-access/index.md) |
-| Protocol-aware database access | Not available | — | [Capability comparison](../reference/teleport-compatibility/capability-comparison.md) |
-| Remote desktop access | Not available | — | [Capability comparison](../reference/teleport-compatibility/capability-comparison.md) |
+| Protocol-aware database access | Not available | — | [Databases](../zero-trust-access/enroll-resources/databases.md) |
+| Remote desktop access | Not available | — | [Desktop access](../reference/desktop-access.md) |
 
 ## Identity and policy
 
@@ -65,6 +65,12 @@ A label describes the state of the implementation. It does not promise that the 
 | Multi-cluster federation, root and leaf | Preview | [`crates/federation`](../../crates/federation/) | [Federation](../zero-trust-access/federation.md) |
 | High availability across multiple instances | Preview | [Two-pod qualification](../installation/operations/availability.md) | [Availability](../installation/operations/availability.md) |
 | Signed agent auto-upgrade | Preview | [`crates/upgrade`](../../crates/upgrade/) | [Versioning and skew](../reference/versioning-and-skew.md) |
+
+## Two absences worth reading in full
+
+**Protocol-aware database access** is labelled Not available because no database session can be carried end to end: every connection offering the database proxy protocol is rejected and dropped. A good deal of machinery does exist, though — a validated and audited resource definition model, an administrative surface, a fail-closed admission sequence, a PostgreSQL v3 frame parser and a per-session credential issuer. None of it is reachable by a caller. [Databases](../zero-trust-access/enroll-resources/databases.md) records exactly what is built and what is not, so an evaluation is not misled in either direction.
+
+**Remote desktop access** does not exist at all: no protocol code, no client, no relay support. The repository's `bins/pathward-desktop` directory is **not** a remote desktop client; it is an unshipped graphical wrapper around the ordinary client's login and approval flows. [Desktop access](../reference/desktop-access.md) states both facts.
 
 ## Reading the Preview rows
 

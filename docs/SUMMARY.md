@@ -139,6 +139,7 @@
   - [API reference](reference/api/index.md)
     - [Auth API routes](reference/api/auth-routes.md)
   - [Versioning and skew](reference/versioning-and-skew.md)
+  - [Desktop access](reference/desktop-access.md)
   - [Teleport compatibility](reference/teleport-compatibility/index.md)
     - [Capability comparison](reference/teleport-compatibility/capability-comparison.md)
     - [Client workflow mapping](reference/teleport-compatibility/client-mapping.md)
