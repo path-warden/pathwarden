@@ -1,5 +1,7 @@
-<!-- doc: guide -->
+<!-- doc: reference -->
 # Control-plane readiness is not high availability
+
+This page records what has actually been qualified about control-plane failure behaviour, and the boundary of each result. The measurements below are observations from specific drills, not service-level objectives or recovery-time promises.
 
 The cluster chart still supports **one writer**, including with PostgreSQL. Do not set `highAvailability`, scale the Deployment manually, or share a SQLite PVC. A second replica is a qualification fixture, not a deployment recommendation.
 

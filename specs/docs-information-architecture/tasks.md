@@ -85,12 +85,12 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 11.1 Write the eight concept pages from `ARCHITECTURE.md` §§3–6 and the relevant Canon designs. Each diagram gets a text description, and nothing may contradict `ARCHITECTURE.md`.
   - [x] 11.2 Write `core-concepts/glossary.md`, covering every term used as a section or page title.
 
-- [ ] 12. Write the Installation and Configuration section
+- [x] 12. Write the Installation and Configuration section
   - References: REQ-371 to REQ-375
-  - [ ] 12.1 Write `install-binaries.md` and the Helm pages (`helm/index.md`, `cluster.md`, `kube-agent.md` and `connector.md`, each linking to its chart README).
+  - [x] 12.1 Write `install-binaries.md` and the Helm pages (`helm/index.md`, `cluster.md`, `kube-agent.md` and `connector.md`, each linking to its chart README).
   - [x] 12.2 Omitted. `deploy/systemd` (only `pathways-host.service`, which needs an existing control plane), `deploy/docker` (image build harness, no stack) and `deploy/terraform` (a one-resource SSO connector provider) are not operator install paths. Under REQ-375's second branch the owner chose to omit all three rather than label them, so no `systemd.md`, `docker.md` or `terraform.md` is written. Design amended and re-projected 2026-12-16.
-  - [ ] 12.3 Write `storage-backends.md`, `networking-and-tls.md`, `production-checklist.md` and the four `configuration/` pages, splitting them out of the admin guide.
-  - [ ] 12.4 Write the six `operations/` pages from the versioning, restore, availability, rotation, metrics and load-soak content.
+  - [x] 12.3 Write `storage-backends.md`, `networking-and-tls.md`, `production-checklist.md` and the four `configuration/` pages, splitting them out of the admin guide.
+  - [x] 12.4 Write the six `operations/` pages from the versioning, restore, availability, rotation, metrics and load-soak content.
 
 - [ ] 13. Write the User Guides section
   - References: REQ-376, REQ-377

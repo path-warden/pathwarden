@@ -50,8 +50,11 @@
     - [Relay configuration](installation/configuration/relay.md)
     - [Connector configuration](installation/configuration/connector.md)
   - [Operations](installation/operations/index.md)
-    - [Availability](installation/operations/availability.md)
+    - [Upgrades](installation/operations/upgrades.md)
     - [Backup and restore](installation/operations/backup-and-restore.md)
+    - [Availability](installation/operations/availability.md)
+    - [Certificate authority rotation](installation/operations/ca-rotation.md)
+    - [Monitoring](installation/operations/monitoring.md)
     - [Load testing](installation/operations/load-testing.md)
   - [Production checklist](installation/production-checklist.md)
 

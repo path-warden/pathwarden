@@ -1,5 +1,7 @@
-<!-- doc: guide -->
-# Load & Soak Validation
+<!-- doc: reference -->
+# Load and soak testing
+
+This page documents the load and soak harness: what it drives, how to run it, what it measures, and the thresholds that decide its verdict. The recorded results are observations from specific runs, not performance guarantees.
 
 PathWarden ships a load/soak harness — [`scripts/soak.sh`](../../../scripts/soak.sh) — that drives the
 **real binaries** (server, relay, connector, `pathwardctl`, and the `pathward-mock` traffic
