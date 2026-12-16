@@ -225,9 +225,9 @@ impl PathwayPolicy {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use pw_test_support::TestResult;
     use pw_config::PathwayLimitsConfig;
     use pw_pathways::{EgressPolicy, ImageSource, NetworkMode};
 
@@ -280,17 +280,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_role_gets_restrictive_baseline() {
-        let p = PathwayPolicy::from_config(&cfg()).unwrap();
+    fn unknown_role_gets_restrictive_baseline() -> TestResult {
+        let p = PathwayPolicy::from_config(&cfg())?;
         let eff = p.effective(&["stranger".into()]);
         // No backend allowed -> any create is rejected.
         assert!(eff.check_spec(&spec("mock", 1)).is_err());
         assert_eq!(eff.delegatable.len(), 0);
+        Ok(())
     }
 
     #[test]
-    fn single_role_limits_apply() {
-        let p = PathwayPolicy::from_config(&cfg()).unwrap();
+    fn single_role_limits_apply() -> TestResult {
+        let p = PathwayPolicy::from_config(&cfg())?;
         let eff = p.effective(&["small".into()]);
         assert!(eff.check_spec(&spec("mock", 2)).is_ok());
         assert!(
@@ -302,11 +303,12 @@ mod tests {
             "backend not allowed"
         );
         assert!(eff.delegatable.contains("viewer"));
+        Ok(())
     }
 
     #[test]
-    fn multiple_roles_take_most_permissive_union() {
-        let p = PathwayPolicy::from_config(&cfg()).unwrap();
+    fn multiple_roles_take_most_permissive_union() -> TestResult {
+        let p = PathwayPolicy::from_config(&cfg())?;
         let eff = p.effective(&["small".into(), "big".into()]);
         // Backends: union of both.
         assert!(eff.check_spec(&spec("mock", 2)).is_ok());
@@ -322,22 +324,25 @@ mod tests {
         let mut unrestricted = spec("mock", 1);
         unrestricted.egress = EgressPolicy::unrestricted();
         assert!(eff.check_spec(&unrestricted).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn zero_ceiling_in_config_means_unlimited_for_that_dimension() {
-        let p = PathwayPolicy::from_config(&cfg()).unwrap();
+    fn zero_ceiling_in_config_means_unlimited_for_that_dimension() -> TestResult {
+        let p = PathwayPolicy::from_config(&cfg())?;
         let eff = p.effective(&["small".into()]);
         // max_disk_mib was 0 in config => unlimited => any disk passes.
         let mut big_disk = spec("mock", 1);
         big_disk.disk_mib = 1_000_000;
         assert!(eff.check_spec(&big_disk).is_ok());
         assert_eq!(eff.max_disk_mib, None);
+        Ok(())
     }
 
     #[test]
-    fn max_total_parsed() {
-        let p = PathwayPolicy::from_config(&cfg()).unwrap();
+    fn max_total_parsed() -> TestResult {
+        let p = PathwayPolicy::from_config(&cfg())?;
         assert_eq!(p.max_total(), Some(50));
+        Ok(())
     }
 }

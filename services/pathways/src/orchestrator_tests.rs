@@ -3,7 +3,6 @@
 //!
 //! This entire file is test-only: it is declared `#[cfg(test)]` in `lib.rs` and gated below.
 #![cfg(test)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::orchestrator::{CreateReq, Orchestrator, OrchestratorDeps};
 use crate::policy::PathwayPolicy;
 use crate::readiness::{ImmediateReadiness, NeverReady, ReadinessProbe};
