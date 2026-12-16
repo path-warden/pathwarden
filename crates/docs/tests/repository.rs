@@ -18,6 +18,7 @@ fn docs_repository_is_consistent() -> Result<(), String> {
         CheckKind::Names,
         CheckKind::PurgedPaths,
         CheckKind::Accessibility,
+        CheckKind::Readme,
         CheckKind::GeneratedPages,
         CheckKind::EnvVars,
         CheckKind::Routes,

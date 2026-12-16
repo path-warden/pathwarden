@@ -68,11 +68,11 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 8.3 Add `bins/pathward-server/src/flags.rs` with `SERVER_FLAGS`, and route every `arg == "--…"` comparison through it. First, add a test that pins today's flag behavior: `--print-public-ca`, `--dev`, `--pathways-qualify`, `--config`, `--replace-session-policy`, `--activate-workload-issuer` and `--pathways-inspect`.
   - [x] 8.4 Generate `docs/reference/cli/pathward-server.md` from `SERVER_FLAGS`, and add a server documented-commands test that rejects unknown flags.
 
-- [ ] 9. Write the Introduction section and the new README
+- [x] 9. Write the Introduction section and the new README
   - References: REQ-355 to REQ-360, REQ-348
-  - [ ] 9.1 Write `introduction/what-is-pathwarden.md`, `how-it-works.md`, `use-cases.md` and `licensing.md` as concept pages, using no Teleport terms.
-  - [ ] 9.2 Write `introduction/capability-status.md` from `reference/teleport-compatibility/index.md`. Each row gets a label, an evidence link and a page link.
-  - [ ] 9.3 Rewrite `README.md` to the landing structure. Move its old content to the destinations in `docs-restructure-plan.md` §4, and enable the README check in the repository test.
+  - [x] 9.1 Write `introduction/what-is-pathwarden.md`, `how-it-works.md`, `use-cases.md` and `licensing.md` as concept pages, using no Teleport terms.
+  - [x] 9.2 Write `introduction/capability-status.md` from `reference/teleport-compatibility/index.md`. Each row gets a label, an evidence link and a page link.
+  - [x] 9.3 Rewrite `README.md` to the landing structure. Move its old content to the destinations in `docs-restructure-plan.md` §4, and enable the README check in the repository test.
 
 - [ ] 10. Write the Get Started section
   - References: REQ-361 to REQ-366, REQ-395 to REQ-397

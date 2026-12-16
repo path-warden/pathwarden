@@ -22,7 +22,7 @@ Chart versions advance independently. Use `version` to identify each chart, not 
 
 ## 1. Build matching clients and images (source installs only)
 
-Build or obtain `pathward` and `pathwardctl` from the same revision as the images. With the [Rust build prerequisites](../../README.md#prerequisites), run:
+Build or obtain `pathward` and `pathwardctl` from the same revision as the images. With the [Rust build prerequisites](../installation/index.md#build-prerequisites), run:
 
 ```bash
 cargo build --locked --release -p pathward -p pathwardctl

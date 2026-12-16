@@ -6,112 +6,91 @@
 
 # Pathwarden
 
-Pathwarden is a certificate-based access proxy written in Rust. A relay beside a private service opens an outbound tunnel to the cluster. Users and workloads connect to the cluster on a single TLS port; their roles determine which resources they can reach. The service itself needs no public listener.
+Pathwarden is a certificate-based access proxy written in Rust. A relay beside a private service opens an outbound tunnel to the cluster. Users and workloads connect to the cluster on a single TLS port, and their roles determine which resources they can reach. The service itself needs no public listener.
 
-**[Install from scratch](docs/get-started/1-deploy-a-cluster.md)** · [Migrate from Teleport](docs/get-started/migrate-from-teleport.md) · [Operator documentation](docs/index.md)
+## What is Pathwarden
 
----
+Access to private services is usually granted by network position: a VPN, a bastion or an allow-listed range. Anything that reaches the network can attempt to reach everything on it, long-lived credentials outlive their purpose, and removing a user does not end the sessions they already hold.
 
-## Why Pathwarden? A common use case
-
-A worker needs to send records to a TCP receiver behind a firewall. Neither application speaks an identity protocol, and the worker should not have access to the receiver’s other services.
+Pathwarden replaces network position with a verified identity and a certificate that expires in minutes and names exactly one resource. Authorization is checked when the certificate is issued and again when the connection is brokered, so revocation takes effect on live sessions.
 
 ```text
-worker → connector on loopback → Pathwarden cluster → relay → TCP receiver
-                                                     ↑
-                                 the relay opened the tunnel outbound
+caller → connector on loopback → Pathwarden cluster → relay → private service
+                                                      ↑
+                                the relay opened this tunnel outbound
 ```
 
-1. **At the receiver**, register the app name and upstream address in the [relay configuration](examples/config/agent.yaml). Enroll the relay with its own scoped join token.
-2. **At the worker**, give the [connector](examples/config/connector.yaml) a separate bot identity allowed to request credentials for that app. Bind its TCP forward to loopback. The worker connects to that local port; the connector obtains and renews the credentials.
-3. **Verify the policy and the route.** Send a request and check for a response identifiable as coming from the receiver. Then request an app outside the bot’s role and verify denial. A Ready pod or an issued certificate proves neither result.
+For the full model, read [What is Pathwarden](https://path-warden.github.io/pathwarden/introduction/what-is-pathwarden.html) (`docs/introduction/what-is-pathwarden.md`) and [How it works](https://path-warden.github.io/pathwarden/introduction/how-it-works.html) (`docs/introduction/how-it-works.md`).
 
-> [!NOTE]
-> The relay **serves** an app; the connector **consumes** it. They have different identities. Do not give either agent the cluster’s authority Secret.
+## What you can do
 
-## The core model
-
-| Component | Where it runs | What it does |
+| Product area | What it covers | Documentation |
 |---|---|---|
-| `pathward-server` | Control plane | Runs Auth and Proxy. Auth enrolls identities and issues short-lived credentials; Proxy routes connections according to the protocol negotiated on the TLS port. |
-| `relay` | Network with access to the upstream | Opens a mutually authenticated reverse tunnel, verifies the app credential, and bridges authorized traffic to the configured address. |
-| `connector` | Calling workload or CI host | Uses a bounded bot identity to obtain per-app credentials and, optionally, forward local TCP connections. |
-| `pathward` | User workstation | Logs in and requests credentials for an app, SSH host, or separately configured Kubernetes target. |
-| `pathwardctl` | Operator workstation | Provisions relays, manages roles and locks, rotates CAs, and queries audit events. The [admin console](docs/installation/configuration/server.md) also exposes operator workflows. |
+| Zero Trust Access | Short-lived access to applications, SSH hosts and Kubernetes clusters, with roles, multi-factor checks, locks and audit. | [Zero Trust Access](https://path-warden.github.io/pathwarden/zero-trust-access/) `docs/zero-trust-access/index.md` |
+| Workload Identity | Bounded identities for workloads and CI, joined by platform credentials rather than copied secrets. | [Workload Identity](https://path-warden.github.io/pathwarden/workload-identity/) `docs/workload-identity/index.md` |
+| Identity Governance and Security | Workforce synchronization, security practices and the threat model. | [Identity Governance and Security](https://path-warden.github.io/pathwarden/identity-governance-and-security/) `docs/identity-governance-and-security/index.md` |
+| Pathways | Ephemeral virtualized targets created on demand and destroyed after use, with no standing host to trust. | [Zero Trust Access](https://path-warden.github.io/pathwarden/zero-trust-access/) `docs/zero-trust-access/index.md` |
 
-### Human access and SSO
+[Capability status](https://path-warden.github.io/pathwarden/introduction/capability-status.html) (`docs/introduction/capability-status.md`) lists every capability with its current state and the evidence behind it, including what is not available.
 
-A user can sign in through a named OIDC or SAML connector. Authentication establishes who the user is; role mappings determine which apps they may access. For Okta, start with the [operations guide](docs/zero-trust-access/sso/okta.md). For solicited SAML, use the [registration worksheet](docs/zero-trust-access/sso/okta-saml.md) and test an allowed and a denied user before making the connector the default. Keep an independent local recovery login.
+## Get started
 
-### Trust and revocation
+1. [Deploy a cluster](https://path-warden.github.io/pathwarden/get-started/1-deploy-a-cluster.html) (`docs/get-started/1-deploy-a-cluster.md`) — install the control plane, verify browser and native trust, and test administrator recovery. No identity provider needed.
+2. [Connect a resource](https://path-warden.github.io/pathwarden/get-started/2-connect-a-resource.html) (`docs/get-started/2-connect-a-resource.md`) — register one upstream address and enrol a relay with a scoped join token.
+3. [Grant access with a role](https://path-warden.github.io/pathwarden/get-started/3-grant-access.html) (`docs/get-started/3-grant-access.md`) — write a role, then confirm both an allowed and a denied caller.
+4. [Connect an identity provider](https://path-warden.github.io/pathwarden/get-started/4-connect-an-idp.html) (`docs/get-started/4-connect-an-idp.md`) — add a single sign-on connector, keeping a local recovery login that works independently.
+5. [Issue a workload identity](https://path-warden.github.io/pathwarden/get-started/5-issue-a-workload-identity.html) (`docs/get-started/5-issue-a-workload-identity.md`) — give a workload a bounded identity and renew its credentials automatically.
 
-Verify the cluster CA fingerprint through a trusted administrative channel before enrollment. Browser HTTPS and native client TLS use different trust paths. New clusters use ML-DSA-87 for private TLS and recovery certificates; a client advertising TLS 1.3 alone is not sufficient. After enrollment, protect the signed `trust.json` and private key together. See the [threat model](docs/identity-governance-and-security/security/threat-model.md) for the trust boundaries and the [client guide](docs/user-guides/log-in.md) for credential use and revocation.
+**Coming from Teleport?** Start with [Migrate from Teleport](https://path-warden.github.io/pathwarden/get-started/migrate-from-teleport.html) (`docs/get-started/migrate-from-teleport.md`), which builds an independent destination and moves one cohort at a time rather than upgrading in place.
 
----
+## Install
 
-## Installation
+Download a signed release for Linux on amd64 or arm64 from the [GitHub releases page](https://github.com/path-warden/pathwarden/releases):
 
-### Prerequisites
-
-Building from source requires Rust 1.96 or newer, a Unix-like system and a C toolchain. The connector build also requires `protoc` with the standard Protobuf includes (`protobuf-compiler` on Debian/Ubuntu); installed release binaries do not. The SAML integration tests use the `openssl` executable. For Kubernetes, the [installation walkthrough](docs/get-started/1-deploy-a-cluster.md) lists the Helm 3, storage, DNS, and TLS requirements.
-
-### Install a published release
-
-For a version distributed through GitHub Actions, use its [GitHub Release](https://github.com/path-warden/pathwarden/releases) for signed Linux/amd64 and Linux/arm64 binaries. Images and OCI charts use the `ghcr.io/path-warden` namespace. Check the [package list for your release](RELEASING.md#install-a-published-version); a Git tag alone does not mean a chart has been published.
-
-### Build from source
-
-From the repository root:
-
-```bash
-cargo build --locked --release
+```sh
+curl -LO https://github.com/path-warden/pathwarden/releases/latest/download/pathwarden-linux-amd64.tar.gz
+tar xf pathwarden-linux-amd64.tar.gz
 ```
 
-The binaries are written to `target/release/` unless `CARGO_TARGET_DIR` is set. Build the native clients and container images from the same revision as the charts.
+Or install the cluster chart from the `ghcr.io/path-warden` namespace:
 
-### Install with Helm
+```sh
+helm install pathwarden oci://ghcr.io/path-warden/charts/pathwarden-cluster --create-namespace --namespace pathwarden
+```
 
-| Operator chart | Installs |
-|---|---|
-| [`pathwarden-cluster`](deploy/helm/pathwarden-cluster/README.md) | Auth and Proxy in one server, with persistent storage. |
-| [`pathwarden-kube-agent`](deploy/helm/pathwarden-kube-agent/README.md) | An app relay using an operator-owned ConfigMap. It does **not** install a caller-side connector or grant Kubernetes API access. |
-| [`pathwarden-connector`](deploy/helm/pathwarden-connector/README.md) | A caller-side TCP connector, or an opt-in configuration for an application-owned Workload API sidecar. The sidecar exposes a private Unix socket, not a Service. |
+Prerequisites, the other charts, building from source and the supported deployment profiles are covered in [Installation and Configuration](https://path-warden.github.io/pathwarden/installation/) (`docs/installation/index.md`). A Git tag alone does not mean a chart was published; check the [package list for your release](RELEASING.md#install-a-published-version).
 
-> [!IMPORTANT]
-> Start with a fresh database and volume. The supported standalone chart runs one server; the [two-pod profile](docs/installation/operations/availability.md) is for qualification. `deploy/helm/pathwarden` is an integration fixture, not the operator install chart.
+## Documentation map
 
-## Quick start
-
-1. **Create the cluster.** Follow the [standalone walkthrough](docs/get-started/1-deploy-a-cluster.md) to prepare the Secrets, install the cluster chart, verify browser and native trust, and test local administrator recovery. No IdP is required for this step.
-2. **Expose one app.** Set the upstream host and port in the relay configuration, issue a scoped join token, and install the workload chart. Keep the token outside the YAML.
-3. **Connect a caller.** For TCP, follow the [machine client guide](docs/user-guides/log-in.md#machines-consume-a-bot-identity-not-a-relay-token). For interactive access, follow the [role examples](docs/zero-trust-access/access-controls/rbac.md) and verify that an unassigned user cannot access the app.
-
-**Coming from Teleport?** Use the [migration guide](docs/get-started/migrate-from-teleport.md) to build an independent destination, re-author access policy, and move one cohort at a time. Start with the [supported profiles and release limits](docs/reference/teleport-compatibility/migration-release-boundaries.md), not a database copy or an in-place upgrade.
-
----
-
-## Commands and configuration
-
-| Task | Starting point |
-|---|---|
-| Configure the server, relay, or SAML resource | [Annotated configuration examples](examples/config/README.md) and [admin guide](docs/installation/configuration/server.md) |
-| Issue a workload identity | [Kubernetes enrollment, verifier canary and cutover](docs/installation/configuration/server.md#native-workload-issuer-migration) for direct X.509 or JWT authentication; see the [qualified candidate](test/native-workload-issuer/evidence.md#wi11-release-candidate-qualification). |
-| Enroll an app relay | `pathwardctl relay create --config <relay.yaml> --role <role>`; use the same reviewed file when starting the relay |
-| Authenticate a user | `pathward login --browser --auth <name> --ca <native-ca.pem>`; see [client profiles](docs/user-guides/log-in.md) |
-| Revoke a user’s access | `pathwardctl lock create --user <user>` with an authenticated operator profile |
-| Check recovery and failover boundaries | [Standalone restore](docs/installation/operations/backup-and-restore.md) and [two-pod qualification](docs/installation/operations/availability.md) |
+- [Introduction](https://path-warden.github.io/pathwarden/introduction/) (`docs/introduction/index.md`) — what Pathwarden is, its use cases, capability status and license.
+- [Get Started](https://path-warden.github.io/pathwarden/get-started/) (`docs/get-started/index.md`) — the first deployment and the migration guide.
+- [Core Concepts](https://path-warden.github.io/pathwarden/core-concepts/) (`docs/core-concepts/index.md`) — the ideas the guides rely on.
+- [Installation and Configuration](https://path-warden.github.io/pathwarden/installation/) (`docs/installation/index.md`) — install methods, configuration and day-two operations.
+- [User Guides](https://path-warden.github.io/pathwarden/user-guides/) (`docs/user-guides/index.md`) — everyday tasks for clients and operators.
+- [Zero Trust Access](https://path-warden.github.io/pathwarden/zero-trust-access/) (`docs/zero-trust-access/index.md`) — enrolling resources, access controls, single sign-on and audit.
+- [Workload Identity](https://path-warden.github.io/pathwarden/workload-identity/) (`docs/workload-identity/index.md`) — identities for workloads and machines.
+- [Identity Governance and Security](https://path-warden.github.io/pathwarden/identity-governance-and-security/) (`docs/identity-governance-and-security/index.md`) — governance, security practices and the threat model.
+- [Reference](https://path-warden.github.io/pathwarden/reference/) (`docs/reference/index.md`) — CLI, configuration and API reference, versioning policy and qualification evidence.
 
 ## Development
 
-The [architecture guide](ARCHITECTURE.md) maps the library crates, services, and binaries. The [deployment harness](deploy/README.md) exercises the full traffic path with a test caller and receiver.
+The [architecture guide](ARCHITECTURE.md) maps the library crates, services and binaries. The [deployment harness](deploy/README.md) exercises the full traffic path with a test caller and receiver, and [annotated configuration examples](examples/config/README.md) show each component's configuration file.
 
-```bash
+```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the CLA and DCO requirements. Report vulnerabilities privately using [SECURITY.md](SECURITY.md), not a public issue.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the CLA and DCO requirements.
+
+## Security
+
+Report vulnerabilities privately using [SECURITY.md](SECURITY.md), not a public issue. Pathwarden has not had an external security audit; the [threat model](https://path-warden.github.io/pathwarden/identity-governance-and-security/security/threat-model.html) (`docs/identity-governance-and-security/security/threat-model.md`) records the trust boundaries, the self-assessment and the residual risks.
+
+Verify the cluster certificate authority fingerprint through an administrative channel you already trust before enrolling anything, and never read it from the connection being established.
 
 ## License
 
-Pathwarden is **fair source**, not OSI-approved open source. The [Functional Source License 1.1 with Apache 2.0 Future License](LICENSE) permits use, modification, and redistribution except for a Competing Use as defined in the license. Each release becomes available under Apache 2.0 on the second anniversary of its publication.
+Pathwarden is **fair source**, not OSI-approved open source. The [Functional Source License 1.1 with Apache 2.0 Future License](LICENSE) permits use, modification and redistribution for any purpose other than a Competing Use, as the license defines it. Each release becomes available under Apache 2.0 on the second anniversary of its publication.
+
+[Licensing](https://path-warden.github.io/pathwarden/introduction/licensing.html) (`docs/introduction/licensing.md`) explains what that permits in practice.

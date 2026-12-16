@@ -5,6 +5,11 @@
 # Introduction
 
 - [Introduction](introduction/index.md)
+  - [What is Pathwarden](introduction/what-is-pathwarden.md)
+  - [How it works](introduction/how-it-works.md)
+  - [Use cases](introduction/use-cases.md)
+  - [Capability status](introduction/capability-status.md)
+  - [Licensing](introduction/licensing.md)
 
 # Get Started
 
