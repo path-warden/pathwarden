@@ -48,7 +48,7 @@ for chart in pathwarden-cluster pathwarden-kube-agent pathwarden-connector; do
 done
 ```
 
-Check all three `appVersion` fields against the release. The packaged `values.yaml` defaults **and the published examples** must retain digest-bound `image.ref` values (`ghcr.io/path-warden/…@sha256:…`); `helm show values` is the authoritative check. For later releases, select each chart's own version from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/get-started/1-deploy-a-cluster.md#2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is the chart-backed connector deployment; the standalone image is also available for consumer-owned sidecars.
+Check all three `appVersion` fields against the release. The packaged `values.yaml` defaults **and the published examples** must retain digest-bound `image.ref` values (`ghcr.io/path-warden/…@sha256:…`); `helm show values` is the authoritative check. For later releases, select each chart's own version from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/get-started/1-deploy-a-cluster.md#step-2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is the chart-backed connector deployment; the standalone image is also available for consumer-owned sidecars.
 
 ## Prerequisites
 

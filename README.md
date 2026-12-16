@@ -37,9 +37,11 @@ For the full model, read [What is Pathwarden](https://path-warden.github.io/path
 
 1. [Deploy a cluster](https://path-warden.github.io/pathwarden/get-started/1-deploy-a-cluster.html) (`docs/get-started/1-deploy-a-cluster.md`) — install the control plane, verify browser and native trust, and test administrator recovery. No identity provider needed.
 2. [Connect a resource](https://path-warden.github.io/pathwarden/get-started/2-connect-a-resource.html) (`docs/get-started/2-connect-a-resource.md`) — register one upstream address and enrol a relay with a scoped join token.
-3. [Grant access with a role](https://path-warden.github.io/pathwarden/get-started/3-grant-access.html) (`docs/get-started/3-grant-access.md`) — write a role, then confirm both an allowed and a denied caller.
-4. [Connect an identity provider](https://path-warden.github.io/pathwarden/get-started/4-connect-an-idp.html) (`docs/get-started/4-connect-an-idp.md`) — add a single sign-on connector, keeping a local recovery login that works independently.
-5. [Issue a workload identity](https://path-warden.github.io/pathwarden/get-started/5-issue-a-workload-identity.html) (`docs/get-started/5-issue-a-workload-identity.md`) — give a workload a bounded identity and renew its credentials automatically.
+3. [Manage access](https://path-warden.github.io/pathwarden/get-started/3-manage-access.html) (`docs/get-started/3-manage-access.md`) — write a role, then confirm both an allowed and a denied caller.
+4. [Set up single sign-on](https://path-warden.github.io/pathwarden/get-started/4-set-up-single-sign-on.html) (`docs/get-started/4-set-up-single-sign-on.md`) — add a connector, keeping a local recovery login that you have tested independently.
+5. [Review audit](https://path-warden.github.io/pathwarden/get-started/5-review-audit.html) (`docs/get-started/5-review-audit.md`) — read the events the previous steps produced and confirm both the allow and the denial were recorded.
+
+Evaluating on one machine first? [Local evaluation](https://path-warden.github.io/pathwarden/get-started/local-evaluation.html) (`docs/get-started/local-evaluation.md`) runs the whole control plane as a single binary with no Kubernetes.
 
 **Coming from Teleport?** Start with [Migrate from Teleport](https://path-warden.github.io/pathwarden/get-started/migrate-from-teleport.html) (`docs/get-started/migrate-from-teleport.md`), which builds an independent destination and moves one cohort at a time rather than upgrading in place.
 

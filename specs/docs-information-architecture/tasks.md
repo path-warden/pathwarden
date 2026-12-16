@@ -74,11 +74,11 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 9.2 Write `introduction/capability-status.md` from `reference/teleport-compatibility/index.md`. Each row gets a label, an evidence link and a page link.
   - [x] 9.3 Rewrite `README.md` to the landing structure. Move its old content to the destinations in `docs-restructure-plan.md` §4, and enable the README check in the repository test.
 
-- [ ] 10. Write the Get Started section
+- [x] 10. Write the Get Started section
   - References: REQ-361 to REQ-366, REQ-395 to REQ-397
-  - [ ] 10.1 Write `get-started/local-evaluation.md`: the single-binary `pathward-server`, the first administrator, and a `pathwardctl` credential.
-  - [ ] 10.2 Write steps 1–5 as guide pages from the quickstart, role-example and SSO content. Step 1 uses `pathwarden-cluster`. Step 3 has allowed and denied checks. Step 4 tests local recovery before setting a default connector.
-  - [ ] 10.3 Bring `get-started/migrate-from-teleport.md` up to the guide template, keeping every assertion of the existing drift test.
+  - [x] 10.1 Write `get-started/local-evaluation.md`: the single-binary `pathward-server`, the first administrator, and a `pathwardctl` credential.
+  - [x] 10.2 Write steps 1–5 as guide pages from the quickstart, role-example and SSO content. Step 1 uses `pathwarden-cluster`. Step 3 has allowed and denied checks. Step 4 tests local recovery before setting a default connector.
+  - [x] 10.3 Bring `get-started/migrate-from-teleport.md` up to the guide template, keeping every assertion of the existing drift test.
 
 - [ ] 11. Write the Core Concepts section
   - References: REQ-367 to REQ-370

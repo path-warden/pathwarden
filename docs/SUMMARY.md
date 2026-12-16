@@ -14,7 +14,12 @@
 # Get Started
 
 - [Get Started](get-started/index.md)
+  - [Local evaluation](get-started/local-evaluation.md)
   - [Deploy a cluster](get-started/1-deploy-a-cluster.md)
+  - [Connect a resource](get-started/2-connect-a-resource.md)
+  - [Manage access](get-started/3-manage-access.md)
+  - [Set up single sign-on](get-started/4-set-up-single-sign-on.md)
+  - [Review audit](get-started/5-review-audit.md)
   - [Migrate from Teleport](get-started/migrate-from-teleport.md)
 
 # Core Concepts
