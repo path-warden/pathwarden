@@ -73,12 +73,25 @@
 # Zero Trust Access
 
 - [Zero Trust Access](zero-trust-access/index.md)
+  - [Enrol resources](zero-trust-access/enroll-resources/index.md)
+    - [HTTP applications](zero-trust-access/enroll-resources/applications.md)
+    - [TCP services](zero-trust-access/enroll-resources/tcp-services.md)
+    - [SSH servers](zero-trust-access/enroll-resources/ssh-servers.md)
+    - [Kubernetes clusters](zero-trust-access/enroll-resources/kubernetes-clusters.md)
+    - [Pathways](zero-trust-access/enroll-resources/pathways.md)
+    - [Databases](zero-trust-access/enroll-resources/databases.md)
   - [Access controls](zero-trust-access/access-controls/index.md)
     - [Roles](zero-trust-access/access-controls/rbac.md)
+    - [Multi-factor and WebAuthn](zero-trust-access/access-controls/mfa-and-webauthn.md)
+    - [Session lifetime](zero-trust-access/access-controls/session-ttl.md)
+    - [Locks](zero-trust-access/access-controls/locks.md)
   - [Single sign-on](zero-trust-access/sso/index.md)
     - [SAML and OIDC providers](zero-trust-access/sso/saml.md)
     - [Okta](zero-trust-access/sso/okta.md)
     - [Okta SAML worksheet](zero-trust-access/sso/okta-saml.md)
+  - [Audit and recording](zero-trust-access/audit-and-recording/index.md)
+    - [Audit events](zero-trust-access/audit-and-recording/audit-events.md)
+    - [Session recording](zero-trust-access/audit-and-recording/session-recording.md)
   - [Federation](zero-trust-access/federation.md)
 
 # Workload Identity

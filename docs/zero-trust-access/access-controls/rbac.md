@@ -1,107 +1,146 @@
-<!-- doc: guide -->
-# Roles and client checks
+<!-- doc: guide capability -->
+# Roles
 
-These are fresh-install, destination-authored roles. They are not an importer input and do not
-require a Teleport cluster or credential. The paired source spelling is
-[`examples/wp6/roles/teleport-reference.yaml`](../../../examples/wp6/roles/teleport-reference.yaml); it is
-reference text only. The destination role files are
-[`examples/wp6/roles/`](../../../examples/wp6/roles/); each file is one complete `pw_rbac::Role`.
+> **Status:** Available · [Evidence](../../../crates/rbac/)
 
-## Install
+Author a role, create it, and prove it with a matching allow and denial.
 
-1. Install Pathwarden and configure the destination CA, server endpoint, and a local recovery
-   administrator. Keep the CA certificate separate from the administrator private key.
-2. Create each role with the native mTLS admin CLI. `role create` is intentionally limited to
-   simple allow rules; use the new `--file` form for these complete role documents:
+## How it works
 
-   ```bash
-   for role in examples/wp6/roles/{management-read,infrastructure-operator,second-role-scope-deny}.json; do
-     pathwardctl \
-       --proxy-addr pathwarden.example:443 \
-       --cert admin-cert.pem --key admin-key.pem --trust admin-trust.json \
-       role create --file "$role"
-   done
-   ```
+A role grants named actions on named resource kinds, narrowed by a label selector. Evaluation is **deny-by-default with deny precedence**: nothing is granted unless a role grants it, and a deny in any role the identity holds beats an allow in any other.
 
-   The CLI connects through Pathwarden's mTLS/ALPN client; a generic `curl` request is not a
-   supported substitute. Verify with `pathwardctl --proxy-addr pathwarden.example:443 --cert admin-cert.pem --key admin-key.pem --trust admin-trust.json role ls`; do not use the Teleport YAML as
-   a Pathwarden request. Roles are held by the shared authority; do not copy role files to each
-   replica as an independent policy store.
-3. Assign `management-read`, `infrastructure-operator`, or both by the destination SSO role
-   mapping. A missing or unmatched claim maps to no role; email equality never links accounts.
-   `management-read` is an evaluator fixture for a scoped management resource, not the admin API
-   role catalog: the roles endpoint requires the literal `admin` role and empty labels.
+Selectors match after trait expansion:
 
-The JSON schema is `pw_rbac::Role`: `resources` and `actions` are arrays, and `labels` is a map.
-For SSO, `scope` and `kubernetes_clusters` must be released through the connector's explicit trait
-allowlist; a role mapping alone does not release arbitrary claims. Unlisted claims are not released.
-The `username` value used by this fixture's owner selector must be a signed identity trait (it is
-not an arbitrary claim allowlist entry). `logins` is the destination identity trait checked by the
-SSH login path, not an arbitrary Teleport label.
-The evaluator is deny-by-default and deny-precedence. An empty selector matches every target of the
-rule's resource kind, and `{"*": "*"}` also matches every target, including an unlabeled one. A
-value `"*"` for a named key requires that key to be present. Other values are exact after trait
-expansion. `{{external.X}}` and `{{internal.X}}` both resolve trait key `X`; a trait with several
-values matches any one of them. A missing trait does not match a non-literal selector.
+| Selector | Matches |
+|---|---|
+| Empty selector | Every target of that resource kind |
+| `{"*": "*"}` | Every target, including one with no labels |
+| `{"key": "*"}` | Any target that **has** `key`, whatever the value |
+| `{"key": "value"}` | Exact match after trait expansion |
+| `{{external.X}}` or `{{internal.X}}` | Resolves the trait `X`; both forms resolve the same trait |
 
-## What the fixture proves
+A trait with several values matches if any one matches. A **missing trait does not match a non-literal selector**, which is the single most common reason a correct-looking role grants nothing.
 
-- `management-read` is management access only: it reads/lists `role` resources scoped to
-  `scope={{external.scope}}`, with a separate literal `scope=engineering` rule showing finite
-  authored values. Its `scope=production` deny wins.
-- `infrastructure-operator` is infrastructure access only: SSH requires `os=linux` and a signed
-  `username=alice` trait matching the owner; Kubernetes read/exec requires a cluster in the finite
-  `kubernetes_clusters` trait. The `logins` trait is separately checked by the SSH login path.
-- `second-role-scope-deny` demonstrates deny precedence across roles. An identity holding
-  `management-read` and this second role remains denied even when the management allow matches.
-  Its `{"*": "*"}` deny is deliberately scoped to role read/list and never grants access.
-- `require_mfa: true` denies the infrastructure role until the certificate has a fresh MFA marker
-  (`mfa_verified`). `session_ttl` is seconds and caps issuance (900 seconds here; the effective
-  cap is the minimum across roles and the global cap). `session_ttl: 0` is invalid.
-- Teleport `readnosecrets` has no Pathwarden action or secret-filtering equivalent and is omitted
-  from the destination role. Do not replace it with broad `read` access.
+Traits reach a selector only through the connector's explicit trait allowlist. A role mapping does not release arbitrary claims, and an unlisted claim is not released at all. So `scope` and `kubernetes_clusters` must be allowlisted before a selector reading them can match.
 
-## Focused evaluator check
+Roles are held by the shared authority. Do not copy role documents to replicas as a separate policy store.
 
-The RBAC crate test loads the three actual destination role files with `serde_json`, then uses
-`RoleChecker` (the same deny/selector evaluator used by the synchronous prefilter) to exercise:
+The document schema is a native role object: `resources` and `actions` are arrays, `labels` is a map. An export from another access system is not a valid input, and a report calling a foreign role importable is an inventory row rather than reviewed policy.
 
-- allowed and wrong-target management-role decisions;
-- exact, authored finite labels and finite multivalue trait expansion;
-- denial from the second role's wildcard rule, including an unlabeled target;
-- missing `kubernetes_clusters` trait;
-- approved `ubuntu` OS login versus an unapproved principal;
-- Kubernetes cluster identity/label selection (server-side role-to-group impersonation is a
-  separate forwarding step);
-- MFA denial/approval; TTL calculation is qualified by the existing effective-session-cap test
-  rather than by this pure evaluator.
+## Prerequisites
 
-Run only this focused check while iterating:
+- An administrator credential with the four `PATHWARDCTL_*` values set.
+- A **non-administrator** test identity. An administrator's result says nothing about a role.
+- A second resource the identity should not reach, so the denial is meaningful.
+- The example roles in [`examples/wp6/roles/`](../../../examples/wp6/roles/). Each file is one complete role. The Teleport file beside them is reference text, not an input.
 
-```bash
+## Step 1 Read the example roles
+
+```sh
+cat examples/wp6/roles/management-read.json
+```
+
+`management-read` reads and lists `role` resources scoped to `scope={{external.scope}}`, with a separate literal `scope=engineering` rule showing finite authored values. Its `scope=production` deny wins over both.
+
+`infrastructure-operator` grants SSH where `os=linux` and the signed `username` trait matches the owner, and Kubernetes read and exec where the cluster is in the identity's finite `kubernetes_clusters` trait. It sets `require_mfa: true`.
+
+`second-role-scope-deny` exists to demonstrate deny precedence. Held alongside `management-read`, it denies role read and list even though the management allow matches. Its `{"*": "*"}` deny is deliberately scoped to role read and list and never grants anything.
+
+## Step 2 Create the roles
+
+The shorthand handles simple allow rules. Anything with denies, selectors or a session policy needs `--file`:
+
+```sh
+pathwardctl role create --file examples/wp6/roles/management-read.json
+pathwardctl role ls
+```
+
+## Step 3 Release the traits the selectors need
+
+Add every trait a selector reads to the connector's trait allowlist. A role whose selector reads `{{external.scope}}` grants nothing until `scope` is released.
+
+`scope` and `kubernetes_clusters` must come through that allowlist. The `username` used by the owner selector must be a **signed identity trait**, not an arbitrary allowlist entry, and `logins` is the trait the SSH login path checks rather than a general label.
+
+## Step 4 Assign through the role mapping
+
+Assignment happens in the connector's role mapping, not by attaching a role to a user. An unmatched or missing claim maps to no role, and email equality never links accounts.
+
+`management-read` is an evaluator fixture for a scoped management resource. It is not the admin API role catalogue: the roles endpoint requires the literal `admin` role and empty labels.
+
+## Verify
+
+Run the focused evaluator check while iterating, then prove the live path.
+
+```sh
 cargo test -p pw-rbac --test wp6_roles
 ```
 
-This is a fixture/evaluator check, not proof of a live browser, SSH, kube-proxy, or credential
-renewal path. A deployment qualification must still exercise fresh browser and OpenSSH clients,
-local kube proxy, and a machine credential with the destination CA trust installed and renewal
-performed. SFTP is not advertised by this fixture. Revoking a role must be checked through the
-live authority and new issuance; deleting a local file is not revocation.
+This loads the three real role files and exercises the same deny and selector evaluator the prefilter uses: allowed and wrong-target decisions, finite labels and multivalue expansion, the second role's wildcard deny including an unlabelled target, a missing `kubernetes_clusters` trait, approved versus unapproved OS login, cluster selection, and MFA denial and approval.
 
-## Deliberate unsupported source expressions
+It is a fixture and evaluator check. It is **not** proof of a live browser, SSH, Kubernetes proxy or credential-renewal path.
 
-The following Teleport options are not silently translated:
+### Allowed
 
-| Source expression | Destination status | Required work before accepting a spelling |
-| --- | --- | --- |
-| `kubernetes_groups` / `kubernetes_users` | Kubernetes forwarding can inject trusted impersonation headers from a server-side role→group map; these are not label selectors, and `RoleChecker::check_kube_access` does not evaluate a caller-supplied groups list | Configure the server role map and qualify upstream API scope with wrong namespace/verb, exec and port-forward negatives; never treat a Teleport group field as a destination label. |
-| Teleport `where` / predicate expressions | Unsupported; destination selectors are exact key/value maps after finite trait expansion | Define a predicate language and evaluation boundary, then add equivalent allow and negative tests for every operator before accepting it. |
-| Teleport regex/glob label expressions | Unsupported; `*` is only the documented whole-value/presence wildcard, not a glob or regex | Specify escaping, anchoring and denial semantics, then test matching and non-matching values (including unlabeled targets). |
-| Teleport `node_labels`, `app_labels`, `kubernetes_labels` as source fields | Not accepted as destination keys; author one destination `Rule` with explicit `resources`, `actions`, and `labels` | Add a strict parser/diagnostic only if a compatibility authoring boundary is approved; add equivalent allow and missing/unlabeled negative tests. |
-| `readnosecrets` | Unsupported; no secret-filtered read action exists | Define a destination secret classification/filter contract, implement it in every client/evaluator path, and add allowed plus negative secret-leak tests. |
-| Non-boolean MFA options | Unsupported; destination `require_mfa` is a boolean role field | Define exact option coercion/rejection rules and test true, false, malformed and weaker-factor negatives. |
-| Dynamic logins, session forwarding, agent forwarding, recording restrictions | Unsupported role options; OS login is an explicit `logins` trait and recording/client controls are separate contracts | Implement each enforcement path, then add allowed and denied client tests; do not infer these controls from an RBAC label. |
+As the non-administrator identity holding `management-read`, perform the granted action:
 
-Do not add unknown actions, wildcard resources, or ignored options to make the examples look more
-compatible. Unsupported fields must fail or remain visibly reference-only rather than broadening
-access.
+```sh
+pathwardctl role ls
+```
+
+It returns the roles within scope. That proves the allow matched **and** the required trait was released.
+
+### Denied
+
+As the same identity, attempt an action the role does not grant:
+
+```sh
+pathwardctl role rm management-read
+```
+
+It is refused: the role grants read and list, not delete. That proves the grant is bounded by action, not only by resource.
+
+Then prove deny precedence. Give the identity `second-role-scope-deny` as well and repeat the allowed check. It is now denied, which shows a deny in a second role overriding a matching allow in the first.
+
+## Roll back
+
+```sh
+pathwardctl role rm management-read
+```
+
+Removing a role changes what is issued next. Certificates already issued keep their claims until expiry, so revoking a role must be checked through the live authority and new issuance. Deleting a local file is not revocation; apply a [lock](locks.md) to end access now.
+
+## Troubleshooting
+
+**The role exists and the identity is still denied.** Check every trait the selector names is in the trait allowlist. An unreleased trait is a missing trait, and a missing trait never matches a non-literal selector.
+
+**The allow matches but access is refused.** Look for a deny in any other role held. Deny precedence is across roles, and `{"*": "*"}` in a deny matches every target of that kind, including unlabelled ones.
+
+**`infrastructure-operator` always denies.** It sets `require_mfa: true` and denies until the certificate carries a fresh MFA marker. See [MFA and WebAuthn](mfa-and-webauthn.md).
+
+**Sessions are shorter than the role's `session_ttl`.** The effective cap is the minimum across roles and the global cap. `session_ttl: 0` is invalid. See [Session lifetime](session-ttl.md).
+
+**`role create` rejects the file.** A complete document with denies or selectors needs `--file`, and the schema is the native role object. A Teleport YAML export is not valid input.
+
+**Kubernetes access behaves unexpectedly.** The evaluator selects cluster identity and labels; server-side role-to-group impersonation is a **separate forwarding step** and does not evaluate a caller-supplied group list.
+
+## Source expressions that are deliberately not translated
+
+These are not silently accepted. Each needs real work before a spelling is honoured:
+
+| Source expression | Destination status |
+|---|---|
+| `kubernetes_groups` / `kubernetes_users` | Forwarding injects trusted impersonation headers from a server-side role-to-group map. These are not label selectors, and the evaluator does not read a caller-supplied group list. |
+| `where` and predicate expressions | Unsupported. Destination selectors are exact key/value maps after finite trait expansion. |
+| Regular-expression and glob label expressions | Unsupported. `*` is only the whole-value or presence wildcard, not a glob. |
+| `node_labels`, `app_labels`, `kubernetes_labels` as source fields | Not accepted as destination keys. Author one rule with explicit resources, actions and labels. |
+| `readnosecrets` | Unsupported. There is no secret-filtered read action. Do not replace it with broad `read`. |
+| Non-boolean MFA options | Unsupported. `require_mfa` is a boolean. |
+| Dynamic logins, session and agent forwarding, recording restrictions | Unsupported role options. OS login is an explicit `logins` trait; recording and client controls are separate contracts. |
+
+Do not add unknown actions, wildcard resources or ignored options to make an example look more compatible. Unsupported fields must fail or stay visibly reference-only rather than broadening access.
+
+## Next steps
+
+- [MFA and WebAuthn](mfa-and-webauthn.md) and [Session lifetime](session-ttl.md) — the other role controls.
+- [Locks](locks.md) — ending access immediately.
+- [Roles and labels](../../core-concepts/roles-and-labels.md) — the model behind this page.
