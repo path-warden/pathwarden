@@ -1021,19 +1021,39 @@ pathways:
     #[tokio::test]
     async fn restored_policy_overrides_v2_file_and_environment_after_restart() -> TestResult {
         let file = include_str!("../../../examples/config/pathwarden.yaml");
-        let bootstrap = || Root::load_str_with_env(file, [
-            ("PATHWARD_PROXY_PUBLIC_ADDR".into(), "bootstrap.example:443".into()),
-        ]);
+        let bootstrap = || {
+            Root::load_str_with_env(
+                file,
+                [(
+                    "PATHWARD_PROXY_PUBLIC_ADDR".into(),
+                    "bootstrap.example:443".into(),
+                )],
+            )
+        };
         let backend = pw_backend::MemoryBackend::new();
         let handle = ConfigHandle::new(bootstrap()?, backend.clone(), audit(&backend)).await?;
-        let outcome = handle.apply(ConfigPatch {
-            path: "proxy.public_addr".into(),
-            value: serde_json::json!("accepted.example:9443"),
-        }, "admin", "change-endpoint", Vec::new()).await?;
+        let outcome = handle
+            .apply(
+                ConfigPatch {
+                    path: "proxy.public_addr".into(),
+                    value: serde_json::json!("accepted.example:9443"),
+                },
+                "admin",
+                "change-endpoint",
+                Vec::new(),
+            )
+            .await?;
         assert_eq!(outcome, ApplyOutcome::StagedPendingRestart);
-        assert_eq!(required(handle.snapshot()?.proxy.as_ref(), "missing proxy")?.public_addr, "bootstrap.example:443");
-        let restored = ConfigHandle::restore(bootstrap()?, backend.clone(), audit(&backend)).await?;
-        assert_eq!(required(restored.snapshot()?.proxy.as_ref(), "missing proxy")?.public_addr, "accepted.example:9443");
+        assert_eq!(
+            required(handle.snapshot()?.proxy.as_ref(), "missing proxy")?.public_addr,
+            "bootstrap.example:443"
+        );
+        let restored =
+            ConfigHandle::restore(bootstrap()?, backend.clone(), audit(&backend)).await?;
+        assert_eq!(
+            required(restored.snapshot()?.proxy.as_ref(), "missing proxy")?.public_addr,
+            "accepted.example:9443"
+        );
         Ok(())
     }
 

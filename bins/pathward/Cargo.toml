@@ -34,6 +34,7 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+pw-docs = { path = "../../crates/docs" }
 pw-test-support = { path = "../../crates/test-support" }
 pw-backend = { path = "../../crates/backend" }
 pw-audit = { path = "../../crates/audit" }

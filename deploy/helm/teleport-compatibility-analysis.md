@@ -1,6 +1,6 @@
 # Pathwarden ↔ Teleport Helm: Drop-in Compatibility Evaluation
 
-**Historical proposal, not the current chart inventory.** For the source-pinned comparison of shipped Helm services, values, config files and Okta setup, see the [protocol boundaries](../../docs/wp8-protocols.md) and [platform boundaries](../../docs/wp8-platform.md). In particular, do not infer current SAML, PVC or SSO-controller support from the gaps below.
+**Historical proposal, not the current chart inventory.** For the source-pinned comparison of shipped Helm services, values, config files and Okta setup, see the [protocol boundaries](../../docs/reference/teleport-compatibility/configuration-mapping.md) and [platform boundaries](../../docs/reference/teleport-compatibility/platform-boundaries.md). In particular, do not infer current SAML, PVC or SSO-controller support from the gaps below.
 
 _Can pathwarden's Helm charts be near drop-in replacements for Teleport's, so an existing Teleport
 cluster admin switches with minimal `values.yaml` changes? Evaluated against Teleport's

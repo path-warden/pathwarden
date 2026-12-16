@@ -1,0 +1,81 @@
+# Summary
+
+[Pathwarden documentation](index.md)
+
+# Introduction
+
+- [Introduction](introduction/index.md)
+
+# Get Started
+
+- [Get Started](get-started/index.md)
+  - [Deploy a cluster](get-started/1-deploy-a-cluster.md)
+  - [Migrate from Teleport](get-started/migrate-from-teleport.md)
+
+# Core Concepts
+
+- [Core Concepts](core-concepts/index.md)
+
+# Installation and Configuration
+
+- [Installation and Configuration](installation/index.md)
+  - [Configuration](installation/configuration/index.md)
+    - [Server configuration](installation/configuration/server.md)
+  - [Operations](installation/operations/index.md)
+    - [Availability](installation/operations/availability.md)
+    - [Backup and restore](installation/operations/backup-and-restore.md)
+    - [Load testing](installation/operations/load-testing.md)
+
+# User Guides
+
+- [User Guides](user-guides/index.md)
+  - [Log in](user-guides/log-in.md)
+
+# Zero Trust Access
+
+- [Zero Trust Access](zero-trust-access/index.md)
+  - [Access controls](zero-trust-access/access-controls/index.md)
+    - [Roles](zero-trust-access/access-controls/rbac.md)
+  - [Single sign-on](zero-trust-access/sso/index.md)
+    - [SAML and OIDC providers](zero-trust-access/sso/saml.md)
+    - [Okta](zero-trust-access/sso/okta.md)
+    - [Okta SAML worksheet](zero-trust-access/sso/okta-saml.md)
+  - [Federation](zero-trust-access/federation.md)
+
+# Workload Identity
+
+- [Workload Identity](workload-identity/index.md)
+  - [Kubernetes ServiceAccount join](workload-identity/kubernetes-serviceaccount-join.md)
+
+# Identity Governance and Security
+
+- [Identity Governance and Security](identity-governance-and-security/index.md)
+  - [Security](identity-governance-and-security/security/index.md)
+    - [Threat model](identity-governance-and-security/security/threat-model.md)
+
+# Reference
+
+- [Reference](reference/index.md)
+  - [CLI reference](reference/cli/index.md)
+    - [connector](reference/cli/connector.md)
+    - [pathward](reference/cli/pathward.md)
+    - [pathward-server](reference/cli/pathward-server.md)
+    - [pathwardctl](reference/cli/pathwardctl.md)
+    - [relay](reference/cli/relay.md)
+  - [Configuration reference](reference/config/index.md)
+    - [Environment variables](reference/config/environment-variables.md)
+  - [API reference](reference/api/index.md)
+    - [Auth API routes](reference/api/auth-routes.md)
+  - [Versioning and skew](reference/versioning-and-skew.md)
+  - [Teleport compatibility](reference/teleport-compatibility/index.md)
+    - [Capability comparison](reference/teleport-compatibility/capability-comparison.md)
+    - [Configuration mapping](reference/teleport-compatibility/configuration-mapping.md)
+    - [Migration release boundaries](reference/teleport-compatibility/migration-release-boundaries.md)
+    - [Platform boundaries](reference/teleport-compatibility/platform-boundaries.md)
+    - [Recording history](reference/teleport-compatibility/recording-history.md)
+    - [SSO provider parity](reference/teleport-compatibility/sso-provider-parity.md)
+  - [Evidence](reference/evidence/index.md)
+    - [Fresh install with SAML](reference/evidence/fresh-install-saml.md)
+    - [Okta offline acceptance](reference/evidence/okta-offline-acceptance.md)
+    - [Okta SAML qualification](reference/evidence/okta-saml-qualification.md)
+    - [Provider qualification](reference/evidence/provider-qualification.md)

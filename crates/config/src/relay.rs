@@ -35,7 +35,9 @@ pub fn validate_app_uri(raw: &str) -> std::result::Result<(), &'static str> {
     if !raw.starts_with("http://") && !raw.starts_with("https://") && !raw.starts_with("tcp://") {
         return Err("expected an http://, https:// or tcp:// application URI; native database, Kubernetes and SFTP protocols are not app profiles");
     }
-    let uri = raw.parse::<http::Uri>().map_err(|_| "invalid application URI")?;
+    let uri = raw
+        .parse::<http::Uri>()
+        .map_err(|_| "invalid application URI")?;
     let authority = uri.authority().ok_or("application URI requires a host")?;
     if authority.host().is_empty() || authority.as_str().contains('@') {
         return Err("application URI requires a host without embedded credentials");
@@ -134,8 +136,12 @@ pub fn parse_relay_config(raw: &str, source: impl std::fmt::Display) -> Result<R
         }
         super::check_v2_resource_sections(&value, &source)?;
         if let Some(key) = mapping.keys().find_map(|key| {
-            key.as_str()
-                .filter(|key| matches!(*key, "proxy_addr" | "proxy_addrs" | "proxy_sni" | "node_name" | "apps"))
+            key.as_str().filter(|key| {
+                matches!(
+                    *key,
+                    "proxy_addr" | "proxy_addrs" | "proxy_sni" | "node_name" | "apps"
+                )
+            })
         }) {
             return Err(Error::bad_parameter(format!(
                 "parse config {source}: {key}: legacy field cannot be combined with version: v2; use pathwarden/app_service"
@@ -183,11 +189,11 @@ pub fn parse_relay_config(raw: &str, source: impl std::fmt::Display) -> Result<R
 /// Load and strictly parse a relay YAML document.
 pub fn load_relay_config(path: impl AsRef<Path>) -> Result<RelayConfig> {
     let path = path.as_ref();
-    let raw = std::fs::read_to_string(path)
-        .map_err(|error| Error::bad_parameter(format!("read config {}: {error}", path.display())))?;
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        Error::bad_parameter(format!("read config {}: {error}", path.display()))
+    })?;
     parse_relay_config(&raw, path.display())
 }
-
 
 /// Resolve an application relay, requiring at least one configured application.
 pub fn resolve_relay(file: RelayConfig, overrides: RelayOverrides) -> Result<ResolvedRelay> {
@@ -243,10 +249,13 @@ pub fn resolve_relay_opts(
     }
     for (index, app) in apps.iter().enumerate() {
         if app.name.trim().is_empty() {
-            return Err(Error::bad_parameter(format!("relay: apps[{index}].name must not be empty")));
+            return Err(Error::bad_parameter(format!(
+                "relay: apps[{index}].name must not be empty"
+            )));
         }
-        validate_app_uri(&app.uri)
-            .map_err(|reason| Error::bad_parameter(format!("relay: apps[{index}].uri: {reason}")))?;
+        validate_app_uri(&app.uri).map_err(|reason| {
+            Error::bad_parameter(format!("relay: apps[{index}].uri: {reason}"))
+        })?;
     }
 
     Ok(ResolvedRelay {
@@ -419,20 +428,37 @@ apps:
     #[test]
     fn v2_rejects_unqualified_sections_without_echoing_values() -> Result<()> {
         for (section, path) in [
-            ("kubernetes_service: {kubeconfig_file: private-marker}", "kubernetes_service"),
+            (
+                "kubernetes_service: {kubeconfig_file: private-marker}",
+                "kubernetes_service",
+            ),
             ("db_service: {databases: [private-marker]}", "db_service"),
-            ("discovery_service: {discovery_group: private-marker}", "discovery_service"),
-            ("ssh_service: {labels: {env: private-marker}}", "ssh_service"),
-            ("app_service: {resources: [{labels: {env: private-marker}}]}", "app_service.resources"),
+            (
+                "discovery_service: {discovery_group: private-marker}",
+                "discovery_service",
+            ),
+            (
+                "ssh_service: {labels: {env: private-marker}}",
+                "ssh_service",
+            ),
+            (
+                "app_service: {resources: [{labels: {env: private-marker}}]}",
+                "app_service.resources",
+            ),
         ] {
             let yaml = format!("version: v2\n{section}\n");
             for result in [
                 super::super::Root::from_yaml_str(&yaml).map(|_| ()),
                 parse_relay_config(&yaml, "agent.yaml").map(|_| ()),
             ] {
-                let err = result.err().ok_or_else(|| Error::internal("unqualified section accepted"))?;
+                let err = result
+                    .err()
+                    .ok_or_else(|| Error::internal("unqualified section accepted"))?;
                 let message = err.to_string();
-                assert!(message.contains(path) && !message.contains("private-marker"), "{message}");
+                assert!(
+                    message.contains(path) && !message.contains("private-marker"),
+                    "{message}"
+                );
             }
         }
         Ok(())
@@ -440,12 +466,25 @@ apps:
 
     #[test]
     fn app_upstreams_preserve_static_routes_and_reject_native_protocols() -> Result<()> {
-        for uri in ["http://web:8080/a@b", "https://[::1]:8443/", "tcp://db.internal", "tcp://[::1]:22"] {
+        for uri in [
+            "http://web:8080/a@b",
+            "https://[::1]:8443/",
+            "tcp://db.internal",
+            "tcp://[::1]:22",
+        ] {
             assert!(validate_app_uri(uri).is_ok(), "{uri}");
         }
-        for uri in ["sftp://files:22", "postgres://db:5432", "https://u:p@web/", "tcp://db:65536", "http://host:0"] {
-            let yaml = format!("version: v2\napp_service:\n  apps:\n    - name: web\n      uri: {uri}\n");
-            let err = parse_relay_config(&yaml, "agent.yaml").err()
+        for uri in [
+            "sftp://files:22",
+            "postgres://db:5432",
+            "https://u:p@web/",
+            "tcp://db:65536",
+            "http://host:0",
+        ] {
+            let yaml =
+                format!("version: v2\napp_service:\n  apps:\n    - name: web\n      uri: {uri}\n");
+            let err = parse_relay_config(&yaml, "agent.yaml")
+                .err()
                 .ok_or_else(|| Error::internal("invalid app URI accepted"))?;
             assert!(err.to_string().contains("app_service.apps[0].uri"));
             assert!(!err.to_string().contains(uri));
@@ -476,9 +515,13 @@ apps:
                 "version: v2\napp_service:\n  apps:\n    - name: web\n      uri: ''\n",
                 "app_service.apps[0].uri",
             ),
-            ("version: v2\napp_service:\n  apps: []\n", "app_service.apps"),
+            (
+                "version: v2\napp_service:\n  apps: []\n",
+                "app_service.apps",
+            ),
         ] {
-            let error = parse_relay_config(yaml, "operator-owned/agent.yaml").err()
+            let error = parse_relay_config(yaml, "operator-owned/agent.yaml")
+                .err()
                 .ok_or_else(|| Error::internal("invalid app config accepted"))?;
             let rendered = format!("{error}");
             assert!(rendered.contains(field));
@@ -492,7 +535,8 @@ apps:
             "version: v2\npathwarden: {}\napp_service:\n  apps:\n    - name: web\n      uri: http://web:8080\n",
             "operator-owned/agent.yaml",
         )?;
-        let error = resolve_relay_opts(config, RelayOverrides::default(), false).err()
+        let error = resolve_relay_opts(config, RelayOverrides::default(), false)
+            .err()
             .ok_or_else(|| Error::internal("v2 apps silently dropped"))?;
         assert!(format!("{error}").contains("cannot be combined"));
         Ok(())
@@ -524,7 +568,8 @@ apps:
             "version: v2\npathwarden:\n  proxy_sni: one\n  proxy_sni: two\n",
             "operator-owned/agent.yaml",
         )
-        .err().ok_or_else(|| Error::internal("accepted duplicate field"))?;
+        .err()
+        .ok_or_else(|| Error::internal("accepted duplicate field"))?;
         assert!(format!("{error}").contains("operator-owned/agent.yaml"));
         Ok(())
     }

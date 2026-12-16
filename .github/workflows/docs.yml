@@ -1,0 +1,96 @@
+name: Docs
+
+# Builds the documentation site and runs the documentation test suite on every pull request, and
+# publishes the site to GitHub Pages on every push to main (REQ-412 to REQ-416).
+#
+# One-time owner step: Pages must be enabled with "GitHub Actions" as the source (Settings > Pages).
+# That is a repository setting, not code, and this workflow does not change it.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUSTUP_TOOLCHAIN: 1.96.0
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  # mdBook v0.5.4, the x86_64-unknown-linux-gnu archive from
+  # https://github.com/rust-lang/mdBook/releases/tag/v0.5.4 (matches the digest GitHub publishes for
+  # the asset). Update the version and the checksum together.
+  MDBOOK_VERSION: v0.5.4
+  MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # github.sha is the revision this run was started for: the tip of main for a push, and the
+      # merge commit of the pull request into its base for pull_request, which is what the checks
+      # should test. GITHUB_REF (refs/heads/main or refs/pull/N/merge) names that same revision.
+      # If the ref moved after the run was queued (a new push or base update), the check below fails
+      # closed instead of silently testing a different revision; the next run covers the new one.
+      - name: Check out the exact revision (SHA-1 or SHA-256 repository)
+        run: |
+          set -eu
+          format=sha1; if [[ ${#GITHUB_SHA} == 64 ]]; then format=sha256; fi
+          git init -q --object-format="$format"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" || $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]]
+          git checkout --detach 'FETCH_HEAD^{commit}'
+      - name: Install Workload API protocol compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Install the Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Run the documentation test suite
+        run: cargo test --locked -p pw-docs -p pathwardctl -p pathward -p pw-relay-bin -p pw-connector-bin -p pathward-server
+      - name: Build the documentation preprocessor
+        run: cargo build --locked --release -p pw-docs
+      - name: Install pinned mdBook
+        run: |
+          set -euo pipefail
+          archive="mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --location --silent --show-error \
+            "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/${archive}" \
+            --output "$RUNNER_TEMP/mdbook.tgz"
+          printf '%s  %s\n' "$MDBOOK_SHA256" "$RUNNER_TEMP/mdbook.tgz" | sha256sum --check --status
+          mkdir "$RUNNER_TEMP/mdbook"
+          tar -xzf "$RUNNER_TEMP/mdbook.tgz" -C "$RUNNER_TEMP/mdbook"
+          echo "$RUNNER_TEMP/mdbook" >> "$GITHUB_PATH"
+      - name: Build the site
+        env:
+          # mdBook lets this variable replace [preprocessor.pathwarden] command in book.toml, so CI
+          # runs the binary built above instead of compiling it again through `cargo run`.
+          MDBOOK_PREPROCESSOR__PATHWARDEN__COMMAND: target/release/pw-docs preprocess
+        run: mdbook build
+      - name: Upload the Pages artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: target/book
+
+  deploy:
+    needs: check
+    if: github.repository == 'path-warden/pathwarden' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -2,7 +2,7 @@
 
 `pathwarden-kube-agent` runs one outbound relay, not a server. Use a separate release and namespace from [`pathwarden-cluster`](../pathwarden-cluster/README.md). The workload needs DNS and outbound access to the **native** advertised proxy `host:port` (TLS with Pathwarden ALPN) and to the upstreams. A browser-only HTTP ingress is not a substitute. Provide a storage class that supports a writable volume for UID/GID 65532.
 
-For a new SAML-backed installation, follow the [fresh-install operator exercise](../../../docs/wp9-fresh-install.md) and check the [supported profiles and rollback criteria](../../../docs/wp9-release.md) before assigning a cohort.
+For a new SAML-backed installation, follow the [fresh-install operator exercise](../../../docs/reference/evidence/fresh-install-saml.md) and check the [supported profiles and rollback criteria](../../../docs/reference/teleport-compatibility/migration-release-boundaries.md) before assigning a cohort.
 
 ## Register, then install
 
@@ -51,7 +51,7 @@ Run `bash deploy/scripts/tests/kube-agent-chart.sh` for offline schema/render ch
 
 A machine-identity bot needs its own credential output and renewal qualification. A dedicated proxy deployment and a separately scaled relay tier are different topologies, not modes of this chart. The SSO controller manages connectors only; neither generic Teleport resource CRDs nor SPIFFE workload identity are implied.
 
-For `roles=kube`, `db`, `discovery`, mixed roles, dynamic app selectors or native file transfer, see the [field-by-field migration boundaries](../../../docs/wp8-protocols.md). Installing the app agent in Kubernetes is not Kubernetes API access.
+For `roles=kube`, `db`, `discovery`, mixed roles, dynamic app selectors or native file transfer, see the [field-by-field migration boundaries](../../../docs/reference/teleport-compatibility/configuration-mapping.md). Installing the app agent in Kubernetes is not Kubernetes API access.
 
 ### Kubernetes projected-token enrollment
 
@@ -67,4 +67,4 @@ joinParams:
 
 The chart disables automatic token mounting and explicitly projects a 600-second audience-bound token read-only at `/var/run/pathwarden/k8s/token`, without `subPath`. It creates no ServiceAccount or RBAC resources.
 
-Register the reviewed app config before starting the pod. Registration also mints a native token: discard that response securely rather than installing it as a Secret for a projected-token release. Configure the [matching control-plane subject binding](../pathwarden-cluster/README.md#kubernetes-join-configuration) and verify the [signer rotation and wrong-account drills](../../../docs/wp7-enrollment.md).
+Register the reviewed app config before starting the pod. Registration also mints a native token: discard that response securely rather than installing it as a Secret for a projected-token release. Configure the [matching control-plane subject binding](../pathwarden-cluster/README.md#kubernetes-join-configuration) and verify the [signer rotation and wrong-account drills](../../../docs/workload-identity/kubernetes-serviceaccount-join.md).

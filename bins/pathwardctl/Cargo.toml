@@ -33,6 +33,7 @@ jsonwebtoken = { workspace = true }
 
 uuid = { workspace = true, features = ["v4"] }
 [dev-dependencies]
+pw-docs = { path = "../../crates/docs" }
 # Mints an ES256 keypair for the release sign/verify tests (same material the signing core expects).
 pw-ca = { path = "../../crates/ca" }
 pw-audit = { path = "../../crates/audit" }

@@ -1,0 +1,118 @@
+/*
+ * Alert styles for the Pathwarden documentation site.
+ *
+ * `pw-docs preprocess` turns GitHub alerts (`> [!NOTE]`) into
+ *   <div class="pw-alert pw-alert-note"><p class="pw-alert-title">Note</p> ... </div>
+ * The title is real text, so the alert type never depends on color alone. Backgrounds are a 12%
+ * tint of the accent over mdBook's own --bg, and body text keeps mdBook's --fg.
+ *
+ * Contrast (WCAG 2.x, computed for the final colors on mdBook 0.5's themes):
+ *   - title text on the tinted background: at least 4.7:1 (light 6.1-6.5, rust 4.7-5.0, coal 6.4-10.0,
+ *     navy 6.1-9.5, ayu 6.5-10.1)
+ *   - body text on the tinted background: at least 6.0:1
+ *   - accent border against the page background: at least 3.7:1
+ * Light palette: light and rust. Dark palette: coal, navy and ayu, plus the no-JS dark mode.
+ */
+
+.pw-alert {
+    --pw-accent: #0969da;
+    --pw-title: #0550ae;
+    margin: 1.2em 0;
+    padding: 0.4em 1em;
+    border-left: 0.3em solid var(--pw-accent);
+    border-radius: 0 4px 4px 0;
+    background: color-mix(in srgb, var(--pw-accent) 12%, var(--bg));
+    color: var(--fg);
+}
+
+.pw-alert > :first-child {
+    margin-top: 0.4em;
+}
+
+.pw-alert > :last-child {
+    margin-bottom: 0.4em;
+}
+
+.pw-alert .pw-alert-title {
+    margin-bottom: 0.4em;
+    color: var(--pw-title);
+    font-weight: 700;
+}
+
+.pw-alert-note {
+    --pw-accent: #0969da;
+    --pw-title: #0550ae;
+}
+
+.pw-alert-tip {
+    --pw-accent: #1a7f37;
+    --pw-title: #116329;
+}
+
+.pw-alert-important {
+    --pw-accent: #8250df;
+    --pw-title: #6639ba;
+}
+
+.pw-alert-warning {
+    --pw-accent: #9a6700;
+    --pw-title: #7d4e00;
+}
+
+.pw-alert-caution {
+    --pw-accent: #cf222e;
+    --pw-title: #a40e26;
+}
+
+:is(.coal, .navy, .ayu) .pw-alert-note {
+    --pw-accent: #4493f8;
+    --pw-title: #79c0ff;
+}
+
+:is(.coal, .navy, .ayu) .pw-alert-tip {
+    --pw-accent: #3fb950;
+    --pw-title: #7ee787;
+}
+
+:is(.coal, .navy, .ayu) .pw-alert-important {
+    --pw-accent: #ab7df8;
+    --pw-title: #d2a8ff;
+}
+
+:is(.coal, .navy, .ayu) .pw-alert-warning {
+    --pw-accent: #d29922;
+    --pw-title: #e3b341;
+}
+
+:is(.coal, .navy, .ayu) .pw-alert-caution {
+    --pw-accent: #f85149;
+    --pw-title: #ff7b72;
+}
+
+/* Before mdBook's script sets a theme class, it follows the system color scheme. */
+@media (prefers-color-scheme: dark) {
+    html:not(.js) .pw-alert-note {
+        --pw-accent: #4493f8;
+        --pw-title: #79c0ff;
+    }
+
+    html:not(.js) .pw-alert-tip {
+        --pw-accent: #3fb950;
+        --pw-title: #7ee787;
+    }
+
+    html:not(.js) .pw-alert-important {
+        --pw-accent: #ab7df8;
+        --pw-title: #d2a8ff;
+    }
+
+    html:not(.js) .pw-alert-warning {
+        --pw-accent: #d29922;
+        --pw-title: #e3b341;
+    }
+
+    html:not(.js) .pw-alert-caution {
+        --pw-accent: #f85149;
+        --pw-title: #ff7b72;
+    }
+}

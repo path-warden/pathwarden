@@ -42,7 +42,7 @@ account.
 
 Security fixes are issued for the **latest release of the current MAJOR** version. Because agents may
 trail the cluster by at most one MINOR within the same MAJOR (see
-[`docs/versioning.md`](./docs/versioning.md)), operators should stay within that supported skew window to
+[`docs/reference/versioning-and-skew.md`](docs/reference/versioning-and-skew.md)), operators should stay within that supported skew window to
 receive fixes. Older MINOR lines within the window may receive backported fixes at our discretion;
 versions outside the skew window, and releases across a MAJOR boundary, are not guaranteed security
 support — upgrade to a supported version first.

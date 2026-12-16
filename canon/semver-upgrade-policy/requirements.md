@@ -35,12 +35,12 @@ build-metadata suffixes are out of scope for v1.0 (documented, not silently drop
 
 #### Acceptance Criteria
 
-[REQ-251] `docs/versioning.md` SHALL state that PathWarden follows Semantic Versioning.
-[REQ-252] `docs/versioning.md` SHALL define what a MAJOR, MINOR, and PATCH change means for each versioned surface (the SSH/tunnel wire protocol, the certificate identity OID arc, the configuration schema, the persisted cluster state, and the CLI/admin API).
-[REQ-253] `docs/versioning.md` SHALL state the supported version skew (how far an agent's version may trail the cluster's advertised target).
-[REQ-254] `docs/versioning.md` SHALL state that downgrades are not supported by the auto-upgrade path.
-[REQ-255] `docs/versioning.md` SHALL describe how the signed auto-upgrade subsystem enforces the policy, cross-referencing the release/signing process.
-[REQ-256] `docs/README.md` SHALL link to `docs/versioning.md` such that the link is covered by the existing docs drift-check test.
+[REQ-251] `docs/reference/versioning-and-skew.md` SHALL state that PathWarden follows Semantic Versioning.
+[REQ-252] `docs/reference/versioning-and-skew.md` SHALL define what a MAJOR, MINOR, and PATCH change means for each versioned surface (the SSH/tunnel wire protocol, the certificate identity OID arc, the configuration schema, the persisted cluster state, and the CLI/admin API).
+[REQ-253] `docs/reference/versioning-and-skew.md` SHALL state the supported version skew (how far an agent's version may trail the cluster's advertised target).
+[REQ-254] `docs/reference/versioning-and-skew.md` SHALL state that downgrades are not supported by the auto-upgrade path.
+[REQ-255] `docs/reference/versioning-and-skew.md` SHALL describe how the signed auto-upgrade subsystem enforces the policy, cross-referencing the release/signing process.
+[REQ-256] `docs/README.md` SHALL link to `docs/reference/versioning-and-skew.md` such that the link is covered by the existing docs drift-check test.
 
 ### Requirement 2 — Semver-aware upgrade decision
 

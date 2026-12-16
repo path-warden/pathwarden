@@ -21,6 +21,7 @@ members = [
     "crates/locks",
     "crates/audit",
     "crates/upgrade",
+    "crates/docs",
     "crates/tls",
     "crates/backend-sql",
     "crates/metrics",
@@ -131,6 +132,7 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
 zeroize = "1"
+regex = "1"
 
 
 [patch.crates-io]

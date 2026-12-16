@@ -8,10 +8,15 @@
 #![forbid(unsafe_code)]
 
 mod egress;
+mod flags;
 mod leaf_tunnel;
 mod normal_identity;
 mod public_ca;
 mod recovery;
+use flags::{
+    config_path, has_flag, has_flag_after_program, process_argv, value_after, PathwaysMode,
+    ACTIVATE_WORKLOAD_ISSUER, PATHWAYS_INSPECT, PRINT_PUBLIC_CA, REPLACE_SESSION_POLICY,
+};
 use pw_auth::ssh_policy;
 
 use async_trait::async_trait;
@@ -126,7 +131,7 @@ async fn main() -> ExitCode {
         eprintln!("pathward-server failed: {error}");
         return ExitCode::FAILURE;
     }
-    if std::env::args().skip(1).any(|arg| arg == "--print-public-ca") {
+    if has_flag_after_program(&process_argv(), PRINT_PUBLIC_CA.name) {
         return match public_ca::print_from_env() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -155,37 +160,6 @@ async fn main() -> ExitCode {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathwaysMode {
-    Development,
-    Production,
-    Qualification,
-}
-
-impl PathwaysMode {
-    fn selected() -> Result<Self> {
-        let dev =
-            std::env::args().any(|arg| arg == "--dev") || env_or("PATHWARD_DEV", "false") == "true";
-        let qualification = std::env::args().any(|arg| arg == "--pathways-qualify");
-        if dev && qualification {
-            return Err(Error::bad_parameter(
-                "--pathways-qualify cannot be combined with --dev or PATHWARD_DEV=true",
-            ));
-        }
-        Ok(if qualification {
-            Self::Qualification
-        } else if dev {
-            Self::Development
-        } else {
-            Self::Production
-        })
-    }
-
-    fn is_development(self) -> bool {
-        matches!(self, Self::Development)
-    }
-}
-
 #[derive(Debug, serde::Serialize)]
 struct EffectivePathwaysSettings<'a> {
     cluster: &'a str,
@@ -283,9 +257,7 @@ struct Settings {
 // Select storage from the bootstrap config, then derive listeners and advertised endpoints
 // from the restored config. Staged changes must not go live before restart.
 fn load_base_config() -> Result<pw_config::Root> {
-    let mut args = std::env::args().skip(1);
-    if args.any(|arg| arg == "--config") {
-        let path = args.next().ok_or_else(|| Error::bad_parameter("--config needs a YAML path"))?;
+    if let Some(path) = config_path(&process_argv())? {
         return pw_config::Root::load(std::path::Path::new(&path));
     }
     let mut root = pw_config::Root::load_str_with_env(
@@ -966,12 +938,7 @@ async fn run() -> Result<()> {
 
 async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationToken>> {
     let config_root = load_base_config()?;
-    let replace_session_policy = std::env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .windows(2)
-        .find(|args| args[0] == "--replace-session-policy")
-        .map(|args| args[1].clone());
+    let replace_session_policy = value_after(&process_argv(), REPLACE_SESSION_POLICY.name);
 
     let mode = PathwaysMode::selected()?;
     if matches!(mode, PathwaysMode::Qualification)
@@ -1050,8 +1017,8 @@ async fn configure(supervisor: &mut Supervisor) -> Result<Option<CancellationTok
         audit.clone(),
     )
     .await?;
-    let activate = std::env::args().any(|arg| arg == "--activate-workload-issuer");
-    let inspect = std::env::args().any(|arg| arg == "--pathways-inspect");
+    let activate = has_flag(&process_argv(), ACTIVATE_WORKLOAD_ISSUER.name);
+    let inspect = has_flag(&process_argv(), PATHWAYS_INSPECT.name);
     if activate && (dev || inspect) {
         return Err(Error::bad_parameter(
             "issuer activation requires a durable backend and cannot be combined with inspection",

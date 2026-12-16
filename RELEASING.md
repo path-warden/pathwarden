@@ -6,14 +6,14 @@ tamper-evident signature over every published binary. This is Phase 3 #14 of the
 
 ### 0.1.0 installation boundary
 
-Use fresh cluster storage. There is no in-place migration for CA keys sealed by older development builds. See the [quickstart](docs/quickstart.md) and [threat model](docs/threat-model.md#5-residual-risks-v10) before deployment.
+Use fresh cluster storage. There is no in-place migration for CA keys sealed by older development builds. See the [quickstart](docs/get-started/1-deploy-a-cluster.md) and [threat model](docs/identity-governance-and-security/security/threat-model.md#5-residual-risks-v10) before deployment.
 
 ### Unreleased: inbound SSO profiles and declarative management
 
-- [Provider recipes and evidence](docs/provider-qualification.md) distinguish a rendered preset, a tested local Keycloak flow and a live vendor tenant. Publishing a recipe does not qualify a vendor.
+- [Provider recipes and evidence](docs/reference/evidence/provider-qualification.md) distinguish a rendered preset, a tested local Keycloak flow and a live vendor tenant. Publishing a recipe does not qualify a vendor.
 - Use `pathwardctl sso schema` offline or `sso plan NAME --file FILE` against the cluster before staging a revision. [Terraform](deploy/terraform/README.md) and [Kubernetes](deploy/sso-controller/README.md) cannot activate new intent without a successful, revision-bound human callback. Protect the default and maintain an independent tested recovery route.
 - [Local declarative acceptance record](test/cross-provider/declarative-results.json): fixture versions, cases exercised, and cleanup. This is management lifecycle evidence, not vendor certification.
-- [Teleport import](docs/migrating-from-teleport.md) reports connector/rule compatibility offline. No credential is transferred. `--apply` refuses exports containing SSO, routing, or untranslated role predicates before creating any roles; the legacy role-only mapping of supported verbs/resources remains available.
+- [Teleport import](docs/get-started/migrate-from-teleport.md) reports connector/rule compatibility offline. No credential is transferred. `--apply` refuses exports containing SSO, routing, or untranslated role predicates before creating any roles; the legacy role-only mapping of supported verbs/resources remains available.
 
 ## GitHub release pipeline
 
@@ -48,7 +48,7 @@ for chart in pathwarden-cluster pathwarden-kube-agent pathwarden-connector; do
 done
 ```
 
-Check all three `appVersion` fields against the release. The packaged `values.yaml` defaults **and the published examples** must retain digest-bound `image.ref` values (`ghcr.io/path-warden/…@sha256:…`); `helm show values` is the authoritative check. For later releases, select each chart's own version from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/quickstart.md#2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is the chart-backed connector deployment; the standalone image is also available for consumer-owned sidecars.
+Check all three `appVersion` fields against the release. The packaged `values.yaml` defaults **and the published examples** must retain digest-bound `image.ref` values (`ghcr.io/path-warden/…@sha256:…`); `helm show values` is the authoritative check. For later releases, select each chart's own version from the tagged source or GHCR, not the Git tag. Continue with [namespace, Secrets, enrollment and verification](docs/get-started/1-deploy-a-cluster.md#2-create-a-namespace-and-secure-inputs) using the pulled directories. The connector is the chart-backed connector deployment; the standalone image is also available for consumer-owned sidecars.
 
 ## Prerequisites
 

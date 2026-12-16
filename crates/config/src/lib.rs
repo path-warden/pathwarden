@@ -325,23 +325,46 @@ impl SsoRoutingConfig {
                 )));
             }
             if let Some(domain) = &rule.domain {
-                if domain.trim() != domain || !domain.contains('.') || domain.len() > 253 || domain.split('.').any(|part| {
-                    part.is_empty() || part.len() > 63 || part.starts_with('-') || part.ends_with('-') ||
-                    !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                }) {
-                    return Err(Error::bad_parameter("sso.routing domain must be a qualified name"));
+                if domain.trim() != domain
+                    || !domain.contains('.')
+                    || domain.len() > 253
+                    || domain.split('.').any(|part| {
+                        part.is_empty()
+                            || part.len() > 63
+                            || part.starts_with('-')
+                            || part.ends_with('-')
+                            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+                {
+                    return Err(Error::bad_parameter(
+                        "sso.routing domain must be a qualified name",
+                    ));
                 }
             }
             if let Some(identifier) = &rule.identifier {
-                if identifier.trim().is_empty() || identifier.trim() != identifier || identifier.len() > 254 || identifier.chars().any(char::is_control) {
-                    return Err(Error::bad_parameter("sso.routing identifier must not be empty"));
+                if identifier.trim().is_empty()
+                    || identifier.trim() != identifier
+                    || identifier.len() > 254
+                    || identifier.chars().any(char::is_control)
+                {
+                    return Err(Error::bad_parameter(
+                        "sso.routing identifier must not be empty",
+                    ));
                 }
             }
         }
         for (index, left) in self.rules.iter().enumerate() {
             for right in self.rules.iter().skip(index + 1) {
-                if left.domain.as_deref().zip(right.domain.as_deref()).is_some_and(|(l,r)| l.eq_ignore_ascii_case(r))
-                    || left.identifier.as_deref().zip(right.identifier.as_deref()).is_some_and(|(l,r)| l.eq_ignore_ascii_case(r))
+                if left
+                    .domain
+                    .as_deref()
+                    .zip(right.domain.as_deref())
+                    .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
+                    || left
+                        .identifier
+                        .as_deref()
+                        .zip(right.identifier.as_deref())
+                        .is_some_and(|(l, r)| l.eq_ignore_ascii_case(r))
                 {
                     return Err(Error::bad_parameter(
                         "sso.routing rules overlap; precedence must be unambiguous",
@@ -354,19 +377,30 @@ impl SsoRoutingConfig {
 
     pub fn route(&self, hint: &str) -> Option<&SsoRouteRule> {
         let hint = hint.trim();
-        if hint.is_empty() || hint.len() > 254 || hint.chars().any(char::is_control) { return None; }
-        self.rules.iter().find(|rule| rule.identifier.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(hint)))
+        if hint.is_empty() || hint.len() > 254 || hint.chars().any(char::is_control) {
+            return None;
+        }
+        self.rules
+            .iter()
+            .find(|rule| {
+                rule.identifier
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(hint))
+            })
             .or_else(|| {
                 let domain = match hint.split_once('@') {
                     Some((local, domain)) if !local.is_empty() && !domain.contains('@') => domain,
                     Some(_) => return None,
                     None => hint,
                 };
-                self.rules.iter().find(|r| r.domain.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(domain)))
+                self.rules.iter().find(|r| {
+                    r.domain
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(domain))
+                })
             })
     }
 }
-
 
 fn default_scopes() -> String {
     "openid email profile groups".to_string()
@@ -879,7 +913,9 @@ impl Root {
             check_v2_resource_sections(&doc, "config")?;
             let wire: V2Document = decode_yaml_value(doc, "config")?;
             if wire.auth_service.cluster_name.trim().is_empty() {
-                return Err(Error::bad_parameter("auth_service.cluster_name must not be empty"));
+                return Err(Error::bad_parameter(
+                    "auth_service.cluster_name must not be empty",
+                ));
             }
             let proxy = ProxyConfig {
                 listen_addr: wire.proxy_service.web_listen_addr,
@@ -922,11 +958,18 @@ impl Root {
 }
 
 fn check_proxy_endpoints(proxy: &ProxyConfig) -> Result<()> {
-    for (field, value) in [("web_listen_addr", &proxy.listen_addr), ("public_addr", &proxy.public_addr)] {
+    for (field, value) in [
+        ("web_listen_addr", &proxy.listen_addr),
+        ("public_addr", &proxy.public_addr),
+    ] {
         if !value.parse::<http::uri::Authority>().is_ok_and(|addr| {
-            !addr.host().is_empty() && !addr.as_str().contains('@') && addr.port_u16().is_some_and(|port| port != 0)
+            !addr.host().is_empty()
+                && !addr.as_str().contains('@')
+                && addr.port_u16().is_some_and(|port| port != 0)
         }) {
-            return Err(Error::bad_parameter(format!("proxy_service.{field}: expected host:port")));
+            return Err(Error::bad_parameter(format!(
+                "proxy_service.{field}: expected host:port"
+            )));
         }
     }
     Ok(())
@@ -936,16 +979,32 @@ fn check_proxy_endpoints(proxy: &ProxyConfig) -> Result<()> {
 // disabled sections instead of silently dropping their selectors or implying a supported mode.
 fn check_v2_resource_sections(doc: &Value, source: &str) -> Result<()> {
     for (key, reason) in [
-        ("kubernetes_service", "no qualified Kubernetes API-server profile"),
-        ("db_service", "native database access requires a database coordinator"),
-        ("discovery_service", "dynamic resource reconciliation is not implemented"),
-        ("ssh_service", "no v2 SSH service profile; the native SSH service does not serve SFTP"),
+        (
+            "kubernetes_service",
+            "no qualified Kubernetes API-server profile",
+        ),
+        (
+            "db_service",
+            "native database access requires a database coordinator",
+        ),
+        (
+            "discovery_service",
+            "dynamic resource reconciliation is not implemented",
+        ),
+        (
+            "ssh_service",
+            "no v2 SSH service profile; the native SSH service does not serve SFTP",
+        ),
     ] {
         if doc.get(key).is_some() {
             return Err(Error::bad_parameter(format!("{source}: {key}: {reason}")));
         }
     }
-    if doc.get("app_service").and_then(|app| app.get("resources")).is_some() {
+    if doc
+        .get("app_service")
+        .and_then(|app| app.get("resources"))
+        .is_some()
+    {
         return Err(Error::bad_parameter(format!(
             "{source}: app_service.resources: dynamic selectors are unsupported; use app_service.apps only for explicitly named applications"
         )));
@@ -987,6 +1046,90 @@ const OVERRIDABLE_SECTIONS: &[&str] = &[
     "recording",
 ];
 
+/// A `Root` with every optional section present and every scalar field set, so serializing it
+/// exposes every key a `PATHWARD_<SECTION>_<KEY>` override can address.
+fn fully_populated_root() -> Root {
+    Root {
+        version: "v1".into(),
+        cluster_name: "c".into(),
+        auth: Some(AuthConfig {
+            max_join_attempts_per_ip: Some(5),
+            cert_ttl: Some("1h".into()),
+            workload_issuer_enabled: Some(false),
+            workload_trust_domain: Some("example.org".into()),
+        }),
+        proxy: Some(ProxyConfig {
+            listen_addr: "0.0.0.0:443".into(),
+            public_addr: "p.example.com:443".into(),
+            join_token: Some("t".into()),
+            data_dir: Some("/d".into()),
+            admin_ui_enabled: true,
+        }),
+        ssh: Some(SshConfig {
+            proxy_addr: "p:443".into(),
+            labels: Default::default(),
+        }),
+        kube: Some(KubeConfig {
+            proxy_addr: "p:443".into(),
+        }),
+        app: Some(AppConfig {
+            proxy_addr: "p:443".into(),
+            join_token: Some("t".into()),
+            data_dir: Some("/d".into()),
+        }),
+        connector: Some(ConnectorConfig {
+            proxy_addr: "p:443".into(),
+            destination_dir: Some("/d".into()),
+        }),
+        debug: Some(DebugConfig {
+            listen_addr: "127.0.0.1:1".into(),
+        }),
+        pathways: Some(PathwaysConfig {
+            enabled: true,
+            default_backend: Some("b".into()),
+            readiness_timeout_secs: Some(3),
+            require_tunnel: Some(true),
+            max_total: Some(4),
+            ..Default::default()
+        }),
+        sso: Some(SsoConfig::default()),
+        recording: Some(RecordingConfig {
+            retention: Some("90d".into()),
+            ..Default::default()
+        }),
+    }
+}
+
+/// Every `PATHWARD_<SECTION>_<KEY>` name that [`apply_env_overrides`] accepts, sorted and
+/// deduplicated. Derived from a fully populated [`Root`]: each scalar key of each
+/// [`OVERRIDABLE_SECTIONS`] entry yields one name. Structured keys (lists and maps such as
+/// `sso.connectors` or `pathways.role_limits`) are YAML-only and are not listed, so `sso`
+/// contributes nothing. A section that cannot be enumerated is listed as `PATHWARD_<SECTION>_*`;
+/// none is in that state today.
+pub fn override_variables() -> Vec<String> {
+    let doc = serde_yaml::to_value(fully_populated_root()).unwrap_or(Value::Null);
+    let mut names = BTreeSet::new();
+    for section in OVERRIDABLE_SECTIONS {
+        let upper = section.to_ascii_uppercase();
+        let Some(Value::Mapping(map)) = doc.get(*section) else {
+            names.insert(format!("PATHWARD_{upper}_*"));
+            continue;
+        };
+        for (key, value) in map {
+            let scalar = matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_));
+            if let (true, Some(key)) = (scalar, key.as_str()) {
+                names.insert(format!("PATHWARD_{upper}_{}", key.to_ascii_uppercase()));
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Legacy override names that `apply_env_overrides` rejects with an error instead of applying.
+/// The documentation generator labels these as rejected so they are never presented as usable.
+pub const REJECTED_LEGACY_VARIABLES: &[&str] =
+    &["PATHWARD_AUTH_LISTEN_ADDR", "PATHWARD_PROXY_AUTH_ADDR"];
+
 /// Apply canonical `PATHWARD_<SECTION>_<KEY>` overrides after file-version dispatch.
 fn apply_env_overrides<I>(doc: &mut Value, env: I) -> Result<()>
 where
@@ -994,10 +1137,7 @@ where
 {
     const PREFIX: &str = "PATHWARD_";
     for (name, value) in env {
-        if matches!(
-            name.as_str(),
-            "PATHWARD_AUTH_LISTEN_ADDR" | "PATHWARD_PROXY_AUTH_ADDR"
-        ) {
+        if REJECTED_LEGACY_VARIABLES.contains(&name.as_str()) {
             return Err(Error::bad_parameter(format!(
                 "config: legacy environment override {name} is no longer supported"
             )));
@@ -1005,7 +1145,9 @@ where
         let Some(rest) = name.strip_prefix(PREFIX) else {
             continue;
         };
-        let Some((section, key)) = rest.split_once('_') else { continue };
+        let Some((section, key)) = rest.split_once('_') else {
+            continue;
+        };
         let section = section.to_ascii_lowercase();
         if !OVERRIDABLE_SECTIONS.contains(&section.as_str()) {
             continue;
@@ -1150,10 +1292,18 @@ proxy_service:
 "#;
         let root = Root::load_str_with_env(yaml, no_env())?;
         assert_eq!(root.cluster_name, "destination");
-        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.listen_addr, "127.0.0.1:8443");
-        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.public_addr, "public.example:443");
         assert_eq!(
-            required(root.proxy.as_ref(), "proxy missing")?.data_dir.as_deref(),
+            required(root.proxy.as_ref(), "proxy missing")?.listen_addr,
+            "127.0.0.1:8443"
+        );
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy missing")?.public_addr,
+            "public.example:443"
+        );
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy missing")?
+                .data_dir
+                .as_deref(),
             Some("/var/lib/pathwarden")
         );
         Ok(())
@@ -1171,12 +1321,21 @@ proxy_service:
         let root = Root::load_str_with_env(
             yaml,
             vec![
-                ("PATHWARD_PROXY_PUBLIC_ADDR".into(), "env.example:443".into()),
+                (
+                    "PATHWARD_PROXY_PUBLIC_ADDR".into(),
+                    "env.example:443".into(),
+                ),
                 ("PATHWARD_PROXY_LISTEN_ADDR".into(), "0.0.0.0:9443".into()),
             ],
         )?;
-        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.public_addr, "env.example:443");
-        assert_eq!(required(root.proxy.as_ref(), "proxy missing")?.listen_addr, "0.0.0.0:9443");
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy missing")?.public_addr,
+            "env.example:443"
+        );
+        assert_eq!(
+            required(root.proxy.as_ref(), "proxy missing")?.listen_addr,
+            "0.0.0.0:9443"
+        );
         Ok(())
     }
 
@@ -1187,10 +1346,19 @@ proxy_service:
             (format!("{file}\ncluster_name: ''"), "cluster_name"),
             (format!("{file}\nkube: null"), "kube"),
             (format!("{file}\nauth_service: {{}}"), "auth_service"),
-            (file.replace("cluster_name:", "enabled: false\n  cluster_name:"), "enabled"),
-            (file.replace("localhost:18443", "https://example.org"), "proxy_service.public_addr"),
+            (
+                file.replace("cluster_name:", "enabled: false\n  cluster_name:"),
+                "enabled",
+            ),
+            (
+                file.replace("localhost:18443", "https://example.org"),
+                "proxy_service.public_addr",
+            ),
         ] {
-            assert!(rejected(&invalid, no_env())?.to_string().contains(field), "{field}");
+            assert!(
+                rejected(&invalid, no_env())?.to_string().contains(field),
+                "{field}"
+            );
         }
         Ok(())
     }
@@ -1285,7 +1453,8 @@ ssh:
 
     #[test]
     fn legacy_env_overrides_are_rejected() -> TestResult {
-        for name in ["PATHWARD_AUTH_LISTEN_ADDR", "PATHWARD_PROXY_AUTH_ADDR"] {
+        assert_eq!(REJECTED_LEGACY_VARIABLES.len(), 2);
+        for &name in REJECTED_LEGACY_VARIABLES {
             let err = rejected(
                 MINIMAL,
                 vec![(name.to_string(), "127.0.0.1:3025".to_string())],
@@ -1567,6 +1736,77 @@ recording:
         assert_eq!(config.name, "relay-a");
         Ok(())
     }
+
+    #[test]
+    fn override_variables_cover_exactly_the_overridable_sections() -> TestResult {
+        let doc = serde_yaml::to_value(fully_populated_root())?;
+        let map = required(doc.as_mapping(), "root mapping")?;
+        let mut sections: Vec<String> = map
+            .keys()
+            .filter_map(|k| k.as_str())
+            .filter(|k| !matches!(*k, "version" | "cluster_name"))
+            .map(str::to_string)
+            .collect();
+        sections.sort();
+        let mut expected: Vec<String> =
+            OVERRIDABLE_SECTIONS.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(
+            sections, expected,
+            "Root sections and OVERRIDABLE_SECTIONS diverged"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_listed_override_variable_is_accepted() -> TestResult {
+        let vars = override_variables();
+        assert!(vars.contains(&"PATHWARD_PROXY_ADMIN_UI_ENABLED".to_string()));
+        assert!(vars.contains(&"PATHWARD_PATHWAYS_REQUIRE_TUNNEL".to_string()));
+        assert!(vars.contains(&"PATHWARD_RECORDING_FAILURE_POLICY".to_string()));
+        assert!(!vars.iter().any(|v| v == "PATHWARD_PROXY_LISTEN_ADDRX"));
+        let mut sorted = vars.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(vars, sorted, "list must be sorted and deduplicated");
+        let base = serde_yaml::to_value(fully_populated_root())?;
+        for name in vars.iter().filter(|v| !v.ends_with('*')) {
+            let rest = required(name.strip_prefix("PATHWARD_"), "prefix")?;
+            let (section, key) = required(rest.split_once('_'), "section_key")?;
+            let (section, key) = (section.to_ascii_lowercase(), key.to_ascii_lowercase());
+            let current = required(
+                base.get(&section).and_then(|s| s.get(&key)),
+                "populated key",
+            )?;
+            let new = match current {
+                Value::Bool(b) => (!b).to_string(),
+                Value::Number(n) => (n.as_u64().unwrap_or(0) + 1).to_string(),
+                // The only enum-typed scalar: its value must be a variant name.
+                Value::String(_) if key == "failure_policy" => "strict".to_string(),
+                Value::String(s) => format!("{s}-x"),
+                other => return Err(format!("{name}: non-scalar value {other:?}").into()),
+            };
+            let mut doc = base.clone();
+            apply_env_overrides(&mut doc, vec![(name.clone(), new.clone())])?;
+            let applied = required(doc.get(&section).and_then(|s| s.get(&key)), "applied key")?;
+            assert_ne!(applied, current, "{name} was not applied");
+            let _decoded: Root = decode_yaml_value(doc, "config")
+                .map_err(|e| format!("{name}={new} rejected: {e}"))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn near_miss_override_name_is_unlisted_and_rejected() -> TestResult {
+        let mut doc = serde_yaml::to_value(fully_populated_root())?;
+        apply_env_overrides(
+            &mut doc,
+            vec![("PATHWARD_PROXY_LISTEN_ADDRX".into(), "x".into())],
+        )?;
+        assert!(decode_yaml_value::<Root>(doc, "config").is_err());
+        assert!(!override_variables().contains(&"PATHWARD_PROXY_LISTEN_ADDRX".to_string()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1716,7 +1956,13 @@ resources:
                 },
             ],
         };
-        assert!(config.validate(&["corp".to_string(), "other".to_string()].into_iter().collect()).is_err());
+        assert!(config
+            .validate(
+                &["corp".to_string(), "other".to_string()]
+                    .into_iter()
+                    .collect()
+            )
+            .is_err());
         let unavailable = SsoRoutingConfig {
             rules: vec![SsoRouteRule {
                 domain: Some("example.net".into()),
@@ -1726,7 +1972,9 @@ resources:
             }],
             ..Default::default()
         };
-        assert!(unavailable.validate(&["corp".to_string()].into_iter().collect()).is_err());
+        assert!(unavailable
+            .validate(&["corp".to_string()].into_iter().collect())
+            .is_err());
         Ok(())
     }
 
@@ -1741,7 +1989,12 @@ resources:
             }],
             ..Default::default()
         };
-        assert_eq!(config.route("alice@example.com").map(|rule| rule.connector.as_str()), Some("corp"));
+        assert_eq!(
+            config
+                .route("alice@example.com")
+                .map(|rule| rule.connector.as_str()),
+            Some("corp")
+        );
         assert!(config.route("alice@other.test").is_none());
     }
 }

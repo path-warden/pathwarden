@@ -9,7 +9,7 @@ type: design
 ## Context
 
 - Governing [approved workflow requirements](requirements.md) and [Canonical requirements](../../canon/immediate-security-and-resilience-hardening/requirements.md): `OKF-765QEJJMF2T2`.
-- Companion [implementation tasks](tasks.md); source findings and prior reproduction: the private Pathwarden–Teleport evaluation (kept outside this repository).
+- Companion implementation tasks; source findings and prior reproduction: the private Pathwarden–Teleport evaluation (kept outside this repository).
 - Existing governing designs: core `OKF-NSD3GGT2AGZN`, security/scale `OKF-4EGQH211W18E`, SSO/client resilience `OKF-8N89ZZ9ZMDV9`, federation `OKF-0ZZEGVMX6TP7`, session recording `OKF-MRSGWVS9TB65`, Pathways `OKF-Y9X8NDQN0XK3`.
 
 The approved requirements' eight narrow authority resolutions apply. This document does not wholesale supersede older artifacts or cancel compatible inherited requirements. Local REQ identifiers and A01–A16 always mean the new governing artifact unless another Canon ID is named. Architecture and implementation choices below are proposed; source-grounded descriptions identify existing migration seams, not completed fixes.
@@ -552,56 +552,56 @@ Every approved requirement has a design owner, concrete implementation tasks and
 
 | Requirement | Design | Tasks | Acceptance |
 |---|---|---|---|
-| REQ-001 | [D02](#d02) | [T05](tasks.md#t05) | A01 |
-| REQ-002 | [D02](#d02) | [T05](tasks.md#t05) | A01 |
-| REQ-003 | [D02](#d02) | [T05](tasks.md#t05) | A01 |
-| REQ-004 | [D02](#d02) | [T05](tasks.md#t05) | A01 |
-| REQ-005 | [D03](#d03) | [T06](tasks.md#t06) | A02 |
-| REQ-006 | [D03](#d03) | [T06](tasks.md#t06) | A02 |
-| REQ-007 | [D04](#d04) | [T07](tasks.md#t07), [T26](tasks.md#t26), [T29](tasks.md#t29) | A03 |
-| REQ-008 | [D04](#d04) | [T07](tasks.md#t07), [T26](tasks.md#t26), [T29](tasks.md#t29) | A03 |
-| REQ-009 | [D04](#d04) | [T07](tasks.md#t07), [T26](tasks.md#t26), [T29](tasks.md#t29) | A03 |
-| REQ-010 | [D05](#d05) | [T08](tasks.md#t08), [T09](tasks.md#t09) | A04 |
-| REQ-011 | [D05](#d05) | [T08](tasks.md#t08), [T09](tasks.md#t09) | A04 |
-| REQ-012 | [D05](#d05) | [T08](tasks.md#t08), [T09](tasks.md#t09) | A04 |
-| REQ-013 | [D05](#d05) | [T08](tasks.md#t08), [T09](tasks.md#t09) | A04 |
-| REQ-014 | [D06](#d06) | [T13](tasks.md#t13), [T18](tasks.md#t18) | A05 |
-| REQ-015 | [D06](#d06) | [T13](tasks.md#t13), [T18](tasks.md#t18) | A05 |
-| REQ-016 | [D06](#d06) | [T13](tasks.md#t13), [T18](tasks.md#t18) | A05 |
-| REQ-017 | [D01](#d01) | [T01](tasks.md#t01), [T02](tasks.md#t02), [T03](tasks.md#t03) | A06 |
-| REQ-018 | [D01](#d01) | [T01](tasks.md#t01), [T02](tasks.md#t02), [T03](tasks.md#t03) | A06 |
-| REQ-019 | [D01](#d01) | [T01](tasks.md#t01), [T02](tasks.md#t02), [T03](tasks.md#t03) | A06 |
-| REQ-020 | [D01](#d01) | [T03](tasks.md#t03), [T04](tasks.md#t04), [T12](tasks.md#t12) | A07 |
-| REQ-021 | [D01](#d01) | [T03](tasks.md#t03), [T04](tasks.md#t04), [T12](tasks.md#t12) | A07 |
-| REQ-022 | [D01](#d01) | [T03](tasks.md#t03), [T04](tasks.md#t04), [T12](tasks.md#t12) | A07 |
-| REQ-023 | [D07](#d07) | [T15](tasks.md#t15), [T17](tasks.md#t17) | A08 |
-| REQ-024 | [D07](#d07) | [T15](tasks.md#t15), [T17](tasks.md#t17) | A08 |
-| REQ-025 | [D07](#d07) | [T15](tasks.md#t15), [T17](tasks.md#t17) | A08 |
-| REQ-026 | [D07](#d07) | [T16](tasks.md#t16), [T17](tasks.md#t17) | A09 |
-| REQ-027 | [D07](#d07) | [T16](tasks.md#t16), [T17](tasks.md#t17) | A09 |
-| REQ-028 | [D03](#d03) | [T10](tasks.md#t10) | A10 |
-| REQ-029 | [D03](#d03) | [T10](tasks.md#t10) | A10 |
-| REQ-030 | [D03](#d03) | [T11](tasks.md#t11) | A10 |
-| REQ-031 | [D03](#d03) | [T12](tasks.md#t12) | A07 |
-| REQ-032 | [D08](#d08) | [T18](tasks.md#t18) | A11 |
-| REQ-033 | [D08](#d08) | [T18](tasks.md#t18) | A11 |
-| REQ-034 | [D08](#d08) | [T18](tasks.md#t18) | A11 |
-| REQ-035 | [D09](#d09) | [T19](tasks.md#t19), [T20](tasks.md#t20) | A12 |
-| REQ-036 | [D09](#d09) | [T19](tasks.md#t19), [T20](tasks.md#t20) | A12 |
-| REQ-037 | [D09](#d09) | [T21](tasks.md#t21) | A12 |
-| REQ-038 | [D09](#d09) | [T21](tasks.md#t21) | A12 |
-| REQ-039 | [D10](#d10) | [T22](tasks.md#t22), [T25](tasks.md#t25), [T26](tasks.md#t26), [T29](tasks.md#t29) | A13 |
-| REQ-040 | [D10](#d10) | [T22](tasks.md#t22), [T25](tasks.md#t25), [T26](tasks.md#t26), [T29](tasks.md#t29) | A13 |
-| REQ-041 | [D11](#d11) | [T24](tasks.md#t24), [T26](tasks.md#t26), [T29](tasks.md#t29) | A13 |
-| REQ-042 | [D10](#d10) | [T26](tasks.md#t26), [T28](tasks.md#t28), [T29](tasks.md#t29) | A13 |
-| REQ-043 | [D11](#d11) | [T28](tasks.md#t28), [T29](tasks.md#t29) | A14 |
-| REQ-044 | [D12](#d12) | [T23](tasks.md#t23), [T27](tasks.md#t27), [T28](tasks.md#t28), [T29](tasks.md#t29) | A14 |
-| REQ-045 | [D12](#d12) | [T23](tasks.md#t23), [T27](tasks.md#t27), [T28](tasks.md#t28), [T29](tasks.md#t29) | A14 |
-| REQ-046 | [D12](#d12) | [T23](tasks.md#t23), [T25](tasks.md#t25), [T26](tasks.md#t26), [T27](tasks.md#t27), [T29](tasks.md#t29) | A15 |
-| REQ-047 | [D12](#d12) | [T23](tasks.md#t23), [T25](tasks.md#t25), [T26](tasks.md#t26), [T27](tasks.md#t27), [T29](tasks.md#t29) | A15 |
-| REQ-048 | [D12](#d12) | [T23](tasks.md#t23), [T25](tasks.md#t25), [T26](tasks.md#t26), [T27](tasks.md#t27), [T29](tasks.md#t29) | A15 |
-| REQ-049 | [D13](#d13) | [T14](tasks.md#t14), [T29](tasks.md#t29), [T30](tasks.md#t30) | A16 |
-| REQ-050 | [D13](#d13) | [T14](tasks.md#t14), [T29](tasks.md#t29), [T30](tasks.md#t30) | A16 |
+| REQ-001 | [D02](#d02) | T05 | A01 |
+| REQ-002 | [D02](#d02) | T05 | A01 |
+| REQ-003 | [D02](#d02) | T05 | A01 |
+| REQ-004 | [D02](#d02) | T05 | A01 |
+| REQ-005 | [D03](#d03) | T06 | A02 |
+| REQ-006 | [D03](#d03) | T06 | A02 |
+| REQ-007 | [D04](#d04) | T07, T26, T29 | A03 |
+| REQ-008 | [D04](#d04) | T07, T26, T29 | A03 |
+| REQ-009 | [D04](#d04) | T07, T26, T29 | A03 |
+| REQ-010 | [D05](#d05) | T08, T09 | A04 |
+| REQ-011 | [D05](#d05) | T08, T09 | A04 |
+| REQ-012 | [D05](#d05) | T08, T09 | A04 |
+| REQ-013 | [D05](#d05) | T08, T09 | A04 |
+| REQ-014 | [D06](#d06) | T13, T18 | A05 |
+| REQ-015 | [D06](#d06) | T13, T18 | A05 |
+| REQ-016 | [D06](#d06) | T13, T18 | A05 |
+| REQ-017 | [D01](#d01) | T01, T02, T03 | A06 |
+| REQ-018 | [D01](#d01) | T01, T02, T03 | A06 |
+| REQ-019 | [D01](#d01) | T01, T02, T03 | A06 |
+| REQ-020 | [D01](#d01) | T03, T04, T12 | A07 |
+| REQ-021 | [D01](#d01) | T03, T04, T12 | A07 |
+| REQ-022 | [D01](#d01) | T03, T04, T12 | A07 |
+| REQ-023 | [D07](#d07) | T15, T17 | A08 |
+| REQ-024 | [D07](#d07) | T15, T17 | A08 |
+| REQ-025 | [D07](#d07) | T15, T17 | A08 |
+| REQ-026 | [D07](#d07) | T16, T17 | A09 |
+| REQ-027 | [D07](#d07) | T16, T17 | A09 |
+| REQ-028 | [D03](#d03) | T10 | A10 |
+| REQ-029 | [D03](#d03) | T10 | A10 |
+| REQ-030 | [D03](#d03) | T11 | A10 |
+| REQ-031 | [D03](#d03) | T12 | A07 |
+| REQ-032 | [D08](#d08) | T18 | A11 |
+| REQ-033 | [D08](#d08) | T18 | A11 |
+| REQ-034 | [D08](#d08) | T18 | A11 |
+| REQ-035 | [D09](#d09) | T19, T20 | A12 |
+| REQ-036 | [D09](#d09) | T19, T20 | A12 |
+| REQ-037 | [D09](#d09) | T21 | A12 |
+| REQ-038 | [D09](#d09) | T21 | A12 |
+| REQ-039 | [D10](#d10) | T22, T25, T26, T29 | A13 |
+| REQ-040 | [D10](#d10) | T22, T25, T26, T29 | A13 |
+| REQ-041 | [D11](#d11) | T24, T26, T29 | A13 |
+| REQ-042 | [D10](#d10) | T26, T28, T29 | A13 |
+| REQ-043 | [D11](#d11) | T28, T29 | A14 |
+| REQ-044 | [D12](#d12) | T23, T27, T28, T29 | A14 |
+| REQ-045 | [D12](#d12) | T23, T27, T28, T29 | A14 |
+| REQ-046 | [D12](#d12) | T23, T25, T26, T27, T29 | A15 |
+| REQ-047 | [D12](#d12) | T23, T25, T26, T27, T29 | A15 |
+| REQ-048 | [D12](#d12) | T23, T25, T26, T27, T29 | A15 |
+| REQ-049 | [D13](#d13) | T14, T29, T30 | A16 |
+| REQ-050 | [D13](#d13) | T14, T29, T30 | A16 |
 
 ## Constraints
 

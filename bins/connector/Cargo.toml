@@ -37,4 +37,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+pw-docs = { path = "../../crates/docs" }
 serde_yaml = { workspace = true }

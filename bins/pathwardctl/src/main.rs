@@ -829,7 +829,7 @@ async fn upgrade_check(client: &Client, cli: &Cli, kind: &str, current: &str) ->
         }
         TargetDecision::MajorBoundary { current, target } => {
             return Ok(format!(
-                "no upgrade: {current} -> {target} crosses a MAJOR boundary; a major upgrade requires manual migration (see docs/versioning.md)"
+                "no upgrade: {current} -> {target} crosses a MAJOR boundary; a major upgrade requires manual migration (see docs/reference/versioning-and-skew.md)"
             ))
         }
         TargetDecision::Malformed(target) => {
@@ -1186,7 +1186,7 @@ mod tests {
     fn migration_guide_references_only_real_cli_flags() {
         // The guide is compiled in, so it must exist; every pathwardctl invocation it documents must
         // actually parse, and the guide must name those flags — guarding against doc drift.
-        let guide = include_str!("../../../docs/migrating-from-teleport.md");
+        let guide = include_str!("../../../docs/get-started/migrate-from-teleport.md");
         assert!(
             Cli::try_parse_from(["pathwardctl", "import", "--from-teleport", "export.yaml"])
                 .is_ok(),
@@ -1355,5 +1355,49 @@ mod tests {
         ])
         .is_err());
         assert!(Cli::try_parse_from(["pathwardctl", "relay", "create"]).is_err());
+    }
+}
+
+/// Generated command reference and the documented-command check (REQ-386, REQ-387, REQ-405).
+#[cfg(test)]
+mod docs {
+    use super::Cli;
+    use clap::{CommandFactory, Parser};
+    use std::path::PathBuf;
+
+    const BIN: &str = "pathwardctl";
+    const PACKAGE: &str = "pathwardctl";
+
+    fn repository_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn cli_reference_is_current() -> Result<(), String> {
+        let rendered = pw_docs::render_cli_for_package(&Cli::command(), PACKAGE);
+        pw_docs::check_reference(
+            &repository_root(),
+            BIN,
+            PACKAGE,
+            &rendered,
+            pw_docs::bless_requested(),
+        )
+    }
+
+    #[test]
+    fn documented_commands_parse() -> Result<(), String> {
+        let failures = pw_docs::command_failures(&repository_root(), BIN, |argv| {
+            Cli::try_parse_from(argv).map(|_| ())
+        })
+        .map_err(|e| e.to_string())?;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} documented `{BIN}` command(s) do not parse:\n{}",
+                failures.len(),
+                failures.join("\n")
+            ))
+        }
     }
 }

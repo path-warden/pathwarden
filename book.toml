@@ -1,0 +1,30 @@
+# mdBook configuration for the Pathwarden documentation site (REQ-408 to REQ-411, REQ-416).
+#
+# Build from the repository root with the pinned mdBook (see .github/workflows/docs.yml):
+#   mdbook build
+# Output goes to target/book, which is already ignored.
+
+[book]
+title = "Pathwarden documentation"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+
+[preprocessor.pathwarden]
+# Local default: compile and run the in-repo preprocessor. CI overrides this with the prebuilt
+# binary through MDBOOK_PREPROCESSOR__PATHWARDEN__COMMAND=target/release/pw-docs preprocess.
+command = "cargo run --quiet --locked -p pw-docs -- preprocess"
+
+[output.html]
+git-repository-url = "https://github.com/path-warden/pathwarden"
+edit-url-template = "https://github.com/path-warden/pathwarden/edit/main/docs/{path}"
+site-url = "/pathwarden/"
+# GitHub does not turn "--" or "..." into typographic characters; mdBook does by default, which also
+# changes heading ids (a "--" in a heading is dropped from the id). Off keeps both renderers equal
+# (REQ-411) and keeps crates/docs/src/slug.rs valid.
+smart-punctuation = false
+additional-css = ["docs/theme/pathwarden.css"]
+
+[output.html.search]
+enable = true

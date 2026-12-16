@@ -68,7 +68,7 @@ Errors use the crate `Result`/`Error` types — never `unwrap`/`expect`/`panic!`
 ## Reporting security issues
 
 Do **not** open a public issue for vulnerabilities. Follow [`SECURITY.md`](./SECURITY.md) — report
-privately through GitHub's "Report a vulnerability" flow. See [`docs/threat-model.md`](./docs/threat-model.md)
+privately through GitHub's "Report a vulnerability" flow. See [`docs/identity-governance-and-security/security/threat-model.md`](docs/identity-governance-and-security/security/threat-model.md)
 for the current v1.0 security assessment.
 
 ## License of your contributions

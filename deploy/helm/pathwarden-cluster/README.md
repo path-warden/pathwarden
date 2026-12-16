@@ -17,7 +17,7 @@ Use the directly installable [standalone values](examples/standalone.yaml). Ther
 ## Before installing
 
 1. Choose a separate destination name and point DNS at an L4 endpoint. Route the advertised TCP port to `service.port` (default 443); the Service targets the non-root listener on 8443. `ClusterIP` works only for clients able to resolve and route to it. `NodePort` requires a reachable node port or a TCP load balancer forwarding to it; do not advertise the cluster-only Service port to a client dialing the node. Disable TLS termination, HTTP routing, TLS inspection and PROXY protocol on the forwarding path. Terminating native TLS upstream loses client authentication or ALPN.
-2. Build or supply a matching server image with `/readyz` and pin `image.ref` to its digest. The example image name is not evidence of a published build. The [quickstart](../../../docs/quickstart.md) includes build and image-loading instructions. Provide a working default StorageClass, set `persistence.storageClass`, or use a dedicated bound `persistence.existingClaim`. Run only one writer per claim.
+2. Build or supply a matching server image with `/readyz` and pin `image.ref` to its digest. The example image name is not evidence of a published build. The [quickstart](../../../docs/get-started/1-deploy-a-cluster.md) includes build and image-loading instructions. Provide a working default StorageClass, set `persistence.storageClass`, or use a dedicated bound `persistence.existingClaim`. Run only one writer per claim.
 3. In the destination namespace supply an existing Secret with `sealing-key`, `join-token`, and `admin-password`. Use independent high-entropy values, not Teleport credentials. Back up the sealing key with recovery controls separate from the database. The control plane consumes the password to establish the local recovery administrator (`admin` by default); changing it in the Secret and restarting reconciles that account. The static join token is an app-role bootstrap secret, not an administrator credential or per-workload attestation. Do not distribute the authority Secret as an agent bundle.
 4. For browser PKI, provision a `kubernetes.io/tls` Secret (`tls.crt` leaf + intermediates, `tls.key` matching unencrypted private key). The cert must be valid for the advertised DNS name. If omitted, browsers use the cluster-CA identity too. For PostgreSQL set `backend.type: postgres` and `backend.existingSecret` to a separate Secret whose `url` key contains the operator-managed connection URL. A PVC is still required for local server state. Changing the backend or sealing key does **not** migrate data.
 
@@ -101,8 +101,8 @@ For an intentional change, take a backend backup first, use `helm upgrade workfo
 On a fresh kind Kubernetes v1.35.0 namespace, Helm v3.19.0 installed the locally built server with SQLite, the default StorageClass and a ClusterIP Service. The client resolved the Service FQDN and received HTTP 200 from both `/auth/v1/ca/certs` (`pathward-auth`, native CA) and `/web/auth/connectors` (`http/1.1`, independent web CA). The original admin session remained valid after replacing the pod, removing browser TLS in revision 2, and rolling back to revision 1. The native CA remained unchanged; Helm uninstall retained the claim. NodePort, LoadBalancer, and PostgreSQL values were rendered, **not** live-qualified. No result here certifies a registry image, a managed load balancer or a restore from backup.
 
 For the unfamiliar-operator entry and recorded worksheet, see
-[the fresh-install runbook](../../../docs/wp9-fresh-install.md) and
-[the WP9 release record](../../../docs/wp9-release.md).
+[the fresh-install runbook](../../../docs/reference/evidence/fresh-install-saml.md) and
+[the WP9 release record](../../../docs/reference/teleport-compatibility/migration-release-boundaries.md).
 
 ### Kubernetes join configuration
 
@@ -113,7 +113,7 @@ kubernetesJoin:
   existingConfigMap: pathwarden-k8s-join-v1
 ```
 
-`jwks.json` is mounted read-only. The remaining keys supply environment values: for example `subjects: workload:app-agent` and `relayBindings: '{"workload:app-agent":"edge-app"}'`, with `issuer` equal to the exact `iss` and `audiences` containing the projected audience. Every allowlisted account needs its own binding. Register `edge-app` with the reviewed config and `node,app` grants before enrollment. The chart creates no ConfigMap, ServiceAccount or RBAC resources. See [signer overlap and retirement](../../../docs/wp7-enrollment.md).
+`jwks.json` is mounted read-only. The remaining keys supply environment values: for example `subjects: workload:app-agent` and `relayBindings: '{"workload:app-agent":"edge-app"}'`, with `issuer` equal to the exact `iss` and `audiences` containing the projected audience. Every allowlisted account needs its own binding. Register `edge-app` with the reviewed config and `node,app` grants before enrollment. The chart creates no ConfigMap, ServiceAccount or RBAC resources. See [signer overlap and retirement](../../../docs/workload-identity/kubernetes-serviceaccount-join.md).
 
 ### Native workload issuer
 
@@ -121,7 +121,7 @@ On an empty backend the issuer defaults on: supply `workloadIssuer.trustDomain`,
 
 The pinned Linux/amd64 WI11 candidate is qualified for the tested X.509/JWT lanes, but this is an opt-in candidate qualification, not a production-wide, federation, registry-image, tbot or multi-architecture claim. Before enrolling a cohort, qualify the exact server, CLI, connector, SDK and verifier artifacts. The WI11 result does not cover the changed bootstrap default.
 
-If the initial installation used the standalone example's explicit opt-out, an overlay alone cannot activate the retained backend. Follow the [one-shot activation procedure](../../../docs/admin-guide.md#native-workload-issuer-migration) before enrolling workloads.
+If the initial installation used the standalone example's explicit opt-out, an overlay alone cannot activate the retained backend. Follow the [one-shot activation procedure](../../../docs/installation/configuration/server.md#native-workload-issuer-migration) before enrolling workloads.
 
 Set the server image to the reviewed build. Copy the [issuer overlay](examples/workload-issuer.yaml), replace its example fields using the enrolled cluster's **actual** public issuer, immutable JWKS and ServiceAccount UID, then add it after your standalone values with `helm upgrade ... -f standalone.yaml -f workload-issuer.yaml`. Use the exact issuer advertised by the Kubernetes API and pin the JWKS out of band. A deleted and recreated ServiceAccount has a different UID: review it as a new binding, not as a transparent restart. Do not publish or project a cluster admin token.
 

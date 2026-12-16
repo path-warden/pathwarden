@@ -1,0 +1,22 @@
+[package]
+name = "pw-docs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Documentation checks and generators for the Pathwarden docs tree"
+
+[lib]
+name = "pw_docs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pw-docs"
+path = "src/main.rs"
+
+[dependencies]
+pw-config = { path = "../config" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }

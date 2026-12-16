@@ -4,7 +4,7 @@
 # Drives the REAL binaries (like test/e2e.sh): boots one or more pathward-server instances, provisions a
 # relay fleet, sustains session + reverse-tunnel churn for a duration, samples the server's /metrics, and
 # emits a PASS/FAIL verdict against thresholds. Single-instance is the default; multi-instance Postgres
-# HA mode is opt-in (SOAK_INSTANCES>1 + PATHWARD_PG_URL). See docs/load-soak.md for methodology.
+# HA mode is opt-in (SOAK_INSTANCES>1 + PATHWARD_PG_URL). See docs/installation/operations/load-testing.md for methodology.
 #
 # Parameters (env, with defaults):
 #   SOAK_RELAYS=3               relays provisioned + connected

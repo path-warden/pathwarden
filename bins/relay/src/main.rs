@@ -721,3 +721,47 @@ mod tests {
         assert!(matches!(result, Err(Error::Unavailable(_))));
     }
 }
+
+/// Generated command reference and the documented-command check (REQ-386, REQ-387, REQ-405).
+#[cfg(test)]
+mod docs {
+    use super::Cli;
+    use clap::{CommandFactory, Parser};
+    use std::path::PathBuf;
+
+    const BIN: &str = "relay";
+    const PACKAGE: &str = "pw-relay-bin";
+
+    fn repository_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn cli_reference_is_current() -> Result<(), String> {
+        let rendered = pw_docs::render_cli_for_package(&Cli::command(), PACKAGE);
+        pw_docs::check_reference(
+            &repository_root(),
+            BIN,
+            PACKAGE,
+            &rendered,
+            pw_docs::bless_requested(),
+        )
+    }
+
+    #[test]
+    fn documented_commands_parse() -> Result<(), String> {
+        let failures = pw_docs::command_failures(&repository_root(), BIN, |argv| {
+            Cli::try_parse_from(argv).map(|_| ())
+        })
+        .map_err(|e| e.to_string())?;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} documented `{BIN}` command(s) do not parse:\n{}",
+                failures.len(),
+                failures.join("\n")
+            ))
+        }
+    }
+}

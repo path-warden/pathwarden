@@ -10,6 +10,8 @@ specs/*
 !specs/okta-operator-parity/*.md
 !specs/cross-provider-sso-parity/
 !specs/cross-provider-sso-parity/*.md
+!specs/docs-information-architecture/
+!specs/docs-information-architecture/*.md
 
 # Cargo build outputs at any depth, including standalone and vendored crates
 target/

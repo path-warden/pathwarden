@@ -101,7 +101,7 @@ test/native-workload-issuer/qualify-enrollment.sh --socket
 | Withdrawal and replacement | Removing the definition ended the open X.509 watch. Neither profile delivered the removed identity. The same client and connector then delivered only `spiffe://test/replaced` after a fresh definition and snapshot. |
 | Auth partition | With an open JWT bundle watch and the client still connected, the fixture stopped answering authenticated Auth requests. The stock SDK reported stream loss after **10.71 seconds**, within the 30-second lease. A new bundle fetch and JWT validation also failed during the outage. |
 
-The socket lane starts the real Linux connector as a local process; the Kubernetes API supplies real pod-bound tokens. It is **not** a Helm deployment, a two-replica pod-loss test, or evidence that external verifiers can revoke already-delivered credentials. Those deployment and TCP regression gates remain WI11. See the [operator guide](../../docs/admin-guide.md#managed-signer-rotation) for external verifier refresh, drain and restore.
+The socket lane starts the real Linux connector as a local process; the Kubernetes API supplies real pod-bound tokens. It is **not** a Helm deployment, a two-replica pod-loss test, or evidence that external verifiers can revoke already-delivered credentials. Those deployment and TCP regression gates remain WI11. See the [operator guide](../../docs/installation/configuration/server.md#managed-signer-rotation) for external verifier refresh, drain and restore.
 
 ## WI09/WI10: Operator workflow and Helm sidecars
 
@@ -114,7 +114,7 @@ Run `test/native-workload-issuer/qualify-sidecars.py` from the repository root w
 | Bot recovery | The CLI accepted the configured role and rejected a broader role. It retired one instance and replaced its pod. The old row stayed retired at its original generation, the replacement started at one, and the other replica was not re-enrolled. |
 | Diagnostics and default-off regression | Authenticated CLI exported the public bundle, reported signer, expiry and readiness data, correlated an enrollment through the indexed claim audit log, and observed a bot-wide subject lock. With workload issuance disabled, the cluster and standalone connector manifests rendered byte-for-byte identical to their pre-WI10 counterparts. |
 
-The [example migration workbook](../../bins/pathwardctl/examples/workload-preflight.yaml) exercises an imported read-only role and both permitted and denied recipients for a separately reviewed issuer. The [administrator runbook](../../docs/admin-guide.md#native-workload-issuer-migration) covers canary, verifier pinning, bounded dual trust, retirement and external sessions.
+The [example migration workbook](../../bins/pathwardctl/examples/workload-preflight.yaml) exercises an imported read-only role and both permitted and denied recipients for a separately reviewed issuer. The [administrator runbook](../../docs/installation/configuration/server.md#native-workload-issuer-migration) covers canary, verifier pinning, bounded dual trust, retirement and external sessions.
 
 This is a single-Auth packaging test, not WI11's shared-backend HA, pod-loss or scoped TCP release qualification. Issuance stays disabled by default.
 

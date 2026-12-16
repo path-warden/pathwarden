@@ -38,7 +38,7 @@ pub struct ArtifactMeta {
 }
 
 /// A parsed `MAJOR.MINOR.PATCH` version. Pre-release/build-metadata suffixes are out of scope for
-/// v1.0 (see `docs/versioning.md`), so a version is exactly three dot-separated non-negative
+/// v1.0 (see `docs/reference/versioning-and-skew.md`), so a version is exactly three dot-separated non-negative
 /// integers. Field order is precedence order, so the derived [`Ord`] gives correct SemVer precedence
 /// (compare major, then minor, then patch) for free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -99,7 +99,7 @@ pub enum UpgradeAssessment {
     MajorBoundary,
 }
 
-/// Assess an upgrade from `current` to `target` per the SemVer policy (`docs/versioning.md`). Returns
+/// Assess an upgrade from `current` to `target` per the SemVer policy (`docs/reference/versioning-and-skew.md`). Returns
 /// an `Err` (`BadParameter`) if either string is not valid `MAJOR.MINOR.PATCH`, so a malformed input
 /// is surfaced rather than defaulting to "upgrade".
 pub fn assess_upgrade(current: &str, target: &str) -> Result<UpgradeAssessment> {

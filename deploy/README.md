@@ -1,6 +1,6 @@
 # pathwarden — containers and local Kubernetes integration
 
-Installing from scratch? Follow the [operator quickstart](../docs/quickstart.md) for the standalone control plane and separate app relay. Moving a cohort from Teleport? Use the [fresh-destination migration guide](../docs/migrating-from-teleport.md). The harness below is a separate, local integration deployment.
+Installing from scratch? Follow the [operator quickstart](../docs/get-started/1-deploy-a-cluster.md) for the standalone control plane and separate app relay. Moving a cohort from Teleport? Use the [fresh-destination migration guide](../docs/get-started/migrate-from-teleport.md). The harness below is a separate, local integration deployment.
 
 This directory packages the three production components (`pathward-server`, `relay`, `connector`)
 plus the `pathward-mock` and `pathwardctl` test tools. The public integration harness creates an
@@ -446,7 +446,7 @@ These timings include cached image preparation and compressed-image measurement;
 ends at the passing scenario result, before diagnostic collection and teardown. All three functional
 runs passed, but that does not erase the readiness-budget miss or qualify kind, Pathways, or a release.
 Exact images, raw memory samples, retained failures, and the separate server-restart proof are linked
-from [the acceptance manifest](../specs/immediate-security-and-resilience-hardening/acceptance-evidence.json).
+from the acceptance manifest (`specs/immediate-security-and-resilience-hardening/acceptance-evidence.json`).
 
 The separate `federation-e2e.sh` uses the same private provider adapter and isolated kubeconfig for
 the two-control-plane trust/tunnel scenario. It deletes clusters it creates unless `--keep` is set.

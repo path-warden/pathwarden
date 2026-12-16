@@ -2876,6 +2876,7 @@ dependencies = [
  "pw-authclient",
  "pw-backend",
  "pw-ca",
+ "pw-docs",
  "pw-errs",
  "pw-identity",
  "pw-join",
@@ -2918,6 +2919,7 @@ dependencies = [
  "pw-connector",
  "pw-credentials",
  "pw-debug",
+ "pw-docs",
  "pw-errs",
  "pw-federation",
  "pw-identity",
@@ -2980,6 +2982,7 @@ dependencies = [
  "pw-ca",
  "pw-config",
  "pw-database",
+ "pw-docs",
  "pw-errs",
  "pw-federation",
  "pw-identity",
@@ -3767,6 +3770,7 @@ dependencies = [
  "pw-ca",
  "pw-config",
  "pw-connector",
+ "pw-docs",
  "pw-errs",
  "pw-identity",
  "pw-lifecycle",
@@ -3856,6 +3860,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower 0.5.3",
+]
+
+[[package]]
+name = "pw-docs"
+version = "0.2.1"
+dependencies = [
+ "clap",
+ "pw-config",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4359,6 +4374,7 @@ dependencies = [
  "pw-authclient",
  "pw-backend",
  "pw-config",
+ "pw-docs",
  "pw-errs",
  "pw-kube",
  "pw-locks",

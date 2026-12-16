@@ -4,7 +4,7 @@ Status: Owner approved REQ-001–009 for design: inbound parity first; governanc
 
 ## Problem
 
-The [source comparison](../../docs/teleport-sso-provider-parity.md) found that successful sign-in does not establish equivalent resource access, session lifetime, directory membership, or safe operator cutover. The baseline is the Pathwarden and Teleport commits in that comparison, not every product carrying the Teleport name. Parity means equivalent observable outcomes under a documented provider, edition, version and policy, not identical CLI spelling or default trust.
+The [source comparison](../../docs/reference/teleport-compatibility/sso-provider-parity.md) found that successful sign-in does not establish equivalent resource access, session lifetime, directory membership, or safe operator cutover. The baseline is the Pathwarden and Teleport commits in that comparison, not every product carrying the Teleport name. Parity means equivalent observable outcomes under a documented provider, edition, version and policy, not identical CLI spelling or default trust.
 
 Preserve the existing [SSO requirements](../../canon/sso-and-client-resilience/requirements.md) (`OKF-KH91573Y4CQB`), [Okta requirements](../../canon/okta-operator-parity/requirements.md) (`OKF-JS464GKZ8ZF9`), and [hardening requirements](../../canon/immediate-security-and-resilience-hardening/requirements.md) (`OKF-765QEJJMF2T2`). This scope extends those efforts; it does not silently change their rules on unsolicited assertions, upstream writes, local recovery or secret handling.
 

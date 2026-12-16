@@ -8,7 +8,7 @@ type: design
 
 ## Context
 
-The [comparison](../../docs/teleport-sso-provider-parity.md) locates the consequential failures between the callback and the protected resource, not in the presence of an OIDC or SAML button. Design for effective access and observed upstream state. Teleport's private Enterprise validators are not a reusable implementation or an acceptance oracle.
+The [comparison](../../docs/reference/teleport-compatibility/sso-provider-parity.md) locates the consequential failures between the callback and the protected resource, not in the presence of an OIDC or SAML button. Design for effective access and observed upstream state. Teleport's private Enterprise validators are not a reusable implementation or an acceptance oracle.
 
 ## User Need
 
