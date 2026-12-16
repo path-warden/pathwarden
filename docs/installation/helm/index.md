@@ -17,6 +17,10 @@ Three operator charts install Pathwarden. Each owns one component and nothing el
 
 The division matters more than it looks. Installing the agent chart in a Kubernetes cluster enrols an **application** relay; it does not grant users access to that cluster's Kubernetes API. Those are separate capabilities with separate enrolment.
 
+## The supported deployment path
+
+Kubernetes with these three charts is the supported way to deploy Pathwarden. Other directories under `deploy/` are not install paths: they build the images these charts use, drive local integration tests, or manage a specific resource against a cluster that already exists.
+
 ## Two charts are fixtures, not install paths
 
 `deploy/helm/pathwarden` and `deploy/helm/pathwarden-integration-relay-config` are local integration fixtures. They exist to exercise the traffic path in tests, and they are not supported operator installs. Do not substitute either for the charts above.

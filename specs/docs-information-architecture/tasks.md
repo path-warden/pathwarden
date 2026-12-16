@@ -88,7 +88,7 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
 - [ ] 12. Write the Installation and Configuration section
   - References: REQ-371 to REQ-375
   - [ ] 12.1 Write `install-binaries.md` and the Helm pages (`helm/index.md`, `cluster.md`, `kube-agent.md` and `connector.md`, each linking to its chart README).
-  - [ ] 12.2 Inspect `deploy/systemd` (`pathways-host.service` only), `deploy/docker` (the Dockerfiles) and `deploy/terraform` (a Go program and `main.tf.example`). Write `systemd.md`, `docker.md` and `terraform.md`, each scoped to exactly what that directory ships.
+  - [x] 12.2 Omitted. `deploy/systemd` (only `pathways-host.service`, which needs an existing control plane), `deploy/docker` (image build harness, no stack) and `deploy/terraform` (a one-resource SSO connector provider) are not operator install paths. Under REQ-375's second branch the owner chose to omit all three rather than label them, so no `systemd.md`, `docker.md` or `terraform.md` is written. Design amended and re-projected 2026-12-16.
   - [ ] 12.3 Write `storage-backends.md`, `networking-and-tls.md`, `production-checklist.md` and the four `configuration/` pages, splitting them out of the admin guide.
   - [ ] 12.4 Write the six `operations/` pages from the versioning, restore, availability, rotation, metrics and load-soak content.
 

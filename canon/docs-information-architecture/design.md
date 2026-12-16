@@ -116,7 +116,13 @@ At the top level, `docs/` holds `index.md`, `SUMMARY.md`, `assets/` and `theme/`
 | `load-soak.md` | `installation/operations/load-testing.md`. The `scripts/soak.sh` comment is updated. |
 | `README.md` (root) sections | See `docs-restructure-plan.md` §4 |
 
-On 2026-12-16 the owner confirmed that `deploy/systemd`, `deploy/docker` and `deploy/terraform` are supported operator install paths. Each gets an `installation/` guide page. The writing task first records what each one installs and which components it covers, so that the page claims no more than that.
+On 2026-12-16 the owner recorded these as supported operator install paths. On inspection during task 12 they are not, and on 2026-12-16 the owner decided to **omit** all three from the documentation under the second branch of REQ-375. The evidence for the reversal:
+
+- `deploy/systemd/` contains one file, `pathways-host.service`. Its `ExecStart` runs `/usr/local/bin/pathways-host` and no other binary, and it requires an already-running control plane through `${PATHWARD_PROXY_ADDR}`. No unit exists for `pathward-server`, `relay` or `connector`.
+- `deploy/docker/` contains two Dockerfiles and a dockerignore, with no `EXPOSE`, `CMD` or `HEALTHCHECK` in any final stage and no compose file anywhere under `deploy/`. It builds the images the Helm charts install, and `deploy/README.md:11` scopes the directory to local integration testing rather than production.
+- `deploy/terraform/` is a Terraform provider registering one resource, `pathwarden_sso_connector`, which shells out to `pathwardctl`. It provisions no infrastructure and requires a reachable, credentialed control plane to exist first. Its README states there is no published registry binary.
+
+No `installation/systemd.md`, `installation/docker.md` or `installation/terraform.md` page is written. Kubernetes with the three operator Helm charts is the only documented deployment path, alongside the binary and source installs REQ-371 requires. Should any of these three become a real install path later, it gets a page then.
 
 ### Page metadata: REQ-395 to REQ-401
 
@@ -308,7 +314,7 @@ GitHub Pages must be enabled once by the owner, with "GitHub Actions" as the sou
 1. **mdBook version and checksum.** These are chosen when the workflow is written: the latest stable release at that time, recorded with its SHA-256.
 2. **Resolved 2026-12-16:** the owner accepted the `SERVER_FLAGS` table refactor, which changes no behavior.
 3. **Coverage of `override_variables()`.** If some `Root` section cannot be fully populated generically (for example, enum-typed sections), the function lists those sections as `PATHWARD_<SECTION>_*`, and the reference links to the YAML reference for their keys. This needs confirming during implementation.
-4. **Resolved 2026-12-16:** `deploy/systemd`, `deploy/docker` and `deploy/terraform` are supported operator paths (REQ-375).
+4. **Resolved 2026-12-16, revised 2026-12-16 after inspection:** `deploy/systemd`, `deploy/docker` and `deploy/terraform` are **not** supported operator install paths and are omitted from the documentation under REQ-375's second branch. Kubernetes with the operator Helm charts is the only documented deployment path. See the content-mapping section for the evidence.
 5. **Database and desktop status** (REQ-402). This is resolved by a task that inspects `crates/database`, `crates/database-client` and `bins/pathward-desktop` and their tests before those pages are written.
 
 ## Related Requirements
