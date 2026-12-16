@@ -85,6 +85,8 @@ pub struct EgressInterceptor {
     dialer: Arc<dyn Dialer>,
     dns: Mutex<DnsResolver>,
     revision: RwLock<Arc<str>>,
+    /// Read by `admit`, which the Linux-only engine drives.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     gateways: [IpAddr; 2],
 }
 
@@ -107,6 +109,7 @@ impl EgressInterceptor {
     pub async fn revision(&self) -> Arc<str> { self.revision.read().await.clone() }
 
     /// `None` is a denied admission; `Err` means its joined stop proof failed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn admit(&self, key: FlowKey, stop: &CancellationToken) -> Result<Option<Admission>> {
         let deadline = tokio::time::Instant::now() + CONNECT_DEADLINE;
         let cancel = self.cancellation_token();
@@ -175,6 +178,7 @@ impl EgressInterceptor {
 
     /// Called by the engine only after old-revision forwarding and pending admissions have
     /// stopped. Success alone is not the external ACK: the engine publishes its generation.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn install(&self, expected_revision: &str, snapshot: EgressPolicySnapshot) -> Result<()> {
         snapshot.validate()?;
         if self.revision.read().await.as_ref() != expected_revision || snapshot.revision == expected_revision {

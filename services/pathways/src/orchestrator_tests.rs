@@ -9,6 +9,24 @@ use crate::readiness::{ImmediateReadiness, NeverReady, ReadinessProbe};
 use crate::record::{PathwayStore, RuntimeAuthorityRecord, RUNTIME_AUTHORITY_PREFIX, RECOVERY_QUARANTINE_PREFIX};
 use async_trait::async_trait;
 use pw_audit::{AuditEvent, AuditIntent, AuditReceipt, BackendLog, Log, ReleaseRef};
+
+/// The error of a `Result` a test requires to have failed, without panicking.
+///
+/// The crate denies `clippy::unwrap_used`, which covers `unwrap_err`, so a test that asserts a
+/// failure returns the error through `?` instead and reports an unexpected success as a test
+/// failure rather than a panic.
+trait ErrOrFail<T> {
+    fn err_or_fail(self) -> Result<pw_errs::Error, Box<dyn std::error::Error + Send + Sync>>;
+}
+
+impl<T: std::fmt::Debug> ErrOrFail<T> for Result<T, pw_errs::Error> {
+    fn err_or_fail(self) -> Result<pw_errs::Error, Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Err(e) => Ok(e),
+            Ok(value) => Err(format!("expected an error, got Ok({value:?})").into()),
+        }
+    }
+}
 use pw_backend::{Backend, Batch, BatchReceipt, Item, MemoryBackend};
 use pw_ca::{CertAuthority, Encryptor, Issuer, TlsCertReq};
 use pw_config::{PathwayLimitsConfig, PathwaysConfig};
@@ -849,7 +867,7 @@ pathways:
             Vec::new(),
         )
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(
         matches!(err, pw_errs::Error::Unavailable(_)),
         "expected cluster-quota Unavailable, got {err:?}"
@@ -1039,7 +1057,7 @@ async fn create_denied_without_role() -> TestResult {
             Vec::new(),
         )
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(matches!(err, pw_errs::Error::AccessDenied(_)));
     Ok(())
 }
@@ -1059,7 +1077,7 @@ async fn create_rejected_for_unpermitted_backend() -> TestResult {
             Vec::new(),
         )
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(matches!(err, pw_errs::Error::BadParameter(_)));
     Ok(())
 }
@@ -1075,7 +1093,7 @@ async fn create_rejected_when_spec_exceeds_capability() -> TestResult {
         .orch
         .create(&alice_ctx, &uuid::Uuid::new_v4().to_string(), r, Vec::new())
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(matches!(err, pw_errs::Error::BadParameter(_)));
     Ok(())
 }
@@ -1101,7 +1119,7 @@ async fn provision_failure_marks_failed_and_returns_error() -> TestResult {
             Vec::new(),
         )
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(err.to_string().contains("provision") || matches!(err, pw_errs::Error::Unavailable(_)));
     // The record persists in Failed (not a success, not deleted).
     let all = PathwayStore::new(h.backend.clone(), h.audit.clone())
@@ -1126,7 +1144,7 @@ async fn readiness_timeout_marks_failed() -> TestResult {
             Vec::new(),
         )
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(matches!(err, pw_errs::Error::Unavailable(_)));
     let all = PathwayStore::new(h.backend.clone(), h.audit.clone())
         .list()
@@ -1166,7 +1184,7 @@ async fn per_owner_quota_enforced() -> TestResult {
             Vec::new(),
         )
         .await
-        .unwrap_err();
+        .err_or_fail()?;
     assert!(matches!(err, pw_errs::Error::AccessDenied(_)));
     Ok(())
 }
@@ -1218,10 +1236,10 @@ async fn non_owner_get_is_generic_denial() -> TestResult {
         )
         .await?;
     // Bob cannot see Alice's pathway; the denial does not disclose existence.
-    let err = h.orch.get(&bob, &pw.id).await.unwrap_err();
+    let err = h.orch.get(&bob, &pw.id).await.err_or_fail()?;
     assert!(matches!(err, pw_errs::Error::AccessDenied(_)));
     // A genuinely missing id yields the same generic denial for a non-admin.
-    let err2 = h.orch.get(&bob, "does-not-exist").await.unwrap_err();
+    let err2 = h.orch.get(&bob, "does-not-exist").await.err_or_fail()?;
     assert!(matches!(err2, pw_errs::Error::AccessDenied(_)));
     Ok(())
 }
