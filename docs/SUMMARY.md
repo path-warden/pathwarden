@@ -38,12 +38,22 @@
 # Installation and Configuration
 
 - [Installation and Configuration](installation/index.md)
+  - [Install binaries](installation/install-binaries.md)
+  - [Helm charts](installation/helm/index.md)
+    - [Cluster chart](installation/helm/cluster.md)
+    - [Kube agent chart](installation/helm/kube-agent.md)
+    - [Connector chart](installation/helm/connector.md)
+  - [Storage backends](installation/storage-backends.md)
+  - [Networking and TLS](installation/networking-and-tls.md)
   - [Configuration](installation/configuration/index.md)
     - [Server configuration](installation/configuration/server.md)
+    - [Relay configuration](installation/configuration/relay.md)
+    - [Connector configuration](installation/configuration/connector.md)
   - [Operations](installation/operations/index.md)
     - [Availability](installation/operations/availability.md)
     - [Backup and restore](installation/operations/backup-and-restore.md)
     - [Load testing](installation/operations/load-testing.md)
+  - [Production checklist](installation/production-checklist.md)
 
 # User Guides
 
