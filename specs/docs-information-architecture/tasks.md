@@ -92,9 +92,9 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 12.3 Write `storage-backends.md`, `networking-and-tls.md`, `production-checklist.md` and the four `configuration/` pages, splitting them out of the admin guide.
   - [x] 12.4 Write the six `operations/` pages from the versioning, restore, availability, rotation, metrics and load-soak content.
 
-- [ ] 13. Write the User Guides section
+- [x] 13. Write the User Guides section
   - References: REQ-376, REQ-377
-  - [ ] 13.1 Write `install-clients.md`, `log-in.md`, `access-applications.md`, `access-ssh.md`, `access-kubernetes.md`, `admin-console.md`, `pathwardctl-for-operators.md` and `troubleshooting.md` as Pathwarden-native guides. Move the Teleport mapping tables to `reference/teleport-compatibility/client-mapping.md`.
+  - [x] 13.1 Write `install-clients.md`, `log-in.md`, `access-applications.md`, `access-ssh.md`, `access-kubernetes.md`, `admin-console.md`, `pathwardctl-for-operators.md` and `troubleshooting.md` as Pathwarden-native guides. Move the Teleport mapping tables to `reference/teleport-compatibility/client-mapping.md`.
 
 - [ ] 14. Write the Zero Trust Access section
   - References: REQ-378 to REQ-381

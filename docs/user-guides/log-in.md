@@ -1,75 +1,114 @@
 <!-- doc: guide -->
-# Client cutover: what to run and what counts as success
+# Log in
 
-Use independent destination DNS, IdP registration, keys, client profiles and audit. Keep the source login and locks intact. The Teleport commands below identify the workflow being replaced; none is a prerequisite for Pathwarden.
+Sign in to a cluster and obtain a short-lived certificate, then confirm the cluster actually accepts it.
 
-| Teleport workflow | Pathwarden counterpart | Acceptance evidence |
-|---|---|---|
-| Web UI; `tsh login --proxy=… --auth=…` | `/web/login` and `pathward login --browser --auth …` | A named, signed login obtains a session; removing the required group denies a fresh login. An unassigned app request fails even when login succeeded. |
-| `tsh ssh ubuntu@node-a` | `pathward ssh ubuntu@node-a`, **then OpenSSH** | The approved command runs as the intended OS user on the verified host; another principal or an independently issued SSH certificate fails. |
-| `tsh kube login workloads` then `kubectl` | A running `pathward kube` loopback bridge and its own kubeconfig | The approved target receives the verified user and mapped groups; another target is denied, and client impersonation headers cannot replace them. |
-| Machine ID `tbot start -c …` | `connector --config …` with a separately authorized bot | A real consumer reaches the intended app after renewal; expired credentials cannot keep an existing forward alive or open a new one. Enrollment and output formats are not interchangeable. |
+## How it works
 
-## Browser and device login
+Logging in opens a browser, completes authentication against the connector you name, and writes a certificate, a private key and a signed trust document into your profile directory.
 
-First test an independent local recovery administrator **on the destination**, using a separate browser profile. Then open `/web/login` and select the named, tested connector; do not change the default to test it. For a device login, use the actual destination cluster name, public ingress and audited **native public CA** (see [cluster CA export](../../deploy/helm/pathwarden-cluster/README.md)). Browser HTTPS may instead use a public web PKI certificate.
+Two things that look like success are not:
+
+- **`whoami` reads a local certificate.** It does not contact the server, so it proves files were written, not that the cluster accepts them.
+- **Reaching the login page proves nothing.** An ordinary HTTPS request for `/web/login` returns a public document whether or not you are authenticated.
+
+Proving a login worked means performing an operation the server has to authorize.
+
+Your principal comes from the connector, the issuer and the verified subject. Email equality never links accounts, and `--identifier` is a routing hint rather than proof of identity. A different connector is a different namespace, so the same person arriving through two connectors is two principals.
+
+## Prerequisites
+
+- `pathward` installed and the cluster authority in place, from [Install clients](install-clients.md), with `$P`, `$CLUSTER` and `$CA` set.
+- The name of the connector to use. Your operator will tell you; `local` explicitly selects the recovery login.
+- A browser profile you are willing to authenticate in.
+
+Never load credentials, roots or cookies from another access system into a Pathwarden profile.
+
+## Step 1 Sign in
 
 ```sh
-export P=pathwarden.example.com:443 CLUSTER=pilot CA=/etc/pathwarden/pilot-native-ca.pem
 pathward --proxy-addr "$P" --cluster "$CLUSTER" login --browser --auth okta --ca "$CA"
+```
+
+Open the URL printed **during** the login, complete authentication, and let the command finish on its own. The URL is single-use; one assembled by hand or reused is refused.
+
+Omitting `--auth` follows the cluster's ordinary connector selection. Passing `--auth local` selects the recovery login explicitly.
+
+## Step 2 Check what was written
+
+```sh
 pathward --proxy-addr "$P" --cluster "$CLUSTER" whoami
 ```
 
-Open the URL printed **during** login, complete authentication, and let the CLI finish. `--auth local` explicitly selects recovery; omission follows ordinary selection. `--identifier` is a routing hint, not proof of identity. `whoami` reads a local certificate, not an access decision. Ordinary SSO uses connector/issuer/verified subject, not email equality. Never load `.tsh`, Teleport roots or old cookies into the new installation. Keep `$HOME/.pathward/keys/$CLUSTER/` private (`tls-cert.pem`, `tls-key.pem`, `trust.json`); use separate OS homes for two identities on the same cluster. Do not invent a second cluster name for recovery. Repeat login before user credentials expire; a trust refresh is not a new user grant.
+This prints the identity from the stored certificate. Treat it as confirmation that the three files landed together, not as an access decision.
 
-Test an allowed and an unassigned subject against a registered destination app, not just against the login page. [The two-app qualification](../../deploy/scripts/tests/kube-agent-install.sh) checks a real response body via a route-scoped mTLS certificate and a `403` on unauthorized issuance. A browser cookie or `pathward app --name web` (JWT issuance) does **not** prove a browser tab can reach that native app route. A second role vetoes access only when it has a **matching explicit deny**.
+Keep `$HOME/.pathward/keys/$CLUSTER/` private. It holds `tls-cert.pem`, `tls-key.pem` and `trust.json`.
 
-## SSH: certificate, server identity, then OS command
+## Step 3 Re-authenticate before expiry
 
-Provision a destination SSH access listener, the real non-root `ubuntu` account, host key trust and explicit OS-login policy before this step. The app-agent chart is not an SSH server. Obtain the host public key or SSH host CA out of band; put the binding for the exact host **and port** in the pilot `known_hosts` file. This is separate from the native TLS CA. Use the configured SSH port, not necessarily 22.
+Certificates are short-lived. Log in again before yours expires; a trust refresh is not a new grant, and an expired credential cannot keep an existing forward alive or open a new one.
 
-```sh
-NODE=node-a.example.com PORT=3022
-keys="$HOME/.pathward/keys/$CLUSTER"
-pathward --proxy-addr "$P" --cluster "$CLUSTER" ssh "ubuntu@$NODE"
-ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile=/etc/pathwarden/pilot-known_hosts -p "$PORT" \
-  -i "$keys/ssh-key" -o CertificateFile="$keys/ssh-cert" "ubuntu@$NODE" 'id -un; hostname'
-```
+## Verify
 
-The first command requests **principals**, not a node-bound SSH certificate; the hostname in its printed command is not an authorization decision. Verify the second command returns `ubuntu` and the intended host. Repeat against a node outside policy, with `root` absent from approved logins, and with an expired credential: none may open a session. Preflight a stale or foreign host key separately; do not disable host checking. A direct port with ordinary OpenSSH and a protected Pathway with its own action approval are distinct workflows. The destination SSH service rejects the `sftp` subsystem; neither `sftp` nor `scp` is qualified by a successful shell.
+A login is proven by an operation the server authorizes, and by an unauthorized one being refused.
 
-## Kubernetes: keep the local process running
+### Allowed
 
-On a separately configured **test** kube access listener (not the WP5 app agent), run:
+Request something your role grants. For an application, ask for a credential and then reach the upstream, checking for a response that could only have come from it — a known body, header or banner:
 
 ```sh
-pathward --proxy-addr "$P" --cluster "$CLUSTER" kube --listen 127.0.0.1:8443
-# Second terminal, same private home and CLUSTER:
-export KUBECONFIG="$HOME/.pathward/keys/$CLUSTER/kubeconfig"
-kubectl auth whoami
-kubectl get pods -n allowed
-kubectl get pods -n outside-policy       # must be Forbidden, not just an empty list
+pathward --proxy-addr "$P" --cluster "$CLUSTER" app --name web
 ```
 
-The default obtains finite credentials for the co-located listener. `--proxy --proxy-sni pathwarden.example.com` selects a configured remote relay instead. The kubeconfig points at the local HTTP bridge, **not** a reusable cluster credential; isolate the workstation and bind loopback only. Stopping the process must break subsequent requests. Restart with current credentials after expiry. User comes from the authenticated identity; groups come from the server's role→group map, not caller headers or arbitrary `kubernetes_users`. Assert both at the upstream. Check an allowed operation and denied verb, namespace, exec and port-forward under the upstream's own RBAC. The local fixtures use a test upstream; real API-server TLS, ServiceAccount RBAC and an independently deployable kube agent remain open; see the [protocol boundaries](../reference/teleport-compatibility/configuration-mapping.md).
+A returned credential proves the server accepted your certificate and your role permits that application.
 
-## Machines: consume a bot identity, not a relay token
+### Denied
 
-The [connector example](../../examples/wp6/clients/connector.yaml) is for a service with a separately authorized bot token, a registered app `web`, and permission to impersonate the narrow [`web-client` role](../../examples/wp6/clients/web-client.json). Create that role using `role create --file`; restrict the app's `required_roles` and the bot's impersonation grant accordingly. There is no `pathwardctl bot create`; `relay create` issues a node/relay token, not a bot token. `PATHWARD_JOIN_IMPERSONATE_ROLES` on the server is explicitly a dev/test facility, not a production provisioning procedure. If your installation has no scoped bot authority, **do not migrate that machine yet**.
-
-Run as the service account with its own private, durable `/var/lib/pathwarden/wp6-app-agent` (0700), authenticated `ca_pem`, and `PATHWARD_JOIN_TOKEN` injected from its secret store. Do not share a directory across instances or put a token in YAML.
+Request an application your role does not grant:
 
 ```sh
-connector --config /etc/pathwarden/connector.yaml --forward web=127.0.0.1:9100
-# Second terminal in the isolated consumer environment:
-curl --fail --noproxy '*' http://127.0.0.1:9100/
+pathward --proxy-addr "$P" --cluster "$CLUSTER" app --name restricted
 ```
 
-The explicit forward limits the plaintext listener to loopback; possession of that local connection confers the bot's access. Check the upstream marker before and after the configured renewal. The bot stores `tls-cert.pem`, `tls-key.pem` and `trust-enrollment.json` in `destination_dir`; each app has a separate credential output directory. Compare public certificate serials/expiry, never print private files. `--once` is join/save only. A wrong CA, disallowed impersonation role, or unauthorized app must not yield usable app credentials. These are not SPIFFE identities or drop-in `tbot` outputs.
+Issuance is refused. The pair matters: the same credential, against the same cluster, with the outcome differing only by the access decision.
+
+Note what this does **not** prove. Receiving an application credential is not the same as a browser tab reaching that application's route, and a browser cookie is not evidence of native access either. Those are separate paths, checked in [Access applications](access-applications.md).
 
 ## Revocation and evidence
 
-While an authorized stream is passing traffic, revoke the destination account or apply its principal lock through a separate operator. Require **both** the existing connection to stop and a fresh attempt with the still-unexpired credential to fail. Record subject, target, time, denial and audit reference, not tokens. Only then remove local credentials. `pathward logout` and `profile cleanup` are local deletion; neither remotely revokes a copied credential. Never drop source locks to make a pilot pass.
+Removing a role, withdrawing an assignment or disabling a connector changes what will be issued next. None of them invalidates a credential already in your hands.
 
-Run [`bash test/wp6-access.sh`](../../test/wp6-access.sh) from the repository root for deterministic destination-side policy, wire and issuance fixtures, including stale-credential replay after account deactivation. The [isolated OS launcher suite](../../scripts/run-ssh-os-integration.sh) and [app Helm qualification](../../deploy/scripts/tests/kube-agent-install.sh) have their own prerequisites. None substitutes for a live IdP, a production SSH login, or upstream Kubernetes authorization in the deployment being migrated.
+To prove revocation works, have a separate operator revoke the account or apply a principal lock **while an authorized stream is passing traffic**, then require **both**:
+
+1. the existing connection stops, and
+2. a fresh attempt with the still-unexpired credential fails.
+
+Checking only the first can pass while the credential still opens new connections. Checking only the second can pass because the credential simply expired.
+
+Record the subject, target, time, denial and audit reference. Never record tokens, provider response bodies, authorization codes, client secrets, assertions or private keys.
+
+Only after both halves are observed should local credentials be removed:
+
+```sh
+pathward --proxy-addr "$P" --cluster "$CLUSTER" logout
+```
+
+`logout` and `profile cleanup` delete local state. **Neither revokes a copied credential**, which is why they come last rather than first.
+
+## Troubleshooting
+
+**The browser opens but the login never completes.** Use the URL printed by the command, in full, once. Let the command finish rather than closing the terminal.
+
+**Login succeeds but everything is refused.** Authentication and authorization are separate. Your group may not be mapped to a role, or the claim the mapping reads may not be released by the connector. Ask your operator to check the trait allowlist first; it is the more common cause.
+
+**`whoami` works but protected operations fail.** The profile probably mixes files from different logins. Log in again so the certificate, key and trust document are replaced together.
+
+**Two identities interfere with each other.** Use separate OS home directories. Do not invent a second cluster name.
+
+**A credential stopped working earlier than expected.** The effective session lifetime is the minimum across all your roles and the global cap, so a role you gained recently may have shortened it.
+
+## Next steps
+
+- [Access applications](access-applications.md), [Access SSH](access-ssh.md), [Access Kubernetes](access-kubernetes.md).
+- [Sessions and revocation](../core-concepts/sessions-and-revocation.md) — why expiry and revocation differ.
+- [Troubleshooting](troubleshooting.md) — symptoms across all the clients.

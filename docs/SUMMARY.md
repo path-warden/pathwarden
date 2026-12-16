@@ -61,7 +61,14 @@
 # User Guides
 
 - [User Guides](user-guides/index.md)
+  - [Install clients](user-guides/install-clients.md)
   - [Log in](user-guides/log-in.md)
+  - [Access applications](user-guides/access-applications.md)
+  - [Access SSH hosts](user-guides/access-ssh.md)
+  - [Access Kubernetes](user-guides/access-kubernetes.md)
+  - [Use the admin console](user-guides/admin-console.md)
+  - [pathwardctl for operators](user-guides/pathwardctl-for-operators.md)
+  - [Troubleshooting](user-guides/troubleshooting.md)
 
 # Zero Trust Access
 
@@ -101,6 +108,7 @@
   - [Versioning and skew](reference/versioning-and-skew.md)
   - [Teleport compatibility](reference/teleport-compatibility/index.md)
     - [Capability comparison](reference/teleport-compatibility/capability-comparison.md)
+    - [Client workflow mapping](reference/teleport-compatibility/client-mapping.md)
     - [Configuration mapping](reference/teleport-compatibility/configuration-mapping.md)
     - [Migration release boundaries](reference/teleport-compatibility/migration-release-boundaries.md)
     - [Platform boundaries](reference/teleport-compatibility/platform-boundaries.md)
