@@ -1,5 +1,7 @@
-<!-- doc: guide -->
+<!-- doc: guide capability -->
 # Okta Custom SAML operator worksheet
+
+> **Status:** Qualified offline · [Evidence](../../reference/evidence/okta-saml-qualification.md)
 
 Printable worksheet for an **Okta Custom SAML 2.0 app** and a Pathwarden v2 SAML
 connector. This is an inbound sign-in procedure only: it does not require SCIM,
@@ -12,6 +14,45 @@ directory write access, downstream issuance, or a Teleport OIN integration. Read
 > [licensed-tenant record](../../reference/evidence/okta-saml-qualification.md) after an authorized run.
 
 For a new Helm installation, start with the [fresh-install operator record](../../reference/evidence/fresh-install-saml.md). Check the [supported profiles and pilot boundaries](../../reference/teleport-compatibility/migration-release-boundaries.md) before moving any assignment.
+
+## How it works
+
+This is **inbound sign-in only**. It needs no directory synchronization, no directory write access, no downstream issuance and no marketplace integration — only an Okta Custom SAML 2.0 application and a Pathwarden v2 SAML connector.
+
+The order is deliberate and each stage is reversible. You prepare an **unassigned** pilot so nobody's access changes while you work, fill in the destination contract, stage a candidate and browser-test it, publish exactly the tested revision **without** making it the default, confirm a named login, and only then consider the default.
+
+Publishing and defaulting are separate operations. That is what keeps a failed cutover from locking anyone out, and it is why the local recovery login stays available throughout.
+
+A local fixture or a passing Pathwarden diagnostic is **not** an Okta tenant qualification. A diagnostic skips the callback, token exchange, token validation, username extraction and role mapping, so only a real login exercises them.
+
+## Prerequisites
+
+- An administrator credential with the four `PATHWARDCTL_*` values set.
+- An independently tested local recovery login in a separate browser profile, available throughout. See [Logout and recovery](logout-and-recovery.md).
+- Okta administrative access sufficient to create a Custom SAML application and read its metadata.
+- The target local roles created in advance, including every role a mapping names.
+- **Three** test identities: assigned and mapped, unassigned, and assigned but unmapped.
+- The metadata signer certificates, obtained independently, to pin. Downloading a descriptor does not establish trust.
+
+## Step 1 Prepare an unassigned pilot
+
+Create the Okta application with **no assignments**, so no one's access changes while the connector is staged. The detailed checklist is in [Prepare an unassigned pilot](#1-prepare-an-unassigned-pilot) below.
+
+## Step 2 Fill the destination contract
+
+Record the exact issuer, audience, callback and signed attributes, and the stable subject attribute. A display name or a matching email does not establish ownership of an existing principal. See [Fill the destination contract](#2-fill-the-destination-contract) and its key-role check.
+
+## Step 3 Stage, test and publish
+
+Draft the candidate, export the service-provider metadata, register it with Okta, browser-test as the publishing operator, and publish **only that tested revision** without `--make-default`. See [Candidate, browser test, publish](#3-candidate--browser-test--publish).
+
+## Step 4 Register and assign the Okta application
+
+Complete the Okta-side setup and assign the three test identities. See [Okta Custom SAML app setup and assignment](#4-okta-custom-saml-app-setup-and-assignment).
+
+## Step 5 Named login, then optionally the default
+
+Confirm a named login works and the identity is what you expect, then consider the default as a separate change. See [Named login, then optional default](#5-named-login-then-optional-default).
 
 ## 1. Prepare an unassigned pilot
 
@@ -247,3 +288,54 @@ expire, and record the residual access and revocation time. Retire an old Okta a
 assignment only after Pathwarden has no remaining dependency on it; do not delete the
 recovery assignment during rollback.
 
+
+## Verify
+
+All three identities must be tested in **fresh** sessions, and the two failures are different failures.
+
+### Allowed
+
+The assigned and mapped identity signs in through the named connector and receives **only** its reviewed role:
+
+```sh
+pathwardctl role ls
+```
+
+Confirm the destination principal was derived from connector, issuer and verified subject, never from email equality, and that the released traits are the ones the mappings need.
+
+### Denied
+
+1. The **unassigned** identity is rejected **by Okta**, before reaching Pathwarden.
+2. The **assigned but unmapped** identity authenticates successfully and is then rejected **by Pathwarden**, because an unmatched attribute maps to no role.
+
+Seeing only one of these leaves the other path untested. Also confirm an **unsolicited** assertion posted to the callback is rejected even with a valid signature: configure an Okta bookmark to `/web/sso/<name>/login` rather than a tile that posts to the callback.
+
+Record tenant behaviour only in the [licensed-tenant record](../../reference/evidence/okta-saml-qualification.md), after an authorized run.
+
+## Roll back
+
+Restore an earlier tested publication as a new fenced revision, or for a first pilot with no earlier publication, withdraw it instead. Refresh the current revision from `status` before either. The procedure is in [Local recovery and reversible rollback](#6-local-recovery-and-reversible-rollback).
+
+Rolling back does not revoke certificates already issued through the connector. Apply a [lock](../access-controls/locks.md) to end those sessions now.
+
+## Troubleshooting
+
+**Okta rejects the service-provider metadata.** Register the metadata exported for that exact candidate. Exporting uses the same scoped verifier as testing, so a document from another revision will not match.
+
+**Sign-in succeeds but no role is assigned.** The identity is assigned in Okta but its attributes match no mapping. That is the expected second denial; if it was not intended, check the literal name and value, remembering templates, regular expressions and wildcards are unsupported.
+
+**An assertion validates but no session is issued.** The same-site landing request did not present the initiating browser's flow cookie. The staged result is single-use and bound to that browser.
+
+**A tile posts an assertion and it is refused.** Unsolicited assertions are rejected by design. Use a bookmark to the login path.
+
+**Publishing is refused.** The candidate revision is not the tested one, or the expected revision is stale. Read both from `status`; do not substitute a newer candidate.
+
+**Everyone is locked out after the default changed.** Use the local recovery profile, then clear the default. Clearing does not contact Okta.
+
+**Responses stop validating after an Okta change.** Key rotation upstream invalidates the pinned metadata. Re-pin the signed document and republish.
+
+## Next steps
+
+- [SAML 2.0](saml.md) — the generic connector reference and validation rules.
+- [Okta operations](okta.md) — the lifecycle integration, which this worksheet does not require.
+- [Okta SAML qualification](../../reference/evidence/okta-saml-qualification.md) — where tenant evidence is recorded.

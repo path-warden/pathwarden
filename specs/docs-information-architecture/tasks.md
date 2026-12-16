@@ -96,11 +96,11 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - References: REQ-376, REQ-377
   - [x] 13.1 Write `install-clients.md`, `log-in.md`, `access-applications.md`, `access-ssh.md`, `access-kubernetes.md`, `admin-console.md`, `pathwardctl-for-operators.md` and `troubleshooting.md` as Pathwarden-native guides. Move the Teleport mapping tables to `reference/teleport-compatibility/client-mapping.md`.
 
-- [ ] 14. Write the Zero Trust Access section
+- [x] 14. Write the Zero Trust Access section
   - References: REQ-378 to REQ-381
-  - [ ] 14.1 Write the `enroll-resources/` pages for applications, TCP services, SSH servers, Kubernetes clusters and Pathways. Keep `databases.md` as a `status` page until task 17.1 settles it.
-  - [ ] 14.2 Write the `access-controls/` pages (RBAC, MFA and WebAuthn, session TTL, locks) and the `sso/` pages (OIDC, Okta OIDC, Okta SAML, GitHub, SAML, logout and recovery), split from the admin guide, `saml.md`, `okta-operations.md` and the Okta SAML worksheet.
-  - [ ] 14.3 Write `audit-and-recording/audit-events.md`, `session-recording.md` and `federation.md`.
+  - [x] 14.1 Write the `enroll-resources/` pages for applications, TCP services, SSH servers, Kubernetes clusters and Pathways. Keep `databases.md` as a `status` page until task 17.1 settles it.
+  - [x] 14.2 Write the `access-controls/` pages (RBAC, MFA and WebAuthn, session TTL, locks) and the `sso/` pages (OIDC, Okta OIDC, Okta SAML, GitHub, SAML, logout and recovery), split from the admin guide, `saml.md`, `okta-operations.md` and the Okta SAML worksheet.
+  - [x] 14.3 Write `audit-and-recording/audit-events.md`, `session-recording.md` and `federation.md`.
 
 - [ ] 15. Write the Workload Identity section
   - References: REQ-382, REQ-383
