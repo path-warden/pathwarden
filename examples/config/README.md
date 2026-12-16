@@ -1,6 +1,6 @@
 # Configuring a server and an app agent
 
-Start from the **Pathwarden** column. These are inputs to the programs, not inputs to a converter. The Teleport files illustrate the same deployment intent at the [assessed Teleport revision](../../TELEPORT-MIGRATION-ASSESSMENT.md); they are not accepted by Pathwarden.
+Start from the **Pathwarden** column. These are inputs to the programs, not inputs to a converter. The Teleport files illustrate the same deployment intent at the assessed Teleport revision; they are not accepted by Pathwarden.
 
 Installing with Helm and Okta? Start with the [fresh-install operator exercise](../../docs/wp9-fresh-install.md). The [supported profiles and pilot reversal](../../docs/wp9-release.md) distinguish local fixtures from live vendor evidence.
 

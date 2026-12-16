@@ -8,7 +8,7 @@ type: design
 
 ## Context
 
-Follow [approved migration requirements](requirements.md), [inbound SSO design](../cross-provider-sso-parity/design.md) `OKF-EW26SKVTQ9SD`, and [relay ownership](../../canon/external-relay-config/design.md) `OKF-3QY5N5RBE80Z`. Pathwarden does not serve Teleport's wire protocols merely because both products use Helm, TLS or SAML. The baseline and field-level differences are in the [assessment](../../TELEPORT-MIGRATION-ASSESSMENT.md).
+Follow [approved migration requirements](requirements.md), [inbound SSO design](../cross-provider-sso-parity/design.md) `OKF-EW26SKVTQ9SD`, and [relay ownership](../../canon/external-relay-config/design.md) `OKF-3QY5N5RBE80Z`. Pathwarden does not serve Teleport's wire protocols merely because both products use Helm, TLS or SAML. The baseline and field-level differences are in a private migration assessment kept outside this repository.
 
 ## User Need
 

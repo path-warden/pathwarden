@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-The [Pathwarden–Teleport evaluation](../../docs/teleport-competitive-evaluation.md) found that existing security primitives do not consistently enforce their intended guarantees on executable request paths. An isolated loopback test reproduced unauthenticated web-session creation with administrator authority. Other findings are source-grounded rather than runtime reproductions: spoofable direct-Auth identity assertions, credential-scope amplification, incorrect SSH OS identity, incomplete app assertions/upstream TLS, incomplete federated authorization, stale policy after watch interruption, misleading service success/readiness, and unsafe Pathways lifecycle/isolation claims.
+A private Pathwarden–Teleport evaluation (kept outside this repository) found that existing security primitives do not consistently enforce their intended guarantees on executable request paths. An isolated loopback test reproduced unauthenticated web-session creation with administrator authority. Other findings are source-grounded rather than runtime reproductions: spoofable direct-Auth identity assertions, credential-scope amplification, incorrect SSH OS identity, incomplete app assertions/upstream TLS, incomplete federated authorization, stale policy after watch interruption, misleading service success/readiness, and unsafe Pathways lifecycle/isolation claims.
 
 The immediate enhancement is to make the existing access product safe to expose and truthful under failure. More protocols, clients, and integrations cannot compensate for these defects. This specification turns the evaluation's P0 gates and their security-integrity dependencies into measurable requirements. It does not claim those requirements are implemented or verified.
 

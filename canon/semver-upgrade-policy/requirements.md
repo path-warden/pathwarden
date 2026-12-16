@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-Phase 3 gameplan item 19 of `v1.0.0-gameplan.md`: **semver + upgrade-policy doc, exercised across a
+Phase 3 gameplan item 19 of the internal v1.0.0 gameplan: **semver + upgrade-policy doc, exercised across a
 real version bump**. PathWarden's auto-upgrade subsystem (`crates/upgrade`, `crates/adminops/
 upgrades.rs`, the `pathwardctl upgrade` commands) currently treats versions as **opaque strings**:
 `should_upgrade` fires on any difference, `set_target_version` accepts any value, and

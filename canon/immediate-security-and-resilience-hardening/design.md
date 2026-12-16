@@ -9,7 +9,7 @@ type: design
 ## Context
 
 - Governing [approved workflow requirements](requirements.md) and [Canonical requirements](../../canon/immediate-security-and-resilience-hardening/requirements.md): `OKF-765QEJJMF2T2`.
-- Companion [implementation tasks](tasks.md); source findings and prior reproduction: [Pathwarden–Teleport evaluation](../../docs/teleport-competitive-evaluation.md).
+- Companion [implementation tasks](tasks.md); source findings and prior reproduction: the private Pathwarden–Teleport evaluation (kept outside this repository).
 - Existing governing designs: core `OKF-NSD3GGT2AGZN`, security/scale `OKF-4EGQH211W18E`, SSO/client resilience `OKF-8N89ZZ9ZMDV9`, federation `OKF-0ZZEGVMX6TP7`, session recording `OKF-MRSGWVS9TB65`, Pathways `OKF-Y9X8NDQN0XK3`.
 
 The approved requirements' eight narrow authority resolutions apply. This document does not wholesale supersede older artifacts or cancel compatible inherited requirements. Local REQ identifiers and A01–A16 always mean the new governing artifact unless another Canon ID is named. Architecture and implementation choices below are proposed; source-grounded descriptions identify existing migration seams, not completed fixes.

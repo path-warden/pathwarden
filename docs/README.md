@@ -10,7 +10,6 @@ Start with the installation or migration guide below. For a deployment decision,
 | [Install with Okta SAML](./wp9-fresh-install.md) | Add a new named SAML registration, verify recovery and test an allowed app and a denied app with the same identity. |
 | [Admin guide](./admin-guide.md) | Server configuration, roles, join methods, SSO, recording, session controls. |
 | [PathWarden vs Teleport](./pathwarden-vs-teleport.md) | Honest, verified capability comparison for teams evaluating a switch. |
-| [Teleport competitive evaluation](./teleport-competitive-evaluation.md) | Source-grounded architecture, capability, security, resilience, and competitive-gap analysis of the current working tree. |
 | [Migrate from Teleport](./migrating-from-teleport.md) | Inventory a cohort, configure a separate destination, prove its policy, cut over and reverse. The legacy importer is optional inventory tooling. |
 | [Migration release boundaries](./wp9-release.md) | Supported authoring profiles, excluded workloads, go/no-go checks and source retention. |
 | [Availability and restore](./wp7-availability.md) | What pod-loss testing proves, what it does not, and where to find the standalone restore procedure. |

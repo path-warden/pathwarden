@@ -21,7 +21,7 @@ pages. The visual language draws on the clean, technical, data-forward styling o
 of pairing prose descriptions with quantified "by the numbers" data blocks — rendered in a **cream
 white** base with **hunter-green** primary accents and a **dark burnt-orange** secondary accent.
 
-The company's differentiator (per `business-decisions.md`) is **transparency and trust**, so the site
+The company's differentiator (per the internal business-decisions record) is **transparency and trust**, so the site
 is itself a trust artifact: every quantified claim on it SHALL be real and verifiable against the
 product repositories. No inflated metrics, no vaporware.
 

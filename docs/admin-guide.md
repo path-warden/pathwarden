@@ -351,7 +351,7 @@ issuers and consumers before reopening ingress.
 
 ## 7. Backend and HA
 
-The standalone cluster chart supports one writer. Keep `PATHWARD_ENCRYPTION_KEY` stable and back it up separately from the database. PostgreSQL supports cross-process state coordination, but an accepted write does not move a live relay connection or prove that a second server can safely recover recordings. See the [WP7 profile gates](../TELEPORT-MIGRATION-PLAN.md#wp7--qualify-ha-enrollment-and-recovery-profiles-independently) before changing the topology.
+The standalone cluster chart supports one writer. Keep `PATHWARD_ENCRYPTION_KEY` stable and back it up separately from the database. PostgreSQL supports cross-process state coordination, but an accepted write does not move a live relay connection or prove that a second server can safely recover recordings. See [availability and restore](wp7-availability.md) before changing the topology.
 
 ## See also
 

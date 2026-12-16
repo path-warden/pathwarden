@@ -6,7 +6,7 @@ Approved by the project owner for implementation planning. Governing requirement
 
 ## Context
 
-Extend the existing SSO registry design (`OKF-8N89ZZ9ZMDV9`) and preserve the account, audit, revocation and recovery authority in `OKF-765QEJJMF2T2`. The [current behavior inventory](../../docs/teleport-upgrade-sso-resilience-analysis.md#okta-operator-parity) distinguishes a typed connector from an installed standalone login path. In particular, a connectivity diagnostic does not exercise the callback, the SAML pending request is currently process-local, and the current binding cookie is absent on a cross-site POST. Existing [provisioning records](../../crates/scim/DESIGN.md) are not an Okta client or an assignment ledger.
+Extend the existing SSO registry design (`OKF-8N89ZZ9ZMDV9`) and preserve the account, audit, revocation and recovery authority in `OKF-765QEJJMF2T2`. The current behavior inventory (a private SSO analysis kept outside this repository) distinguishes a typed connector from an installed standalone login path. In particular, a connectivity diagnostic does not exercise the callback, the SAML pending request is currently process-local, and the current binding cookie is absent on a cross-site POST. Existing [provisioning records](../../crates/scim/DESIGN.md) are not an Okta client or an assignment ledger.
 
 ## User Need
 

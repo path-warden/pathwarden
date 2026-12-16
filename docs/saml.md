@@ -224,7 +224,7 @@ owner's approval, run the isolated lane, then unpause it. Stopping the database 
 The runner never removes another project.
 
 For the differences from Teleport's SAML preset, pre-publication test, and optional Okta governance
-integration, see the [Okta parity assessment](teleport-upgrade-sso-resilience-analysis.md#okta-operator-parity).
+integration, see [SSO provider parity](teleport-sso-provider-parity.md) and the [Okta operations runbook](okta-operations.md).
 
 ## GitHub OAuth
 

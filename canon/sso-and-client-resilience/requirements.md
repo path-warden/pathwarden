@@ -12,7 +12,7 @@ Pathwarden's relay can reconnect after an ordinary server restart, but the guara
 
 Pathwarden also has a useful generic OIDC authorization-code flow, but it lacks production protocol hardening, fail-closed role resolution, one operational connector source of truth, provider conformance testing, lifecycle audit, and operator diagnostics. Okta can be configured as generic OIDC but is unproven. GitHub OAuth, native SAML, and provider-delegated SSO MFA are absent.
 
-This specification turns the findings in `docs/teleport-upgrade-sso-resilience-analysis.md` into testable requirements. It deepens the existing modules instead of reproducing Teleport's implementation structure.
+This specification turns the findings of a private SSO and restart-resilience analysis (kept outside this repository) into testable requirements. It deepens the existing modules instead of reproducing Teleport's implementation structure.
 
 ## Requirements
 

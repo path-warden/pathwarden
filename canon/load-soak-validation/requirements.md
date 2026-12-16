@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-Phase 3 #15 of `v1.0.0-gameplan.md`: **load/soak validation**. PathWarden's HA story — Postgres-backed leader election, `NOTIFY`-driven fan-out, reverse-tunnel relays across multiple server instances — is a load-bearing part of the compliance pitch, but it is currently unquantified: there is no repeatable way to drive sustained tunnel/session churn, watch the cluster hold up, and publish numbers (relays × sessions × instances). A buyer evaluating PathWarden for production has to take stability on faith.
+Phase 3 #15 of the internal v1.0.0 gameplan: **load/soak validation**. PathWarden's HA story — Postgres-backed leader election, `NOTIFY`-driven fan-out, reverse-tunnel relays across multiple server instances — is a load-bearing part of the compliance pitch, but it is currently unquantified: there is no repeatable way to drive sustained tunnel/session churn, watch the cluster hold up, and publish numbers (relays × sessions × instances). A buyer evaluating PathWarden for production has to take stability on faith.
 
 This spec builds a **repeatable load/soak harness** and a **measurement methodology** so those numbers can be produced and published. It drives the real binaries (`pathward-server`, `relay`, `connector`, `pathward-mock`, `pathwardctl`) exactly as the e2e harness does, provisions a configurable fleet of relays, sustains session churn for a configured duration, samples the server's `/metrics` and process liveness, and emits a pass/fail summary against thresholds.
 

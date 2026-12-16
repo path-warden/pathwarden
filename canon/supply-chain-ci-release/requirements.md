@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-Phase 3 gameplan item 17 of `v1.0.0-gameplan.md`: **supply chain — MOSTLY DONE; wire + rehearse.**
+Phase 3 gameplan item 17 of the internal v1.0.0 gameplan: **supply chain — MOSTLY DONE; wire + rehearse.**
 The individual release-trust pieces all exist and work in isolation:
 
 - `scripts/ci.sh` — the gate (frontend build, clippy `-D warnings`, no-panic, tests, `cargo deny`, `cargo audit`).

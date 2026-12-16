@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-Phase 3 #14 of `v1.0.0-gameplan.md`: **supply-chain hardening**. PathWarden's wedge is trust, and the buyer is a compliance-driven team that will ask for a dependency-vulnerability policy, a bill of materials, and verifiable, tamper-evident release artifacts before deploying an access proxy. Today the repo has a local CI gate (`scripts/ci.sh`: frontend build, clippy, no-panic, tests) but **no** dependency-advisory scanning, no license/source policy, no SBOM, no reproducible-build procedure, and no signing of its own release binaries.
+Phase 3 #14 of the internal v1.0.0 gameplan: **supply-chain hardening**. PathWarden's wedge is trust, and the buyer is a compliance-driven team that will ask for a dependency-vulnerability policy, a bill of materials, and verifiable, tamper-evident release artifacts before deploying an access proxy. Today the repo has a local CI gate (`scripts/ci.sh`: frontend build, clippy, no-panic, tests) but **no** dependency-advisory scanning, no license/source policy, no SBOM, no reproducible-build procedure, and no signing of its own release binaries.
 
 A first `cargo audit` run surfaces real, current findings that this work must confront honestly rather than paper over:
 

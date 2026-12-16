@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-Phase 2 #11 of `v1.0.0-gameplan.md`: **docs as product**. PathWarden's target buyer is the compliance-driven SMB/mid-market team leaving Teleport, and for that buyer the documentation *is* part of the product — it is how they evaluate trust, estimate switch cost, and satisfy an auditor. Yet the only account of PathWarden's capabilities that exists today is the matrix in `v1.0.0-gameplan.md`, and it is **stale**: it predates durable session recording with web playback (#7), per-role session TTL and per-session MFA-gated cert issuance (#8), the Kubernetes ServiceAccount delegated join (#9), and the Teleport importer (#10).
+Phase 2 #11 of the internal v1.0.0 gameplan: **docs as product**. PathWarden's target buyer is the compliance-driven SMB/mid-market team leaving Teleport, and for that buyer the documentation *is* part of the product — it is how they evaluate trust, estimate switch cost, and satisfy an auditor. Yet the only account of PathWarden's capabilities that exists today is the matrix in the internal v1.0.0 gameplan, and it is **stale**: it predates durable session recording with web playback (#7), per-role session TTL and per-session MFA-gated cert issuance (#8), the Kubernetes ServiceAccount delegated join (#9), and the Teleport importer (#10).
 
 An evaluator reading the current repo has no accurate, self-contained account of what v1.0 actually does, how to stand it up, how to operate it safely, or what its security posture is. This spec delivers the v1.0 documentation surface — a quickstart (single binary + Helm), an admin guide, a threat model, a refresh of the existing `ARCHITECTURE.md`/`README.md`, and an honest, verified "PathWarden vs Teleport" comparison.
 

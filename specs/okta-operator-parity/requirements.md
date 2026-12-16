@@ -12,7 +12,7 @@ This is a **new scope**. The [SSO requirements](../sso-and-client-resilience/req
 
 ## Reference and scope boundaries
 
-Baseline: the [Pathwarden comparison and browser evidence](../../docs/teleport-upgrade-sso-resilience-analysis.md#okta-operator-parity) and the following primary sources in the sibling `~/repo/teleport` checkout. These describe Enterprise workflows; they are not evidence of a live tenant test.
+Baseline: the Pathwarden comparison and browser evidence (a private analysis kept outside this repository) and the following primary sources in the sibling `~/repo/teleport` checkout. These describe Enterprise workflows; they are not evidence of a live tenant test.
 
 - **R1 — Login:** [Okta SAML guide](../../../teleport/docs/pages/zero-trust-access/sso/integrate-idp/okta.mdx), [OIDC preset](../../../teleport/tool/tctl/sso/configure/oidc.go), [candidate tester](../../../teleport/tool/tctl/sso/tester), [SSO step-up](../../../teleport/docs/pages/zero-trust-access/sso/sso-for-mfa.mdx).
 - **R2 — Enrollment:** [guided SSO](../../../teleport/docs/pages/identity-governance/integrations/okta/guided-sso.mdx), [component dependencies and teardown](../../../teleport/docs/pages/identity-governance/integrations/okta/okta.mdx), [Okta CLI options](../../../teleport/docs/pages/reference/cli/tctl.mdx#tctl-plugins-install-okta).

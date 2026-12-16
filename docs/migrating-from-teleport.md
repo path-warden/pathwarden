@@ -7,7 +7,7 @@ destination has passed the checks for the specific cohort and workload being mov
 
 The supported starting point is the [non-SSO quickstart](quickstart.md), [example tree](../examples/config/README.md),
 the [WP6 role and client examples](wp6-roles.md), and the [WP9 fresh-install record](wp9-fresh-install.md).
-Use the [file-by-file configuration assessment](../TELEPORT-MIGRATION-ASSESSMENT.md) for source/destination
+Use the [protocol boundaries](wp8-protocols.md) for source/destination
 differences and the [WP9 release matrix](wp9-release.md) for what this release can qualify. Start with a
 standalone cluster and a static HTTP app. SSH and Kubernetes require their own acceptance lane; database
 and file-transfer migration are currently unavailable, not merely untested, and must remain on Teleport.

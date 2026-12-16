@@ -8,7 +8,7 @@ type: requirement
 
 ## Problem
 
-PathWarden's entire target market is running Teleport today. The single biggest barrier to switching is not a missing feature — it is the manual work of re-authoring an existing Teleport RBAC configuration (roles, user role-assignments, node labels) by hand. Lowering that switch cost is worth more than any one feature (v1.0.0-gameplan Phase 2 #10).
+PathWarden's entire target market is running Teleport today. The single biggest barrier to switching is not a missing feature — it is the manual work of re-authoring an existing Teleport RBAC configuration (roles, user role-assignments, node labels) by hand. Lowering that switch cost is worth more than any one feature (internal v1.0.0 gameplan, Phase 2 #10).
 
 This feature adds `pathwardctl import --from-teleport <file>`: it reads a Teleport resource export (the YAML/JSON that `tctl get roles/users/nodes` produces) and translates the mechanically-mappable subset into PathWarden objects. Following the compatibility analysis' guidance, it is **honest and fail-loud**: it applies what maps cleanly, and for everything it cannot map it prints exactly which field was dropped and why, so the admin has a precise to-do list rather than a silently wrong configuration.
 
