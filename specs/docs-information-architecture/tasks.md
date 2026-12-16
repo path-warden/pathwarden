@@ -107,10 +107,10 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 15.1 Write `getting-started.md`: one Kubernetes workload, with allowed and denied mTLS checks.
   - [x] 15.2 Write the bot-identity, Kubernetes ServiceAccount join, native workload issuer, Workload API sidecar, X.509 and JWT, CI/CD, and signer rotation and restore pages.
 
-- [ ] 16. Write the Identity Governance and Security section
+- [x] 16. Write the Identity Governance and Security section
   - References: REQ-384, REQ-385
-  - [ ] 16.1 Write the `governance/` pages: workforce sync and SCIM, apps and groups, the AWS assignment workflow, SAML issuance (status-gated), and `access-requests.md` (Not available, with the alternative).
-  - [ ] 16.2 Write the `security/` pages: telemetry, the threat model, security practices, supply chain, and vulnerability reporting (linking to `SECURITY.md`).
+  - [x] 16.1 Write the `governance/` pages: workforce sync and SCIM, apps and groups, the AWS assignment workflow, SAML issuance (status-gated), and `access-requests.md` (Not available, with the alternative).
+  - [x] 16.2 Write the `security/` pages: telemetry, the threat model, security practices, supply chain, and vulnerability reporting (linking to `SECURITY.md`).
 
 - [ ] 17. Write the rest of the Reference section, and settle capability status
   - References: REQ-391 to REQ-393, REQ-402, REQ-399 to REQ-401

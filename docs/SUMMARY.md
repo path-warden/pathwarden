@@ -112,8 +112,18 @@
 # Identity Governance and Security
 
 - [Identity Governance and Security](identity-governance-and-security/index.md)
+  - [Governance](identity-governance-and-security/governance/index.md)
+    - [Workforce sync and SCIM](identity-governance-and-security/governance/workforce-sync-and-scim.md)
+    - [Apps and group assignments](identity-governance-and-security/governance/apps-and-groups.md)
+    - [AWS assignment workflow](identity-governance-and-security/governance/aws-assignment-workflow.md)
+    - [Access requests](identity-governance-and-security/governance/access-requests.md)
+    - [SAML issuance](identity-governance-and-security/governance/saml-issuance.md)
   - [Security](identity-governance-and-security/security/index.md)
     - [Threat model](identity-governance-and-security/security/threat-model.md)
+    - [Security practices](identity-governance-and-security/security/security-practices.md)
+    - [Identity security telemetry](identity-governance-and-security/security/identity-security-telemetry.md)
+    - [Supply chain](identity-governance-and-security/security/supply-chain.md)
+    - [Vulnerability reporting](identity-governance-and-security/security/vulnerability-reporting.md)
 
 # Reference
 

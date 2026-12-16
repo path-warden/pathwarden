@@ -167,129 +167,6 @@ qualification or a polling-SLA promise.
    before pausing this integration. Do not leave a paused integration selected as the
    login default.
 
-## Workforce pull and inbound SCIM
-
-`PATHWARD_OKTA_READERS` is a deployment secret containing the scoped org/app
-registration, client ID, private key, public JWK, and optional CA; its interval defaults
-to 300 seconds and stale threshold to 900 seconds (`0 < interval <= stale`). Deploy the
-same registration to every replica. `--pull` needs no inbound SCIM and schedules a scan
-on discovery/startup; an immediate scan is:
-
-```bash
-pathwardctl okta scan --tenant T --integration I --expected-revision <N>
-```
-
-A scan joins app assignments to individual user status. A missing user listing requires
-an assignment lookup before denial. During partial scans or reader outages, last applied
-observations and local denials remain; stale observations block new managed grants and
-repairs, not revocation/readback. Restore permissions or wait for provider retry; never
-clear checkpoints or edit subjects. A successful scan never automatically reactivates a
-denied user.
-
-For inbound provisioning, set the base URL to
-`https://PROXY/scim/v2/okta/T/I` and use the scoped
-`PATHWARD_SCIM_SCOPED_CREDENTIALS` bearer. Enable create, update, and deactivate. Send
-`application/scim+json`; discovery uses the same credential. Results use one-based
-`startIndex`/`count`, max 200 per page. A single `eq` filter is supported: Users
-`userName`, `externalId`, or `id`; Groups `displayName`, `externalId`, or `id`.
-Group members reference scoped Pathwarden User resource IDs. Bulk, sorting, password
-changes, and ETags are not advertised. Duplicate create is `409`; look up the existing
-resource. Omitting `active` does not reactivate a denied account.
-
-SCIM-only detection is limited: Okta suspension is not assumed to emit SCIM. Push
-`active:true` cannot undo a durable local denial; inspect `okta.subject.denied` for the
-upstream ID and `denial_generation`, then use fresh provider evidence (pull status and
-current assignment, or independent verification in push-only mode):
-
-```bash
-pathwardctl okta reactivate --tenant T --integration I \
-  --expected-revision <N> --upstream-id USER --denial-generation <G>
-```
-
-Reactivation authorizes fresh access only; the user must sign in again.
-
-## Reader, writer, and credential rotation
-
-Rotate a reader by registering the replacement public JWK on the **same** Okta service
-app, rolling replicas to the replacement key/`kid`, and running a cold scan that includes
-an assigned user's status. Keep the old key until every replica succeeds; an empty app
-cannot prove user-resource permissions. Removing the old JWK blocks new grants signed
-by it but does not invalidate already-issued bearer tokens.
-
-Rotate an inbound bearer with overlap on every replica: deploy `token=NEW` and
-`previous_token=OLD`, verify discovery and a filtered Users request with NEW, then switch
-the provisioning app. Remove `previous_token`, restart all replicas, and verify OLD gets
-`401`; overlap has no automatic expiry.
-
-`PATHWARD_OKTA_WRITERS` is separate from readers and must be present on every serving
-replica. Restrict it to immutable allowed app/group IDs and grant only
-`okta.apps.manage` or `okta.groups.manage`. Reader credentials perform preview and
-independent readback; never put either private key in consent. A writer registration or
-role alone does not delegate a mutation.
-
-For a writer-key rollover, first register the replacement writer client/JWK in the same
-scoped Okta app and retain the old writer registration. Deploy the replacement
-`PATHWARD_OKTA_WRITERS` value to every replica, restart/roll them, and verify the
-reader can independently read the exact target and that the writer is registered for
-the intended immutable app/group IDs. There is no automatic writer-key promotion:
-keep the old key until all replicas are confirmed, then revoke it at Okta and remove
-it from deployment. Do not perform test writes during rollover unless there is a
-current owner-approved request and an explicit `writes confirm` consent. If the writer
-is lost during drain, fail closed: leave the integration paused, retain the obligation,
-restore the same scoped writer, and repeat drain/readback; never substitute an
-unscoped credential or force success.
-
-## Apps, groups, governance, and permissions
-
-For observe-only governance, give the reader `okta.apps.read`,
-`okta.groups.read`, and `okta.users.read` when it must resolve existing workforce
-users and their status. Restrict its Okta resource set to intended targets and run:
-```bash
-pathwardctl okta refresh --tenant T --integration I --expected-revision <N>
-pathwardctl okta policy read --tenant T --integration I --expected-revision <N>
-```
-
-Use scoped `okta_scan` for refresh and `okta_manage_rules` for policy changes. Preview
-before applying; apply the whole ruleset with the current `expected_version` and
-`catalog_version`. Use immutable IDs, not display names. Higher numeric priority wins;
-omitting a rule retires its list. New lists need a direct member and owner. Rules affect
-local access, not Okta assignments. Incomplete catalog reads do not replace the last
-complete catalog.
-
-Users request at `/web/okta`; an owner with `okta_review` decides at `/web/review` (the
-requester cannot approve their own request). Approval is a local decision, not an Okta
-assignment. Launch additionally requires an active workforce identity, active in-scope
-app, provider-confirmed direct/inherited assignment, and validated launch URL. Review
-certification uses the membership version and sets the next review six calendar months
-out; removal uses `removal_version` and a reason.
-
-## Optional assignment write-back and consent
-
-Create the worker-only `okta-assignment-reconciler` role with an allow rule for
-`okta_integration`, actions `okta_enable_writes` and `okta_cleanup`, and exact cluster,
-tenant, and integration labels. Do not assign it to people. Start with a current catalog
-and an owner-approved, unexpired request. Preview one exact edge:
-
-```bash
-pathwardctl okta writes preview --tenant T --integration I \
-  --expected-revision <N> --kind app --id APP_ID --upstream-id USER_ID
-```
-
-Use `--kind group` for groups. Inspect immutable target/user, scope, expiry, and direct
-edge ownership. Confirm with the returned preview ID as the same operator:
-
-```bash
-pathwardctl okta writes confirm --tenant T --integration I \
-  --expected-revision <N> --kind app --id APP_ID --upstream-id USER_ID \
-  --preview-id PREVIEW_ID
-```
-
-Confirmation records consent; it does not send a mutation. First consent enters managed
-mode only for the consented edge. The worker checks edges at startup and every 30 seconds
-between completed passes. `pending_readback` is not confirmation; independent reader
-readback is required. Changed decision, policy, catalog, enrollment, or assignment
-invalidates the plan.
-
 ## Drain, disable, recovery, and re-enrollment
 
 Keep administrator, reader, and writer access until the drain is independently confirmed.
@@ -355,29 +232,15 @@ Before expiry, alert on the reported `pin_expires_at_unix` or `key_expires_at_un
 rotation fails, disable the connector through its normal revision-fenced lifecycle operation,
 preserve the audit receipt, and re-test the replacement candidate before re-enabling it.
 
-## Identity security telemetry (P22)
+## Governance and telemetry moved
 
-This collector is opt-in and independent of login, workforce sync and assignment writers. Use a durable backend. Register a **dedicated** Okta OAuth service app with its own RSA key, grant only `okta.logs.read`, `okta.apps.read`, `okta.roles.read` and `okta.apiTokens.read`, and constrain its Okta admin role and resource set. Do not give the app Super Admin. Confirm effective grants in the intended org; local fixture tests do not qualify them.
+Workforce synchronization, application and group assignments, assignment write-back and identity security telemetry are governance concerns rather than login concerns, and now live in their own section:
 
-Set `PATHWARD_OKTA_TELEMETRY_FILE` on each server to a process-owner-only JSON file (mode `0600`) containing an array of registrations. For each registration supply:
+- [Workforce sync and SCIM](../../identity-governance-and-security/governance/workforce-sync-and-scim.md)
+- [Apps and group assignments](../../identity-governance-and-security/governance/apps-and-groups.md)
+- [Identity security telemetry](../../identity-governance-and-security/security/identity-security-telemetry.md)
 
-| Fields | Meaning |
-|---|---|
-| `cluster`, `tenant`, `integration` | Exact local scope; use the same manifest on each replica. |
-| `org_id`, `org_origin`, `app_ids` | Immutable org ID, canonical HTTPS origin without a trailing slash, and 1–32 distinct application IDs. |
-| `client_id`, `public_jwk`, `private_key_env` | Dedicated client, public RSA JWK (`kid`, `kty`, `n`, `e`), and name of the environment variable containing its PEM private key. The variable name must begin with `PATHWARD_TELEMETRY_KEY_`. Never put the private key in the file. |
-| `ca_cert_pem` | Optional additional TLS trust anchor, for example for a local fixture. |
-| `retention_days`, `interval_secs`, `stale_after_secs` | Defaults: 7 days, 60 seconds and 900 seconds. Allowed: 1–30 days; 5–3600 seconds; polling interval through 86400 seconds, respectively. |
-
-In **Admin → Identity security**, enter the exact tenant and integration. In addition to console access, grant `read` on `identity_security` with `cluster`, `tenant` and `integration` label selectors. Disable and purge each require read plus their own action (`telemetry_disable` or `telemetry_purge`). Reads and lifecycle actions do not grant roles or queue provider writes.
-
-The System Log cursor is private. An empty poll is healthy; a failed poll retains the last checkpoint, and a detected coverage gap remains visible after recovery. Inventory is replaced only after a complete scan. Observed direct/group-derived app assignments and role assignments are not effective permissions. A path joined through an API-token owner is **inferred**. Token values, profiles, debug context and headers are not collected.
-
-Per enrollment, the collector retains at most 256 events and 4096 inventory facts. A log page or snapshot has a 160 KiB storage budget. Overflow is a coverage limitation; a partial inventory is not a new baseline. The dashboard marks truncated inferred paths (4096 maximum). Do not use it as a complete Okta audit archive.
-
-For offboarding or an unrecoverable cursor, disable the exact enrollment before removing its manifest or changing its binding. Purge clears the live events, facts and checkpoint; a disabled tombstone fences late responses and prevents silent re-enrollment. Use a new integration ID for a replacement binding, including key rotation. Revoke obsolete service-app grants separately. Removing a file alone is not a durable disable; a local purge does not erase Okta history, backups or backend journals.
-
-See the [P22 permission and protocol review](../../../specs/cross-provider-sso-parity/p22-okta-telemetry-review.md) for the exact endpoints and qualification boundary.
+This page keeps the login lanes, the cutover and recovery procedure, connector key and pin rotation, and drain, disable, recovery and re-enrolment.
 
 ## Verify
 
