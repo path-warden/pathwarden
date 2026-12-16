@@ -80,10 +80,10 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 10.2 Write steps 1–5 as guide pages from the quickstart, role-example and SSO content. Step 1 uses `pathwarden-cluster`. Step 3 has allowed and denied checks. Step 4 tests local recovery before setting a default connector.
   - [x] 10.3 Bring `get-started/migrate-from-teleport.md` up to the guide template, keeping every assertion of the existing drift test.
 
-- [ ] 11. Write the Core Concepts section
+- [x] 11. Write the Core Concepts section
   - References: REQ-367 to REQ-370
-  - [ ] 11.1 Write the eight concept pages from `ARCHITECTURE.md` §§3–6 and the relevant Canon designs. Each diagram gets a text description, and nothing may contradict `ARCHITECTURE.md`.
-  - [ ] 11.2 Write `core-concepts/glossary.md`, covering every term used as a section or page title.
+  - [x] 11.1 Write the eight concept pages from `ARCHITECTURE.md` §§3–6 and the relevant Canon designs. Each diagram gets a text description, and nothing may contradict `ARCHITECTURE.md`.
+  - [x] 11.2 Write `core-concepts/glossary.md`, covering every term used as a section or page title.
 
 - [ ] 12. Write the Installation and Configuration section
   - References: REQ-371 to REQ-375

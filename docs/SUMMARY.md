@@ -25,6 +25,15 @@
 # Core Concepts
 
 - [Core Concepts](core-concepts/index.md)
+  - [Architecture](core-concepts/architecture.md)
+  - [Identities](core-concepts/identities.md)
+  - [Certificates and trust](core-concepts/certificates-and-trust.md)
+  - [Roles and labels](core-concepts/roles-and-labels.md)
+  - [Joining](core-concepts/joining.md)
+  - [Sessions and revocation](core-concepts/sessions-and-revocation.md)
+  - [Pathways](core-concepts/pathways.md)
+  - [Federation](core-concepts/federation.md)
+  - [Glossary](core-concepts/glossary.md)
 
 # Installation and Configuration
 

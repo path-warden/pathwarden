@@ -1,6 +1,14 @@
 <!-- doc: landing -->
 # Core Concepts
 
-This section has no pages yet. It will explain each concept once, so that guides can link to it: architecture, identities, certificates and trust, roles and labels, joining, sessions and revocation, Pathways and federation, together with a glossary.
+The ideas the guides rely on. These pages explain how Pathwarden works and why; they contain no procedures. Where they touch on the implementation, the [architecture guide](../../ARCHITECTURE.md) is the authoritative source.
 
-Until those pages exist, start from the [documentation home](../index.md).
+- [Architecture](architecture.md) — the control plane and data plane, the single ALPN-routed port, and the reverse tunnel.
+- [Identities](identities.md) — users, bots, relays and connectors, and the three-hop chain that gives a workload a credential.
+- [Certificates and trust](certificates-and-trust.md) — the credential classes, what the certificate carries, key sealing, and how trust is established.
+- [Roles and labels](roles-and-labels.md) — deny-by-default evaluation, deny precedence, selectors and traits.
+- [Joining](joining.md) — how an actor obtains its first certificate, including the secretless Kubernetes path.
+- [Sessions and revocation](sessions-and-revocation.md) — why expiry and revocation differ, and what a lock proves.
+- [Pathways](pathways.md) — ephemeral virtualized targets created on demand.
+- [Federation](federation.md) — a root cluster administering leaf clusters.
+- [Glossary](glossary.md) — definitions for the terms used as section and page titles.
