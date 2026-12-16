@@ -100,7 +100,14 @@
 # Workload Identity
 
 - [Workload Identity](workload-identity/index.md)
+  - [Get started](workload-identity/getting-started.md)
+  - [Bot identities](workload-identity/bot-identities.md)
   - [Kubernetes ServiceAccount join](workload-identity/kubernetes-serviceaccount-join.md)
+  - [Native workload issuer](workload-identity/native-workload-issuer.md)
+  - [X.509 and JWT credentials](workload-identity/x509-and-jwt-credentials.md)
+  - [Workload API sidecar](workload-identity/workload-api-sidecar.md)
+  - [CI/CD pipelines](workload-identity/ci-cd.md)
+  - [Signer rotation and restore](workload-identity/signer-rotation-and-restore.md)
 
 # Identity Governance and Security
 

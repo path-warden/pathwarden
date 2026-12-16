@@ -102,10 +102,10 @@ Governing Canon: requirements **OKF-KCVSCV48E47N** and design **OKF-8SC8JDSVGB4N
   - [x] 14.2 Write the `access-controls/` pages (RBAC, MFA and WebAuthn, session TTL, locks) and the `sso/` pages (OIDC, Okta OIDC, Okta SAML, GitHub, SAML, logout and recovery), split from the admin guide, `saml.md`, `okta-operations.md` and the Okta SAML worksheet.
   - [x] 14.3 Write `audit-and-recording/audit-events.md`, `session-recording.md` and `federation.md`.
 
-- [ ] 15. Write the Workload Identity section
+- [x] 15. Write the Workload Identity section
   - References: REQ-382, REQ-383
-  - [ ] 15.1 Write `getting-started.md`: one Kubernetes workload, with allowed and denied mTLS checks.
-  - [ ] 15.2 Write the bot-identity, Kubernetes ServiceAccount join, native workload issuer, Workload API sidecar, X.509 and JWT, CI/CD, and signer rotation and restore pages.
+  - [x] 15.1 Write `getting-started.md`: one Kubernetes workload, with allowed and denied mTLS checks.
+  - [x] 15.2 Write the bot-identity, Kubernetes ServiceAccount join, native workload issuer, Workload API sidecar, X.509 and JWT, CI/CD, and signer rotation and restore pages.
 
 - [ ] 16. Write the Identity Governance and Security section
   - References: REQ-384, REQ-385

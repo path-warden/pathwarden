@@ -1,5 +1,16 @@
-<!-- doc: guide -->
-# Kubernetes enrollment and offline rotation boundary
+<!-- doc: reference capability -->
+# Kubernetes ServiceAccount join
+
+> **Status:** Available · [Evidence](../../crates/join/)
+
+A pod presents its projected ServiceAccount token to the join endpoint, and the cluster verifies it **offline** against a configured key set. No shared secret exists and no call is made to the Kubernetes API server, so no operator ever copies a token into a workload.
+
+Two details carry the security of this path:
+
+- The signature algorithm is pinned to the **key type**, never read from the token header. Trusting the header is what makes algorithm-confusion attacks work, so the header is not consulted.
+- The namespace and service-account allowlist is **fail-closed**. An identity not on the list is refused rather than admitted by default.
+
+For the step-by-step procedure, see [Get started with workload identity](getting-started.md). This page records what the drills actually qualify, and the boundaries each result stops at.
 
 Two independent standalone drills cover durable trust recovery and initial Kubernetes
 ServiceAccount enrollment. Neither qualifies a second server replica or a shared relay identity.
